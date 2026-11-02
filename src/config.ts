@@ -1,5 +1,5 @@
 import { readFile, readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
 
@@ -90,8 +90,16 @@ export function parseSite(input: unknown): SiteConfig {
   return siteSchema.parse(input);
 }
 
+/** ファイル名（拡張子を除く）と id が一致しない設定は弾く。--site で指定した id とファイルが食い違わないため。 */
 export async function loadSite(path: string): Promise<SiteConfig> {
-  return parseSite(parse(await readFile(path, "utf8")));
+  const site = parseSite(parse(await readFile(path, "utf8")));
+  if (basename(path, ".yaml") !== site.id) throw new Error(`${basename(path)} の id が ${site.id} になっています`);
+  return site;
+}
+
+export async function loadSiteById(dir: string, id: string): Promise<SiteConfig> {
+  if (!/^[a-z0-9]+$/.test(id)) throw new Error(`サイト id が不正です: ${id}`);
+  return loadSite(join(dir, `${id}.yaml`));
 }
 
 export async function listSiteFiles(dir: string): Promise<string[]> {

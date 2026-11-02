@@ -6,7 +6,8 @@
   "scripts": {
     "test": "node --test 'test/**/*.test.ts'",
     "typecheck": "tsc --noEmit",
-    "check:config": "node src/check-config.ts"
+    "check:config": "node src/check-config.ts",
+    "vg": "node src/cli.ts"
   },
   "dependencies": {
     "pixelmatch": "8.0.0",
