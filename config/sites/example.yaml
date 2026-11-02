@@ -1,0 +1,9 @@
+id: example
+name: サンプル
+baseUrl: https://www.example.co.jp
+pages:
+  sitemap: /wp-sitemap.xml
+  include: ["/"]
+viewports: [desktop, mobile]
+ignore:
+  - { selector: ".date" }
