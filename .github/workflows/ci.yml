@@ -16,6 +16,13 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      # ubuntu 24.04 は AppArmor が権限の無いユーザー名前空間を止めるので、chromiumSandbox: true の Chromium が起動しない。
+      # サンドボックスは外さず、CI の中だけでこの制限を外す（docs/poc.md 4 章）
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: chromiumSandbox を付けて Chromium が起動するか
+        run: |
+          node -e "import('playwright').then(async ({ chromium }) => { const b = await chromium.launch({ chromiumSandbox: true }); console.log(b.version()); await b.close(); })"
       - run: npm run typecheck
       - run: npm run check:config
       - run: npm test

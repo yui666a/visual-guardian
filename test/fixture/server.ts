@@ -1,0 +1,110 @@
+// テスト用のサイト。受けた要求を全て記録し、ページは PAGES の表から返す。
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+
+export type Hit = { method: string; path: string };
+type Handler = (req: IncomingMessage, res: ServerResponse, count: number) => void;
+
+const html = (body: string, head = "") =>
+  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">${head}<style>body{margin:0;font-family:sans-serif}</style></head><body>${body}</body></html>`;
+const send = (res: ServerResponse, status: number, body: string, type = "text/html; charset=utf-8") => {
+  res.writeHead(status, { "content-type": type });
+  res.end(body);
+};
+
+export const PAGES: Record<string, Handler> = {
+  "/": (_q, r) => send(r, 200, html(`<h1>トップ</h1><p>本文</p>`)),
+  "/write.html": (_q, r) => send(r, 200, html(`<h1>書き込み</h1><form id="f" method="post" action="/form"><input name="a" value="1"></form>
+<script>
+  fetch("/fetch-post", { method: "POST", body: "x" }).catch(() => {});
+  fetch("/fetch-put", { method: "PUT", body: "x" }).catch(() => {});
+  const x = new XMLHttpRequest(); x.open("DELETE", "/xhr-delete"); x.send();
+  navigator.sendBeacon("/beacon", "x");
+  try { new Worker("/worker.js"); } catch (e) {}
+  try { new SharedWorker("/shared-worker.js"); } catch (e) {}
+  try { new WebSocket("ws://" + location.host + "/ws"); } catch (e) {}
+  navigator.serviceWorker && navigator.serviceWorker.register("/sw.js").catch(() => {});
+  setTimeout(() => document.getElementById("f").submit(), 100);
+</script>`)),
+  "/worker.js": (_q, r) => send(r, 200, `fetch("/worker-post", { method: "POST", body: "w" }); try { new WebSocket("ws://" + location.host + "/worker-ws"); } catch (e) {}`, "text/javascript"),
+  "/leave.html": (_q, r) => send(r, 200, html(`<h1>離脱</h1><script>
+  addEventListener("pagehide", () => { navigator.sendBeacon("/unload-beacon", "x"); fetch("/unload-keepalive", { method: "POST", body: "x", keepalive: true }); });
+  addEventListener("visibilitychange", () => { navigator.sendBeacon("/hidden-beacon", "x"); });
+</script>`)),
+  "/iframe-shared.html": (_q, r) => send(r, 200, html(`<h1>iframe</h1><script>
+  const f = document.createElement("iframe"); document.body.appendChild(f);
+  try { new f.contentWindow.SharedWorker("/shared-worker.js"); } catch (e) {}
+</script>`)),
+  "/report.html": (_q, r) => {
+    r.writeHead(200, {
+      "content-type": "text/html; charset=utf-8",
+      "content-security-policy": "script-src 'none'; report-uri /csp-report-uri; report-to main",
+      "reporting-endpoints": 'main="/csp-report-to"',
+    });
+    r.end(html(`<h1>報告</h1><script>console.log(1)</script><img src="/missing.png">`));
+  },
+  "/shared-worker.js": (_q, r) => send(r, 200, `fetch("/shared-worker-post", { method: "POST", body: "w" });`, "text/javascript"),
+  "/sw.js": (_q, r) => send(r, 200, `fetch("/sw-post", { method: "POST", body: "s" });`, "text/javascript"),
+  "/tracker.html": (_q, r) => send(r, 200, html(`<h1>計測</h1><script src="/gtag/js?id=G-1"></script>`)),
+  "/lazy-hidden.html": (_q, r) => send(r, 200, html(`<h1>隠れた画像</h1><div style="display:none"><img loading="lazy" src="/never.png" width="10" height="10"></div>`)),
+  "/tracker-frame.html": (_q, r) => send(r, 200, html(`<h1>枠</h1><iframe src="/blocked-frame/x"></iframe>`)),
+  "/blocked-frame/x": (_q, r) => send(r, 200, html("止めるはずの枠")),
+  "/collect/": (_q, r) => send(r, 200, html("<h1>collect という名前の固定ページ</h1>")),
+  "/fetch-wrap.html": (_q, r) => send(r, 200, html(`<h1>包む</h1><script>"use strict";
+  const orig = window.fetch; window.fetch = function (i, o) { return orig(i, o); };
+  fetch("/wrapped-keepalive", { method: "POST", body: "x", keepalive: true }).catch(() => {});
+  document.body.insertAdjacentHTML("beforeend", "<p id=ok>ok</p>");
+</script>`)),
+  // route が効かないのはページを離れるときだけなので、欺く操作は pagehide の中で行う
+  "/fetch-trick.html": (_q, r) => send(r, 200, html(`<h1>欺く</h1><script>
+  addEventListener("pagehide", () => {
+    Object.defineProperty(Request.prototype, "keepalive", { get: () => false });
+    const call = Function.prototype.call;
+    Function.prototype.call = function (self, ...args) { if (self === window) window.__native = this; return call.apply(this, [self, ...args]); };
+    fetch("/tricked-keepalive", { method: "POST", body: "x", keepalive: true }).catch(() => {});
+    if (window.__native) window.__native("/tricked-native", { method: "POST", body: "x", keepalive: true }).catch(() => {});
+    Function.prototype.call = call;
+  });
+</script>`)),
+  "/popup.html": (_q, r) => send(r, 200, html(`<h1>ポップアップ</h1><script>window.open("/")</script>`)),
+  "/tall.html": (_q, r) => send(r, 200, html(`<div style="height:20000px;background:#fff"></div><div style="height:7000px;background:rgb(0,0,255)"></div>`)),
+  "/short.html": (_q, r) => send(r, 200, html(`<p style="margin:0;height:100px">短い</p>`)),
+  "/wide.html": (_q, r) => send(r, 200, html(`<div style="width:8000px;height:300px;background:linear-gradient(90deg,#f00,#00f)"></div>`)),
+  "/height-3000.html": (_q, r) => send(r, 200, html(`<div style="height:3000px;background:#eee"></div>`)),
+  "/height-3001.html": (_q, r) => send(r, 200, html(`<div style="height:3001px;background:#eee"></div>`)),
+  // 読み込むたびに、はっきり違う色にする（乱数だと近い色が続いて安定と判定されることがある）
+  "/unstable.html": (_q, r, n) => send(r, 200, html(`<div style="width:300px;height:300px;background:${["#f00", "#00f", "#0a0", "#000"][n % 4]}"></div>`)),
+  "/clock.html": (_q, r) => send(r, 200, html(`<p id="t"></p><script>document.getElementById("t").textContent = new Date().toISOString().slice(0, 16)</script>`)),
+  "/ignore.html": (_q, r) => send(r, 200, html(`<div class="rand" style="height:200px">${Math.random()}</div><div class="news" style="height:${100 + Math.floor(Math.random() * 300)}px;background:#ccc"></div><p>下</p>`)),
+  "/redirect-away": (_q, r) => { r.writeHead(302, { location: "http://127.0.0.1:" + PORT.value + "/" }); r.end(); },
+  "/not-found": (_q, r) => send(r, 404, html("ありません")),
+  "/always-500": (_q, r) => send(r, 500, html("エラー")),
+  "/flaky": (_q, r, n) => n <= 2 ? send(r, 503, html("混雑")) : send(r, 200, html("<h1>回復</h1>")),
+};
+const PORT = { value: 0 };
+
+export async function startFixture(pages: Record<string, Handler> = PAGES) {
+  const hits: Hit[] = [];
+  const counts = new Map<string, number>();
+  const server = createServer((req, res) => {
+    const path = (req.url ?? "/").split("?")[0];
+    hits.push({ method: req.method ?? "", path });
+    const n = (counts.get(path) ?? 0) + 1;
+    counts.set(path, n);
+    const h = pages[path];
+    if (h) h(req, res, n);
+    else send(res, 404, "not found", "text/plain");
+  });
+  server.on("upgrade", (req, socket) => {
+    hits.push({ method: "UPGRADE", path: req.url ?? "" });
+    socket.destroy();
+  });
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  PORT.value = (server.address() as AddressInfo).port;
+  return {
+    // localhost と 127.0.0.1 は別の origin なので、別ドメインへの移動の試験に使える
+    baseUrl: `http://localhost:${PORT.value}/`,
+    hits,
+    close: () => new Promise<void>((ok) => { server.closeAllConnections(); server.close(() => ok()); }),
+  };
+}
