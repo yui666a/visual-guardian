@@ -1,0 +1,68 @@
+# visual-guardian（POC）
+
+Web サイトを撮って前回と比べ、見た目が崩れていないかを確かめる仕組みの POC です。範囲と仕様は `docs/poc.md`、v1 の仕様は `docs/spec.md` にあります。
+
+## 導入
+
+```sh
+npm ci
+npx playwright install chromium   # 初回だけ
+```
+
+Node 24.12 以上が要ります（TypeScript を型ストリップで直接動かします）。
+
+## サイトを登録する
+
+`config/sites/<id>.yaml` を作ります。項目と既定値は `docs/poc.md` の 3.1 にあります。ファイル名と `id` はそろえます。
+
+```sh
+npm run check:config
+```
+
+`exclude` の glob は Node の `path.matchesGlob` で当てます。macOS では、`*` などを含む部分が大文字と小文字を区別しません（Linux では区別します）。
+
+毎回変わる部分は `ignore` で隠します。`mask` は塗るだけで場所は残すので、高さが変わりうる要素（ランダムな記事の一覧など）は `remove` で消します。`mask` で塗ると、その下がずれて「変化あり」になります。
+
+## 使う
+
+```sh
+caffeinate -i npm run vg -- run --site corphp   # 撮って比べる（数十分かかるので、Mac のスリープを止める。ノート型は蓋を開けたままにする）
+npm run vg -- adopt --site corphp --run 20261103-090000
+```
+
+- 結果は `data/<id>/runs/<runId>/report.html` にできます（`VG_DATA_DIR` を設定したときはその下）。実行の最後に、その場所を表示します。フォルダごと渡せば、他の端末でも開けます。
+- 初回は全てのページが「新しいページ」になります。結果を見て問題が無ければ `adopt` で基準画像にします。2 回目からは基準画像と比べます。
+- `adopt` は、その実行の「新しいページ」と「変化あり」を基準画像にし、「見つからなくなった」を外します。採用するのは最新の run だけにします。古い run を採用すると、基準画像が古い画像に戻ります。
+- `exclude` に足したページは、次の run で「見つからなくなった」になり、adopt で基準画像から外れます。
+- 終了コードは、全てのページが「異常なし」で、通知も送れたときだけ 0 です。「変化あり」などでも 1 になります。1 で終わっても、結果の画面ができていれば仕組みとしては正常です。
+
+### 環境変数
+
+| 名前 | 意味 |
+|---|---|
+| `VG_MATTERMOST_WEBHOOK` | Mattermost の incoming webhook の URL。無ければ、通知の文を標準出力に出す |
+| `VG_MATTERMOST_CHANNEL` | 投稿先。`@ユーザー名`（webhook を作った人とそのユーザーの DM。同じチームのユーザーに限る）か、チャンネルの URL 名（表示名ではない）。無ければ webhook の既定のチャンネル。webhook の「このチャンネルに固定する」は外しておく（既定で外れている） |
+| `VG_DATA_DIR` | 画像と結果の置き場所。既定は `./data` |
+
+### 採用を取り消す
+
+`adopt` は、書き換える前の基準画像を `data/<id>/runs/<runId>/baselines.bak-<時刻>/` に写します。戻すときは次のようにします。
+
+```sh
+cd "${VG_DATA_DIR:-data}/<id>"
+rm -rf baselines baselines.json
+cp -R runs/<runId>/baselines.bak-<時刻>/baselines runs/<runId>/baselines.bak-<時刻>/baselines.json .
+```
+
+同じ run を続けて採用すると退避が複数できます。採用前の状態は、時刻が最も早い退避です。
+
+退避は `adopt` のたびに基準画像の全体を写し、run のフォルダにも毎回全ページの画像が残るので、繰り返すと容量が増えます。要らなくなった run のフォルダは消してかまいませんが、`baselines.bak-*` を含む run のフォルダを消すと、その採用は戻せなくなります。
+
+## テスト
+
+```sh
+npm test
+npm run typecheck
+```
+
+比較の処理の時間とメモリは `node scripts/bench-diff.ts full taller` で測れます（比較だけを測ります）。

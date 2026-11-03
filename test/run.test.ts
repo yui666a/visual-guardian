@@ -1,0 +1,200 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import type { ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { after, before, test } from "node:test";
+import { chromium } from "playwright";
+import { parseSite } from "../src/config.ts";
+import { buildMessage, exitCode, isAllClear, notify } from "../src/notify.ts";
+import { renderReport } from "../src/report.ts";
+import { runSite } from "../src/run.ts";
+import { adopt, readBaselines, runDir, type RunResult } from "../src/store.ts";
+import { startFixture } from "./fixture/server.ts";
+
+// 1 つのサイトの状態を書き換えながら、run → adopt → run の一周を確かめる
+const state = { broken: false, pages: ["/a", "/b", "/x", "/y"], yStatus: 200, sitemapStatus: 200 };
+const send = (r: ServerResponse, status: number, body: string, type = "text/html; charset=utf-8") => { r.writeHead(status, { "content-type": type }); r.end(body); };
+// broken は /a だけを崩す
+const page = (title: string) => `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;font-family:sans-serif}h1{margin:${state.broken && title === "A" ? 120 : 20}px 20px}</style></head><body><h1>${title}</h1><p style="height:600px;background:#eef">本文</p></body></html>`;
+let fx: Awaited<ReturnType<typeof startFixture>>;
+let dataDir: string;
+let clock = Date.parse("2026-11-03T00:00:00Z");
+const now = () => new Date((clock += 1000));
+
+before(async () => {
+  fx = await startFixture({
+    "/sitemap.xml": (_q, r) => state.sitemapStatus === 200
+      ? send(r, 200, `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${state.pages.map((p) => `<url><loc>${fx.baseUrl.slice(0, -1)}${p}</loc></url>`).join("")}</urlset>`, "application/xml")
+      : send(r, state.sitemapStatus, "error"),
+    "/a": (_q, r) => send(r, 200, page("A")),
+    "/b": (_q, r) => send(r, 200, page("B")),
+    "/c": (_q, r) => send(r, 200, page("C")),
+    "/x": (_q, r) => send(r, 200, page("X")),
+    "/y": (_q, r) => send(r, state.yStatus, page("Y")),
+  });
+  dataDir = await mkdtemp(join(tmpdir(), "vg-"));
+  process.env.VG_DATA_DIR = dataDir;
+});
+after(async () => { await fx.close(); await rm(dataDir, { recursive: true, force: true }); });
+
+const site = () => parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { sitemap: "/sitemap.xml" }, viewports: ["desktop"] });
+const outcomes = (r: RunResult) => Object.fromEntries(r.pages.map((p) => [new URL(p.url).pathname, p.outcome]));
+
+test("run → adopt → run の一周", async (t) => {
+  const first = await runSite(site(), { now: now() });
+  await t.test("初回は全て新しいページで、異常なしにはならない", () => {
+    assert.deepEqual(outcomes(first), { "/a": "new", "/b": "new", "/x": "new", "/y": "new" });
+    assert.equal(isAllClear(first), false);
+  });
+
+  const adopted = await adopt("fx", first.runId, now());
+  await t.test("adopt は new を基準画像にし、採用前の状態を残す", async () => {
+    assert.equal(adopted.adopted, 4);
+    assert.deepEqual(Object.keys(await readBaselines("fx")).length, 4);
+    assert.ok((await stat(join(adopted.backup, "baselines.json"))).isFile());
+  });
+
+  const second = await runSite(site(), { now: now() });
+  await t.test("変わっていなければ全て異常なしで、通知は 1 行", () => {
+    assert.deepEqual(outcomes(second), { "/a": "unchanged", "/b": "unchanged", "/x": "unchanged", "/y": "unchanged" });
+    assert.equal(isAllClear(second), true);
+    assert.equal(exitCode(second, true), 0);
+    assert.equal(exitCode(second, false), 1, "投稿に失敗したら 1");
+    assert.match(buildMessage(second), /^チェック結果（テスト、\d+\/\d+ \d\d:\d\d）：全 4 件異常なし ✅$/);
+  });
+
+  state.broken = true;
+  state.pages = ["/a", "/b", "/c", "/y"];
+  state.yStatus = 404;
+  const third = await runSite(site(), { now: now() });
+  await t.test("CSS を壊すと変化ありになり、前・後・違いの画像が run のフォルダにできる", async () => {
+    assert.deepEqual(outcomes(third), { "/a": "changed", "/b": "unchanged", "/c": "new", "/y": "unconfirmed", "/x": "missing" });
+    assert.equal(exitCode(third, true), 1);
+    assert.deepEqual(JSON.parse(await readFile(join(runDir("fx", third.runId), "result.json"), "utf8")).runId, third.runId);
+    const a = third.pages.find((p) => p.url.endsWith("/a"))!;
+    const files = await readdir(runDir("fx", third.runId));
+    for (const f of [a.files.before, a.files.after, a.files.diff]) assert.ok(f && files.includes(f), f);
+    assert.ok(a.regions && a.regions.length > 0);
+    const msg = buildMessage(third);
+    assert.match(msg, /変化あり 1 件 \/ 確認できなかった 1 件 \/ 新しいページ 1 件 \/ 見つからなくなった 1 件 \/ 異常なし 1 件/);
+    assert.match(msg, new RegExp(`fx/runs/${third.runId}/report.html`));
+  });
+
+  await t.test("adopt は missing を外し、unchanged・unconfirmed は変えない", async () => {
+    const keyOf = (path: string) => third.pages.find((p) => p.url.endsWith(path))!.key;
+    const png = (path: string) => readFile(join(dataDir, "fx", "baselines", `${keyOf(path)}.png`));
+    const [bBefore, yBefore] = [await png("/b"), await png("/y")];
+    const r = await adopt("fx", third.runId, now());
+    assert.deepEqual([r.adopted, r.removed], [2, 1]);
+    assert.deepEqual(await readFile(join(r.backup, "baselines", `${keyOf("/b")}.png`)), bBefore, "退避の baselines/ の直下に基準画像がある");
+    const baselines = await readBaselines("fx");
+    assert.deepEqual(Object.values(baselines).map((b) => new URL(b.url).pathname).sort(), ["/a", "/b", "/c", "/y"]);
+    assert.equal(baselines[keyOf("/b")].runId, first.runId);
+    assert.equal(baselines[keyOf("/y")].runId, first.runId);
+    assert.deepEqual(await png("/b"), bBefore);
+    assert.deepEqual(await png("/y"), yBefore);
+    assert.equal(baselines[keyOf("/a")].runId, third.runId);
+  });
+
+  await t.test("最初の adopt の退避にも baselines/ のフォルダがあり、README の手順で戻せる", async () => {
+    assert.ok((await stat(join(adopted.backup, "baselines"))).isDirectory());
+  });
+
+  state.sitemapStatus = 503;
+  const failed = await runSite(site(), { now: now() });
+  await t.test("サイトマップを取得できなければ、ページの結果も missing も作らず、採用もできない", async () => {
+    assert.deepEqual(failed.pages, []);
+    assert.equal(failed.sitemapFailure?.status, 503);
+    assert.match(buildMessage(failed), /^チェックできませんでした（テスト）：ページの一覧を取得できませんでした\n- `.+sitemap\.xml` サーバーがエラーを返しました（503）$/);
+    await assert.rejects(adopt("fx", failed.runId, now()), /採用できません/);
+  });
+  state.sitemapStatus = 200;
+
+  await t.test("report.html を file:// で開くと画像が読み込まれる", async () => {
+    const browser = await chromium.launch();
+    const p = await browser.newPage();
+    await p.goto(pathToFileURL(join(runDir("fx", third.runId), "report.html")).href);
+    const widths = await p.$$eval("img", (imgs) => Promise.all(imgs.map((i) => (i.decode().catch(() => {}), new Promise<number>((r) => i.complete ? r(i.naturalWidth) : (i.onload = i.onerror = () => r(i.naturalWidth)))))));
+    await browser.close();
+    assert.ok(widths.length >= 4);
+    assert.ok(widths.every((w) => w > 0), JSON.stringify(widths));
+  });
+});
+
+test("report.html は撮ったサイトに由来する文字列をエスケープする", () => {
+  const html = renderReport({
+    runId: "20261103-090000", siteId: "x", siteName: "<b>名前</b>", startedAt: "2026-11-03T00:00:00Z", finishedAt: "", pages: [{
+      key: "k_desktop", url: "https://x/\"><script>alert(1)</script>", viewport: "desktop", outcome: "unconfirmed", reason: "error",
+      consoleErrors: { total: 1, items: ["<script>alert(2)</script>"] }, files: {},
+    }],
+  });
+  assert.ok(!html.includes("<script>"));
+  assert.ok(!html.includes("<b>名前"));
+  assert.match(html, /&lt;script&gt;alert\(2\)/);
+  assert.match(html, /Content-Security-Policy/);
+});
+
+test("通知の URL は ` と @ を %xx にしてコードスパンで囲み、10 件を超えた分は件数で出す", () => {
+  const pages = Array.from({ length: 12 }, (_, i) => ({ key: `k${i}`, url: `https://x/p${i}?q=\`@channel`, viewport: "mobile" as const, outcome: "changed" as const, files: {} }));
+  const msg = buildMessage({ runId: "20261103-090000", siteId: "x", siteName: "X", startedAt: "2026-11-03T00:00:00Z", finishedAt: "", pages });
+  assert.match(msg, /- 変化あり（スマホ） `https:\/\/x\/p0\?q=%60%40channel`/);
+  assert.match(msg, /- ほか 2 件/);
+  assert.equal(msg.split("\n").filter((l) => l.startsWith("- 変化あり")).length, 10);
+});
+
+test("撮れたページが 0 件なら異常なしにしない", () => {
+  const r = { runId: "20261103-090000", siteId: "x", siteName: "X", startedAt: "2026-11-03T00:00:00Z", finishedAt: "", pages: [] };
+  assert.equal(isAllClear(r), false);
+});
+
+test("投稿に失敗したら、文と理由を標準出力に出して false を返す", async () => {
+  const ok = await notify("本文", "https://mm.example/hooks/x", async () => new Response("", { status: 500 }));
+  assert.equal(ok, false);
+  const ok2 = await notify("本文", "https://mm.example/hooks/x", async (_u, init) => {
+    assert.deepEqual(JSON.parse(String(init?.body)), { text: "本文" });
+    return new Response("ok");
+  });
+  assert.equal(ok2, true);
+});
+
+test("channel を渡すと、webhook の既定のチャンネルの代わりにそこへ投稿する", async () => {
+  const ok = await notify("本文", "https://mm.example/hooks/x", async (_u, init) => {
+    assert.deepEqual(JSON.parse(String(init?.body)), { text: "本文", channel: "@someone" });
+    return new Response("ok");
+  }, "@someone");
+  assert.equal(ok, true);
+});
+
+test("同じ秒に 2 回起動すると、後の実行はフォルダの作成で失敗する", async () => {
+  const t0 = new Date(Date.parse("2026-12-01T00:00:00Z"));
+  const s = parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { include: ["/a"] }, viewports: ["desktop"] });
+  await runSite(s, { now: t0 });
+  await assert.rejects(runSite(s, { now: t0 }), /EEXIST/);
+});
+
+test("baselines.json にあって画像が無いページは、新しいページとして扱い、実行を止めない", async () => {
+  const s = parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { include: ["/a"] }, viewports: ["desktop"] });
+  const key = Object.entries(await readBaselines("fx")).find(([, b]) => b.url.endsWith("/a"))![0];
+  await rm(join(dataDir, "fx", "baselines", `${key}.png`));
+  const r = await runSite(s, { now: now() });
+  assert.equal(r.pages.find((p) => p.key === key)?.outcome, "new");
+});
+
+test("壊れた基準画像（途中までしか書かれていない PNG）のページも、新しいページとして扱う", async () => {
+  const s = parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { include: ["/b"] }, viewports: ["desktop"] });
+  const key = Object.entries(await readBaselines("fx")).find(([, b]) => b.url.endsWith("/b"))![0];
+  await writeFile(join(dataDir, "fx", "baselines", `${key}.png`), Buffer.from("\x89PNG\r\n"));
+  const r = await runSite(s, { now: now() });
+  assert.equal(r.pages.find((p) => p.key === key)?.outcome, "new");
+});
+
+test("同じ run を同じ秒に 2 回 adopt しても、退避は別の名前になる", async () => {
+  const dirs = (await readdir(join(dataDir, "fx", "runs"))).sort();
+  const last = dirs.at(-1)!;
+  const t0 = new Date(Date.parse("2026-12-02T00:00:00.100Z"));
+  const a = await adopt("fx", last, t0);
+  const b = await adopt("fx", last, new Date(t0.getTime() + 1));
+  assert.notEqual(a.backup, b.backup);
+});
