@@ -21,6 +21,8 @@ npm run check:config
 
 `exclude` の glob は Node の `path.matchesGlob` で当てます。macOS では、`*` などを含む部分が大文字と小文字を区別しません（Linux では区別します）。
 
+毎回変わる部分は `ignore` で隠します。`mask` は塗るだけで場所は残すので、高さが変わりうる要素（ランダムな記事の一覧など）は `remove` で消します。`mask` で塗ると、その下がずれて「変化あり」になります。
+
 ## 使う
 
 ```sh
