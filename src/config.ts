@@ -97,9 +97,18 @@ export async function loadSite(path: string): Promise<SiteConfig> {
   return site;
 }
 
+/** サイト設定の置き場所。顧客のサイトの設定は、リポジトリの外に置く。 */
+export const sitesDir = () => process.env.VG_SITES_DIR || "config/sites";
+
 export async function loadSiteById(dir: string, id: string): Promise<SiteConfig> {
   if (!/^[a-z0-9]+$/.test(id)) throw new Error(`サイト id が不正です: ${id}`);
-  return loadSite(join(dir, `${id}.yaml`));
+  const path = join(dir, `${id}.yaml`);
+  try {
+    return await loadSite(path);
+  } catch (e) {
+    if ((e as { code?: unknown }).code === "ENOENT") throw new Error(`${path} がありません。サイト設定の置き場所（VG_SITES_DIR）を確かめてください`);
+    throw e;
+  }
 }
 
 export async function listSiteFiles(dir: string): Promise<string[]> {

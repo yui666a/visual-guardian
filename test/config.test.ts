@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parseSite } from "../src/config.ts";
+import { loadSiteById, parseSite } from "../src/config.ts";
 
 const minimal = { id: "corphp", name: "会社 HP", baseUrl: "https://www.example.co.jp", pages: { sitemap: "/wp-sitemap.xml" } };
 const rejects = (patch: Record<string, unknown>) => assert.throws(() => parseSite({ ...minimal, ...patch }));
@@ -72,4 +72,8 @@ test("画面幅 × maxHeightPx は MAX_PIXELS まで", () => {
   rejects({ threshold: { maxHeightPx: { desktop: 27778 } } });
   rejects({ threshold: { maxHeightPx: { desktop: 0 } } });
   rejects({ threshold: { maxHeightPx: { desktop: 1.5 } } });
+});
+
+test("設定ファイルが無いときは、置き場所を確かめるよう案内する", async () => {
+  await assert.rejects(loadSiteById("/nonexistent-vg-sites", "abc"), /\/nonexistent-vg-sites\/abc\.yaml がありません。サイト設定の置き場所（VG_SITES_DIR）/);
 });

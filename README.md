@@ -13,10 +13,10 @@ Node 24.12 以上が要ります（TypeScript を型ストリップで直接動�
 
 ## サイトを登録する
 
-`config/sites/<id>.yaml` を作ります。項目と既定値は `docs/poc.md` の 3.1 にあります。ファイル名と `id` はそろえます。
+`$VG_SITES_DIR/<id>.yaml` を作ります。項目と既定値は `docs/poc.md` の 3.1 にあります。ファイル名と `id` はそろえます。顧客のサイトの設定は、リポジトリの外のフォルダに置き、`VG_SITES_DIR` でその場所を指します（`config/sites/` は `example.yaml` 以外を git の管理から外しています）。
 
 ```sh
-npm run check:config
+npm run check:config   # 出たパスが、顧客の設定のフォルダであることも確かめる
 ```
 
 `exclude` の glob は Node の `path.matchesGlob` で当てます。macOS では、`*` などを含む部分が大文字と小文字を区別しません（Linux では区別します）。
@@ -42,7 +42,10 @@ npm run vg -- adopt --site corphp --run 20261103-090000
 |---|---|
 | `VG_MATTERMOST_WEBHOOK` | Mattermost の incoming webhook の URL。無ければ、通知の文を標準出力に出す |
 | `VG_MATTERMOST_CHANNEL` | 投稿先。`@ユーザー名`（webhook を作った人とそのユーザーの DM。同じチームのユーザーに限る）か、チャンネルの URL 名（表示名ではない）。無ければ webhook の既定のチャンネル。webhook の「このチャンネルに固定する」は外しておく（既定で外れている） |
+| `VG_SITES_DIR` | サイト設定の置き場所（絶対パス）。既定は `./config/sites` |
 | `VG_DATA_DIR` | 画像と結果の置き場所。既定は `./data` |
+
+新しいターミナルでも同じ値になるよう、`~/.zshrc` に `export VG_SITES_DIR=$HOME/vg-sites` のように書いておきます。クローンしたフォルダの中には置きません（`git add` で拾われるため）。
 
 ### 採用を取り消す
 
