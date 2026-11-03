@@ -47,6 +47,15 @@ export const PAGES: Record<string, Handler> = {
   "/sw.js": (_q, r) => send(r, 200, `fetch("/sw-post", { method: "POST", body: "s" });`, "text/javascript"),
   "/tracker.html": (_q, r) => send(r, 200, html(`<h1>計測</h1><script src="/gtag/js?id=G-1"></script>`)),
   "/lazy-hidden.html": (_q, r) => send(r, 200, html(`<h1>隠れた画像</h1><div style="display:none"><img loading="lazy" src="/never.png" width="10" height="10"></div>`)),
+  // lazysizes などと同じく、画面に入ってから遅れて data-src を src に移す。差し替えの時点で画面から外れていたら移さず、次に入るのを待つ。
+  // 遅れはスクロールの間より長くし、通り過ぎると仮の画像が complete のまま残る状態を作る
+  "/lazy-js.html": (_q, r) => send(r, 200, html(`<h1>JS の遅延読み込み</h1><div style="height:4000px"></div>
+<img class="lazyload" width="200" height="200" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" data-src="/red.svg">
+<script>new IntersectionObserver((es, o) => es.forEach((e) => { if (!e.isIntersecting) return; o.unobserve(e.target);
+  setTimeout(() => { const b = e.target.getBoundingClientRect(); if (b.bottom <= 0 || b.top >= innerHeight) return o.observe(e.target);
+    e.target.src = e.target.dataset.src; e.target.classList.replace("lazyload", "lazyloaded"); }, 800); }))
+  .observe(document.querySelector("img"));</script>`)),
+  "/red.svg": (_q, r) => send(r, 200, `<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><rect width="200" height="200" fill="#f00"/></svg>`, "image/svg+xml"),
   "/tracker-frame.html": (_q, r) => send(r, 200, html(`<h1>枠</h1><iframe src="/blocked-frame/x"></iframe>`)),
   "/blocked-frame/x": (_q, r) => send(r, 200, html("止めるはずの枠")),
   "/collect/": (_q, r) => send(r, 200, html("<h1>collect という名前の固定ページ</h1>")),

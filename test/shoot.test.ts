@@ -66,6 +66,16 @@ test("隠れた lazy 画像があっても、待ちの期限で撮り終える",
   assert.ok(Date.now() - t0 < 60_000);
 });
 
+test("JS で遅れて差し替わる画像（data-src）も、読み込まれてから撮る", async () => {
+  const s = await shoot("/lazy-js.html");
+  assert.equal(s.status, "ok");
+  assert.equal(s.shots, 2, "1 枚目から読み込まれている");
+  const img = decodePng(s.image!);
+  let red = 0;
+  for (let i = 0; i < img.data.length; i += 4) if (img.data[i] > 200 && img.data[i + 1] < 50 && img.data[i + 2] < 50) red++;
+  assert.ok(red > 30_000, `赤い画素 ${red}`);
+});
+
 test("block.paths は iframe の文書にも当て、撮るページの本文の文書には当てない", async () => {
   const from = fx.hits.length;
   const s = await shoot("/tracker-frame.html", { extra: { block: { paths: ["/blocked-frame/"] } } });

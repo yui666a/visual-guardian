@@ -7,6 +7,10 @@ import { compare, decodePng, drawRegions, encodePng, type Image } from "./diff.t
 
 const PAGE_TIMEOUT_MS = 60_000;
 const IMAGE_WAIT_MS = 10_000;
+// JS の遅延読み込み（lazysizes など）は、スクロールを間引いて見てから差し替え、読み込み中の画像が多いあいだは判定を飛ばす。
+// 一律の待ちでは画像の多い画面で通り過ぎるので、画面ごとに見えている画像が読み込み終わるまで止まる（上限付き）
+const SCROLL_PAUSE_MS = 300;
+const SCROLL_STEP_MAX_MS = 3_000;
 const MAX_RETRIES = 2;
 const LIST_LIMIT = 50;
 
@@ -65,21 +69,38 @@ async function measure(page: Page, removeCss: string): Promise<{ w: number; h: n
 
 /** 最下部まで画面の高さずつ送って遅延読み込みを発火させ、先頭に戻してフォントと画像を待つ。 */
 async function settle(page: Page, maxHeight: number): Promise<void> {
-  await page.evaluate(async ([limit, waitMs]) => {
+  await page.evaluate(async ([limit, waitMs, pauseMs, stepMaxMs]) => {
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    // data-src を持ち仮の data: 画像を出している画像は、complete でも差し替え待ちとみなす
+    const swapping = (img: HTMLImageElement) => (img.dataset.src || img.dataset.srcset) && img.currentSrc.startsWith("data:");
+    // 横スライダーの画面外のスライドは、lazysizes が読み込まないので待たない
+    const acrossView = (r: DOMRect) => r.right > 0 && r.left < window.innerWidth;
+    const inView = (img: HTMLImageElement) => {
+      const r = img.getBoundingClientRect();
+      return img.getClientRects().length > 0 && r.bottom > 0 && r.top < window.innerHeight && acrossView(r);
+    };
     const step = Math.max(200, window.innerHeight);
+    // scroll-behavior: smooth のテーマでも、その場で目的の位置に移す
     for (let y = 0; y < Math.min(document.documentElement.scrollHeight, limit); y += step) {
-      window.scrollTo(0, y);
-      await new Promise((r) => setTimeout(r, 50));
+      window.scrollTo({ top: y, behavior: "instant" });
+      const until = Date.now() + stepMaxMs;
+      await sleep(pauseMs);
+      while (Date.now() < until && [...document.images].some((img) => inView(img) && (!img.complete || swapping(img)))) await sleep(100);
     }
-    window.scrollTo(0, 0);
+    window.scrollTo({ top: 0, behavior: "instant" });
     // 隠れた要素の中の loading="lazy" の画像は読み込みが始まらず、いつまでも complete にならない。描画の枠が無い lazy 画像は待たず、残りも期限を付けて待つ
-    const pending = [...document.images].filter((img) => !img.complete && !(img.loading === "lazy" && img.getClientRects().length === 0));
+    // スクロールしていない範囲の画像は差し替えが起きないので、差し替え待ちにしない
+    const scrolled = (img: HTMLImageElement) => img.getBoundingClientRect().top + window.scrollY < limit;
+    const pending = [...document.images].filter((img) => {
+      const visible = img.getClientRects().length > 0;
+      return !img.complete && (visible || img.loading !== "lazy") || swapping(img) && visible && scrolled(img) && acrossView(img.getBoundingClientRect());
+    });
     const images = Promise.all(pending.map((img) => new Promise((r) => {
       img.addEventListener("load", r, { once: true });
       img.addEventListener("error", r, { once: true });
     })));
     await Promise.race([Promise.all([document.fonts.ready, images]), new Promise((r) => setTimeout(r, waitMs))]);
-  }, [maxHeight, IMAGE_WAIT_MS] as const);
+  }, [maxHeight, IMAGE_WAIT_MS, SCROLL_PAUSE_MS, SCROLL_STEP_MAX_MS] as const);
 }
 
 type Capture = { image: Image; png: Buffer; cut: "none" | "too_tall" | "too_large"; httpStatus: number };
