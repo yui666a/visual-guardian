@@ -159,6 +159,14 @@ test("投稿に失敗したら、文と理由を標準出力に出して false �
   assert.equal(ok2, true);
 });
 
+test("channel を渡すと、webhook の既定のチャンネルの代わりにそこへ投稿する", async () => {
+  const ok = await notify("本文", "https://mm.example/hooks/x", async (_u, init) => {
+    assert.deepEqual(JSON.parse(String(init?.body)), { text: "本文", channel: "@someone" });
+    return new Response("ok");
+  }, "@someone");
+  assert.equal(ok, true);
+});
+
 test("同じ秒に 2 回起動すると、後の実行はフォルダの作成で失敗する", async () => {
   const t0 = new Date(Date.parse("2026-12-01T00:00:00Z"));
   const s = parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { include: ["/a"] }, viewports: ["desktop"] });

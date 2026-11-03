@@ -38,8 +38,13 @@ export function buildMessage(r: RunResult): string {
   return [`${head}${r.pages.length === 0 ? "撮れたページがありません" : counts.join(" / ")}`, ...lines, `結果の画面: ${code(reportPath)}`].join("\n");
 }
 
-/** webhook があれば投稿し、無ければ標準出力に出す。投稿に失敗したら、文と理由を標準出力に出して false を返す。 */
-export async function notify(text: string, webhook = process.env.VG_MATTERMOST_WEBHOOK, fetcher: typeof fetch = fetch): Promise<boolean> {
+/** webhook があれば投稿し（channel があれば webhook の既定のチャンネルの代わりにそこへ）、無ければ標準出力に出す。投稿に失敗したら、文と理由を標準出力に出して false を返す。 */
+export async function notify(
+  text: string,
+  webhook = process.env.VG_MATTERMOST_WEBHOOK,
+  fetcher: typeof fetch = fetch,
+  channel = process.env.VG_MATTERMOST_CHANNEL,
+): Promise<boolean> {
   if (!webhook) {
     console.log(text);
     return true;
@@ -48,7 +53,7 @@ export async function notify(text: string, webhook = process.env.VG_MATTERMOST_W
     const res = await fetcher(webhook, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ text }),
+      body: JSON.stringify(channel ? { text, channel } : { text }),
       signal: AbortSignal.timeout(30_000),
     });
     if (res.ok) return true;
