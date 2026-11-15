@@ -10,7 +10,7 @@ import { parseSite } from "../src/config.ts";
 import { buildMessage, exitCode, isAllClear, notify } from "../src/notify.ts";
 import { renderReport } from "../src/report.ts";
 import { runSite } from "../src/run.ts";
-import { adopt, readBaselines, runDir, type RunResult } from "../src/store.ts";
+import { adopt, readBaselines, runDir, siteDir, type RunResult } from "../src/store.ts";
 import { startFixture } from "./fixture/server.ts";
 
 // 1 つのサイトの状態を書き換えながら、run → adopt → run の一周を確かめる
@@ -19,7 +19,7 @@ const send = (r: ServerResponse, status: number, body: string, type = "text/html
 // broken は /a だけを崩す
 const page = (title: string) => `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;font-family:sans-serif}h1{margin:${state.broken && title === "A" ? 120 : 20}px 20px}</style></head><body><h1>${title}</h1><p style="height:600px;background:#eef">本文</p></body></html>`;
 let fx: Awaited<ReturnType<typeof startFixture>>;
-let dataDir: string;
+let workDir: string;
 let clock = Date.parse("2026-11-03T00:00:00Z");
 const now = () => new Date((clock += 1000));
 
@@ -34,10 +34,11 @@ before(async () => {
     "/x": (_q, r) => send(r, 200, page("X")),
     "/y": (_q, r) => send(r, state.yStatus, page("Y")),
   });
-  dataDir = await mkdtemp(join(tmpdir(), "vg-"));
-  process.env.VG_DATA_DIR = dataDir;
+  // data/ はカレントディレクトリからの相対パスなので、一時フォルダに移ってリポジトリの data/ を汚さない
+  workDir = await mkdtemp(join(tmpdir(), "vg-"));
+  process.chdir(workDir);
 });
-after(async () => { await fx.close(); await rm(dataDir, { recursive: true, force: true }); });
+after(async () => { await fx.close(); await rm(workDir, { recursive: true, force: true }); });
 
 const site = () => parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { sitemap: "/sitemap.xml" }, viewports: ["desktop"] });
 const outcomes = (r: RunResult) => Object.fromEntries(r.pages.map((p) => [new URL(p.url).pathname, p.outcome]));
@@ -84,7 +85,7 @@ test("run → adopt → run の一周", async (t) => {
 
   await t.test("adopt は missing を外し、unchanged・unconfirmed は変えない", async () => {
     const keyOf = (path: string) => third.pages.find((p) => p.url.endsWith(path))!.key;
-    const png = (path: string) => readFile(join(dataDir, "fx", "baselines", `${keyOf(path)}.png`));
+    const png = (path: string) => readFile(join(siteDir("fx"), "baselines", `${keyOf(path)}.png`));
     const [bBefore, yBefore] = [await png("/b"), await png("/y")];
     const r = await adopt("fx", third.runId, now());
     assert.deepEqual([r.adopted, r.removed], [2, 1]);
@@ -177,7 +178,7 @@ test("同じ秒に 2 回起動すると、後の実行はフォルダの作成�
 test("baselines.json にあって画像が無いページは、新しいページとして扱い、実行を止めない", async () => {
   const s = parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { include: ["/a"] }, viewports: ["desktop"] });
   const key = Object.entries(await readBaselines("fx")).find(([, b]) => b.url.endsWith("/a"))![0];
-  await rm(join(dataDir, "fx", "baselines", `${key}.png`));
+  await rm(join(siteDir("fx"), "baselines", `${key}.png`));
   const r = await runSite(s, { now: now() });
   assert.equal(r.pages.find((p) => p.key === key)?.outcome, "new");
 });
@@ -185,13 +186,13 @@ test("baselines.json にあって画像が無いページは、新しいペー�
 test("壊れた基準画像（途中までしか書かれていない PNG）のページも、新しいページとして扱う", async () => {
   const s = parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { include: ["/b"] }, viewports: ["desktop"] });
   const key = Object.entries(await readBaselines("fx")).find(([, b]) => b.url.endsWith("/b"))![0];
-  await writeFile(join(dataDir, "fx", "baselines", `${key}.png`), Buffer.from("\x89PNG\r\n"));
+  await writeFile(join(siteDir("fx"), "baselines", `${key}.png`), Buffer.from("\x89PNG\r\n"));
   const r = await runSite(s, { now: now() });
   assert.equal(r.pages.find((p) => p.key === key)?.outcome, "new");
 });
 
 test("同じ run を同じ秒に 2 回 adopt しても、退避は別の名前になる", async () => {
-  const dirs = (await readdir(join(dataDir, "fx", "runs"))).sort();
+  const dirs = (await readdir(join(siteDir("fx"), "runs"))).sort();
   const last = dirs.at(-1)!;
   const t0 = new Date(Date.parse("2026-12-02T00:00:00.100Z"));
   const a = await adopt("fx", last, t0);

@@ -30,7 +30,7 @@ caffeinate -i pnpm vg run --site corphp   # 撮って比べる（数十分かか
 pnpm vg adopt --site corphp --run 20261103-090000
 ```
 
-- 結果は `data/<id>/runs/<runId>/report.html` にできます（`VG_DATA_DIR` を設定したときはその下）。実行の最後に、その場所を表示します。フォルダごと渡せば、他の端末でも開けます。
+- 結果は `data/<id>/runs/<runId>/report.html` にできます（`data/` は git の管理外）。実行の最後に、その場所を表示します。フォルダごと渡せば、他の端末でも開けます。
 - 初回は全てのページが「新しいページ」になります。結果を見て問題が無ければ `adopt` で基準画像にします。2 回目からは基準画像と比べます。
 - `adopt` は、その実行の「新しいページ」と「変化あり」を基準画像にし、「見つからなくなった」を外します。採用するのは最新の run だけにします。古い run を採用すると、基準画像が古い画像に戻ります。
 - `exclude` に足したページは、次の run で「見つからなくなった」になり、adopt で基準画像から外れます。
@@ -42,14 +42,13 @@ pnpm vg adopt --site corphp --run 20261103-090000
 |---|---|
 | `VG_MATTERMOST_WEBHOOK` | Mattermost の incoming webhook の URL。無ければ、通知の文を標準出力に出す |
 | `VG_MATTERMOST_CHANNEL` | 投稿先。`@ユーザー名`（webhook を作った人とそのユーザーの DM。同じチームのユーザーに限る）か、チャンネルの URL 名（表示名ではない）。無ければ webhook の既定のチャンネル。webhook の「このチャンネルに固定する」は外しておく（既定で外れている） |
-| `VG_DATA_DIR` | 画像と結果の置き場所。既定は `./data` |
 
 ### 採用を取り消す
 
 `adopt` は、書き換える前の基準画像を `data/<id>/runs/<runId>/baselines.bak-<時刻>/` に写します。戻すときは次のようにします。
 
 ```sh
-cd "${VG_DATA_DIR:-data}/<id>"
+cd data/<id>
 rm -rf baselines baselines.json
 cp -R runs/<runId>/baselines.bak-<時刻>/baselines runs/<runId>/baselines.bak-<時刻>/baselines.json .
 ```

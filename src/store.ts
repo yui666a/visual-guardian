@@ -46,8 +46,9 @@ export type RunResult = {
 export type BaselineEntry = { url: string; viewport: Viewport; runId: string };
 export type Baselines = Record<string, BaselineEntry>;
 
-export const dataDir = () => process.env.VG_DATA_DIR ?? "data";
-export const siteDir = (siteId: string) => join(dataDir(), siteId);
+/** 画像と結果の置き場所。git の管理外。 */
+export const DATA_DIR = "data";
+export const siteDir = (siteId: string) => join(DATA_DIR, siteId);
 export const runDir = (siteId: string, runId: string) => join(siteDir(siteId), "runs", runId);
 export const baselineFile = (siteId: string, key: string) => join(siteDir(siteId), "baselines", `${key}.png`);
 

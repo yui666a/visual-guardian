@@ -113,7 +113,7 @@ threshold: { pixelThreshold: 0.1, shiftTolerancePx: 1, dilatePx: 8, minRegionPx:
 
 ### 3.5 保存と基準画像
 
-保存先は `VG_DATA_DIR`（既定 `./data`、git の管理外）である。
+保存先は `./data`（git の管理外）である。
 
 ```
 data/<siteId>/
