@@ -3,21 +3,11 @@ import { join } from "node:path";
 import type { BrowserContext } from "playwright";
 import { launch, newContext, type NetLog } from "./browser.ts";
 import type { SiteConfig, Viewport } from "./config.ts";
-import { compare, decodePng, drawRegions, encodePng } from "./diff.ts";
+import { judgeShot } from "./judge.ts";
 import { renderReport } from "./report.ts";
 import { shootAll, type Shot } from "./shoot.ts";
 import { baselineFile, createRunDir, makeRunId, readBaselines, type PageResult, type RunResult } from "./store.ts";
 import { collectUrls, type Fetcher } from "./urls.ts";
-
-const REGION_LIMIT = 50;
-
-const tryDecode = (png: Buffer) => {
-  try {
-    return decodePng(png);
-  } catch {
-    return undefined;
-  }
-};
 
 const ignoreMissing = (e: NodeJS.ErrnoException): false => {
   if (e.code === "ENOENT") return false;
@@ -71,39 +61,11 @@ export async function runSite(site: SiteConfig, opts: { now?: Date; fetcher?: Fe
 }
 
 async function judge(site: SiteConfig, dir: string, shot: Shot, hasBaseline: boolean): Promise<PageResult> {
-  const key = `${shot.pageKey}_${shot.viewport}`;
-  const page: PageResult = {
-    key, url: shot.url, viewport: shot.viewport, outcome: "unconfirmed", shots: shot.shots,
-    ...(shot.httpStatus !== undefined ? { httpStatus: shot.httpStatus } : {}),
-    ...(shot.finalUrl ? { finalUrl: shot.finalUrl } : {}),
-    ...(shot.error ? { error: shot.error } : {}),
-    blocked: shot.blocked, failedResources: shot.failedResources, consoleErrors: shot.consoleErrors, files: {},
-  };
-  if (shot.image) {
-    page.files.after = `${key}.png`;
-    await writeFile(join(dir, page.files.after), shot.image);
-  }
-  if (shot.status === "unconfirmed") {
-    page.reason = shot.reason;
-    if (shot.unstableDiff) {
-      page.files.diff = `${key}.diff.png`;
-      await writeFile(join(dir, page.files.diff), shot.unstableDiff);
-    }
-    return page;
-  }
-  if (!hasBaseline) return { ...page, outcome: "new" };
-
   // baselines.json にあって画像が無い（手で消した、戻しに失敗した）ときは、基準画像が無いものとして扱い、撮った結果を捨てない
-  // 読めない基準画像（adopt を途中で止めて壊れた PNG）も同じく扱う
-  const baselinePng = await readFile(baselineFile(site.id, key)).catch(ignoreMissing);
-  const before = baselinePng ? tryDecode(baselinePng) : undefined;
-  if (!baselinePng || !before) return { ...page, outcome: "new" };
-  const after = decodePng(shot.image!);
-  const d = compare(before, after, site.threshold);
-  if (!d.changed) return { ...page, outcome: "unchanged" };
-  page.files.before = `${key}.before.png`;
-  page.files.diff = `${key}.diff.png`;
-  await writeFile(join(dir, page.files.before), baselinePng);
-  await writeFile(join(dir, page.files.diff), encodePng(drawRegions(after, d.regions)));
-  return { ...page, outcome: "changed", regions: d.regions.slice(0, REGION_LIMIT), regionCount: d.regions.length };
+  const baselinePng = hasBaseline && shot.status === "ok"
+    ? (await readFile(baselineFile(site.id, `${shot.pageKey}_${shot.viewport}`)).catch(ignoreMissing)) || undefined
+    : undefined;
+  const { page, images } = judgeShot(shot, baselinePng, site.threshold);
+  for (const { name, data } of images) await writeFile(join(dir, name), data);
+  return page;
 }
