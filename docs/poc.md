@@ -34,7 +34,7 @@ POC は手元の端末で手動で動かす。毎日の自動実行は試さな�
 
 ### 3.1 サイト設定
 
-`VG_SITES_DIR`（既定 `./config/sites`。顧客のサイトの設定はリポジトリの外に置き、この変数で指す）の `<id>.yaml` に書き、zod の strict スキーマで検証する。次の例の値が既定値である（`id`・`name`・`baseUrl` と、`sitemap` か `include` の少なくとも一方は必須）。
+`VG_SITES_DIR`（既定 `./config/sites`。顧客のサイトの設定はリポジトリの外に置き、この変数に絶対パスで指す。相対パスは受け付けない）の `<id>.yaml` に書き、zod の strict スキーマで検証する。次の例の値が既定値である（`id`・`name`・`baseUrl` と、`sitemap` か `include` の少なくとも一方は必須）。
 
 ```yaml
 id: corphp

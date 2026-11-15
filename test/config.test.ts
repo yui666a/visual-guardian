@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { loadSiteById, parseSite } from "../src/config.ts";
+import { loadSiteById, parseSite, sitesDir } from "../src/config.ts";
 
 const minimal = { id: "corphp", name: "会社 HP", baseUrl: "https://www.example.co.jp", pages: { sitemap: "/wp-sitemap.xml" } };
 const rejects = (patch: Record<string, unknown>) => assert.throws(() => parseSite({ ...minimal, ...patch }));
@@ -76,4 +76,17 @@ test("画面幅 × maxHeightPx は MAX_PIXELS まで", () => {
 
 test("設定ファイルが無いときは、置き場所を確かめるよう案内する", async () => {
   await assert.rejects(loadSiteById("/nonexistent-vg-sites", "abc"), /\/nonexistent-vg-sites\/abc\.yaml がありません。サイト設定の置き場所（VG_SITES_DIR）/);
+});
+
+test("VG_SITES_DIR は、未設定なら既定の置き場所、絶対パスならその場所になり、相対パスは受け付けない", (t) => {
+  const saved = process.env.VG_SITES_DIR;
+  t.after(() => (saved === undefined ? delete process.env.VG_SITES_DIR : (process.env.VG_SITES_DIR = saved)));
+  delete process.env.VG_SITES_DIR;
+  assert.equal(sitesDir(), "config/sites");
+  process.env.VG_SITES_DIR = "";
+  assert.equal(sitesDir(), "config/sites");
+  process.env.VG_SITES_DIR = "/Users/me/vg-sites";
+  assert.equal(sitesDir(), "/Users/me/vg-sites");
+  process.env.VG_SITES_DIR = "vg-sites";
+  assert.throws(sitesDir, /VG_SITES_DIR は絶対パスで指定してください: vg-sites/);
 });

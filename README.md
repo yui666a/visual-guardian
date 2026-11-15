@@ -42,7 +42,7 @@ npm run vg -- adopt --site corphp --run 20261103-090000
 |---|---|
 | `VG_MATTERMOST_WEBHOOK` | Mattermost の incoming webhook の URL。無ければ、通知の文を標準出力に出す |
 | `VG_MATTERMOST_CHANNEL` | 投稿先。`@ユーザー名`（webhook を作った人とそのユーザーの DM。同じチームのユーザーに限る）か、チャンネルの URL 名（表示名ではない）。無ければ webhook の既定のチャンネル。webhook の「このチャンネルに固定する」は外しておく（既定で外れている） |
-| `VG_SITES_DIR` | サイト設定の置き場所（絶対パス）。既定は `./config/sites` |
+| `VG_SITES_DIR` | サイト設定の置き場所（絶対パス。相対パスはエラー）。既定は `./config/sites` |
 | `VG_DATA_DIR` | 画像と結果の置き場所。既定は `./data` |
 
 新しいターミナルでも同じ値になるよう、`~/.zshrc` に `export VG_SITES_DIR=$HOME/vg-sites` のように書いておきます。クローンしたフォルダの中には置きません（`git add` で拾われるため）。
