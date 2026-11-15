@@ -1,6 +1,6 @@
 # visual-guardian（POC）
 
-Web サイトを撮って前回と比べ、見た目が崩れていないかを確かめる仕組みの POC です。範囲と仕様は `docs/poc.md`、v1 の仕様は `docs/spec.md` にあります。
+Web サイトを撮って前回と比べ、見た目が崩れていないかを確かめる仕組みの POC です。範囲と仕様は `docs/poc.md`、v1 の仕様は `docs/spec.md`、開発の前提と設計の規範は `docs/development.md` にあります。
 
 ## 導入
 

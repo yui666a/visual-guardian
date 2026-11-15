@@ -1,6 +1,9 @@
 import pixelmatch from "pixelmatch";
 import { PNG } from "pngjs";
 
+// 画素を扱う処理は map や filter で書かず、型付き配列を命令的なループで書き換える。
+// 40MP の画像では、画素ごとの関数の呼び出しと中間の配列が時間とメモリに効くため（docs/development.md「規範から外すとき」）
+
 /** RGBA で 1 画素 4 バイト。 */
 export type Image = { width: number; height: number; data: Uint8Array };
 export type Region = { x: number; y: number; w: number; h: number; band?: true };
