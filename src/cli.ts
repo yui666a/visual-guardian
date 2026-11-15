@@ -1,6 +1,6 @@
 import { parseArgs } from "node:util";
 import { join } from "node:path";
-import { loadSiteById, sitesDir } from "./config.ts";
+import { loadSiteById, SITES_DIR } from "./config.ts";
 import { buildMessage, exitCode, notify } from "./notify.ts";
 import { runSite } from "./run.ts";
 import { adopt, runDir } from "./store.ts";
@@ -25,14 +25,14 @@ try {
 
 async function main(): Promise<void> {
   if (command === "run" && values.site) {
-    const site = await loadSiteById(sitesDir(), values.site);
+    const site = await loadSiteById(SITES_DIR, values.site);
     siteLoaded = true;
     const result = await runSite(site);
     const posted = await notify(buildMessage(result));
     console.log(`結果の画面: ${join(runDir(site.id, result.runId), "report.html")}`);
     process.exitCode = exitCode(result, posted);
   } else if (command === "adopt" && values.site && values.run) {
-    const site = await loadSiteById(sitesDir(), values.site);
+    const site = await loadSiteById(SITES_DIR, values.site);
     siteLoaded = true;
     const r = await adopt(site.id, values.run);
     console.log(`基準画像を ${r.adopted} 件採用し、${r.removed} 件外しました。採用前の状態は ${r.backup} にあります。`);

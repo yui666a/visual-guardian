@@ -34,7 +34,7 @@ POC は手元の端末で手動で動かす。毎日の自動実行は試さな�
 
 ### 3.1 サイト設定
 
-`VG_SITES_DIR`（既定 `./config/sites`。顧客のサイトの設定はリポジトリの外に置き、この変数に絶対パスで指す。相対パスは受け付けない）の `<id>.yaml` に書き、zod の strict スキーマで検証する。次の例の値が既定値である（`id`・`name`・`baseUrl` と、`sitemap` か `include` の少なくとも一方は必須）。
+`config/sites/<id>.yaml`（`example.yaml` 以外は git の管理外）に書き、zod の strict スキーマで検証する。次の例の値が既定値である（`id`・`name`・`baseUrl` と、`sitemap` か `include` の少なくとも一方は必須）。
 
 ```yaml
 id: corphp
@@ -153,7 +153,7 @@ data/<siteId>/
 pnpm exec playwright install chromium   # 初回だけ
 pnpm vg run --site corphp               # 撮って比べ、report.html を作り、通知する
 pnpm vg adopt --site corphp --run 20261103-090000
-pnpm check:config                       # VG_SITES_DIR の *.yaml を全て検証する
+pnpm check:config                       # config/sites の *.yaml を全て検証する
 ```
 
 - Node は 24.12 以上（`engines` に書く。型ストリップと `path.matchesGlob` が stable になった版）。パッケージ管理は pnpm で、`pnpm-workspace.yaml` の `minimumReleaseAge` で公開から 1 週間経っていない版を入れない。
