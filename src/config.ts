@@ -1,5 +1,5 @@
 import { readFile, readdir } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
 
@@ -97,9 +97,24 @@ export async function loadSite(path: string): Promise<SiteConfig> {
   return site;
 }
 
+/** サイト設定の置き場所。顧客のサイトの設定は、リポジトリの外に置く。 */
+export function sitesDir(): string {
+  const dir = process.env.VG_SITES_DIR;
+  if (!dir) return "config/sites";
+  // 相対パスは npm run がリポジトリのルートで解決し、ignore されないクローンの中を指すため受け付けない
+  if (!isAbsolute(dir)) throw new Error(`VG_SITES_DIR は絶対パスで指定してください: ${dir}`);
+  return dir;
+}
+
 export async function loadSiteById(dir: string, id: string): Promise<SiteConfig> {
   if (!/^[a-z0-9]+$/.test(id)) throw new Error(`サイト id が不正です: ${id}`);
-  return loadSite(join(dir, `${id}.yaml`));
+  const path = join(dir, `${id}.yaml`);
+  try {
+    return await loadSite(path);
+  } catch (e) {
+    if ((e as { code?: unknown }).code === "ENOENT") throw new Error(`${path} がありません。サイト設定の置き場所（VG_SITES_DIR）を確かめてください`);
+    throw e;
+  }
 }
 
 export async function listSiteFiles(dir: string): Promise<string[]> {
