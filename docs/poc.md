@@ -150,14 +150,14 @@ data/<siteId>/
 ### 3.7 コマンドと導入
 
 ```
-npx playwright install chromium        # 初回だけ
-npm run vg -- run --site corphp        # 撮って比べ、report.html を作り、通知する
-npm run vg -- adopt --site corphp --run 20261103-090000
-npm run check:config                   # VG_SITES_DIR の *.yaml を全て検証する
+pnpm exec playwright install chromium   # 初回だけ
+pnpm vg run --site corphp               # 撮って比べ、report.html を作り、通知する
+pnpm vg adopt --site corphp --run 20261103-090000
+pnpm check:config                       # VG_SITES_DIR の *.yaml を全て検証する
 ```
 
-- Node は 24.12 以上（`engines` に書く。型ストリップと `path.matchesGlob` が stable になった版）。
-- 1 回の run は数十分かかる。Mac では `caffeinate -i npm run vg -- run --site corphp` でスリープを止める。
+- Node は 24.12 以上（`engines` に書く。型ストリップと `path.matchesGlob` が stable になった版）。パッケージ管理は pnpm で、`pnpm-workspace.yaml` の `minimumReleaseAge` で公開から 1 週間経っていない版を入れない。
+- 1 回の run は数十分かかる。Mac では `caffeinate -i pnpm vg run --site corphp` でスリープを止める。
 - 導入の手順、`baselines.bak-<時刻>/` からの戻し方、退避が adopt のたびに基準画像の全体を写すので容量が増えることは `README.md` に書く。
 
 ## 4. 技術の選択

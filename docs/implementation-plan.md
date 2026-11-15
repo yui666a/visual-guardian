@@ -17,14 +17,15 @@
   - `@google-cloud/firestore` `@google-cloud/storage` `@google-cloud/workflows` `@google-cloud/secret-manager`
   - `graphql`（`allowPost` の本文の解析。§5.3）
   - `google-auth-library` `hono` `@hono/node-server`
-- パッケージ管理は npm workspaces にします。Node に最初から入っていて、Playwright の公式イメージでも GitHub Actions でも、追加のツールが要らないからです。
+- パッケージ管理は pnpm workspace にします。`pnpm-workspace.yaml` の `minimumReleaseAge` で、公開から 1 週間（10080 分）経っていない版を推移的な依存まで入れないためです。npm は使いません。イメージと GitHub Actions には、`package.json` の `packageManager` の版の pnpm を入れます。
 
 ## 1. リポジトリ構成
 
 ```
 visual-guardian/
-├─ package.json                 # workspaces, scripts (test / typecheck / check:config)
-├─ package-lock.json
+├─ package.json                 # packageManager, scripts (test / typecheck / check:config)
+├─ pnpm-workspace.yaml          # packages, minimumReleaseAge
+├─ pnpm-lock.yaml
 ├─ tsconfig.json                # module nodenext, noEmit, erasableSyntaxOnly, allowImportingTsExtensions
 ├─ config/sites/*.yaml          # サイト設定（§4.1）
 ├─ packages/
@@ -467,7 +468,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
   - サイト別の撮影ジョブとサービスアカウント（`for_each`）と、シークレットの名前の条件付きの付与（4.1）
   - capture バケットと、サイトごとの managed folder と、その folder だけへの `vg-cap-<siteId>` の付与（3.2、4.1）
 - **完了条件**
-  - `npm test && npm run typecheck && npm run check:config` が通る
+  - `pnpm test && pnpm typecheck && pnpm check:config` が通る
   - PR で、`ci.yml` が `terraform fmt -check` と `validate` を通す
   - デプロイ担当が `scripts/deploy.sh` を実行すると、イメージが push され、設定の新しい世代が置かれ、`terraform apply` で Job と service のイメージと `VG_IMAGE_DIGEST` が新しいダイジェストに替わる。同じダイジェストを渡して `terraform plan` を実行しても差分が出ない。apply の後で `sites/active` が新しい世代に替わり、apply を途中で止めると前の世代のまま残る。デプロイ中に別の端末から `deploy.sh` を実行するとロックで止まる。失敗で終わったデプロイもロックを外す。ロックを残したまま端末を止めた場合は、`deploy.sh --unlock` で外せる
   - `vg-web` の `iap_enabled = true` を含む `terraform plan` が通る
@@ -860,7 +861,7 @@ gcloud workflows run vg-run --location=asia-northeast1 \
 
 GCP の認証を持ちません（`id-token: write` を付けない）。外部の action は commit SHA で参照します。
 
-- `npm ci`、typecheck、`node --test`、`vg config check`
+- `pnpm install --frozen-lockfile`、typecheck、`node --test`、`vg config check`
 - Playwright のコンテナでのテスト、Firestore emulator でのテスト
 - `terraform fmt -check`、`terraform validate`（`-backend=false`）
 

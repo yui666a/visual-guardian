@@ -6,8 +6,8 @@ import { runSite } from "./run.ts";
 import { adopt, runDir } from "./store.ts";
 
 const USAGE = `使い方:
-  npm run vg -- run --site <id>              撮って比べ、report.html を作り、通知する
-  npm run vg -- adopt --site <id> --run <runId>   その実行の新しいページと変化ありを基準画像にする`;
+  pnpm vg run --site <id>                   撮って比べ、report.html を作り、通知する
+  pnpm vg adopt --site <id> --run <runId>   その実行の新しいページと変化ありを基準画像にする`;
 
 const { positionals, values } = parseArgs({ allowPositionals: true, options: { site: { type: "string" }, run: { type: "string" } } });
 const [command] = positionals;
