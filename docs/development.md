@@ -83,6 +83,7 @@ gh skill install iwasa-kosui/kamae-ts kamae-review@<版> --agent claude-code --s
 ```
 
 依存と同じく、公開から 1 週間経った版を選ぶ。
+`gh skill install` は kamae-ts の LICENSE を写さないので、2 つのスキルのフォルダの `LICENSE` を残し（消えていたら git から戻し）、1 行目の版を上げた版に書き換える。
 上げる PR では、差分のうち原則が変わった箇所を確かめ、既存のコードの扱いを変える必要があるかを書く。
 
 ## コメントとコミットの書き方
