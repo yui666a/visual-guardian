@@ -69,3 +69,9 @@ npm run typecheck
 ```
 
 比較の処理の時間とメモリは `node scripts/bench-diff.ts full taller` で測れます（比較だけを測ります）。
+
+## ライセンス
+
+Copyright (C) 2026 yui666a
+
+[GNU Affero General Public License v3.0](LICENSE) のみ（`AGPL-3.0-only`）で公開します。
