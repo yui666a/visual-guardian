@@ -1,5 +1,6 @@
 {
   "name": "visual-guardian",
+  "license": "AGPL-3.0-only",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.25.0",
