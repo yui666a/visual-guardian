@@ -129,7 +129,7 @@ const runOf = (pages: PageResult[]) => ({
 
 test("new と changed は画像を写して基準画像にし、runId を記録する", () => {
   const plan = planAdopt(runOf([newPage, changedPage]), baselinesOf("/changed"));
-  assert.deepEqual(plan.copies, [{ key: keyOf("/new"), file: "new.png" }, { key: keyOf("/changed"), file: "changed.png" }]);
+  assert.deepEqual(plan.copies, [keyOf("/new"), keyOf("/changed")]);
   assert.deepEqual(plan.removes, []);
   assert.deepEqual(plan.baselines, new Map([
     [keyOf("/changed"), { url: URL_OF("/changed"), viewport: "desktop", runId: RUN }],

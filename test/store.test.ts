@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
@@ -104,7 +104,7 @@ test("result.json の無い run（無いか、途中で止まった run）の採
   assert.deepEqual(await snapshot(), original);
 });
 
-const [changedPage, newPage] = result.pages;
+const [, newPage, missingPage] = result.pages;
 const broken = [
   ["JSON として読めない result.json", "{", /JSON として読めません/],
   ["空の result.json", "", /JSON として読めません/],
@@ -113,8 +113,8 @@ const broken = [
   ["run の kind が無い、古い形の result.json", JSON.stringify(oldForm), /形が正しくありません/],
   ["ページの kind が無い、古い形の result.json", JSON.stringify({ ...result, pages: [{ ...newPage, kind: undefined, outcome: "new" }] }), /形が正しくありません/],
   ["知らないページの kind がある result.json", JSON.stringify({ ...result, pages: [{ ...newPage, kind: "extra" }] }), /形が正しくありません/],
-  ["採用する画像の名前が無い result.json", JSON.stringify({ ...result, pages: [{ ...changedPage, files: {} }] }), /形が正しくありません/],
   ["鍵が URL と画面幅に合わないページがある result.json", JSON.stringify({ ...result, pages: [{ ...newPage, key: key("/other") }] }), /鍵が URL と画面幅に合いません/],
+  ["鍵が URL と画面幅に合わない missing のページがある result.json", JSON.stringify({ ...result, pages: [{ ...missingPage, key: key("/other") }] }), /鍵が URL と画面幅に合いません/],
   ["runId がフォルダの名前と違う result.json", JSON.stringify({ ...result, runId: OLD_RUN }), /runId/],
   ["siteId が置き場所と違う result.json", JSON.stringify({ ...result, siteId: "other" }), /siteId/],
 ] as const satisfies readonly (readonly [string, string, RegExp])[];
@@ -196,6 +196,29 @@ test("退避を作る途中で失敗したら例外を投げ、仮のフォル�
   assert.equal(await readFile(baselinesPath, "utf8"), "x");
 });
 
+test("退避を正式な名前に変えるところで失敗しても、例外を投げ、仮のフォルダを残さず、何も書き換えない", async () => {
+  // 行き先の無いリンクは「退避が無い」と見えるが、フォルダの名前をそこには変えられない
+  await symlink("/nonexistent-vg/backup", join(runDir(SITE, RUN), "baselines.bak-20261103-100000-123"));
+  const original = await snapshot();
+  await assert.rejects(adopt(SITE, RUN, NOW), /ENOTDIR/);
+  assert.deepEqual(await snapshot(), original);
+  assert.deepEqual((await readdir(runDir(SITE, RUN))).filter((n) => n.startsWith("backup-tmp-")), []);
+});
+
+test("退避の baselines.json は元のファイルの写しで、手で足した項目も残る", async () => {
+  const json = JSON.stringify({ [key("/kept")]: { ...entry("/kept"), memo: "手で足した項目" } });
+  await writeFile(join(siteDir(SITE), "baselines.json"), json);
+  const { backup } = Result.unwrap(await adopt(SITE, RUN, NOW));
+  assert.equal(await readFile(join(backup, "baselines.json"), "utf8"), json);
+});
+
+test("採用する画像は鍵から決め、result.json に書かれたファイル名は使わない", async () => {
+  await writeFile(join(siteDir(SITE), "outside.png"), "run のフォルダの外の画像");
+  await writeResult(JSON.stringify({ ...result, pages: [{ ...newPage, files: { after: "../../outside.png" } }] }));
+  Result.unwrap(await adopt(SITE, RUN, NOW));
+  assert.equal(await readFile(baselineFile(SITE, key("/new")), "utf8"), "new /new");
+});
+
 test("同じミリ秒に始まった別の採用が退避を作っていたら、その仮のフォルダに触れず、1 ミリ秒後の名前で退避する", async () => {
   const tmp = join(runDir(SITE, RUN), "backup-tmp-20261103-100000-123");
   await mkdir(tmp);
@@ -245,6 +268,25 @@ test("基準画像を書き換える途中で止まったら、今作った退�
   assert.equal(await readFile(join(r.error.backup, "baselines", `${key("/kept")}.png`), "utf8"), "old /kept");
   assert.equal(await readFile(join(r.error.backup, "baselines.json"), "utf8"), json);
 });
+
+const blockLater = {
+  "基準画像を外す": async () => {
+    await rm(baselineFile(SITE, key("/gone")));
+    await mkdir(baselineFile(SITE, key("/gone")));
+  },
+  "一覧を書く": () => mkdir(join(siteDir(SITE), "baselines.json.tmp")),
+};
+for (const [step, block] of Object.entries(blockLater)) {
+  test(`${step}ところで止まっても、今作った退避を持つ失敗を返し、一覧は書き換えない`, async () => {
+    await block();
+    const json = await readFile(join(siteDir(SITE), "baselines.json"), "utf8");
+    const r = await adopt(SITE, RUN, NOW);
+    assert.ok(Result.isFailure(r) && r.error.kind === "adopt_interrupted");
+    assert.equal(r.error.backup, join(runDir(SITE, RUN), "baselines.bak-20261103-100000-123"));
+    assert.equal(await readFile(join(r.error.backup, "baselines", `${key("/kept")}.png`), "utf8"), "old /kept");
+    assert.equal(await readFile(join(siteDir(SITE), "baselines.json"), "utf8"), json);
+  });
+}
 
 test("続けて 2 回止まっても、それぞれ別の退避を作り、最も早い退避に採用前の状態が残る", async () => {
   await blockNewImage();

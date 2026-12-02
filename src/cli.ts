@@ -14,7 +14,7 @@ const USAGE = `使い方:
 const { positionals, values } = parseArgs({ allowPositionals: true, options: { site: { type: "string" }, run: { type: "string" } } });
 const [command] = positionals;
 
-// 設定か環境変数の誤りで止まったときは、まだ何も書いていないので、やり直しの案内を出さない
+// run のフォルダを作る前に止まったときは、途中で止まった run が無いので、やり直しの案内を出さない
 let runStarted = false;
 const stop = (text: string): void => {
   console.error(`止まりました: ${text}`);
@@ -34,8 +34,7 @@ async function main(): Promise<void> {
     const site = loaded.value;
     const notifyEnv = parseNotifyEnv(process.env);
     if (Result.isFailure(notifyEnv)) return stop(notifyEnvErrorText(notifyEnv.error));
-    runStarted = true;
-    const result = await runSite(site);
+    const result = await runSite(site, { onRunDirCreated: () => { runStarted = true; } });
     const posted = await notify(buildMessage(result), notifyEnv.value);
     console.log(`結果の画面: ${join(runDir(site.id, result.runId), "report.html")}`);
     process.exitCode = exitCode(result, posted);

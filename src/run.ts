@@ -20,12 +20,13 @@ const ignoreMissing = (e: unknown): false => {
 };
 
 /** 撮って比べ、result.json と report.html を run のフォルダに書く（poc.md 3.2〜3.6）。 */
-export async function runSite(site: SiteConfig, opts: { now?: Date; fetcher?: Fetcher } = {}): Promise<RunResult> {
+export async function runSite(site: SiteConfig, opts: { now?: Date; fetcher?: Fetcher; onRunDirCreated?: () => void } = {}): Promise<RunResult> {
   const started = opts.now ?? new Date();
   const runId = RunId.fromDate(started);
   // 先に run のフォルダを作らないのは、基準画像の一覧が壊れているときに空のフォルダを残さないため
   const baselines = await readBaselines(site.id);
   const dir = await createRunDir(site.id, runId);
+  opts.onRunDirCreated?.();
   const baselineUrls = new Set([...baselines.values()].map((b) => b.url));
   const head = { runId, siteId: site.id, siteName: site.name, startedAt: started.toISOString() };
 

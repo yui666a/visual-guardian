@@ -109,12 +109,24 @@ test("run がサイトマップの失敗で終わったら、通知の文と結�
   assert.equal(r.status, 1);
 });
 
-test("run がサイト設定を読んだ後に止まったら、もう一度 run するよう案内する", async (t) => {
+test("run のフォルダを作った後に止まったら、もう一度 run するよう案内する", async (t) => {
+  const cwd = await siteWithRun(t);
+  await writeFile(join(cwd, "config/sites/fx.yaml"), JSON.stringify({ id: "fx", name: "テスト", baseUrl: "http://127.0.0.1:1", pages: { include: ["/"] } }));
+  // ブラウザの置き場所を無い所にして、フォルダを作った後の起動で止める
+  const r = start(cwd, ["run", "--site", "fx"], { PLAYWRIGHT_BROWSERS_PATH: join(cwd, "no-browsers") });
+  assert.match(r.stderr, /^止まりました: .+/);
+  assert.match(r.stderr, /もう一度 run してください（途中で止まった run は採用できません）。\n$/);
+  assert.equal((await readdir(join(cwd, "data/fx/runs"))).length, 2, "run のフォルダができている");
+  assert.equal(r.status, 1);
+});
+
+test("run のフォルダを作る前に止まったら、途中で止まった run は無いので、やり直しを案内しない", async (t) => {
   const cwd = await siteWithRun(t);
   await rm(join(cwd, "data"), { recursive: true });
   await writeFile(join(cwd, "data"), "x");
   const r = start(cwd, ["run", "--site", "fx"]);
-  assert.match(r.stderr, /^止まりました: .+\nもう一度 run してください（途中で止まった run は採用できません）。\n$/);
+  assert.match(r.stderr, /^止まりました: .+\n$/);
+  assert.doesNotMatch(r.stderr, /もう一度 run/);
   assert.equal(r.status, 1);
 });
 
@@ -145,7 +157,7 @@ test("baselines.json が壊れていると、run は理由と直し方を出し�
   await writeFile(join(cwd, "data/fx/baselines.json"), "null");
   const r = start(cwd, ["run", "--site", "fx"]);
   assert.match(r.stderr, /^止まりました: data\/fx\/baselines\.json の形が正しくありません/);
-  assert.match(r.stderr, /もう一度 run してください（途中で止まった run は採用できません）。\n$/);
+  assert.doesNotMatch(r.stderr, /途中で止まった run/);
   assert.equal(r.status, 1);
   assert.deepEqual(await readdir(join(cwd, "data/fx/runs")), [RUN]);
 });

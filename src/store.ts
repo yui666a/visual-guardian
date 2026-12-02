@@ -5,9 +5,9 @@ import { z } from "zod";
 import { assertNever } from "./assert-never.ts";
 import { BaselineKey } from "./baseline-key.ts";
 import { viewportSchema, type Viewport } from "./config.ts";
-import { planAdopt } from "./judge.ts";
+import { imageNames, planAdopt } from "./judge.ts";
 import { isMissingFile } from "./missing-file.ts";
-import type { RunResult } from "./result.ts";
+import { PAGE_OUTCOMES, type RunResult } from "./result.ts";
 import { RunId } from "./run-id.ts";
 
 const baselineEntrySchema = z.object({ url: z.string(), viewport: viewportSchema, runId: RunId.schema });
@@ -30,13 +30,8 @@ const baselinesSchema = z
   });
 
 // result.json の全ての項目をスキーマにしないのは、読み戻さない項目の形を変えただけで、以前の run を採用できなくなるため
-const pageId = { key: BaselineKey.schema, url: z.string(), viewport: viewportSchema };
 const adoptablePageSchema = z
-  .discriminatedUnion("kind", [
-    z.object({ ...pageId, kind: z.literal(["new", "changed"]), files: z.object({ after: z.string() }) }),
-    z.object({ ...pageId, kind: z.literal("missing") }),
-    z.object({ ...pageId, kind: z.literal(["unchanged", "unconfirmed"]) }),
-  ])
+  .object({ key: BaselineKey.schema, url: z.string(), viewport: viewportSchema, kind: z.enum(PAGE_OUTCOMES) })
   .refine((p) => keyMatches(p.key, p), { path: ["key"], message: KEY_MISMATCH });
 const runHead = { runId: RunId.schema, siteId: z.string() };
 const adoptableRunSchema = z.discriminatedUnion("kind", [
@@ -166,14 +161,17 @@ async function reserveBackup(dir: string, now: Date): Promise<{ tmp: string; bac
 }
 
 /** 今の基準画像と一覧を、run のフォルダの baselines.bak-<時刻>/ に写す。 */
-async function createBackup(siteId: string, runId: RunId, baselines: Baselines, now: Date): Promise<string> {
+async function createBackup(siteId: string, runId: RunId, now: Date): Promise<string> {
   const source = join(siteDir(siteId), "baselines");
+  const list = join(siteDir(siteId), "baselines.json");
   const { tmp, backup } = await reserveBackup(runDir(siteId, runId), now);
   try {
     await mkdir(join(tmp, "baselines"));
     // cp の ENOENT を無視しないのは、写す途中で画像が消えたときにも起き、欠けた退避を完成したものとして残すため
     if (await exists(source)) await cp(source, join(tmp, "baselines"), { recursive: true });
-    await writeFile(join(tmp, "baselines.json"), baselinesToJson(baselines));
+    // 読み込んだ一覧を書き直さないのは、検証で捨てた項目（手で足したメモなど）が退避からも消えるため
+    if (await exists(list)) await copyFile(list, join(tmp, "baselines.json"));
+    else await writeFile(join(tmp, "baselines.json"), "{}");
     await rename(tmp, backup);
   } catch (e) {
     // 片付けの失敗は捨てる。元の原因を隠さないため
@@ -199,12 +197,13 @@ export async function adopt(siteId: string, runId: RunId, now = new Date()): Res
   const site = siteDir(siteId);
   const baselines = await readBaselines(siteId);
   const plan = planAdopt(run, baselines);
-  const backup = await createBackup(siteId, runId, baselines, now);
+  const backup = await createBackup(siteId, runId, now);
 
   // ここから先の失敗を例外のままにしないのは、基準画像が書きかけになり、退避から戻すかを利用者が決めるため
   try {
     await mkdir(join(site, "baselines"), { recursive: true });
-    for (const { key, file } of plan.copies) await copyFile(join(runDir(siteId, runId), file), baselineFile(siteId, key));
+    // result.json の files.after を使わないのは、手で書き換えると run のフォルダの外を指せるため
+    for (const key of plan.copies) await copyFile(join(runDir(siteId, runId), imageNames(key).after), baselineFile(siteId, key));
     for (const key of plan.removes) await rm(baselineFile(siteId, key), { force: true });
     // 書く途中で落ちても壊れた baselines.json を残さないよう、別の名前に書いてから置き換える
     await writeFile(join(site, "baselines.json.tmp"), baselinesToJson(plan.baselines));
