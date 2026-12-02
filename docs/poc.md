@@ -34,7 +34,7 @@ POC は手元の端末で手動で動かす。毎日の自動実行は試さな�
 
 ### 3.1 サイト設定
 
-`VG_SITES_DIR`（既定 `./config/sites`。顧客のサイトの設定はリポジトリの外に置き、この変数に絶対パスで指す。相対パスは受け付けない）の `<id>.yaml` に書き、zod の strict スキーマで検証する。次の例の値が既定値である（`id`・`name`・`baseUrl` と、`sitemap` か `include` の少なくとも一方は必須）。
+`config/sites/<id>.yaml`（`example.yaml` 以外は git の管理外）に書き、zod の strict スキーマで検証する。次の例の値が既定値である（`id`・`name`・`baseUrl` と、`sitemap` か `include` の少なくとも一方は必須）。
 
 ```yaml
 id: corphp
@@ -113,7 +113,7 @@ threshold: { pixelThreshold: 0.1, shiftTolerancePx: 1, dilatePx: 8, minRegionPx:
 
 ### 3.5 保存と基準画像
 
-保存先は `VG_DATA_DIR`（既定 `./data`、git の管理外）である。
+保存先は `./data`（git の管理外）である。
 
 ```
 data/<siteId>/
@@ -150,14 +150,14 @@ data/<siteId>/
 ### 3.7 コマンドと導入
 
 ```
-npx playwright install chromium        # 初回だけ
-npm run vg -- run --site corphp        # 撮って比べ、report.html を作り、通知する
-npm run vg -- adopt --site corphp --run 20261103-090000
-npm run check:config                   # VG_SITES_DIR の *.yaml を全て検証する
+pnpm exec playwright install chromium   # 初回だけ
+pnpm vg run --site corphp               # 撮って比べ、report.html を作り、通知する
+pnpm vg adopt --site corphp --run 20261103-090000
+pnpm check:config                       # config/sites の *.yaml を全て検証する
 ```
 
-- Node は 24.12 以上（`engines` に書く。型ストリップと `path.matchesGlob` が stable になった版）。
-- 1 回の run は数十分かかる。Mac では `caffeinate -i npm run vg -- run --site corphp` でスリープを止める。
+- Node は 24.12 以上（`engines` に書く。型ストリップと `path.matchesGlob` が stable になった版）。パッケージ管理は pnpm で、`pnpm-workspace.yaml` の `minimumReleaseAge` で公開から 1 週間経っていない版を入れない。
+- 1 回の run は数十分かかる。Mac では `caffeinate -i pnpm vg run --site corphp` でスリープを止める。
 - 導入の手順、`baselines.bak-<時刻>/` からの戻し方、退避が adopt のたびに基準画像の全体を写すので容量が増えることは `README.md` に書く。
 
 ## 4. 技術の選択
@@ -165,7 +165,7 @@ npm run check:config                   # VG_SITES_DIR の *.yaml を全て検証
 v1 の計画（`implementation-plan.md` 0 章）に合わせ、POC のコードをそのまま v1 に持ち込めるようにする。
 
 - TypeScript を Node の型ストリップで直接動かし、ビルドはしない。`tsc --noEmit` は型検査にだけ使う。tsconfig は `erasableSyntaxOnly: true`、`verbatimModuleSyntax: true`。
-- テストは `node:test`。依存は `playwright` `pixelmatch` `pngjs` `zod` `yaml` だけにする。連結成分とサイトマップの読み取り（3.2-1 の範囲だけ）は自前で書き、glob は Node 標準の `path.matchesGlob` を使う。
+- テストは `node:test`。依存は `playwright` `pixelmatch` `pngjs` `zod` `yaml` `@praha/byethrow` だけにする。連結成分とサイトマップの読み取り（3.2-1 の範囲だけ）は自前で書き、glob は Node 標準の `path.matchesGlob` を使う。
 - パッケージは 1 つにし、ファイル名は v1 の計画（`config.ts`・`diff.ts`・`browser.ts`・`shoot.ts`・`notify.ts`）に合わせる。v1 で workspaces に分けるときは、ファイルを移すだけで済む。
 - CI は GitHub Actions で、`on: pull_request` と `push`（main）、`permissions: contents: read` とし、テスト・型検査・設定の検証だけを行う。Playwright の Chromium は CI の中で入れる。ubuntu の runner で `chromiumSandbox: true` の Chromium が起動しなければ、CI の中だけで AppArmor の制限を外す（サンドボックスは外さない）。外部の action は commit SHA で参照する。
 
