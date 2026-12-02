@@ -105,7 +105,7 @@ test("result.json の無い run（無いか、途中で止まった run）の採
 });
 
 const [changedPage, newPage] = result.pages;
-// RunResult に合わない値には型を付けない。型に合い、値だけが食い違うものには付ける
+// 型に合わない値を渡すこと自体を確かめる行には、型を付けない（付けるとコンパイルが通らない）。型に合い、値だけが食い違う行には付ける
 const broken = [
   ["JSON として読めない result.json", "{", /JSON として読めません/],
   ["空の result.json", "", /JSON として読めません/],
@@ -134,7 +134,7 @@ for (const [name, json, message] of broken) {
   });
 }
 
-// BaselineEntry に合わない値には型を付けない。型に合い、値だけが食い違うものには付ける
+// 型に合わない値を渡すこと自体を確かめる行には、型を付けない（付けるとコンパイルが通らない）。型に合い、値だけが食い違う行には付ける
 const brokenBaselines = [
   ["JSON として読めない", "{", /JSON として読めません/],
   ["空の", "", /JSON として読めません/],

@@ -102,6 +102,7 @@ export async function newContext(browser: Browser, site: SiteConfig, viewport: V
     const apply = Reflect.apply;
     const getKeepalive = Object.getOwnPropertyDescriptor(Request.prototype, "keepalive")!.get!;
     const getMethod = Object.getOwnPropertyDescriptor(Request.prototype, "method")!.get!;
+    // inner の引数と戻り値の型を書かないのは、ページの JS が入れた関数の型を、実行時に確かめられないため
     const guard = (inner: Function) => (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       let r: Request;
       try {
@@ -109,7 +110,8 @@ export async function newContext(browser: Browser, site: SiteConfig, viewport: V
       } catch (e) {
         return Promise.reject(e);
       }
-      const m: string = apply(getMethod, r, []);
+      // String() で包んで文字列にしないのは、ページの JS が大域の String を差し替えられるため
+      const m: unknown = apply(getMethod, r, []);
       if (apply(getKeepalive, r, []) && m !== "GET" && m !== "HEAD") {
         return Promise.reject(new TypeError("visual-guardian: keepalive の書き込みは送らない"));
       }

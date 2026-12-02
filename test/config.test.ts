@@ -93,6 +93,12 @@ test("画面幅 × maxHeightPx は MAX_PIXELS まで", () => {
   // desktop 1440 × 27777 = 39,998,880、× 27778 = 40,000,320
   assert.ok(parsed({ ...minimal, threshold: { maxHeightPx: { desktop: 27777 } } }));
   rejects({ threshold: { maxHeightPx: { desktop: 27778 } } });
+  // mobile 390 × 102564 = 39,999,960、× 102565 = 40,000,350
+  assert.ok(parsed({ ...minimal, threshold: { maxHeightPx: { mobile: 102_564 } } }));
+  rejects({ threshold: { maxHeightPx: { mobile: 102_565 } } });
+  // tablet 820 × 48780 = 39,999,600、× 48781 = 40,000,420
+  assert.ok(parsed({ ...minimal, threshold: { maxHeightPx: { tablet: 48_780 } } }));
+  rejects({ threshold: { maxHeightPx: { tablet: 48_781 } } });
   rejects({ threshold: { maxHeightPx: { desktop: 0 } } });
   rejects({ threshold: { maxHeightPx: { desktop: 1.5 } } });
 });
