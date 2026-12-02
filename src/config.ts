@@ -8,13 +8,13 @@ export const MAX_WIDTH_FACTOR = 4;
 export const MAX_PIXELS = 40_000_000;
 export const MAX_SHOTS = 4;
 
+export const viewportSchema = z.enum(["desktop", "mobile", "tablet"]);
+export type Viewport = z.infer<typeof viewportSchema>;
 export const VIEWPORTS = {
   desktop: { width: 1440, height: 900, mobile: false },
   mobile: { width: 390, height: 844, mobile: true },
   tablet: { width: 820, height: 1180, mobile: true },
-} as const;
-export type Viewport = keyof typeof VIEWPORTS;
-const viewportNames = Object.keys(VIEWPORTS) as [Viewport, ...Viewport[]];
+} as const satisfies Record<Viewport, { width: number; height: number; mobile: boolean }>;
 
 const DEFAULT_MAX_HEIGHT: Record<Viewport, number> = { desktop: 27000, mobile: 60000, tablet: 48000 };
 const positiveInt = z.number().int().positive();
@@ -31,7 +31,7 @@ const siteSchema = z
       maxPages: positiveInt.default(100),
     }),
     viewports: z
-      .array(z.enum(viewportNames))
+      .array(viewportSchema)
       .min(1)
       .refine((v) => new Set(v).size === v.length, "viewports が重複しています")
       .default(["desktop", "mobile"]),
@@ -61,7 +61,7 @@ const siteSchema = z
     if (s.pages.maxPages * s.viewports.length > 600) {
       ctx.addIssue({ code: "custom", path: ["pages", "maxPages"], message: "maxPages × 画面幅の数は 600 以下にしてください" });
     }
-    for (const v of viewportNames) {
+    for (const v of viewportSchema.options) {
       const h = s.threshold.maxHeightPx[v] ?? DEFAULT_MAX_HEIGHT[v];
       if (VIEWPORTS[v].width * h > MAX_PIXELS) {
         ctx.addIssue({ code: "custom", path: ["threshold", "maxHeightPx", v], message: `画面幅 × maxHeightPx が ${MAX_PIXELS} を超えます` });

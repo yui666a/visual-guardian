@@ -1,16 +1,55 @@
 import { copyFile, cp, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Result } from "@praha/byethrow";
+import { z } from "zod";
 import { assertNever } from "./assert-never.ts";
 import { BaselineKey } from "./baseline-key.ts";
-import type { Viewport } from "./config.ts";
+import { viewportSchema, type Viewport } from "./config.ts";
 import { planAdopt } from "./judge.ts";
 import { isMissingFile } from "./missing-file.ts";
 import type { RunResult } from "./result.ts";
 import { RunId } from "./run-id.ts";
 
-export type BaselineEntry = Readonly<{ url: string; viewport: Viewport; runId: RunId }>;
+const baselineEntrySchema = z.object({ url: z.string(), viewport: viewportSchema, runId: RunId.schema });
+export type BaselineEntry = Readonly<z.infer<typeof baselineEntrySchema>>;
 export type Baselines = ReadonlyMap<BaselineKey, BaselineEntry>;
+
+// 鍵と中身が食い違うと、同じページが「異常なし」と「見つからなくなった」の両方に出て、次の adopt で基準画像が消える
+const keyMatches = (key: BaselineKey, p: { url: string; viewport: Viewport }) => key === BaselineKey.of(p.url, p.viewport);
+const KEY_MISMATCH = "鍵が URL と画面幅に合いません";
+
+// z.record のまま使わないのは、鍵の型が Object.entries で string に戻るため
+const baselinesSchema = z
+  .record(z.string(), z.unknown())
+  .transform((r) => new Map(Object.entries(r)))
+  .pipe(z.map(BaselineKey.schema, baselineEntrySchema))
+  .superRefine((baselines, ctx) => {
+    for (const [key, entry] of baselines) {
+      if (!keyMatches(key, entry)) ctx.addIssue({ code: "custom", path: [key], message: KEY_MISMATCH });
+    }
+  });
+
+// result.json の全ての項目をスキーマにしないのは、読み戻さない項目の形を変えただけで、以前の run を採用できなくなるため
+const pageId = { key: BaselineKey.schema, url: z.string(), viewport: viewportSchema };
+const adoptablePageSchema = z
+  .discriminatedUnion("kind", [
+    z.object({ ...pageId, kind: z.literal(["new", "changed"]), files: z.object({ after: z.string() }) }),
+    z.object({ ...pageId, kind: z.literal("missing") }),
+    z.object({ ...pageId, kind: z.literal(["unchanged", "unconfirmed"]) }),
+  ])
+  .refine((p) => keyMatches(p.key, p), { path: ["key"], message: KEY_MISMATCH });
+const runId = { runId: RunId.schema, siteId: z.string() };
+const adoptableRunSchema = z.discriminatedUnion("kind", [
+  z.object({ ...runId, kind: z.literal("completed"), pages: z.array(adoptablePageSchema).readonly() }),
+  z.object({ ...runId, kind: z.literal("sitemap_failed") }),
+]);
+/** result.json のうち、採用に使う項目。 */
+export type AdoptableRun = z.infer<typeof adoptableRunSchema>;
+export type AdoptableCompletedRun = Extract<AdoptableRun, { kind: "completed" }>;
+
+type Readable<T extends z.input<typeof adoptableRunSchema>> = T;
+// run が書く結果を採用で読めない形に変えると、ここが型エラーになる
+export type _WrittenRunIsReadable = Readable<RunResult>;
 
 /** 画像と結果の置き場所。git の管理外。 */
 export const DATA_DIR = "data";
@@ -18,16 +57,35 @@ export const siteDir = (siteId: string) => join(DATA_DIR, siteId);
 export const runDir = (siteId: string, runId: RunId) => join(siteDir(siteId), "runs", runId);
 export const baselineFile = (siteId: string, key: BaselineKey) => join(siteDir(siteId), "baselines", `${key}.png`);
 
-export async function readBaselines(siteId: string): Promise<Baselines> {
+const errorMessage = (e: unknown) => e instanceof Error ? e.message : String(e);
+
+/** data/ のファイルの中身を検証する。壊れていれば、場所と理由と直し方（remedy）を書いた例外を投げる。 */
+function parseFile<T>(path: string, json: string, schema: z.ZodType<T>, remedy: string): T {
+  let value: unknown;
   try {
-    const raw: Record<string, { url: string; viewport: Viewport; runId: string }> = JSON.parse(await readFile(join(siteDir(siteId), "baselines.json"), "utf8"));
-    return new Map(Object.entries(raw).map(([key, b]): [BaselineKey, BaselineEntry] => [
-      BaselineKey.schema.parse(key), { url: b.url, viewport: b.viewport, runId: RunId.schema.parse(b.runId) },
-    ]));
+    value = JSON.parse(json);
+  } catch (cause) {
+    throw new Error(`${path} を JSON として読めません: ${errorMessage(cause)}\n${remedy}`, { cause });
+  }
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) throw new Error(`${path} の形が正しくありません:\n${z.prettifyError(parsed.error)}\n${remedy}`, { cause: parsed.error });
+  return parsed.data;
+}
+
+const BASELINES_REMEDY = "手で直した箇所があれば元に戻してください。できなければ、最後に採用した run の退避から README の「採用を取り消す」の手順で戻し、その run をもう一度 adopt してください";
+const RESULT_REMEDY = "もう一度 run してください";
+
+/** 基準画像の一覧。baselines.json が無ければ空。 */
+export async function readBaselines(siteId: string): Promise<Baselines> {
+  const path = join(siteDir(siteId), "baselines.json");
+  let json: string;
+  try {
+    json = await readFile(path, "utf8");
   } catch (e) {
     if (isMissingFile(e)) return new Map();
     throw e;
   }
+  return parseFile(path, json, baselinesSchema, BASELINES_REMEDY);
 }
 
 // Map をそのまま JSON.stringify に渡すと、型検査を通ったまま {} になる
@@ -43,16 +101,20 @@ export async function createRunDir(siteId: string, runId: RunId): Promise<string
 
 export type RunNotFound = Readonly<{ kind: "run_not_found"; runId: RunId }>;
 
-export async function readResult(siteId: string, runId: RunId): Result.ResultAsync<RunResult, RunNotFound> {
+export async function readResult(siteId: string, runId: RunId): Result.ResultAsync<AdoptableRun, RunNotFound> {
+  const path = join(runDir(siteId, runId), "result.json");
   let json: string;
   try {
-    json = await readFile(join(runDir(siteId, runId), "result.json"), "utf8");
+    json = await readFile(path, "utf8");
   } catch (e) {
     if (isMissingFile(e)) return Result.fail({ kind: "run_not_found", runId });
     throw e;
   }
-  const result: RunResult = JSON.parse(json);
-  return Result.succeed(result);
+  const run = parseFile(path, json, adoptableRunSchema, RESULT_REMEDY);
+  // フォルダの名前や置き場所を変えた run を採用すると、別の run や別のサイトの画像を基準にしてしまう
+  if (run.runId !== runId) throw new Error(`${path} の runId が、フォルダの名前と違います: ${run.runId}\n${RESULT_REMEDY}`);
+  if (run.siteId !== siteId) throw new Error(`${path} の siteId が、置き場所と違います: ${run.siteId}\n${RESULT_REMEDY}`);
+  return Result.succeed(run);
 }
 
 /** backup は、この adopt を始める直前の基準画像と一覧を写したフォルダ。 */
@@ -70,7 +132,7 @@ export function adoptErrorText(e: AdoptError): string {
       return "ページの一覧を取得できなかった実行は採用できません";
     case "adopt_interrupted":
       return [
-        e.cause instanceof Error ? e.cause.message : String(e.cause),
+        errorMessage(e.cause),
         "もう一度 adopt するか、README の「採用を取り消す」の手順で戻してください。",
         `この adopt を始める直前の状態は ${e.backup} にあります。同じ run を続けて採用した中で時刻が最も早い退避が、採用前の状態です。`,
       ].join("\n");
@@ -116,9 +178,8 @@ export async function adopt(siteId: string, runId: RunId, now = new Date()): Res
       break;
     case "sitemap_failed":
       return Result.fail({ kind: "sitemap_failed_run" });
-    // assertNever にしないのは、まだ検証していない result.json が古い形だと kind を持たず、利用者に直し方を伝える文が要るため
     default:
-      throw new Error("result.json の形が古いか壊れています。もう一度 run してください");
+      return assertNever(run);
   }
   const site = siteDir(siteId);
   const baselines = await readBaselines(siteId);

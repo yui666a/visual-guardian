@@ -2,9 +2,9 @@ import { assertNever } from "./assert-never.ts";
 import { BaselineKey } from "./baseline-key.ts";
 import type { Viewport } from "./config.ts";
 import { compare, decodePng, drawRegions, encodePng, type DiffOptions } from "./diff.ts";
-import type { CompletedRun, MissingPage, PageResult } from "./result.ts";
+import type { MissingPage, PageResult } from "./result.ts";
 import type { Shot } from "./shoot.ts";
-import type { BaselineEntry, Baselines } from "./store.ts";
+import type { AdoptableCompletedRun, BaselineEntry, Baselines } from "./store.ts";
 
 const REGION_LIMIT = 50;
 
@@ -93,7 +93,7 @@ export type AdoptPlan = Readonly<{
 }>;
 
 /** 実行の new・changed を基準画像にし、missing を外す（poc.md 3.5）。 */
-export function planAdopt(run: CompletedRun, baselines: Baselines): AdoptPlan {
+export function planAdopt(run: AdoptableCompletedRun, baselines: Baselines): AdoptPlan {
   // filter と map に分けないのは、3 つの値を 1 つの switch で作り、種類の扱い忘れを assertNever で止めるため
   const copies: { key: BaselineKey; file: string }[] = [];
   const removes: BaselineKey[] = [];

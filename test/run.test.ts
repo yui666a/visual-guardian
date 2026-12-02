@@ -9,7 +9,7 @@ import { Result } from "@praha/byethrow";
 import { chromium } from "playwright";
 import { BaselineKey } from "../src/baseline-key.ts";
 import { parseSite } from "../src/config.ts";
-import { buildMessage, exitCode, isAllClear, notify } from "../src/notify.ts";
+import { buildMessage, exitCode, isAllClear, notify, notifyEnvErrorText, parseNotifyEnv } from "../src/notify.ts";
 import { renderReport } from "../src/report.ts";
 import type { PageRecord, PageResult, RunResult } from "../src/result.ts";
 import { RunId } from "../src/run-id.ts";
@@ -26,6 +26,7 @@ let fx: Awaited<ReturnType<typeof startFixture>>;
 let workDir: string;
 let clock = Date.parse("2026-11-03T00:00:00Z");
 const now = () => new Date((clock += 1000));
+const WEBHOOK = "https://mm.example/hooks/x";
 const RUN_ID = RunId.schema.parse("20261103-090000");
 
 before(async () => {
@@ -170,9 +171,9 @@ test("撮れたページが 0 件なら異常なしにしない", () => {
 });
 
 test("投稿に失敗したら、文と理由を標準出力に出して false を返す", async () => {
-  const ok = await notify("本文", "https://mm.example/hooks/x", async () => new Response("", { status: 500 }));
+  const ok = await notify("本文", { webhook: WEBHOOK }, async () => new Response("", { status: 500 }));
   assert.equal(ok, false);
-  const ok2 = await notify("本文", "https://mm.example/hooks/x", async (_u, init) => {
+  const ok2 = await notify("本文", { webhook: WEBHOOK }, async (_u, init) => {
     assert.deepEqual(JSON.parse(String(init?.body)), { text: "本文" });
     return new Response("ok");
   });
@@ -180,11 +181,36 @@ test("投稿に失敗したら、文と理由を標準出力に出して false �
 });
 
 test("channel を渡すと、webhook の既定のチャンネルの代わりにそこへ投稿する", async () => {
-  const ok = await notify("本文", "https://mm.example/hooks/x", async (_u, init) => {
+  const ok = await notify("本文", { webhook: WEBHOOK, channel: "@someone" }, async (_u, init) => {
     assert.deepEqual(JSON.parse(String(init?.body)), { text: "本文", channel: "@someone" });
     return new Response("ok");
-  }, "@someone");
+  });
   assert.equal(ok, true);
+});
+
+test("webhook が無ければ投稿せず、検証していない環境変数も読まない", async (t) => {
+  t.mock.method(console, "log", () => {});
+  process.env.VG_MATTERMOST_WEBHOOK = WEBHOOK;
+  t.after(() => { delete process.env.VG_MATTERMOST_WEBHOOK; });
+  assert.equal(await notify("本文", {}, () => assert.fail("投稿しない")), true);
+});
+
+test("環境変数は、webhook が http か https の URL であることを確かめ、空文字は無いものとして扱う", () => {
+  const parse = (env: NodeJS.ProcessEnv) => Result.unwrap(parseNotifyEnv(env));
+  assert.deepEqual(parse({ VG_MATTERMOST_WEBHOOK: WEBHOOK, VG_MATTERMOST_CHANNEL: "@someone" }), { webhook: WEBHOOK, channel: "@someone" });
+  assert.deepEqual(parse({ VG_MATTERMOST_WEBHOOK: ` ${WEBHOOK}\n` }).webhook, WEBHOOK);
+  for (const env of [{}, { VG_MATTERMOST_WEBHOOK: "", VG_MATTERMOST_CHANNEL: "" }]) {
+    assert.deepEqual([parse(env).webhook, parse(env).channel], [undefined, undefined]);
+  }
+});
+
+test("webhook が URL でなければ、変数の名前だけを伝え、値（投稿の認証情報）を出さない", () => {
+  for (const webhook of ["mm.example/hooks/secret", "ftp://mm.example/hooks/secret", "secret"]) {
+    const r = parseNotifyEnv({ VG_MATTERMOST_WEBHOOK: webhook });
+    assert.ok(Result.isFailure(r));
+    assert.deepEqual(r.error, { kind: "invalid_env", names: ["VG_MATTERMOST_WEBHOOK"] });
+    assert.equal(notifyEnvErrorText(r.error), "環境変数 VG_MATTERMOST_WEBHOOK には、http か https の URL を書いてください");
+  }
 });
 
 test("同じ秒に 2 回起動すると、後の実行はフォルダの作成で失敗する", async () => {

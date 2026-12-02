@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { BaselineKey } from "../src/baseline-key.ts";
-import { VIEWPORTS } from "../src/config.ts";
+import { viewportSchema } from "../src/config.ts";
 
 const URL_A = "https://www.example.co.jp/a";
 
@@ -17,7 +17,7 @@ test("URL か画面幅が違えば、鍵も違う", () => {
 });
 
 test("どの画面幅の鍵もスキーマを通り、形の違う文字列は弾く", () => {
-  for (const v of Object.keys(VIEWPORTS)) assert.equal(BaselineKey.schema.safeParse(`${"a".repeat(32)}_${v}`).success, true, v);
+  for (const v of viewportSchema.options) assert.equal(BaselineKey.schema.safeParse(`${"a".repeat(32)}_${v}`).success, true, v);
   for (const raw of ["", "a_desktop", `${"a".repeat(32)}_Desktop`, `${"a".repeat(32)}_watch`, `${"A".repeat(32)}_desktop`, `../${"a".repeat(32)}_desktop`, `${"a".repeat(32)}_desktop.png`]) {
     assert.equal(BaselineKey.schema.safeParse(raw).success, false, JSON.stringify(raw));
   }

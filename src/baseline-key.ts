@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { VIEWPORTS, type Viewport } from "./config.ts";
+import { viewportSchema, type Viewport } from "./config.ts";
 
 const BaselineKeyBrand = Symbol();
-const schema = z.string().regex(new RegExp(`^[0-9a-f]{32}_(${Object.keys(VIEWPORTS).join("|")})$`)).brand<typeof BaselineKeyBrand>();
+const schema = z.string().regex(new RegExp(`^[0-9a-f]{32}_(${viewportSchema.options.join("|")})$`)).brand<typeof BaselineKeyBrand>();
 
 /** 基準画像の鍵。`baselines/` と run のフォルダの画像のファイル名にも使う。 */
 export type BaselineKey = z.infer<typeof schema>;

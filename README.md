@@ -42,7 +42,7 @@ pnpm vg adopt --site corphp --run 20261103-090000
 
 | 名前 | 意味 |
 |---|---|
-| `VG_MATTERMOST_WEBHOOK` | Mattermost の incoming webhook の URL。無ければ、通知の文を標準出力に出す |
+| `VG_MATTERMOST_WEBHOOK` | Mattermost の incoming webhook の URL。無ければ、通知の文を標準出力に出す。http か https の URL でなければ、撮る前に止まる |
 | `VG_MATTERMOST_CHANNEL` | 投稿先。`@ユーザー名`（webhook を作った人とそのユーザーの DM。同じチームのユーザーに限る）か、チャンネルの URL 名（表示名ではない）。無ければ webhook の既定のチャンネル。webhook の「このチャンネルに固定する」は外しておく（既定で外れている） |
 
 ### 採用を取り消す

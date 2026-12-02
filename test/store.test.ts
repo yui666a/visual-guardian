@@ -7,7 +7,7 @@ import { Result } from "@praha/byethrow";
 import { BaselineKey } from "../src/baseline-key.ts";
 import { RunId } from "../src/run-id.ts";
 import type { PageRecord, RunResult } from "../src/result.ts";
-import { adopt, adoptErrorText, baselineFile, readBaselines, runDir, siteDir, type BaselineEntry } from "../src/store.ts";
+import { adopt, adoptErrorText, baselineFile, readBaselines, readResult, runDir, siteDir, type BaselineEntry } from "../src/store.ts";
 
 const SITE = "fx";
 const OLD_RUN = RunId.schema.parse("20261101-090000");
@@ -104,20 +104,86 @@ test("result.json の無い run（無いか、途中で止まった run）の採
   assert.deepEqual(await snapshot(), original);
 });
 
+const [changedPage, newPage] = result.pages;
 const broken = [
-  ["JSON として読めない result.json", "{", /JSON/],
-  ["run の kind が無い、古い形の result.json", JSON.stringify(oldForm), /もう一度 run してください/],
-  ["知らないページの kind がある result.json", JSON.stringify({ ...result, pages: [...result.pages, { ...result.pages[0], kind: "extra" }] }), /想定していない値です/],
+  ["JSON として読めない result.json", "{", /JSON として読めません/],
+  ["空の result.json", "", /JSON として読めません/],
+  ["null の result.json", "null", /形が正しくありません/],
+  ["配列の result.json", "[]", /形が正しくありません/],
+  ["run の kind が無い、古い形の result.json", JSON.stringify(oldForm), /形が正しくありません/],
+  ["ページの kind が無い、古い形の result.json", JSON.stringify({ ...result, pages: [{ ...newPage, kind: undefined, outcome: "new" }] }), /形が正しくありません/],
+  ["知らないページの kind がある result.json", JSON.stringify({ ...result, pages: [{ ...newPage, kind: "extra" }] }), /形が正しくありません/],
+  ["採用する画像の名前が無い result.json", JSON.stringify({ ...result, pages: [{ ...changedPage, files: {} }] }), /形が正しくありません/],
+  ["鍵が URL と画面幅に合わないページがある result.json", JSON.stringify({ ...result, pages: [{ ...newPage, key: key("/other") }] }), /鍵が URL と画面幅に合いません/],
+  ["runId がフォルダの名前と違う result.json", JSON.stringify({ ...result, runId: OLD_RUN }), /runId/],
+  ["siteId が置き場所と違う result.json", JSON.stringify({ ...result, siteId: "other" }), /siteId/],
 ] as const satisfies readonly (readonly [string, string, RegExp])[];
 for (const [name, json, message] of broken) {
   test(`${name}を採用しようとしたら例外を投げ、基準画像も一覧も変えず、退避も作らない`, async () => {
     await writeResult(json);
     const original = await snapshot();
-    await assert.rejects(adopt(SITE, RUN, NOW), message);
+    await assert.rejects(adopt(SITE, RUN, NOW), (e: Error) => {
+      assert.match(e.message, message);
+      assert.match(e.message, /^data\/fx\/runs\/20261103-090000\/result\.json /, "ファイルの場所を伝える");
+      assert.match(e.message, /もう一度 run してください$/, "直し方を伝える");
+      return true;
+    });
     assert.deepEqual(await snapshot(), original);
     assert.deepEqual(original.backups, []);
   });
 }
+
+const brokenBaselines = [
+  ["JSON として読めない", "{", /JSON として読めません/],
+  ["空の", "", /JSON として読めません/],
+  ["null の", "null", /形が正しくありません/],
+  ["配列の", "[]", /形が正しくありません/],
+  ["画面幅の名前が違う", JSON.stringify({ [key("/kept")]: { ...entry("/kept"), viewport: "Desktop" } }), /viewport/],
+  ["鍵の形が違う", JSON.stringify({ kept_desktop: entry("/kept") }), /kept_desktop/],
+  ["鍵と画面幅が食い違う", JSON.stringify({ [key("/kept")]: { ...entry("/kept"), viewport: "mobile" } }), /鍵が URL と画面幅に合いません/],
+  ["鍵と URL が食い違う", JSON.stringify({ [key("/kept")]: { ...entry("/kept"), url: entry("/gone").url } }), /鍵が URL と画面幅に合いません/],
+  ["runId の形が違う", JSON.stringify({ [key("/kept")]: { ...entry("/kept"), runId: "latest" } }), /runId/],
+] as const satisfies readonly (readonly [string, string, RegExp])[];
+for (const [name, json, message] of brokenBaselines) {
+  test(`${name} baselines.json は、読むときに場所と理由と直し方を出して止まり、採用もしない`, async () => {
+    await writeFile(join(siteDir(SITE), "baselines.json"), json);
+    const original = await snapshot();
+    for (const read of [() => readBaselines(SITE), () => adopt(SITE, RUN, NOW)]) {
+      await assert.rejects(read(), (e: Error) => {
+        assert.match(e.message, message);
+        assert.match(e.message, /^data\/fx\/baselines\.json /);
+        assert.match(e.message, /README の「採用を取り消す」の手順で戻し、その run をもう一度 adopt してください$/);
+        return true;
+      });
+    }
+    assert.deepEqual(await snapshot(), original);
+    assert.deepEqual(original.backups, []);
+  });
+}
+
+test("baselines.json が無ければ、基準画像は 0 件", async () => {
+  await rm(join(siteDir(SITE), "baselines.json"));
+  assert.equal((await readBaselines(SITE)).size, 0);
+});
+
+test("run が書く 5 種類のページと、サイトマップの失敗を、書いたまま読み戻せる", async () => {
+  const id = (path: string) => ({ key: key(path), url: entry(path).url, viewport: "desktop" }) as const;
+  // 撮れなかったページの shots と、応答が無いときの httpStatus は 0 になる
+  const written = {
+    ...result, pages: [
+      ...result.pages,
+      { ...id("/same"), ...record, kind: "unchanged", files: { after: "a.png" } },
+      { ...id("/shaky"), ...record, kind: "unconfirmed", reason: "error", shots: 0, httpStatus: 0, finalUrl: "about:blank", error: "", files: {} },
+    ],
+  } as const satisfies RunResult;
+  await writeResult(JSON.stringify(written));
+  const read = Result.unwrap(await readResult(SITE, RUN));
+  assert.ok(read.kind === "completed");
+  assert.deepEqual(read.pages.map((p) => [p.kind, p.key]), written.pages.map((p) => [p.kind, p.key]));
+
+  await writeResult(JSON.stringify(sitemapFailed));
+  assert.equal(Result.unwrap(await readResult(SITE, RUN)).kind, "sitemap_failed");
+});
 
 test("退避を作る途中で失敗したら例外を投げ、仮のフォルダも正式な名前の退避も残さない", async () => {
   // 基準画像のフォルダの場所がファイルだと、退避へ写すところで失敗する

@@ -12,7 +12,7 @@ import { RunId } from "../src/run-id.ts";
 const script = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 // 手元の webhook に投稿しないよう、子プロセスに VG_ の変数を渡さない
 const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("VG_")));
-const start = (cwd: string, args: string[]) => spawnSync(process.execPath, [script, ...args], { cwd, env, encoding: "utf8", timeout: 30_000 });
+const start = (cwd: string, args: string[], extraEnv: Record<string, string> = {}) => spawnSync(process.execPath, [script, ...args], { cwd, env: { ...env, ...extraEnv }, encoding: "utf8", timeout: 30_000 });
 
 async function workDir(t: TestContext): Promise<string> {
   const cwd = await mkdtemp(join(tmpdir(), "vg-"));
@@ -128,4 +128,33 @@ test("コマンドや引数が足りなければ、使い方を出して終了�
   const r = start(await workDir(t), ["adopt", "--site", "fx"]);
   assert.match(r.stderr, /^使い方:/);
   assert.equal(r.status, 2);
+});
+
+test("webhook が URL でなければ、撮る前に止まって変数の名前だけを出す", async (t) => {
+  const cwd = await siteWithRun(t);
+  await rm(join(cwd, "data"), { recursive: true });
+  const r = start(cwd, ["run", "--site", "fx"], { VG_MATTERMOST_WEBHOOK: "mm.example/hooks/secret" });
+  assert.equal(r.stderr, "止まりました: 環境変数 VG_MATTERMOST_WEBHOOK には、http か https の URL を書いてください\n");
+  assert.equal(r.stdout, "");
+  assert.equal(r.status, 1);
+  assert.deepEqual(await readdir(cwd), ["config"], "何も書かない");
+});
+
+test("baselines.json が壊れていると、run は理由と直し方を出して止まり、run のフォルダを作らない", async (t) => {
+  const cwd = await siteWithRun(t);
+  await writeFile(join(cwd, "data/fx/baselines.json"), "null");
+  const r = start(cwd, ["run", "--site", "fx"]);
+  assert.match(r.stderr, /^止まりました: data\/fx\/baselines\.json の形が正しくありません/);
+  assert.match(r.stderr, /もう一度 run してください（途中で止まった run は採用できません）。\n$/);
+  assert.equal(r.status, 1);
+  assert.deepEqual(await readdir(join(cwd, "data/fx/runs")), [RUN]);
+});
+
+test("baselines.json が壊れていると、adopt は理由と直し方を出して止まり、採用の途中の案内は出さない", async (t) => {
+  const cwd = await siteWithRun(t, completed);
+  await writeFile(join(cwd, "data/fx/baselines.json"), "null");
+  const r = start(cwd, ADOPT);
+  assert.match(r.stderr, /^止まりました: data\/fx\/baselines\.json の形が正しくありません/);
+  assert.doesNotMatch(r.stderr, /直前の状態|もう一度 adopt するか/);
+  assert.equal(r.status, 1);
 });

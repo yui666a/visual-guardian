@@ -23,8 +23,9 @@ const ignoreMissing = (e: unknown): false => {
 export async function runSite(site: SiteConfig, opts: { now?: Date; fetcher?: Fetcher } = {}): Promise<RunResult> {
   const started = opts.now ?? new Date();
   const runId = RunId.fromDate(started);
-  const dir = await createRunDir(site.id, runId);
+  // 先に run のフォルダを作らないのは、基準画像の一覧が壊れているときに空のフォルダを残さないため
   const baselines = await readBaselines(site.id);
+  const dir = await createRunDir(site.id, runId);
   const baselineUrls = new Set([...baselines.values()].map((b) => b.url));
   const head = { runId, siteId: site.id, siteName: site.name, startedAt: started.toISOString() };
 
