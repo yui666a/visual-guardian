@@ -165,7 +165,7 @@ pnpm check:config                       # config/sites の *.yaml を全て検�
 v1 の計画（`implementation-plan.md` 0 章）に合わせ、POC のコードをそのまま v1 に持ち込めるようにする。
 
 - TypeScript を Node の型ストリップで直接動かし、ビルドはしない。`tsc --noEmit` は型検査にだけ使う。tsconfig は `erasableSyntaxOnly: true`、`verbatimModuleSyntax: true`。
-- テストは `node:test`。依存は `playwright` `pixelmatch` `pngjs` `zod` `yaml` だけにする。連結成分とサイトマップの読み取り（3.2-1 の範囲だけ）は自前で書き、glob は Node 標準の `path.matchesGlob` を使う。
+- テストは `node:test`。依存は `playwright` `pixelmatch` `pngjs` `zod` `yaml` `@praha/byethrow` だけにする。連結成分とサイトマップの読み取り（3.2-1 の範囲だけ）は自前で書き、glob は Node 標準の `path.matchesGlob` を使う。
 - パッケージは 1 つにし、ファイル名は v1 の計画（`config.ts`・`diff.ts`・`browser.ts`・`shoot.ts`・`notify.ts`）に合わせる。v1 で workspaces に分けるときは、ファイルを移すだけで済む。
 - CI は GitHub Actions で、`on: pull_request` と `push`（main）、`permissions: contents: read` とし、テスト・型検査・設定の検証だけを行う。Playwright の Chromium は CI の中で入れる。ubuntu の runner で `chromiumSandbox: true` の Chromium が起動しなければ、CI の中だけで AppArmor の制限を外す（サンドボックスは外さない）。外部の action は commit SHA で参照する。
 
