@@ -23,6 +23,7 @@ node --test test/diff.test.ts           # 1 ファイルだけ
 ## コードの配置
 
 `src/` は処理の段階ごとに 1 ファイルにしている。
+入出力の欄には、呼び出す先で行うものも含める。
 
 | ファイル | 役割 | 入出力 |
 |---|---|---|
@@ -31,11 +32,12 @@ node --test test/diff.test.ts           # 1 ファイルだけ
 | `browser.ts` | ブラウザの起動と、書き込みの通信を止める設定 | ブラウザ |
 | `shoot.ts` | 1 ページずつ開いて安定するまで撮る | ブラウザ |
 | `diff.ts` | 2 枚の画像の比較と、変化の領域の算出 | 無し |
-| `run.ts` | 撮る、比べる、結果を書くまでの流れ | ファイルを読み書きする |
+| `run.ts` | 撮る、比べる、結果を書くまでの流れ | ファイルを読み書きする、ブラウザ、通信する |
 | `store.ts` | `data/` の置き場所、基準画像、採用（adopt） | ファイルを読み書きする |
 | `report.ts` | 結果の画面（`report.html`）の組み立て | 無し |
-| `notify.ts` | 通知の文と終了コード、Mattermost への投稿 | 通信する |
-| `cli.ts`、`check-config.ts` | コマンドの入口 | 標準出力 |
+| `notify.ts` | 通知の文と終了コード、Mattermost への投稿 | 通信する、標準出力 |
+| `cli.ts` | コマンドの入口 | ファイルを読み書きする、ブラウザ、通信する、標準出力 |
+| `check-config.ts` | サイト設定を検証するコマンドの入口 | ファイルを読む、標準出力 |
 
 サイト設定は `config/sites/`、撮った画像と結果は `data/` に置く。
 どちらも顧客の名前や URL を含むので、git の管理から外している（`config/sites/example.yaml` だけを管理する）。
@@ -56,15 +58,18 @@ kamae-ts は、関数型のドメインモデリングの原則を Claude Code �
 - **予想される失敗は Result 型で返す**：サイトマップを取得できなかった、設定が規則に合わない、のように、利用者に伝えて扱いを決める失敗は Result 型で返す。
   Result 型には [byethrow](https://github.com/praha-inc/byethrow) を使う。
   Result をただのオブジェクトと関数で扱うので、kamae の「クラスを避ける」とそろうためである。
-  依存は、実際に Result を返す最初の変更で足す。
-  1 ページの撮影の失敗は、`docs/poc.md` 3.2-7 で「再試行し、それでも失敗したら error として記録して次のページへ進む」と決めているので、例外にせずページの結果にする。
+  `package.json` にまだ無ければ、Result を返す変更で足す。
+  1 ページの撮影は、例外・タイムアウト・5xx なら 2 回まで再試行する。
+  `docs/poc.md` 3.2-7 で「それでも失敗したら、5xx は `http_error`、それ以外は `error` にして次のページへ進む」と決めているので、その失敗は例外にせずページの結果にする。
   ファイルが壊れている、のような予想していない失敗は例外のまま投げ、`cli.ts` の入口で受ける。
 - **外から来る値は境界でスキーマに通す**：サイト設定、`data/` から読み戻す JSON、環境変数、HTTP の応答は、zod のスキーマで検証してから使う。
   内側では型を信じ、`as` による型の表明は `as const` と `as const satisfies` に限る。
 - **テストのデータは `as const satisfies` で書く**：判別子のリテラル型が広がらず、型の変更にテストが追従する。
 
 個人情報は扱わないので、kamae の PII の保護（`Sensitive<T>`）は使わない。
-この 2 つの決定（byethrow と PII の確認の停止）は `.claude/rules/` に書いてあり、スキルが読み込む。
+この 2 つの決定（byethrow と PII の確認の停止）は `.claude/rules/` に書いてある。
+Claude Code が起動時に読み込み、kamae のスキルも最初の手順（Step 0）で読んで解釈する。
+rules の書式は、原典の [`rules/README.md`](https://github.com/iwasa-kosui/kamae-ts/blob/v1.4.0/rules/README.md) を見る（スキルの中の `../../rules/` へのリンク先は写していない）。
 
 ### 規範から外すとき
 
@@ -78,12 +83,18 @@ kamae の原則は推奨であり、外すときはその箇所に理由をコ�
 ### kamae-ts の版を上げる
 
 ```sh
-gh skill install iwasa-kosui/kamae-ts kamae@<版> --agent claude-code --scope project
-gh skill install iwasa-kosui/kamae-ts kamae-review@<版> --agent claude-code --scope project
+find .claude/skills/kamae .claude/skills/kamae-review -mindepth 1 ! -name LICENSE -delete
+gh skill install iwasa-kosui/kamae-ts kamae --pin <版> --agent claude-code --scope project -f
+gh skill install iwasa-kosui/kamae-ts kamae-review --pin <版> --agent claude-code --scope project -f
 ```
 
 依存と同じく、公開から 1 週間経った版を選ぶ。
-`gh skill install` は kamae-ts の LICENSE を写さないので、2 つのスキルのフォルダの `LICENSE` を残し（消えていたら git から戻し）、1 行目の版を上げた版に書き換える。
+先に消すのは、`gh skill install` が上書きするだけで、新しい版で無くなったファイルを消さないためである。
+`-f` は、フォルダが残っているとインストール済みとみなされ、何も入らないために付ける。
+`--pin` で入れたスキルは `gh skill update` の対象から外れるので、版は上げる PR でだけ変わる。
+
+`gh skill install` は kamae-ts の LICENSE を写さないので、2 つのスキルのフォルダの `LICENSE` は消さずに残す。
+上げた版のルートの LICENSE と著作権表示・本文を見比べ、変わっていれば合わせたうえで、1 行目の版を上げた版に書き換える。
 上げる PR では、差分のうち原則が変わった箇所を確かめ、既存のコードの扱いを変える必要があるかを書く。
 
 ## コメントとコミットの書き方
