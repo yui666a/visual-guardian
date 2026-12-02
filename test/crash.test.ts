@@ -26,6 +26,7 @@ before(async () => {
   fx = await startFixture({
     ...ok,
     "/hang": () => onHang(),
+    "/500": (_q, r) => { r.writeHead(500); r.end(); },
     "/broken-then": page(`<h1>壊す</h1><script>Object.prototype.then = (f) => f(undefined)</script>`),
     "/broken-measure": page(`<h1>壊す</h1><script>let n = 0; const c = document.createElement.bind(document);
       document.createElement = (t, ...a) => { if (t === "style" && ++n === 2) Math.max = () => NaN; return c(t, ...a); };</script>`),
@@ -77,6 +78,15 @@ test("始める前にブラウザが落ちていたら、ページを開こう�
   await assert.rejects(shootPage(stuck, log, s, "desktop", url("/")), gone("/"));
 }));
 
+test("newPage の失敗と 5xx は、再試行の後そのページの結果になり、失敗の文の 1 行目を残す", LIMIT, () => withBrowser(async ({ context, log, s }) => {
+  let opened = 0;
+  const failing = withNewPage(context, async () => { opened++; throw new Error("開けない\n2 行目"); });
+  const shot = await shootPage(failing, log, s, "desktop", url("/"));
+  assert.deepEqual([shot.status, shot.reason, shot.error, opened], ["unconfirmed", "error", "開けない", 3]);
+  const e = await shootPage(context, log, s, "desktop", url("/500"));
+  assert.deepEqual([e.status, e.reason, e.httpStatus, e.error], ["unconfirmed", "http_error", 500, "HTTP 500"]);
+}));
+
 test("描画のプロセスだけが落ちたページは、再試行の後 error になり、次のページは撮れる", LIMIT, () => withBrowser(async ({ browser, context, log, s }) => {
   // 受け手の数を返す関数は、Playwright の型に無い
   const listeners = (): unknown => Reflect.apply(Reflect.get(browser, "listenerCount"), browser, ["disconnected"]);
@@ -122,14 +132,16 @@ function chromiumChildren(parent: number): number[] {
 
 test("vg run の途中でブラウザが落ちると、終了コード 1 で止まり、残りのページを開かず、結果を書かない", LIMIT, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "vg-crash-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
   const crashSite = await startFixture({ ...ok, "/b": () => chromiumChildren(child.pid!).forEach((pid) => process.kill(pid, "SIGKILL")) });
+  t.after(() => crashSite.close());
   // 実装が壊れて run が最後まで進んだときに、本物の通知を送らない
   const { VG_MATTERMOST_WEBHOOK: _webhook, ...env } = process.env;
   await mkdir(join(dir, "config/sites"), { recursive: true });
   await writeFile(join(dir, "config/sites/crash.yaml"), `id: crash\nname: テスト\nbaseUrl: ${crashSite.baseUrl}\npages: { include: [/a, /b, /c] }\nviewports: [desktop]\n`);
   const vg = (...args: string[]) => spawn(process.execPath, [fileURLToPath(new URL("../src/cli.ts", import.meta.url)), ...args], { cwd: dir, env });
   const child = vg("run", "--site", "crash");
-  t.after(async () => { child.kill("SIGKILL"); await crashSite.close(); await rm(dir, { recursive: true, force: true }); });
+  t.after(() => { child.kill("SIGKILL"); });
   let stderr = "";
   child.stderr.on("data", (d) => { stderr += d; });
   const code = await new Promise((done) => child.on("close", done));
