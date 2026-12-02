@@ -6,9 +6,11 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { after, before, test } from "node:test";
 import { chromium } from "playwright";
+import { BaselineKey } from "../src/baseline-key.ts";
 import { parseSite } from "../src/config.ts";
 import { buildMessage, exitCode, isAllClear, notify } from "../src/notify.ts";
 import { renderReport } from "../src/report.ts";
+import { RunId } from "../src/run-id.ts";
 import { runSite } from "../src/run.ts";
 import { adopt, readBaselines, runDir, siteDir, type RunResult } from "../src/store.ts";
 import { startFixture } from "./fixture/server.ts";
@@ -22,6 +24,7 @@ let fx: Awaited<ReturnType<typeof startFixture>>;
 let workDir: string;
 let clock = Date.parse("2026-11-03T00:00:00Z");
 const now = () => new Date((clock += 1000));
+const RUN_ID = RunId.schema.parse("20261103-090000");
 
 before(async () => {
   fx = await startFixture({
@@ -53,7 +56,7 @@ test("run → adopt → run の一周", async (t) => {
   const adopted = await adopt("fx", first.runId, now());
   await t.test("adopt は new を基準画像にし、採用前の状態を残す", async () => {
     assert.equal(adopted.adopted, 4);
-    assert.deepEqual(Object.keys(await readBaselines("fx")).length, 4);
+    assert.equal((await readBaselines("fx")).size, 4);
     assert.ok((await stat(join(adopted.backup, "baselines.json"))).isFile());
   });
 
@@ -91,12 +94,12 @@ test("run → adopt → run の一周", async (t) => {
     assert.deepEqual([r.adopted, r.removed], [2, 1]);
     assert.deepEqual(await readFile(join(r.backup, "baselines", `${keyOf("/b")}.png`)), bBefore, "退避の baselines/ の直下に基準画像がある");
     const baselines = await readBaselines("fx");
-    assert.deepEqual(Object.values(baselines).map((b) => new URL(b.url).pathname).sort(), ["/a", "/b", "/c", "/y"]);
-    assert.equal(baselines[keyOf("/b")].runId, first.runId);
-    assert.equal(baselines[keyOf("/y")].runId, first.runId);
+    assert.deepEqual([...baselines.values()].map((b) => new URL(b.url).pathname).sort(), ["/a", "/b", "/c", "/y"]);
+    assert.equal(baselines.get(keyOf("/b"))?.runId, first.runId);
+    assert.equal(baselines.get(keyOf("/y"))?.runId, first.runId);
     assert.deepEqual(await png("/b"), bBefore);
     assert.deepEqual(await png("/y"), yBefore);
-    assert.equal(baselines[keyOf("/a")].runId, third.runId);
+    assert.equal(baselines.get(keyOf("/a"))?.runId, third.runId);
   });
 
   await t.test("最初の adopt の退避にも baselines/ のフォルダがあり、README の手順で戻せる", async () => {
@@ -126,8 +129,8 @@ test("run → adopt → run の一周", async (t) => {
 
 test("report.html は撮ったサイトに由来する文字列をエスケープする", () => {
   const html = renderReport({
-    runId: "20261103-090000", siteId: "x", siteName: "<b>名前</b>", startedAt: "2026-11-03T00:00:00Z", finishedAt: "", pages: [{
-      key: "k_desktop", url: "https://x/\"><script>alert(1)</script>", viewport: "desktop", outcome: "unconfirmed", reason: "error",
+    runId: RUN_ID, siteId: "x", siteName: "<b>名前</b>", startedAt: "2026-11-03T00:00:00Z", finishedAt: "", pages: [{
+      key: BaselineKey.of("https://x/", "desktop"), url: "https://x/\"><script>alert(1)</script>", viewport: "desktop", outcome: "unconfirmed", reason: "error",
       consoleErrors: { total: 1, items: ["<script>alert(2)</script>"] }, files: {},
     }],
   });
@@ -138,15 +141,15 @@ test("report.html は撮ったサイトに由来する文字列をエスケー�
 });
 
 test("通知の URL は ` と @ を %xx にしてコードスパンで囲み、10 件を超えた分は件数で出す", () => {
-  const pages = Array.from({ length: 12 }, (_, i) => ({ key: `k${i}`, url: `https://x/p${i}?q=\`@channel`, viewport: "mobile" as const, outcome: "changed" as const, files: {} }));
-  const msg = buildMessage({ runId: "20261103-090000", siteId: "x", siteName: "X", startedAt: "2026-11-03T00:00:00Z", finishedAt: "", pages });
+  const pages = Array.from({ length: 12 }, (_, i) => ({ key: BaselineKey.of(`https://x/p${i}`, "mobile"), url: `https://x/p${i}?q=\`@channel`, viewport: "mobile" as const, outcome: "changed" as const, files: {} }));
+  const msg = buildMessage({ runId: RUN_ID, siteId: "x", siteName: "X", startedAt: "2026-11-03T00:00:00Z", finishedAt: "", pages });
   assert.match(msg, /- 変化あり（スマホ） `https:\/\/x\/p0\?q=%60%40channel`/);
   assert.match(msg, /- ほか 2 件/);
   assert.equal(msg.split("\n").filter((l) => l.startsWith("- 変化あり")).length, 10);
 });
 
 test("撮れたページが 0 件なら異常なしにしない", () => {
-  const r = { runId: "20261103-090000", siteId: "x", siteName: "X", startedAt: "2026-11-03T00:00:00Z", finishedAt: "", pages: [] };
+  const r = { runId: RUN_ID, siteId: "x", siteName: "X", startedAt: "2026-11-03T00:00:00Z", finishedAt: "", pages: [] };
   assert.equal(isAllClear(r), false);
 });
 
@@ -177,7 +180,7 @@ test("同じ秒に 2 回起動すると、後の実行はフォルダの作成�
 
 test("baselines.json にあって画像が無いページは、新しいページとして扱い、実行を止めない", async () => {
   const s = parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { include: ["/a"] }, viewports: ["desktop"] });
-  const key = Object.entries(await readBaselines("fx")).find(([, b]) => b.url.endsWith("/a"))![0];
+  const key = [...await readBaselines("fx")].find(([, b]) => b.url.endsWith("/a"))![0];
   await rm(join(siteDir("fx"), "baselines", `${key}.png`));
   const r = await runSite(s, { now: now() });
   assert.equal(r.pages.find((p) => p.key === key)?.outcome, "new");
@@ -185,7 +188,7 @@ test("baselines.json にあって画像が無いページは、新しいペー�
 
 test("壊れた基準画像（途中までしか書かれていない PNG）のページも、新しいページとして扱う", async () => {
   const s = parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { include: ["/b"] }, viewports: ["desktop"] });
-  const key = Object.entries(await readBaselines("fx")).find(([, b]) => b.url.endsWith("/b"))![0];
+  const key = [...await readBaselines("fx")].find(([, b]) => b.url.endsWith("/b"))![0];
   await writeFile(join(siteDir("fx"), "baselines", `${key}.png`), Buffer.from("\x89PNG\r\n"));
   const r = await runSite(s, { now: now() });
   assert.equal(r.pages.find((p) => p.key === key)?.outcome, "new");

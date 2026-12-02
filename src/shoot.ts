@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { BrowserContext, Page } from "playwright";
 import { FIXED_TIME, type Blocked, type NetLog } from "./browser.ts";
@@ -20,7 +19,6 @@ export type Capped<T> = { total: number; items: T[] };
 export type Shot = {
   url: string;
   viewport: Viewport;
-  pageKey: string;
   /** 撮れたら ok。撮れた画像があっても、上限で切れたり安定しなかったりしたら unconfirmed */
   status: "ok" | "unconfirmed";
   reason?: UnconfirmedReason;
@@ -36,10 +34,6 @@ export type Shot = {
   failedResources: Capped<string>;
   consoleErrors: Capped<string>;
 };
-
-export function pageKey(url: string): string {
-  return createHash("sha256").update(url).digest("hex").slice(0, 32);
-}
 
 function cap<T>(items: T[]): Capped<T> {
   return { total: items.length, items: items.slice(0, LIST_LIMIT) };
@@ -140,7 +134,7 @@ async function captureOnce(page: Page, site: SiteConfig, viewport: Viewport, url
 
 /** 1 ページを 1 つの画面幅で撮る（poc.md 3.2-4〜7）。log はこのページのあいだだけ使う。 */
 export async function shootPage(context: BrowserContext, log: NetLog, site: SiteConfig, viewport: Viewport, url: string): Promise<Shot> {
-  const base: Pick<Shot, "url" | "viewport" | "pageKey"> = { url, viewport, pageKey: pageKey(url) };
+  const base: Pick<Shot, "url" | "viewport"> = { url, viewport };
   let lastError = "";
   let lastStatus: number | undefined;
   let lastRecords: Pick<Shot, "blocked" | "failedResources" | "consoleErrors"> = { blocked: cap([]), failedResources: cap([]), consoleErrors: cap([]) };
@@ -201,7 +195,7 @@ export async function shootPage(context: BrowserContext, log: NetLog, site: Site
   };
 }
 
-function finish(base: Pick<Shot, "url" | "viewport" | "pageKey">, got: Capture, shots: number, finalUrl: string, rec: Pick<Shot, "blocked" | "failedResources" | "consoleErrors">): Shot {
+function finish(base: Pick<Shot, "url" | "viewport">, got: Capture, shots: number, finalUrl: string, rec: Pick<Shot, "blocked" | "failedResources" | "consoleErrors">): Shot {
   const reason = got.cut === "none" ? undefined : got.cut;
   return { ...base, status: reason ? "unconfirmed" : "ok", ...(reason ? { reason } : {}), httpStatus: got.httpStatus, finalUrl, image: got.png, shots, ...rec };
 }

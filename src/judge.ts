@@ -1,3 +1,4 @@
+import { BaselineKey } from "./baseline-key.ts";
 import { compare, decodePng, drawRegions, encodePng, type DiffOptions } from "./diff.ts";
 import type { Shot } from "./shoot.ts";
 import type { PageResult } from "./store.ts";
@@ -19,7 +20,7 @@ const tryDecode = (png: Buffer) => {
 
 /** 撮った結果と基準画像（無ければ undefined）から、ページの結果と run のフォルダに書く画像を決める。 */
 export function judgeShot(shot: Shot, baselinePng: Buffer | undefined, opt: DiffOptions): Judgement {
-  const key = `${shot.pageKey}_${shot.viewport}`;
+  const key = BaselineKey.of(shot.url, shot.viewport);
   const name = { after: `${key}.png`, before: `${key}.before.png`, diff: `${key}.diff.png` };
   const afterFiles = shot.image ? [{ name: name.after, data: shot.image }] : [];
   const page: PageResult = {
