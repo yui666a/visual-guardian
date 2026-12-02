@@ -198,26 +198,31 @@ test("退避を作る途中で失敗したら例外を投げ、仮のフォル�
   assert.equal(await readFile(baselinesPath, "utf8"), "x");
 });
 
-test("同じミリ秒に始まった別の採用が退避を作っていたら、その仮のフォルダに触れず、何も書き換えずに止まる", async () => {
+test("同じミリ秒に始まった別の採用が退避を作っていたら、その仮のフォルダに触れず、1 ミリ秒後の名前で退避する", async () => {
   const tmp = join(runDir(SITE, RUN), "backup-tmp-20261103-100000-123");
   await mkdir(tmp);
   await writeFile(join(tmp, "baselines.json"), "別の採用が書いている途中");
-  const original = await snapshot();
-  await assert.rejects(adopt(SITE, RUN, NOW), /EEXIST/);
-  assert.deepEqual(await snapshot(), original);
+  const { backup } = Result.unwrap(await adopt(SITE, RUN, NOW));
+  assert.equal(backup, join(runDir(SITE, RUN), "baselines.bak-20261103-100000-124"));
   assert.deepEqual(await readdir(tmp), ["baselines.json"]);
   assert.equal(await readFile(join(tmp, "baselines.json"), "utf8"), "別の採用が書いている途中");
 });
 
-test("同じミリ秒の退避が既にあれば、その退避を残し、何も書き換えずに止まる", async () => {
+test("同じミリ秒の退避が既にあれば、その退避を残し、1 ミリ秒後の名前で退避する", async () => {
   const done = join(runDir(SITE, RUN), "baselines.bak-20261103-100000-123");
   await mkdir(done);
   await writeFile(join(done, "baselines.json"), "先の退避");
-  const original = await snapshot();
-  await assert.rejects(adopt(SITE, RUN, NOW), /ENOTEMPTY|EEXIST/);
-  assert.deepEqual(await snapshot(), original);
+  const { backup } = Result.unwrap(await adopt(SITE, RUN, NOW));
+  assert.equal(backup, join(runDir(SITE, RUN), "baselines.bak-20261103-100000-124"));
   assert.equal(await readFile(join(done, "baselines.json"), "utf8"), "先の退避");
   assert.deepEqual((await readdir(runDir(SITE, RUN))).filter((n) => n.startsWith("backup-tmp-")), []);
+});
+
+test("同じ run を同じ時刻に続けて採用しても断らず、退避は別の名前になり、先の退避が早い順に並ぶ", async () => {
+  const first = Result.unwrap(await adopt(SITE, RUN, NOW));
+  const second = Result.unwrap(await adopt(SITE, RUN, NOW));
+  assert.ok(first.backup < second.backup);
+  assert.equal(await readFile(join(first.backup, "baselines", `${key("/kept")}.png`), "utf8"), "old /kept");
 });
 
 test("初めての採用（基準画像のフォルダが無い）でも退避を作れる", async () => {

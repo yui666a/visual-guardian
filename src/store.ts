@@ -1,4 +1,4 @@
-import { copyFile, cp, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
@@ -146,16 +146,29 @@ const exists = (path: string) => stat(path).then(() => true, (e) => {
   throw e;
 });
 
+/**
+ * 退避の仮のフォルダを作って、名前を確保する。
+ * 名前がぶつかったら 1 ミリ秒後の名前にする。断らないのは、二度押しを拒まず、退避を別の名前にすると決めているため（poc.md 3.5）。
+ */
+async function reserveBackup(dir: string, now: Date): Promise<{ tmp: string; backup: string }> {
+  const stamp = `${RunId.fromDate(now)}-${String(now.getMilliseconds()).padStart(3, "0")}`;
+  // 初めから正式な名前で作らないのは、作りかけが「最も早い退避」に見えると、そこから戻して基準画像を失うため
+  const tmp = join(dir, `backup-tmp-${stamp}`);
+  const backup = join(dir, `baselines.bak-${stamp}`);
+  const reserved = await mkdir(tmp).then(() => true, (e: unknown) => {
+    if (e instanceof Error && "code" in e && e.code === "EEXIST") return false;
+    throw e;
+  });
+  // 仮のフォルダを作る前に調べないのは、調べてから作るまでの間に、別の採用が正式な名前の退避を作り終えうるため
+  if (reserved && !(await exists(backup))) return { tmp, backup };
+  if (reserved) await rmdir(tmp);
+  return reserveBackup(dir, new Date(now.getTime() + 1));
+}
+
 /** 今の基準画像と一覧を、run のフォルダの baselines.bak-<時刻>/ に写す。 */
 async function createBackup(siteId: string, runId: RunId, baselines: Baselines, now: Date): Promise<string> {
-  // 同じ秒に続けて採用しても別の名前になるよう、ミリ秒まで付ける
-  const stamp = `${RunId.fromDate(now)}-${String(now.getMilliseconds()).padStart(3, "0")}`;
-  const backup = join(runDir(siteId, runId), `baselines.bak-${stamp}`);
-  // 初めから正式な名前で作らないのは、作りかけが「最も早い退避」に見えると、そこから戻して基準画像を失うため
-  const tmp = join(runDir(siteId, runId), `backup-tmp-${stamp}`);
   const source = join(siteDir(siteId), "baselines");
-  // try の中で作らないのは、同じミリ秒に始まった別の採用の仮のフォルダを、後始末で消さないため
-  await mkdir(tmp);
+  const { tmp, backup } = await reserveBackup(runDir(siteId, runId), now);
   try {
     await mkdir(join(tmp, "baselines"));
     // cp の ENOENT を無視しないのは、写す途中で画像が消えたときにも起き、欠けた退避を完成したものとして残すため
