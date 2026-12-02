@@ -46,7 +46,7 @@ before(async () => {
 });
 after(async () => { await fx.close(); await rm(workDir, { recursive: true, force: true }); });
 
-const site = () => parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { sitemap: "/sitemap.xml" }, viewports: ["desktop"] });
+const site = () => Result.unwrap(parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { sitemap: "/sitemap.xml" }, viewports: ["desktop"] }));
 const pagesOf = (r: RunResult) => {
   assert.ok(r.kind === "completed");
   return r.pages;
@@ -215,13 +215,13 @@ test("webhook が URL でなければ、変数の名前だけを伝え、値（�
 
 test("同じ秒に 2 回起動すると、後の実行はフォルダの作成で失敗する", async () => {
   const t0 = new Date(Date.parse("2026-12-01T00:00:00Z"));
-  const s = parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { include: ["/a"] }, viewports: ["desktop"] });
+  const s = Result.unwrap(parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { include: ["/a"] }, viewports: ["desktop"] }));
   await runSite(s, { now: t0 });
   await assert.rejects(runSite(s, { now: t0 }), /EEXIST/);
 });
 
 test("baselines.json にあって画像が無いページは、新しいページとして扱い、実行を止めない", async () => {
-  const s = parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { include: ["/a"] }, viewports: ["desktop"] });
+  const s = Result.unwrap(parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { include: ["/a"] }, viewports: ["desktop"] }));
   const key = [...await readBaselines("fx")].find(([, b]) => b.url.endsWith("/a"))![0];
   await rm(join(siteDir("fx"), "baselines", `${key}.png`));
   const r = await runSite(s, { now: now() });
@@ -229,7 +229,7 @@ test("baselines.json にあって画像が無いページは、新しいペー�
 });
 
 test("壊れた基準画像（途中までしか書かれていない PNG）のページも、新しいページとして扱う", async () => {
-  const s = parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { include: ["/b"] }, viewports: ["desktop"] });
+  const s = Result.unwrap(parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { include: ["/b"] }, viewports: ["desktop"] }));
   const key = [...await readBaselines("fx")].find(([, b]) => b.url.endsWith("/b"))![0];
   await writeFile(join(siteDir("fx"), "baselines", `${key}.png`), Buffer.from("\x89PNG\r\n"));
   const r = await runSite(s, { now: now() });

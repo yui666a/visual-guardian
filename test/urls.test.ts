@@ -5,7 +5,7 @@ import { parseSite } from "../src/config.ts";
 import { collectUrls, isExcluded, normalizeUrl, orderUrls, parseSitemap, sitemapFailureText, type Fetcher, type SitemapFailure } from "../src/urls.ts";
 
 const BASE = "https://www.example.co.jp/";
-const site = (pages: Record<string, unknown>) => parseSite({ id: "t", name: "t", baseUrl: BASE, pages });
+const site = (pages: Record<string, unknown>) => Result.unwrap(parseSite({ id: "t", name: "t", baseUrl: BASE, pages }));
 
 const urlset = (...locs: string[]) =>
   `<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${locs.map((l) => `<url><loc>${l}</loc></url>`).join("")}</urlset>`;

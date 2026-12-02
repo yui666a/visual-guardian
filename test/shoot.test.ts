@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
+import { Result } from "@praha/byethrow";
 import type { Browser } from "playwright";
 import { launch, newContext } from "../src/browser.ts";
 import { parseSite, type Viewport } from "../src/config.ts";
@@ -13,7 +14,7 @@ before(async () => { fx = await startFixture(); browser = await launch(); });
 // before で起動に失敗しても、サーバーを閉じてテストのプロセスを終わらせる
 after(async () => { await browser?.close(); await fx?.close(); });
 
-const site = (extra: Record<string, unknown> = {}) => parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] }, ...extra });
+const site = (extra: Record<string, unknown> = {}) => Result.unwrap(parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] }, ...extra }));
 
 async function shoot(path: string, opts: { viewport?: Viewport; extra?: Record<string, unknown> } = {}): Promise<Shot> {
   const s = site(opts.extra);

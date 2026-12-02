@@ -1,7 +1,7 @@
 import { parseArgs } from "node:util";
 import { join } from "node:path";
 import { Result } from "@praha/byethrow";
-import { loadSiteById, SITES_DIR } from "./config.ts";
+import { loadSiteById, siteErrorText, SITES_DIR } from "./config.ts";
 import { buildMessage, exitCode, notify, notifyEnvErrorText, parseNotifyEnv } from "./notify.ts";
 import { RunId, runIdErrorText } from "./run-id.ts";
 import { runSite } from "./run.ts";
@@ -29,7 +29,9 @@ try {
 
 async function main(): Promise<void> {
   if (command === "run" && values.site) {
-    const site = await loadSiteById(SITES_DIR, values.site);
+    const loaded = await loadSiteById(SITES_DIR, values.site);
+    if (Result.isFailure(loaded)) return stop(siteErrorText(loaded.error));
+    const site = loaded.value;
     const notifyEnv = parseNotifyEnv(process.env);
     if (Result.isFailure(notifyEnv)) return stop(notifyEnvErrorText(notifyEnv.error));
     runStarted = true;
@@ -38,7 +40,9 @@ async function main(): Promise<void> {
     console.log(`結果の画面: ${join(runDir(site.id, result.runId), "report.html")}`);
     process.exitCode = exitCode(result, posted);
   } else if (command === "adopt" && values.site && values.run) {
-    const site = await loadSiteById(SITES_DIR, values.site);
+    const loaded = await loadSiteById(SITES_DIR, values.site);
+    if (Result.isFailure(loaded)) return stop(siteErrorText(loaded.error));
+    const site = loaded.value;
     const runId = RunId.parse(values.run);
     if (Result.isFailure(runId)) return stop(runIdErrorText(runId.error));
     const r = await adopt(site.id, runId.value);

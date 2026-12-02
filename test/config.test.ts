@@ -3,13 +3,26 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { loadSiteById, parseSite } from "../src/config.ts";
+import { Result } from "@praha/byethrow";
+import { loadSite, loadSiteById, parseSite, siteErrorText, type LoadSiteByIdError, type SiteConfig, type SiteInput } from "../src/config.ts";
 
-const minimal = { id: "corphp", name: "会社 HP", baseUrl: "https://www.example.co.jp", pages: { sitemap: "/wp-sitemap.xml" } };
-const rejects = (patch: Record<string, unknown>) => assert.throws(() => parseSite({ ...minimal, ...patch }));
+const minimal = { id: "corphp", name: "会社 HP", baseUrl: "https://www.example.co.jp", pages: { sitemap: "/wp-sitemap.xml" } } as const satisfies SiteInput;
+const parsed = (input: SiteInput) => Result.unwrap(parseSite(input));
+// 弾かれる設定は SiteInput に合わないことを確かめるので、型を付けない
+const rejects = (patch: Record<string, unknown>) => {
+  const r = parseSite({ ...minimal, ...patch });
+  assert.ok(Result.isFailure(r), JSON.stringify(patch));
+  assert.equal(r.error.kind, "invalid_site");
+};
+const failsWith = async (loaded: Result.ResultAsync<SiteConfig, LoadSiteByIdError>, kind: LoadSiteByIdError["kind"], text: RegExp, label?: string) => {
+  const r = await loaded;
+  assert.ok(Result.isFailure(r), label);
+  assert.equal(r.error.kind, kind, label);
+  assert.match(siteErrorText(r.error), text, label);
+};
 
 test("省略した項目に既定値を補う", () => {
-  const s = parseSite(minimal);
+  const s = parsed(minimal);
   assert.deepEqual(s.pages, { sitemap: "/wp-sitemap.xml", include: [], exclude: [], maxPages: 100 });
   assert.deepEqual(s.viewports, ["desktop", "mobile"]);
   assert.deepEqual(s.ignore, []);
@@ -22,12 +35,12 @@ test("省略した項目に既定値を補う", () => {
 });
 
 test("maxHeightPx は書かれていない画面幅にだけ既定値を補う", () => {
-  const s = parseSite({ ...minimal, threshold: { maxHeightPx: { mobile: 1000 } } });
+  const s = parsed({ ...minimal, threshold: { maxHeightPx: { mobile: 1000 } } });
   assert.deepEqual(s.threshold.maxHeightPx, { desktop: 27000, mobile: 1000, tablet: 48000 });
 });
 
 test("ignore の mode の既定は mask", () => {
-  assert.deepEqual(parseSite({ ...minimal, ignore: [{ selector: ".a" }] }).ignore, [{ selector: ".a", mode: "mask" }]);
+  assert.deepEqual(parsed({ ...minimal, ignore: [{ selector: ".a" }] }).ignore, [{ selector: ".a", mode: "mask" }]);
 });
 
 test("未知のキーを弾く", () => {
@@ -39,7 +52,7 @@ test("id は英小文字と数字だけで 20 文字まで", () => {
   rejects({ id: "corp-hp" });
   rejects({ id: "Corp" });
   rejects({ id: "a".repeat(21) });
-  assert.equal(parseSite({ ...minimal, id: "a".repeat(20) }).id, "a".repeat(20));
+  assert.equal(parsed({ ...minimal, id: "a".repeat(20) }).id, "a".repeat(20));
 });
 
 test("baseUrl は http(s) の origin だけ", () => {
@@ -47,13 +60,13 @@ test("baseUrl は http(s) の origin だけ", () => {
   rejects({ baseUrl: "https://example.co.jp/sub/" });
   rejects({ baseUrl: "https://example.co.jp/?a=1" });
   rejects({ baseUrl: "not a url" });
-  assert.equal(parseSite({ ...minimal, baseUrl: "http://localhost:8080/" }).baseUrl, "http://localhost:8080/");
+  assert.equal(parsed({ ...minimal, baseUrl: "http://localhost:8080/" }).baseUrl, "http://localhost:8080/");
 });
 
 test("sitemap が無く include が空なら弾く", () => {
   rejects({ pages: {} });
   rejects({ pages: { include: [] } });
-  assert.ok(parseSite({ ...minimal, pages: { include: ["/"] } }));
+  assert.ok(parsed({ ...minimal, pages: { include: ["/"] } }));
 });
 
 test("viewports は 1 つ以上で重複しない", () => {
@@ -63,22 +76,22 @@ test("viewports は 1 つ以上で重複しない", () => {
 });
 
 test("maxPages × 画面幅の数は 600 まで", () => {
-  assert.ok(parseSite({ ...minimal, pages: { sitemap: "/s.xml", maxPages: 300 } }));
+  assert.ok(parsed({ ...minimal, pages: { sitemap: "/s.xml", maxPages: 300 } }));
   rejects({ pages: { sitemap: "/s.xml", maxPages: 301 } });
-  assert.ok(parseSite({ ...minimal, pages: { sitemap: "/s.xml", maxPages: 200 }, viewports: ["desktop", "mobile", "tablet"] }));
+  assert.ok(parsed({ ...minimal, pages: { sitemap: "/s.xml", maxPages: 200 }, viewports: ["desktop", "mobile", "tablet"] }));
   rejects({ pages: { sitemap: "/s.xml", maxPages: 201 }, viewports: ["desktop", "mobile", "tablet"] });
 });
 
 test("画面幅 × maxHeightPx は MAX_PIXELS まで", () => {
   // desktop 1440 × 27777 = 39,998,880、× 27778 = 40,000,320
-  assert.ok(parseSite({ ...minimal, threshold: { maxHeightPx: { desktop: 27777 } } }));
+  assert.ok(parsed({ ...minimal, threshold: { maxHeightPx: { desktop: 27777 } } }));
   rejects({ threshold: { maxHeightPx: { desktop: 27778 } } });
   rejects({ threshold: { maxHeightPx: { desktop: 0 } } });
   rejects({ threshold: { maxHeightPx: { desktop: 1.5 } } });
 });
 
 test("設定ファイルが無いときは、置き場所を確かめるよう案内する", async () => {
-  await assert.rejects(loadSiteById("/nonexistent-vg-sites", "abc"), /\/nonexistent-vg-sites\/abc\.yaml がありません。サイト設定は config\/sites\/<id>\.yaml に置いてください/);
+  await failsWith(loadSiteById("/nonexistent-vg-sites", "abc"), "site_not_found", /^\/nonexistent-vg-sites\/abc\.yaml がありません。サイト設定は config\/sites\/<id>\.yaml に置いてください$/);
 });
 
 async function sitesWithOutsider(t: TestContext): Promise<string> {
@@ -92,18 +105,43 @@ async function sitesWithOutsider(t: TestContext): Promise<string> {
 }
 
 test("id と同じ名前の設定を置き場所から読む", async (t) => {
-  assert.equal((await loadSiteById(await sitesWithOutsider(t), "corp1")).id, "corp1");
+  assert.equal(Result.unwrap(await loadSiteById(await sitesWithOutsider(t), "corp1")).id, "corp1");
 });
 
 test("置き場所の外の設定を指す id を弾く", async (t) => {
   const dir = await sitesWithOutsider(t);
-  for (const id of ["../x", "x/../../x"]) await assert.rejects(loadSiteById(dir, id), /サイト id が不正です/, id);
+  for (const id of ["../x", "x/../../x"]) await failsWith(loadSiteById(dir, id), "invalid_site_id", /^サイト id が不正です/, id);
 });
 
 test("空の id と、英小文字と数字以外を含む id を弾く", async (t) => {
   const dir = await sitesWithOutsider(t);
   // 失敗したことだけを見ないのは、id の検証が消えても「ファイルが無い」で失敗する id があるため
   for (const id of ["Corp", "corp-hp", "/corp1", "", "corp1\n"]) {
-    await assert.rejects(loadSiteById(dir, id), /サイト id が不正です/, JSON.stringify(id));
+    await failsWith(loadSiteById(dir, id), "invalid_site_id", /^サイト id が不正です/, JSON.stringify(id));
   }
+});
+
+async function siteFile(t: TestContext, body: string): Promise<string> {
+  const path = join(await sitesWithOutsider(t), "corp2.yaml");
+  await writeFile(path, body);
+  return path;
+}
+
+test("YAML として読めない設定は、構文の誤りも、引用符なしの *.html（未定義の別名）も、失敗を返す", async (t) => {
+  await failsWith(loadSite(await siteFile(t, "id: [")), "broken_yaml", /Flow sequence/);
+  await failsWith(loadSite(await siteFile(t, "id: corp2\npages:\n  exclude:\n    - *.html\n")), "broken_yaml", /alias/i);
+});
+
+test("id とファイル名が違う設定は、どちらの名前も伝える", async (t) => {
+  await failsWith(loadSite(await siteFile(t, JSON.stringify({ ...minimal, id: "corp1" }))), "site_id_mismatch", /^corp2\.yaml の id が corp1 になっています$/);
+});
+
+test("規則に合わない設定は、合わない項目と理由を伝える", async (t) => {
+  await failsWith(loadSite(await siteFile(t, JSON.stringify({ ...minimal, id: "corp2", baseUrl: "https://www.example.co.jp/sub/" }))), "invalid_site", /"baseUrl"[\s\S]*http\(s\) の origin/);
+});
+
+test("読む権限が無いなど、ファイルが無いこと以外で読めないときは例外のまま投げる", async (t) => {
+  const path = join(await sitesWithOutsider(t), "corp3.yaml");
+  await mkdir(path);
+  await assert.rejects(loadSiteById(join(path, ".."), "corp3"), /EISDIR/);
 });
