@@ -104,8 +104,8 @@ async function sitesWithOutsider(t: TestContext): Promise<string> {
   t.after(() => rm(root, { recursive: true, force: true }));
   const dir = join(root, "sites");
   await mkdir(dir);
-  await writeFile(join(dir, "corp1.yaml"), JSON.stringify({ ...minimal, id: "corp1" }));
-  await writeFile(join(root, "x.yaml"), JSON.stringify({ ...minimal, id: "x" }));
+  await writeFile(join(dir, "corp1.yaml"), JSON.stringify({ ...minimal, id: "corp1" } as const satisfies SiteInput));
+  await writeFile(join(root, "x.yaml"), JSON.stringify({ ...minimal, id: "x" } as const satisfies SiteInput));
   return dir;
 }
 
@@ -138,11 +138,11 @@ test("YAML として読めない設定は、構文の誤りも、引用符なし
 });
 
 test("id とファイル名が違う設定は、どちらの名前も伝える", async (t) => {
-  await failsWith(loadSite(await siteFile(t, JSON.stringify({ ...minimal, id: "corp1" }))), "site_id_mismatch", /^corp2\.yaml の id が corp1 になっています$/);
+  await failsWith(loadSite(await siteFile(t, JSON.stringify({ ...minimal, id: "corp1" } as const satisfies SiteInput))), "site_id_mismatch", /^corp2\.yaml の id が corp1 になっています$/);
 });
 
 test("規則に合わない設定は、合わない項目と理由を伝える", async (t) => {
-  await failsWith(loadSite(await siteFile(t, JSON.stringify({ ...minimal, id: "corp2", baseUrl: "https://www.example.co.jp/sub/" }))), "invalid_site", /"baseUrl"[\s\S]*http\(s\) の origin/);
+  await failsWith(loadSite(await siteFile(t, JSON.stringify({ ...minimal, id: "corp2", baseUrl: "https://www.example.co.jp/sub/" } as const satisfies SiteInput))), "invalid_site", /"baseUrl"[\s\S]*http\(s\) の origin/);
 });
 
 test("設定ファイルの場所がフォルダのときなど、ファイルが無いこと以外で読めないときは例外のまま投げる", async (t) => {
