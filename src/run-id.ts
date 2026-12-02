@@ -3,7 +3,7 @@ import { z } from "zod";
 const RunIdBrand = Symbol();
 const schema = z.string().regex(/^\d{8}-\d{6}$/).brand<typeof RunIdBrand>();
 
-/** run を始めた日本時間の YYYYMMDD-HHmmss。フォルダの名前にも使う。 */
+/** 日本時間の YYYYMMDD-HHmmss。run のフォルダの名前と、退避の名前の時刻に使う。 */
 export type RunId = z.infer<typeof schema>;
 
 export const RunId = {

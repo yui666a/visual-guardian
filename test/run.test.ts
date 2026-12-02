@@ -128,9 +128,10 @@ test("run → adopt → run の一周", async (t) => {
 });
 
 test("report.html は撮ったサイトに由来する文字列をエスケープする", () => {
+  const url = "https://x/\"><script>alert(1)</script>";
   const html = renderReport({
     runId: RUN_ID, siteId: "x", siteName: "<b>名前</b>", startedAt: "2026-11-03T00:00:00Z", finishedAt: "", pages: [{
-      key: BaselineKey.of("https://x/", "desktop"), url: "https://x/\"><script>alert(1)</script>", viewport: "desktop", outcome: "unconfirmed", reason: "error",
+      key: BaselineKey.of(url, "desktop"), url, viewport: "desktop", outcome: "unconfirmed", reason: "error",
       consoleErrors: { total: 1, items: ["<script>alert(2)</script>"] }, files: {},
     }],
   });
@@ -141,7 +142,8 @@ test("report.html は撮ったサイトに由来する文字列をエスケー�
 });
 
 test("通知の URL は ` と @ を %xx にしてコードスパンで囲み、10 件を超えた分は件数で出す", () => {
-  const pages = Array.from({ length: 12 }, (_, i) => ({ key: BaselineKey.of(`https://x/p${i}`, "mobile"), url: `https://x/p${i}?q=\`@channel`, viewport: "mobile" as const, outcome: "changed" as const, files: {} }));
+  const url = (i: number) => `https://x/p${i}?q=\`@channel`;
+  const pages = Array.from({ length: 12 }, (_, i) => ({ key: BaselineKey.of(url(i), "mobile"), url: url(i), viewport: "mobile" as const, outcome: "changed" as const, files: {} }));
   const msg = buildMessage({ runId: RUN_ID, siteId: "x", siteName: "X", startedAt: "2026-11-03T00:00:00Z", finishedAt: "", pages });
   assert.match(msg, /- 変化あり（スマホ） `https:\/\/x\/p0\?q=%60%40channel`/);
   assert.match(msg, /- ほか 2 件/);
