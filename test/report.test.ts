@@ -60,7 +60,7 @@ test("件数の上限で撮らなかったページと、別のサイトの URL 
 
 test("撮ったページは、どの結果でも詳しい記録を出す", () => {
   const consoleErrors = { total: 1, items: ["boom"] };
-  for (const page of [changed, unstable, added, unchanged]) assert.match(renderReport(run([{ ...page, consoleErrors }])), /画面のエラー（1 件）.*boom/, page.kind);
+  for (const page of [changed, unstable, added, unchanged]) assert.match(renderReport(run([{ ...page, consoleErrors }])), /<summary>詳しい記録<\/summary>.*画面のエラー（1 件）.*boom/, page.kind);
 });
 
 test("別のサイトへ移動したページは、移動先を出す", () => {
