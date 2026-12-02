@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
@@ -56,4 +56,45 @@ test("退避には採用前の一覧と画像が入り、README の手順で戻�
   assert.deepEqual(await readBaselines(SITE), original);
   assert.equal(await readFile(baselineFile(SITE, key("/kept")), "utf8"), "old /kept");
   assert.equal(await readFile(baselineFile(SITE, key("/gone")), "utf8"), "old /gone");
+});
+
+/** 基準画像と baselines.json の中身、run のフォルダにある退避の名前。 */
+async function snapshot() {
+  const site = siteDir(SITE);
+  const names = (await readdir(join(site, "baselines"))).sort();
+  return {
+    images: await Promise.all(names.map(async (n) => [n, await readFile(join(site, "baselines", n), "utf8")])),
+    json: await readFile(join(site, "baselines.json"), "utf8"),
+    backups: (await readdir(runDir(SITE, RUN))).filter((n) => n.startsWith("baselines.bak-")),
+  };
+}
+
+const { kind: _, ...oldForm } = result;
+const sitemapFailed = {
+  kind: "sitemap_failed", runId: RUN, siteId: SITE, siteName: "テスト", startedAt: "2026-11-03T00:00:00Z", finishedAt: "2026-11-03T00:10:00Z",
+  sitemapFailure: { url: "https://www.example.co.jp/sitemap.xml", reason: "http_status", status: 503 },
+} as const satisfies RunResult;
+const refused: [string, string | null][] = [
+  ["サイトマップを取得できなかった run", JSON.stringify(sitemapFailed)],
+  ["result.json が無い run", null],
+  ["JSON として読めない result.json", "{"],
+  ["run の kind が無い、古い形の result.json", JSON.stringify(oldForm)],
+  ["知らないページの kind がある result.json", JSON.stringify({ ...result, pages: [...result.pages, { ...result.pages[0], kind: "extra" }] })],
+];
+for (const [name, json] of refused) {
+  test(`${name}を採用しようとしても、基準画像も一覧も変わらず、退避も作られない`, async () => {
+    const path = join(runDir(SITE, RUN), "result.json");
+    if (json === null) await rm(path);
+    else await writeFile(path, json);
+    const original = await snapshot();
+    await assert.rejects(adopt(SITE, RUN, NOW));
+    assert.deepEqual(await snapshot(), original);
+    assert.deepEqual(original.backups, []);
+  });
+}
+
+test("runId の形が違えば、採用せずに断る", async () => {
+  const original = await snapshot();
+  await assert.rejects(adopt(SITE, "../20261103-090000", NOW), /runId が不正です/);
+  assert.deepEqual(await snapshot(), original);
 });

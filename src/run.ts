@@ -4,7 +4,7 @@ import type { BrowserContext } from "playwright";
 import { BaselineKey } from "./baseline-key.ts";
 import { launch, newContext, type NetLog } from "./browser.ts";
 import type { SiteConfig, Viewport } from "./config.ts";
-import { judgeShot } from "./judge.ts";
+import { imageNames, judgeShot, missingEntries, missingPage } from "./judge.ts";
 import { renderReport } from "./report.ts";
 import type { PageResult, RunResult } from "./result.ts";
 import { RunId } from "./run-id.ts";
@@ -60,15 +60,11 @@ async function shootPages(site: SiteConfig, dir: string, baselines: Baselines, u
   return pages;
 }
 
-/** 集めた URL（maxPages で切る前）に無いか、画面幅が今の設定に無い基準画像は missing。 */
 async function findMissing(site: SiteConfig, dir: string, baselines: Baselines, urls: string[]): Promise<PageResult[]> {
-  const all = new Set(urls);
   const pages: PageResult[] = [];
-  for (const [key, b] of baselines) {
-    if (all.has(b.url) && site.viewports.includes(b.viewport)) continue;
-    const before = `${key}.before.png`;
-    const copied = await copyFile(baselineFile(site.id, key), join(dir, before)).then(() => true, ignoreMissing);
-    pages.push({ key, url: b.url, viewport: b.viewport, kind: "missing", files: copied ? { before } : {} });
+  for (const entry of missingEntries(baselines, new Set(urls), site.viewports)) {
+    const copied = await copyFile(baselineFile(site.id, entry.key), join(dir, imageNames(entry.key).before)).then(() => true, ignoreMissing);
+    pages.push(missingPage(entry, copied));
   }
   return pages;
 }

@@ -2,6 +2,7 @@ import { copyFile, cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/pr
 import { join } from "node:path";
 import { BaselineKey } from "./baseline-key.ts";
 import type { Viewport } from "./config.ts";
+import { planAdopt } from "./judge.ts";
 import type { RunResult } from "./result.ts";
 import { RunId } from "./run-id.ts";
 
@@ -61,7 +62,7 @@ export async function adopt(siteId: string, rawRunId: string, now = new Date()):
   }
   const site = siteDir(siteId);
   const baselines = await readBaselines(siteId);
-  const next = new Map(baselines);
+  const plan = planAdopt(result, baselines);
 
   // 同じ秒に続けて採用しても別の名前になるよう、ミリ秒まで付ける
   const backup = join(runDir(siteId, runId), `baselines.bak-${RunId.fromDate(now)}-${String(now.getMilliseconds()).padStart(3, "0")}`);
@@ -72,21 +73,10 @@ export async function adopt(siteId: string, rawRunId: string, now = new Date()):
   await writeFile(join(backup, "baselines.json"), baselinesToJson(baselines));
 
   await mkdir(join(site, "baselines"), { recursive: true });
-  let adopted = 0;
-  let removed = 0;
-  for (const p of result.pages) {
-    if (p.kind === "new" || p.kind === "changed") {
-      await copyFile(join(runDir(siteId, runId), p.files.after), baselineFile(siteId, p.key));
-      next.set(p.key, { url: p.url, viewport: p.viewport, runId });
-      adopted++;
-    } else if (p.kind === "missing") {
-      await rm(baselineFile(siteId, p.key), { force: true });
-      next.delete(p.key);
-      removed++;
-    }
-  }
+  for (const { key, file } of plan.copies) await copyFile(join(runDir(siteId, runId), file), baselineFile(siteId, key));
+  for (const key of plan.removes) await rm(baselineFile(siteId, key), { force: true });
   // 書く途中で落ちても壊れた baselines.json を残さないよう、別の名前に書いてから置き換える
-  await writeFile(join(site, "baselines.json.tmp"), baselinesToJson(next));
+  await writeFile(join(site, "baselines.json.tmp"), baselinesToJson(plan.baselines));
   await rename(join(site, "baselines.json.tmp"), join(site, "baselines.json"));
-  return { adopted, removed, backup };
+  return { adopted: plan.copies.length, removed: plan.removes.length, backup };
 }

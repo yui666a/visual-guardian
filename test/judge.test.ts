@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BaselineKey } from "../src/baseline-key.ts";
 import { decodePng, encodePng, type DiffOptions, type Image } from "../src/diff.ts";
-import { judgeShot } from "../src/judge.ts";
+import { judgeShot, missingEntries, missingPage, planAdopt } from "../src/judge.ts";
+import type { CompletedRun, PageRecord, PageResult } from "../src/result.ts";
+import { RunId } from "../src/run-id.ts";
 import type { Shot } from "../src/shoot.ts";
+import type { BaselineEntry, Baselines } from "../src/store.ts";
 
 const OPT = { pixelThreshold: 0.1, shiftTolerancePx: 0, dilatePx: 0, minRegionPx: 1 } as const satisfies DiffOptions;
 
@@ -87,4 +90,69 @@ test("基準画像から変わったページは changed で、基準画像と�
   assert.equal(images[1].data, baseline);
   const diff = decodePng(images[2].data);
   assert.deepEqual([diff.width, diff.height], [40, 40]);
+});
+
+const OLD_RUN = RunId.schema.parse("20261101-090000");
+const RUN = RunId.schema.parse("20261103-090000");
+const URL_OF = (path: string) => `https://www.example.co.jp${path}`;
+const keyOf = (path: string) => BaselineKey.of(URL_OF(path), "desktop");
+const entryOf = (path: string) => ({ url: URL_OF(path), viewport: "desktop", runId: OLD_RUN }) as const satisfies BaselineEntry;
+const baselinesOf = (...paths: string[]): Baselines => new Map(paths.map((p) => [keyOf(p), entryOf(p)]));
+
+test("集めた URL に無い基準画像と、画面幅が今の設定に無い基準画像は missing", () => {
+  const baselines = baselinesOf("/kept", "/gone");
+  assert.deepEqual(missingEntries(baselines, new Set([URL_OF("/kept")]), ["desktop", "mobile"]), [{ key: keyOf("/gone"), url: URL_OF("/gone"), viewport: "desktop" }]);
+  assert.deepEqual(missingEntries(baselines, new Set([URL_OF("/kept"), URL_OF("/gone")]), ["mobile"]).map((m) => m.key), [keyOf("/kept"), keyOf("/gone")]);
+});
+
+test("集めた URL にあり、画面幅も今の設定にある基準画像は missing にしない", () => {
+  assert.deepEqual(missingEntries(baselinesOf("/kept"), new Set([URL_OF("/kept")]), ["desktop"]), []);
+});
+
+test("missing のページは、基準画像の写しがあればそのファイル名を、無ければ空の files を持つ", () => {
+  const entry = { key: keyOf("/gone"), url: URL_OF("/gone"), viewport: "desktop" } as const;
+  assert.deepEqual(missingPage(entry, true), { ...entry, kind: "missing", files: { before: `${keyOf("/gone")}.before.png` } });
+  assert.deepEqual(missingPage(entry, false), { ...entry, kind: "missing", files: {} });
+});
+
+const record = { shots: 2, blocked: { total: 0, items: [] }, failedResources: { total: 0, items: [] }, consoleErrors: { total: 0, items: [] } } as const satisfies PageRecord;
+const pageOf = (path: string) => ({ key: keyOf(path), url: URL_OF(path), viewport: "desktop" }) as const;
+const newPage = { ...pageOf("/new"), ...record, kind: "new", files: { after: "new.png" } } as const satisfies PageResult;
+const changedPage = { ...pageOf("/changed"), ...record, kind: "changed", files: { after: "changed.png", before: "b.png", diff: "d.png" }, regions: [], regionCount: 1 } as const satisfies PageResult;
+const missingGone = { ...pageOf("/gone"), kind: "missing", files: {} } as const satisfies PageResult;
+const unchangedPage = { ...pageOf("/same"), ...record, kind: "unchanged", files: { after: "same.png" } } as const satisfies PageResult;
+const unconfirmedPage = { ...pageOf("/shaky"), ...record, kind: "unconfirmed", reason: "unstable", files: { after: "shaky.png", diff: "d.png" } } as const satisfies PageResult;
+const runOf = (pages: PageResult[]): CompletedRun => ({
+  kind: "completed", runId: RUN, siteId: "fx", siteName: "テスト", startedAt: "2026-11-03T00:00:00Z", finishedAt: "",
+  urlCount: 0, selectedCount: 0, offOriginCount: 0, skippedCount: 0, pages,
+});
+
+test("new と changed は画像を写して基準画像にし、run の番号を記録する", () => {
+  const plan = planAdopt(runOf([newPage, changedPage]), baselinesOf("/changed"));
+  assert.deepEqual(plan.copies, [{ key: keyOf("/new"), file: "new.png" }, { key: keyOf("/changed"), file: "changed.png" }]);
+  assert.deepEqual(plan.removes, []);
+  assert.deepEqual(plan.baselines, new Map([
+    [keyOf("/changed"), { url: URL_OF("/changed"), viewport: "desktop", runId: RUN }],
+    [keyOf("/new"), { url: URL_OF("/new"), viewport: "desktop", runId: RUN }],
+  ]));
+});
+
+test("missing は基準画像から外す", () => {
+  const plan = planAdopt(runOf([missingGone]), baselinesOf("/gone", "/kept"));
+  assert.deepEqual(plan.copies, []);
+  assert.deepEqual(plan.removes, [keyOf("/gone")]);
+  assert.deepEqual([...plan.baselines.keys()], [keyOf("/kept")]);
+});
+
+test("unchanged と unconfirmed は、画像があっても基準画像を変えない", () => {
+  const before = baselinesOf("/same", "/shaky");
+  const plan = planAdopt(runOf([unchangedPage, unconfirmedPage]), before);
+  assert.deepEqual([plan.copies, plan.removes], [[], []]);
+  assert.deepEqual(plan.baselines, before);
+});
+
+test("採用の計画を立てても、渡した一覧は書き換えない", () => {
+  const before = baselinesOf("/changed", "/gone");
+  planAdopt(runOf([newPage, changedPage, missingGone]), before);
+  assert.deepEqual(before, baselinesOf("/changed", "/gone"));
 });
