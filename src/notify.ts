@@ -1,5 +1,6 @@
-import { OUTCOME_LABEL, VIEWPORT_LABEL, formatJst, sitemapFailureText } from "./report.ts";
+import { OUTCOME_LABEL, VIEWPORT_LABEL, formatJst } from "./report.ts";
 import { PAGE_OUTCOMES, type RunResult } from "./result.ts";
+import { sitemapFailureText } from "./urls.ts";
 
 const URL_LIMIT = 10;
 
@@ -21,9 +22,11 @@ export function buildMessage(r: RunResult): string {
   const reportPath = `${r.siteId}/runs/${r.runId}/report.html`;
   if (r.kind === "sitemap_failed") {
     const f = r.sitemapFailure;
+    const location = f.kind === "http_status" ? f.location : undefined;
+    const reason = sitemapFailureText(f.kind === "http_status" ? { ...f, location: undefined } : f);
     return [
       `チェックできませんでした（${r.siteName}）：ページの一覧を取得できませんでした`,
-      `- ${code(f.url)} ${sitemapFailureText({ ...f, location: undefined })}${f.location ? ` 転送先 ${code(f.location)}` : ""}`,
+      `- ${code(f.url)} ${reason}${location ? ` 転送先 ${code(location)}` : ""}`,
     ].join("\n");
   }
   const head = `チェック結果（${r.siteName}、${formatJst(r.startedAt)}）：`;

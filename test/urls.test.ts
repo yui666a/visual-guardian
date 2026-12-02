@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { Result } from "@praha/byethrow";
 import { parseSite } from "../src/config.ts";
-import { collectUrls, isExcluded, normalizeUrl, orderUrls, parseSitemap, type Fetcher } from "../src/urls.ts";
+import { collectUrls, isExcluded, normalizeUrl, orderUrls, parseSitemap, sitemapFailureText, type Fetcher, type SitemapFailure } from "../src/urls.ts";
 
 const BASE = "https://www.example.co.jp/";
 const site = (pages: Record<string, unknown>) => parseSite({ id: "t", name: "t", baseUrl: BASE, pages });
@@ -66,11 +67,11 @@ test("サイトマップを再帰的にたどり、origin の違う URL と子�
     [BASE + "s3.xml"]: new Response(urlset("/c", "/tag/1")),
   });
   const r = await collectUrls(site({ sitemap: "/wp-sitemap.xml", include: ["/z"], exclude: ["/tag/*"], maxPages: 3 }), new Set([BASE + "c"]), fetcher);
-  assert.ok(r.ok);
-  assert.deepEqual(new Set(r.all), new Set([BASE + "a", BASE + "b", BASE + "c", BASE + "z"]));
-  assert.deepEqual(r.selected, [BASE + "z", BASE + "c", BASE + "a"]);
-  assert.equal(r.skippedCount, 1);
-  assert.equal(r.offOriginCount, 2);
+  assert.ok(Result.isSuccess(r));
+  assert.deepEqual(new Set(r.value.all), new Set([BASE + "a", BASE + "b", BASE + "c", BASE + "z"]));
+  assert.deepEqual(r.value.selected, [BASE + "z", BASE + "c", BASE + "a"]);
+  assert.equal(r.value.skippedCount, 1);
+  assert.equal(r.value.offOriginCount, 2);
   assert.ok(!requested.some((u) => u.startsWith("https://other.example")), "別 origin の子サイトマップは取得しない");
 });
 
@@ -81,34 +82,34 @@ test("循環する index は 2 回取得しない", async () => {
     [BASE + "u.xml"]: new Response(urlset("/a")),
   });
   const r = await collectUrls(site({ sitemap: "/i.xml" }), new Set(), fetcher);
-  assert.ok(r.ok);
+  assert.ok(Result.isSuccess(r));
   assert.deepEqual(requested, [BASE + "i.xml", BASE + "j.xml", BASE + "u.xml"]);
 });
 
-const failsWith = async (pages: Record<string, unknown>, table: Parameters<typeof fakeFetch>[0], expected: Record<string, unknown>) => {
+const failsWith = async (pages: Record<string, unknown>, table: Parameters<typeof fakeFetch>[0], expected: Partial<SitemapFailure>) => {
   const r = await collectUrls(site(pages), new Set(), fakeFetch(table).fetcher);
-  assert.ok(!r.ok, "失敗になるはず");
-  for (const [k, v] of Object.entries(expected)) assert.deepEqual((r.failure as Record<string, unknown>)[k], v, k);
+  assert.ok(Result.isFailure(r), "失敗になるはず");
+  assert.partialDeepStrictEqual(r.error, expected);
 };
 
 test("サイトマップの取得の失敗: 2xx 以外（子サイトマップの 1 つでも）、3xx は転送先を直列化して残す", async () => {
-  await failsWith({ sitemap: "/s.xml" }, {}, { reason: "http_status", status: 404 });
+  await failsWith({ sitemap: "/s.xml" }, {}, { kind: "http_status", status: 404 });
   await failsWith({ sitemap: "/s.xml" }, {
     [BASE + "s.xml"]: new Response(index(BASE + "a.xml", BASE + "b.xml")),
     [BASE + "a.xml"]: new Response(urlset("/a")),
     [BASE + "b.xml"]: new Response("err", { status: 503 }),
-  }, { url: BASE + "b.xml", reason: "http_status", status: 503 });
+  }, { url: BASE + "b.xml", kind: "http_status", status: 503 });
   await failsWith({ sitemap: "/wp-sitemap.xml" }, {
     [BASE + "wp-sitemap.xml"]: new Response(null, { status: 301, headers: { location: "/sitemap_index.xml#x" } }),
-  }, { reason: "http_status", status: 301, location: BASE + "sitemap_index.xml" });
+  }, { kind: "http_status", status: 301, location: BASE + "sitemap_index.xml" });
 });
 
 test("サイトマップの取得の失敗: 通信の失敗、10MB 超、XML でない、loc が 0 件、同じ origin の URL が 0 件", async () => {
-  await failsWith({ sitemap: "/s.xml" }, { [BASE + "s.xml"]: new Error("ECONNRESET") }, { reason: "network" });
-  await failsWith({ sitemap: "/s.xml" }, { [BASE + "s.xml"]: () => new Response("x".repeat(10 * 1024 * 1024 + 1)) }, { reason: "too_large" });
-  await failsWith({ sitemap: "/s.xml" }, { [BASE + "s.xml"]: new Response("<html>Just a moment...</html>") }, { reason: "not_sitemap" });
-  await failsWith({ sitemap: "/s.xml" }, { [BASE + "s.xml"]: new Response(urlset()) }, { reason: "empty" });
-  await failsWith({ sitemap: "/s.xml" }, { [BASE + "s.xml"]: new Response(urlset("https://example.co.jp/a")) }, { reason: "empty" });
+  await failsWith({ sitemap: "/s.xml" }, { [BASE + "s.xml"]: new Error("ECONNRESET") }, { kind: "network" });
+  await failsWith({ sitemap: "/s.xml" }, { [BASE + "s.xml"]: () => new Response("x".repeat(10 * 1024 * 1024 + 1)) }, { kind: "too_large" });
+  await failsWith({ sitemap: "/s.xml" }, { [BASE + "s.xml"]: new Response("<html>Just a moment...</html>") }, { kind: "not_sitemap" });
+  await failsWith({ sitemap: "/s.xml" }, { [BASE + "s.xml"]: new Response(urlset()) }, { kind: "empty" });
+  await failsWith({ sitemap: "/s.xml" }, { [BASE + "s.xml"]: new Response(urlset("https://example.co.jp/a")) }, { kind: "empty" });
 });
 
 test("サイトマップの取得の失敗: 51 件目のサイトマップ（50 件までは取得する）、5,001 件目の URL", async () => {
@@ -118,12 +119,12 @@ test("サイトマップの取得の失敗: 51 件目のサイトマップ（50 
     for (const u of many) table[u] = new Response(urlset("/a"));
     return table;
   };
-  assert.ok((await collectUrls(site({ sitemap: "/i.xml" }), new Set(), fakeFetch(tableWith(49)).fetcher)).ok);
-  await failsWith({ sitemap: "/i.xml" }, tableWith(50), { reason: "too_many_sitemaps" });
+  assert.ok(Result.isSuccess(await collectUrls(site({ sitemap: "/i.xml" }), new Set(), fakeFetch(tableWith(49)).fetcher)));
+  await failsWith({ sitemap: "/i.xml" }, tableWith(50), { kind: "too_many_sitemaps" });
 
   const ok = await collectUrls(site({ sitemap: "/s.xml" }), new Set(), fakeFetch({ [BASE + "s.xml"]: new Response(urlset(...Array.from({ length: 5000 }, (_, i) => `/p${i}`))) }).fetcher);
-  assert.ok(ok.ok);
-  await failsWith({ sitemap: "/s.xml" }, { [BASE + "s.xml"]: new Response(urlset(...Array.from({ length: 5001 }, (_, i) => `/p${i}`))) }, { reason: "too_many_urls" });
+  assert.ok(Result.isSuccess(ok));
+  await failsWith({ sitemap: "/s.xml" }, { [BASE + "s.xml"]: new Response(urlset(...Array.from({ length: 5001 }, (_, i) => `/p${i}`))) }, { kind: "too_many_urls" });
 });
 
 test("画像サイトマップの image:loc はページとして拾わない", () => {
@@ -149,18 +150,33 @@ test("userinfo の付いた URL は捨てる", () => {
 });
 
 test("sitemap と include を併用していても、サイトマップから同じ origin の URL が取れなければ失敗にする", async () => {
-  await failsWith({ sitemap: "/s.xml", include: ["/"] }, { [BASE + "s.xml"]: new Response(urlset("https://example.co.jp/a", "http://www.example.co.jp/b")) }, { reason: "empty" });
+  await failsWith({ sitemap: "/s.xml", include: ["/"] }, { [BASE + "s.xml"]: new Response(urlset("https://example.co.jp/a", "http://www.example.co.jp/b")) }, { kind: "empty" });
 });
 
 test("include の重複は直列化した後で 1 つにする", async () => {
   const r = await collectUrls(site({ include: ["/会社/", "/%e4%bc%9a%e7%a4%be/#x"] }), new Set(), fakeFetch({}).fetcher);
-  assert.ok(r.ok);
-  assert.deepEqual(r.selected, [BASE + "%E4%BC%9A%E7%A4%BE/"]);
+  assert.ok(Result.isSuccess(r));
+  assert.deepEqual(r.value.selected, [BASE + "%E4%BC%9A%E7%A4%BE/"]);
 });
 
 test("サイトマップが無ければ include だけを撮る", async () => {
   const r = await collectUrls(site({ include: ["/b", "/a", "https://other.example/x"] }), new Set(), fakeFetch({}).fetcher);
-  assert.ok(r.ok);
-  assert.deepEqual(r.selected, [BASE + "b", BASE + "a"]);
-  assert.equal(r.offOriginCount, 1);
+  assert.ok(Result.isSuccess(r));
+  assert.deepEqual(r.value.selected, [BASE + "b", BASE + "a"]);
+  assert.equal(r.value.offOriginCount, 1);
+});
+
+test("サイトマップの失敗の文は、種類ごとに決まり、転送先があれば添える", () => {
+  const url = BASE + "s.xml";
+  const texts: [SitemapFailure, string][] = [
+    [{ kind: "http_status", url, status: 503 }, "サーバーがエラーを返しました（503）"],
+    [{ kind: "http_status", url, status: 301, location: BASE + "x.xml" }, `サーバーがエラーを返しました（301 → ${BASE}x.xml）`],
+    [{ kind: "network", url }, "つながりませんでした"],
+    [{ kind: "too_large", url }, "一覧が大きすぎます"],
+    [{ kind: "not_sitemap", url }, "ページの一覧の形式ではありません"],
+    [{ kind: "empty", url }, "このサイトのページが 1 件も載っていません"],
+    [{ kind: "too_many_sitemaps", url }, "一覧のファイルが多すぎます"],
+    [{ kind: "too_many_urls", url }, "ページが多すぎます（5,000 件超）"],
+  ];
+  for (const [failure, text] of texts) assert.equal(sitemapFailureText(failure), text);
 });

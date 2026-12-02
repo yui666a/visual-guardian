@@ -1,4 +1,6 @@
 import { matchesGlob } from "node:path";
+import { Result } from "@praha/byethrow";
+import { assertNever } from "./assert-never.ts";
 import type { SiteConfig } from "./config.ts";
 
 export const USER_AGENT_TAG = "visual-guardian";
@@ -7,16 +9,11 @@ const MAX_URLS = 5000;
 const MAX_SITEMAP_BYTES = 10 * 1024 * 1024;
 const SITEMAP_TIMEOUT_MS = 30_000;
 
-export type SitemapFailure = {
-  url: string;
-  reason: "http_status" | "network" | "too_large" | "not_sitemap" | "empty" | "too_many_sitemaps" | "too_many_urls";
-  status?: number;
-  location?: string;
-};
+export type SitemapFailure =
+  | Readonly<{ kind: "http_status"; url: string; status: number; location?: string }>
+  | Readonly<{ kind: "network" | "too_large" | "not_sitemap" | "empty" | "too_many_sitemaps" | "too_many_urls"; url: string }>;
 
-export type Collected =
-  | { ok: true; all: string[]; selected: string[]; offOriginCount: number; skippedCount: number }
-  | { ok: false; failure: SitemapFailure };
+export type Collected = Readonly<{ all: string[]; selected: string[]; offOriginCount: number; skippedCount: number }>;
 
 export type Fetcher = (url: string, init: RequestInit) => Promise<Response>;
 
@@ -74,6 +71,7 @@ const isNameEnd = (c: string | undefined) => c === undefined || c === ">" || c =
 
 /**
  * ルート要素の種類と、ルートと同じ接頭辞の loc だけを返す（画像サイトマップの image:loc を拾わない）。
+ * zod のスキーマに通さないのは、応答が XML で、zod では読めないため。形の検証はこの関数が担う。
  * 信頼しない 10MB までの本文を読むので、indexOf で先へ進むだけの線形の走査にする（遅延量指定子の正規表現は、閉じない入力で 2 乗になる）。
  */
 export function parseSitemap(xml: string): { kind: "sitemapindex" | "urlset"; locs: string[] } | null {
@@ -128,7 +126,7 @@ async function readCapped(res: Response): Promise<string | null> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-async function fetchSitemap(url: string, fetcher: Fetcher): Promise<{ xml: string } | { failure: SitemapFailure }> {
+async function fetchSitemap(url: string, fetcher: Fetcher): Result.ResultAsync<string, SitemapFailure> {
   let res: Response;
   try {
     res = await fetcher(url, {
@@ -137,25 +135,25 @@ async function fetchSitemap(url: string, fetcher: Fetcher): Promise<{ xml: strin
       headers: { "user-agent": USER_AGENT_TAG },
     });
   } catch {
-    return { failure: { url, reason: "network" } };
+    return Result.fail({ kind: "network", url });
   }
   if (res.status < 200 || res.status >= 300) {
     // 取り消しの完了は待たない。tee された本文などでは、他の読み手が終わるまで解決しないため
     void res.body?.cancel().catch(() => {});
     const location = res.headers.get("location");
-    return { failure: { url, reason: "http_status", status: res.status, ...(location ? { location: normalizeUrl(location, url) ?? "(読めない転送先)" } : {}) } };
+    return Result.fail({ kind: "http_status", url, status: res.status, ...(location ? { location: normalizeUrl(location, url) ?? "(読めない転送先)" } : {}) });
   }
   let xml: string | null;
   try {
     xml = await readCapped(res);
   } catch {
-    return { failure: { url, reason: "network" } };
+    return Result.fail({ kind: "network", url });
   }
-  return xml === null ? { failure: { url, reason: "too_large" } } : { xml };
+  return xml === null ? Result.fail({ kind: "too_large", url }) : Result.succeed(xml);
 }
 
 /** サイトマップと include から URL を集め、除外と並べ替えをして maxPages 件を選ぶ（poc.md 3.2-1）。 */
-export async function collectUrls(site: SiteConfig, baselineUrls: Set<string>, fetcher: Fetcher = fetch): Promise<Collected> {
+export async function collectUrls(site: SiteConfig, baselineUrls: Set<string>, fetcher: Fetcher = fetch): Result.ResultAsync<Collected, SitemapFailure> {
   const origin = new URL(site.baseUrl).origin;
   const found = new Set<string>();
   let offOriginCount = 0;
@@ -172,21 +170,21 @@ export async function collectUrls(site: SiteConfig, baselineUrls: Set<string>, f
   if (site.pages.sitemap) {
     const start = normalizeUrl(site.pages.sitemap, site.baseUrl);
     if (start === null || new URL(start).origin !== origin) {
-      return { ok: false, failure: { url: site.pages.sitemap, reason: "not_sitemap" } };
+      return Result.fail({ kind: "not_sitemap", url: site.pages.sitemap });
     }
     const queue = [start];
     const visited = new Set<string>();
     while (queue.length > 0) {
       const url = queue.shift()!;
       if (visited.has(url)) continue;
-      if (visited.size >= MAX_SITEMAPS) return { ok: false, failure: { url, reason: "too_many_sitemaps" } };
+      if (visited.size >= MAX_SITEMAPS) return Result.fail({ kind: "too_many_sitemaps", url });
       visited.add(url);
       const got = await fetchSitemap(url, fetcher);
-      if ("failure" in got) return { ok: false, failure: got.failure };
-      const parsed = parseSitemap(got.xml);
-      if (!parsed) return { ok: false, failure: { url, reason: "not_sitemap" } };
+      if (Result.isFailure(got)) return got;
+      const parsed = parseSitemap(got.value);
+      if (!parsed) return Result.fail({ kind: "not_sitemap", url });
       if (parsed.kind === "urlset") {
-        if (parsed.locs.length === 0) return { ok: false, failure: { url, reason: "empty" } };
+        if (parsed.locs.length === 0) return Result.fail({ kind: "empty", url });
         for (const loc of parsed.locs) {
           const href = normalizeUrl(loc, url);
           if (href === null) continue;
@@ -196,7 +194,7 @@ export async function collectUrls(site: SiteConfig, baselineUrls: Set<string>, f
             fromSitemap++;
           }
         }
-        if (found.size > MAX_URLS) return { ok: false, failure: { url, reason: "too_many_urls" } };
+        if (found.size > MAX_URLS) return Result.fail({ kind: "too_many_urls", url });
       } else {
         for (const loc of parsed.locs) {
           const child = normalizeUrl(loc, url);
@@ -210,12 +208,33 @@ export async function collectUrls(site: SiteConfig, baselineUrls: Set<string>, f
 
   // サイトマップを書いたサイトで、サイトマップから同じ origin の URL が 1 件も取れなければ失敗にする（include だけで続けると、他の基準画像が全て missing になる）
   if (site.pages.sitemap ? fromSitemap === 0 : include.length === 0) {
-    return { ok: false, failure: { url: site.pages.sitemap ?? site.baseUrl, reason: "empty" } };
+    return Result.fail({ kind: "empty", url: site.pages.sitemap ?? site.baseUrl });
   }
   for (const u of include) found.add(u);
-  if (found.size > MAX_URLS) return { ok: false, failure: { url: site.baseUrl, reason: "too_many_urls" } };
+  if (found.size > MAX_URLS) return Result.fail({ kind: "too_many_urls", url: site.baseUrl });
   const all = [...found].filter((u) => !isExcluded(u, site.pages.exclude));
   const ordered = orderUrls(all, include, baselineUrls);
   const selected = ordered.slice(0, site.pages.maxPages);
-  return { ok: true, all, selected, offOriginCount, skippedCount: ordered.length - selected.length };
+  return Result.succeed({ all, selected, offOriginCount, skippedCount: ordered.length - selected.length });
+}
+
+export function sitemapFailureText(f: SitemapFailure): string {
+  switch (f.kind) {
+    case "http_status":
+      return `サーバーがエラーを返しました（${f.status}${f.location ? ` → ${f.location}` : ""}）`;
+    case "network":
+      return "つながりませんでした";
+    case "too_large":
+      return "一覧が大きすぎます";
+    case "not_sitemap":
+      return "ページの一覧の形式ではありません";
+    case "empty":
+      return "このサイトのページが 1 件も載っていません";
+    case "too_many_sitemaps":
+      return "一覧のファイルが多すぎます";
+    case "too_many_urls":
+      return "ページが多すぎます（5,000 件超）";
+    default:
+      return assertNever(f);
+  }
 }

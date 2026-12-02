@@ -2,7 +2,7 @@ import { assertNever } from "./assert-never.ts";
 import type { Viewport } from "./config.ts";
 import { PAGE_OUTCOMES, type PageOutcome, type PageRecord, type PageResult, type RunResult, type UnconfirmedPage } from "./result.ts";
 import type { UnconfirmedReason } from "./shoot.ts";
-import type { SitemapFailure } from "./urls.ts";
+import { sitemapFailureText } from "./urls.ts";
 
 export const VIEWPORT_LABEL: Record<Viewport, string> = { desktop: "PC", mobile: "スマホ", tablet: "タブレット" };
 export const OUTCOME_LABEL: Record<PageOutcome, string> = {
@@ -16,25 +16,11 @@ const REASON_LABEL: Record<UnconfirmedReason, string> = {
   too_large: "画像が大きすぎるため、途中までしか撮れませんでした",
   error: "読み込めませんでした",
 };
-const SITEMAP_REASON: Record<SitemapFailure["reason"], string> = {
-  http_status: "サーバーがエラーを返しました",
-  network: "つながりませんでした",
-  too_large: "一覧が大きすぎます",
-  not_sitemap: "ページの一覧の形式ではありません",
-  empty: "このサイトのページが 1 件も載っていません",
-  too_many_sitemaps: "一覧のファイルが多すぎます",
-  too_many_urls: "ページが多すぎます（5,000 件超）",
-};
 
 export function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 }
 const e = (s: unknown) => escapeHtml(String(s));
-
-export function sitemapFailureText(f: SitemapFailure): string {
-  const status = f.status ? `（${f.status}${f.location ? ` → ${f.location}` : ""}）` : "";
-  return `${SITEMAP_REASON[f.reason]}${status}`;
-}
 
 /** run のフォルダの中の画像だけを相対パスで参照する、1 枚の HTML（poc.md 3.6）。 */
 export function renderReport(r: RunResult): string {

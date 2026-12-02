@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BaselineKey } from "../src/baseline-key.ts";
+import { buildMessage } from "../src/notify.ts";
 import { renderReport } from "../src/report.ts";
 import type { PageRecord, PageResult, RunResult } from "../src/result.ts";
 import { RunId } from "../src/run-id.ts";
@@ -50,4 +51,13 @@ test("見つからなくなったページは、基準画像があれば出す",
 test("結果は、変化あり・確認できなかった・新しい・見つからなくなった・異常なしの順に並べる", () => {
   const html = renderReport(run([unchanged, missing, added, failed, changed]));
   assert.deepEqual([...html.matchAll(/<h2>([^（]+)（1 件）<\/h2>/g)].map((m) => m[1]), ["変化あり", "確認できなかった", "新しいページ", "見つからなくなった", "異常なし"]);
+});
+
+test("サイトマップの失敗で転送先があるとき、画面は理由に、通知は別のコードスパンに転送先を出す", () => {
+  const failedRun = {
+    kind: "sitemap_failed", runId: RunId.schema.parse("20261103-090000"), siteId: "x", siteName: "X", startedAt: "2026-11-03T00:00:00Z", finishedAt: "",
+    sitemapFailure: { kind: "http_status", url: "https://www.example.co.jp/s.xml", status: 301, location: "https://www.example.co.jp/x.xml" },
+  } as const satisfies RunResult;
+  assert.match(renderReport(failedRun), /サーバーがエラーを返しました（301 → https:\/\/www\.example\.co\.jp\/x\.xml）/);
+  assert.equal(buildMessage(failedRun).split("\n")[1], "- `https://www.example.co.jp/s.xml` サーバーがエラーを返しました（301） 転送先 `https://www.example.co.jp/x.xml`");
 });

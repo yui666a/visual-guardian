@@ -72,7 +72,7 @@ async function snapshot() {
 const { kind: _, ...oldForm } = result;
 const sitemapFailed = {
   kind: "sitemap_failed", runId: RUN, siteId: SITE, siteName: "テスト", startedAt: "2026-11-03T00:00:00Z", finishedAt: "2026-11-03T00:10:00Z",
-  sitemapFailure: { url: "https://www.example.co.jp/sitemap.xml", reason: "http_status", status: 503 },
+  sitemapFailure: { kind: "http_status", url: "https://www.example.co.jp/sitemap.xml", status: 503 },
 } as const satisfies RunResult;
 const refused: [string, string | null, RegExp][] = [
   ["サイトマップを取得できなかった run", JSON.stringify(sitemapFailed), /採用できません/],

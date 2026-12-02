@@ -122,7 +122,7 @@ test("run → adopt → run の一周", async (t) => {
   await t.test("サイトマップを取得できなければ、ページの結果も missing も作らず、採用もできない", async () => {
     assert.ok(failed.kind === "sitemap_failed");
     assert.ok(!("pages" in failed));
-    assert.equal(failed.sitemapFailure.status, 503);
+    assert.deepEqual(failed.sitemapFailure, { kind: "http_status", url: `${fx.baseUrl}sitemap.xml`, status: 503 });
     assert.match(buildMessage(failed), /^チェックできませんでした（テスト）：ページの一覧を取得できませんでした\n- `.+sitemap\.xml` サーバーがエラーを返しました（503）$/);
     await assert.rejects(adopt("fx", failed.runId, now()), /採用できません/);
   });

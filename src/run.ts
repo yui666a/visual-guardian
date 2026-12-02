@@ -1,5 +1,6 @@
 import { copyFile, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { Result } from "@praha/byethrow";
 import type { BrowserContext } from "playwright";
 import { BaselineKey } from "./baseline-key.ts";
 import { launch, newContext, type NetLog } from "./browser.ts";
@@ -28,14 +29,15 @@ export async function runSite(site: SiteConfig, opts: { now?: Date; fetcher?: Fe
   const head = { runId, siteId: site.id, siteName: site.name, startedAt: started.toISOString() };
 
   const collected = await collectUrls(site, baselineUrls, opts.fetcher);
-  if (!collected.ok) return save(dir, { kind: "sitemap_failed", ...head, finishedAt: new Date().toISOString(), sitemapFailure: collected.failure });
-  const pages = [...await shootPages(site, dir, baselines, collected.selected), ...await findMissing(site, dir, baselines, collected.all)];
+  if (Result.isFailure(collected)) return save(dir, { kind: "sitemap_failed", ...head, finishedAt: new Date().toISOString(), sitemapFailure: collected.error });
+  const urls = collected.value;
+  const pages = [...await shootPages(site, dir, baselines, urls.selected), ...await findMissing(site, dir, baselines, urls.all)];
   return save(dir, {
     kind: "completed", ...head, finishedAt: new Date().toISOString(),
-    urlCount: collected.all.length,
-    selectedCount: collected.selected.length,
-    offOriginCount: collected.offOriginCount,
-    skippedCount: collected.skippedCount,
+    urlCount: urls.all.length,
+    selectedCount: urls.selected.length,
+    offOriginCount: urls.offOriginCount,
+    skippedCount: urls.skippedCount,
     pages,
   });
 }
