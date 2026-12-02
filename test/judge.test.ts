@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BaselineKey } from "../src/baseline-key.ts";
 import { decodePng, encodePng, type DiffOptions, type Image } from "../src/diff.ts";
-import { judgeShot, missingEntries, missingPage, planAdopt } from "../src/judge.ts";
+import { judgeShot, missingEntries, missingPage, planAdopt, type MissingEntry } from "../src/judge.ts";
 import type { CompletedRun, PageRecord, PageResult } from "../src/result.ts";
 import { RunId } from "../src/run-id.ts";
 import type { Shot } from "../src/shoot.ts";
@@ -110,7 +110,7 @@ test("集めた URL にあり、画面幅も今の設定にある基準画像は
 });
 
 test("missing のページは、基準画像の写しがあればそのファイル名を、無ければ空の files を持つ", () => {
-  const entry = { key: keyOf("/gone"), url: URL_OF("/gone"), viewport: "desktop" } as const;
+  const entry = { key: keyOf("/gone"), url: URL_OF("/gone"), viewport: "desktop" } as const satisfies MissingEntry;
   assert.deepEqual(missingPage(entry, true), { ...entry, kind: "missing", files: { before: `${keyOf("/gone")}.before.png` } });
   assert.deepEqual(missingPage(entry, false), { ...entry, kind: "missing", files: {} });
 });
@@ -122,12 +122,12 @@ const changedPage = { ...pageOf("/changed"), ...record, kind: "changed", files: 
 const missingGone = { ...pageOf("/gone"), kind: "missing", files: {} } as const satisfies PageResult;
 const unchangedPage = { ...pageOf("/same"), ...record, kind: "unchanged", files: { after: "same.png" } } as const satisfies PageResult;
 const unconfirmedPage = { ...pageOf("/shaky"), ...record, kind: "unconfirmed", reason: "unstable", files: { after: "shaky.png", diff: "d.png" } } as const satisfies PageResult;
-const runOf = (pages: PageResult[]): CompletedRun => ({
+const runOf = (pages: PageResult[]) => ({
   kind: "completed", runId: RUN, siteId: "fx", siteName: "テスト", startedAt: "2026-11-03T00:00:00Z", finishedAt: "",
   urlCount: 0, selectedCount: 0, offOriginCount: 0, skippedCount: 0, pages,
-});
+} as const satisfies CompletedRun);
 
-test("new と changed は画像を写して基準画像にし、run の番号を記録する", () => {
+test("new と changed は画像を写して基準画像にし、runId を記録する", () => {
   const plan = planAdopt(runOf([newPage, changedPage]), baselinesOf("/changed"));
   assert.deepEqual(plan.copies, [{ key: keyOf("/new"), file: "new.png" }, { key: keyOf("/changed"), file: "changed.png" }]);
   assert.deepEqual(plan.removes, []);

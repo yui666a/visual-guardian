@@ -94,6 +94,7 @@ export type AdoptPlan = Readonly<{
 
 /** 実行の new・changed を基準画像にし、missing を外す（poc.md 3.5）。 */
 export function planAdopt(run: CompletedRun, baselines: Baselines): AdoptPlan {
+  // filter と map に分けないのは、3 つの値を 1 つの switch で作り、種類の扱い忘れを assertNever で止めるため
   const copies: { key: BaselineKey; file: string }[] = [];
   const removes: BaselineKey[] = [];
   const next = new Map<BaselineKey, BaselineEntry>(baselines);

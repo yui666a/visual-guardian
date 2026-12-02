@@ -18,10 +18,10 @@ const unchanged = { ...id, ...record, kind: "unchanged", files: { after: "a.png"
 const missing = { ...id, kind: "missing", files: { before: "b.png" } } as const satisfies PageResult;
 const missingWithoutImage = { ...id, kind: "missing", files: {} } as const satisfies PageResult;
 
-const run = (pages: PageResult[]): RunResult => ({
+const run = (pages: PageResult[]) => ({
   kind: "completed", runId: RunId.schema.parse("20261103-090000"), siteId: "x", siteName: "X", startedAt: "2026-11-03T00:00:00Z", finishedAt: "",
   urlCount: 1, selectedCount: 1, offOriginCount: 0, skippedCount: 0, pages,
-});
+} as const satisfies RunResult);
 /** 並んだ画像の [ファイル名, 見出し]。 */
 const figures = (page: PageResult) =>
   [...renderReport(run([page])).matchAll(/<img src="([^"]+)"[^>]*><figcaption>([^<]+)<\/figcaption>/g)].map((m) => [m[1], m[2]]);

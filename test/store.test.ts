@@ -74,20 +74,20 @@ const sitemapFailed = {
   kind: "sitemap_failed", runId: RUN, siteId: SITE, siteName: "テスト", startedAt: "2026-11-03T00:00:00Z", finishedAt: "2026-11-03T00:10:00Z",
   sitemapFailure: { url: "https://www.example.co.jp/sitemap.xml", reason: "http_status", status: 503 },
 } as const satisfies RunResult;
-const refused: [string, string | null][] = [
-  ["サイトマップを取得できなかった run", JSON.stringify(sitemapFailed)],
-  ["result.json が無い run", null],
-  ["JSON として読めない result.json", "{"],
-  ["run の kind が無い、古い形の result.json", JSON.stringify(oldForm)],
-  ["知らないページの kind がある result.json", JSON.stringify({ ...result, pages: [...result.pages, { ...result.pages[0], kind: "extra" }] })],
+const refused: [string, string | null, RegExp][] = [
+  ["サイトマップを取得できなかった run", JSON.stringify(sitemapFailed), /採用できません/],
+  ["result.json が無い run", null, /ENOENT/],
+  ["JSON として読めない result.json", "{", /JSON/],
+  ["run の kind が無い、古い形の result.json", JSON.stringify(oldForm), /もう一度 run してください/],
+  ["知らないページの kind がある result.json", JSON.stringify({ ...result, pages: [...result.pages, { ...result.pages[0], kind: "extra" }] }), /想定していない値です/],
 ];
-for (const [name, json] of refused) {
+for (const [name, json, message] of refused) {
   test(`${name}を採用しようとしても、基準画像も一覧も変わらず、退避も作られない`, async () => {
     const path = join(runDir(SITE, RUN), "result.json");
     if (json === null) await rm(path);
     else await writeFile(path, json);
     const original = await snapshot();
-    await assert.rejects(adopt(SITE, RUN, NOW));
+    await assert.rejects(adopt(SITE, RUN, NOW), message);
     assert.deepEqual(await snapshot(), original);
     assert.deepEqual(original.backups, []);
   });
