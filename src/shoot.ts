@@ -40,17 +40,36 @@ function cap<T>(items: T[]): Capped<T> {
   return { total: items.length, items: items.slice(0, LIST_LIMIT) };
 }
 
-class RetryableError extends Error {
-  readonly status: number;
-  constructor(status: number) {
-    super(`HTTP ${status}`);
-    this.status = status;
-  }
+/** 再試行してよい、そのページだけの失敗。 */
+type PageFailure = { kind: "page_failure"; error: string; httpStatus?: number };
+
+// Playwright が公開するエラーのクラスは TimeoutError だけで、種類では見分けられない。ページを操作する範囲から出た例外は全てページの失敗にする
+const pageFailure = (e: unknown): PageFailure => ({ kind: "page_failure", error: e instanceof Error ? e.message.split("\n")[0] : String(e) });
+
+/**
+ * remove の selector から CSS を作る。selector として読めないものは例外にする。サイトの JS が結果を変えられないように、サイトを開く前の page で呼ぶ。
+ * page.locator で要素を引いて隠さないのは、後から JS が入れた要素、iframe の中、疑似要素に効かないため。
+ * 記号の有無で弾かないのは、[data-x="a;b"] のような正しい selector まで弾き、閉じ忘れの a /* は通してしまうため。
+ */
+async function buildRemoveCss(page: Page, selectors: string[]): Promise<string> {
+  return page.evaluate((list) => list.map((selector) => {
+    const css = `${selector} { display: none !important; }`;
+    const sheet = new CSSStyleSheet();
+    // 目印を要素の名前にしないのは、同じ名前の selector まで弾くため。:not(*) はどの要素にも当たらない
+    sheet.replaceSync(":not(*) {}");
+    const rule = sheet.cssRules[0];
+    if (rule instanceof CSSStyleRule) rule.selectorText = selector;
+    const isSelector = rule instanceof CSSStyleRule && rule.selectorText !== ":not(*)";
+    // selectorText だけで済ませないのは、閉じ忘れ（a /*）も補って受け付けるため
+    sheet.replaceSync(`${css}\nvg-end {}`);
+    if (!isSelector || sheet.cssRules.length !== 2) throw new Error(`ignore の selector を CSS として読めません: ${JSON.stringify(selector)}`);
+    return css;
+  }).join("\n"), selectors);
 }
 
 /** remove を当てた状態で、Playwright の全画面の撮影と同じ式でページの大きさを測る。 */
 async function measure(page: Page, removeCss: string): Promise<{ w: number; h: number }> {
-  return page.evaluate((css) => {
+  const size = await page.evaluate((css) => {
     const style = document.createElement("style");
     style.textContent = css;
     document.head.append(style);
@@ -60,6 +79,9 @@ async function measure(page: Page, removeCss: string): Promise<{ w: number; h: n
     style.remove();
     return { w, h };
   }, removeCss);
+  // 戻り値の型を信じないのは、サイトの JS が Math.max などを書き換えられるため
+  if (!Number.isFinite(size.w) || !Number.isFinite(size.h)) throw new Error("ページの大きさを測れませんでした");
+  return size;
 }
 
 /** 最下部まで画面の高さずつ送って遅延読み込みを発火させ、先頭に戻してフォントと画像を待つ。 */
@@ -98,21 +120,22 @@ async function settle(page: Page, maxHeight: number): Promise<void> {
   }, [maxHeight, IMAGE_WAIT_MS, SCROLL_PAUSE_MS, SCROLL_STEP_MAX_MS] as const);
 }
 
+type Raw = { png: Buffer; clip: { w: number; h: number }; after: { w: number; h: number }; httpStatus: number };
 type Capture = { image: Image; png: Buffer; cut: "none" | "too_tall" | "too_large"; httpStatus: number };
 
-async function captureOnce(page: Page, site: SiteConfig, viewport: Viewport, url: string): Promise<Capture | { reason: "http_error" | "off_origin"; httpStatus?: number; finalUrl: string }> {
+/** ここから出た例外はページの失敗になる。撮った画像の処理は、誤りがあれば run を止めるように、ここに入れない。 */
+async function captureOnce(page: Page, site: SiteConfig, viewport: Viewport, url: string, removeCss: string): Promise<Raw | PageFailure | { reason: "http_error" | "off_origin"; httpStatus?: number; finalUrl: string }> {
   if (site.fixedClock) await page.clock.setSystemTime(FIXED_TIME);
   const res = await page.goto(url, { waitUntil: "load", timeout: PAGE_TIMEOUT_MS });
   const status = res?.status() ?? 0;
   const finalUrl = page.url();
   if (new URL(finalUrl).origin !== new URL(site.baseUrl).origin) return { reason: "off_origin", httpStatus: status, finalUrl };
-  if (status >= 500) throw new RetryableError(status);
+  if (status >= 500) return { kind: "page_failure", error: `HTTP ${status}`, httpStatus: status };
   if (status >= 400) return { reason: "http_error", httpStatus: status, finalUrl };
 
   const maxH = site.threshold.maxHeightPx[viewport];
   const vw = VIEWPORTS[viewport].width;
   await settle(page, maxH);
-  const removeCss = site.ignore.filter((i) => i.mode === "remove").map((i) => `${i.selector} { display: none !important; }`).join("\n");
   const before = await measure(page, removeCss);
   const clipW = Math.min(before.w, MAX_WIDTH_FACTOR * vw);
   const clipH = Math.min(maxH, Math.floor(MAX_PIXELS / clipW));
@@ -124,28 +147,63 @@ async function captureOnce(page: Page, site: SiteConfig, viewport: Viewport, url
     style: removeCss || undefined,
     timeout: PAGE_TIMEOUT_MS,
   });
-  const image = decodePng(png);
   // screenshot の style は撮り終えると外れるので、当て直して測る
   const after = await measure(page, removeCss);
-  const cutW = image.width >= clipW && after.w > clipW;
-  const cutH = image.height >= clipH && after.h > clipH;
-  const cut = !cutW && !cutH ? "none" : cutH && !cutW && clipH === maxH ? "too_tall" : "too_large";
-  return { image, png, cut, httpStatus: status };
+  return { png, clip: { w: clipW, h: clipH }, after, httpStatus: status };
 }
 
-/** 1 ページを 1 つの画面幅で撮る（poc.md 3.2-4〜7）。log はこのページのあいだだけ使う。 */
+function toCapture({ png, clip, after, httpStatus }: Raw, maxH: number): Capture {
+  const image = decodePng(png);
+  const cutW = image.width >= clip.w && after.w > clip.w;
+  const cutH = image.height >= clip.h && after.h > clip.h;
+  const cut = !cutW && !cutH ? "none" : cutH && !cutW && clip.h === maxH ? "too_tall" : "too_large";
+  return { image, png, cut, httpStatus };
+}
+
+/** 1 ページを 1 つの画面幅で撮る（poc.md 3.2-4〜7）。log はこのページのあいだだけ使う。ブラウザが落ちたら例外を投げる。 */
 export async function shootPage(context: BrowserContext, log: NetLog, site: SiteConfig, viewport: Viewport, url: string): Promise<Shot> {
+  const browser = context.browser();
+  if (!browser) throw new Error("ブラウザの無いコンテキストでは撮れません");
+  const gone = () => new Error(`撮影中にブラウザが落ちました（${viewport} ${url}）`);
+  if (!browser.isConnected()) throw gone();
+  // 撮影の例外を待つだけにしない。Playwright 1.64.1 では、newPage の最中にブラウザが落ちると newPage が返らない（実測）
+  const disconnected = Promise.withResolvers<undefined>();
+  const onDisconnected = () => disconnected.resolve(undefined);
+  browser.once("disconnected", onDisconnected);
+  try {
+    const shot = await Promise.race([shootWithRetries(context, log, site, viewport, url), disconnected.promise]);
+    if (!shot || !browser.isConnected()) throw gone();
+    return shot;
+  } finally {
+    browser.off("disconnected", onDisconnected);
+  }
+}
+
+async function shootWithRetries(context: BrowserContext, log: NetLog, site: SiteConfig, viewport: Viewport, url: string): Promise<Shot> {
   const base: Pick<Shot, "url" | "viewport"> = { url, viewport };
   let lastError = "";
   let lastStatus: number | undefined;
   let lastRecords: Pick<Shot, "blocked" | "failedResources" | "consoleErrors"> = { blocked: cap([]), failedResources: cap([]), consoleErrors: cap([]) };
-  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+  attempts: for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
     const failed: string[] = [];
     const consoleErrors: string[] = [];
     const records = () => ({ blocked: cap([...log.blocked]), failedResources: cap(failed), consoleErrors: cap(consoleErrors) });
+    const fail = (f: PageFailure) => {
+      lastError = f.error;
+      lastStatus = f.httpStatus;
+      lastRecords = records();
+    };
     try {
-      // ブラウザが落ちたときは newPage も例外を投げる。そのページを error にして続け、撮れた分の結果を残す
-      const page = await context.newPage();
+      const page = await context.newPage().catch(pageFailure);
+      if ("kind" in page) {
+        fail(page);
+        continue;
+      }
+      const removeCss = await buildRemoveCss(page, site.ignore.filter((i) => i.mode === "remove").map((i) => i.selector)).catch(pageFailure);
+      if (typeof removeCss !== "string") {
+        fail(removeCss);
+        continue;
+      }
       page.on("requestfailed", (r) => {
         if (log.aborted.has(r)) return;
         // 画像と動画の打ち切りは、ページの JS が差し替えるたびに起きるので数えない
@@ -164,10 +222,15 @@ export async function shootPage(context: BrowserContext, log: NetLog, site: Site
         log.blocked.length = 0;
         failed.length = 0;
         consoleErrors.length = 0;
-        const got = await captureOnce(page, site, viewport, url);
-        if ("reason" in got) {
-          return { ...base, kind: "unconfirmed", reason: got.reason, httpStatus: got.httpStatus, finalUrl: got.finalUrl, shots: n - 1, ...records() };
+        const raw = await captureOnce(page, site, viewport, url, removeCss).catch(pageFailure);
+        if ("kind" in raw) {
+          fail(raw);
+          continue attempts;
         }
+        if ("reason" in raw) {
+          return { ...base, kind: "unconfirmed", reason: raw.reason, httpStatus: raw.httpStatus, finalUrl: raw.finalUrl, shots: n - 1, ...records() };
+        }
+        const got = toCapture(raw, site.threshold.maxHeightPx[viewport]);
         if (prev) {
           const d = compare(prev.image, got.image, site.threshold);
           if (!d.changed) return finish(base, got, n, page.url(), records());
@@ -181,10 +244,6 @@ export async function shootPage(context: BrowserContext, log: NetLog, site: Site
         prev = got;
       }
       throw new Error("unreachable");
-    } catch (e) {
-      lastError = e instanceof Error ? e.message.split("\n")[0] : String(e);
-      lastStatus = e instanceof RetryableError ? e.status : undefined;
-      lastRecords = records();
     } finally {
       // window.open で開かれたページも閉じる（残すと JS が動き続け、その通信が次のページの記録に混ざる）
       for (const other of context.pages()) await other.close().catch(() => {});
