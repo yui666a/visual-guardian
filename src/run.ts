@@ -5,6 +5,7 @@ import { BaselineKey } from "./baseline-key.ts";
 import { launch, newContext, type NetLog } from "./browser.ts";
 import type { SiteConfig, Viewport } from "./config.ts";
 import { imageNames, judgeShot, missingEntries, missingPage } from "./judge.ts";
+import { isMissingFile } from "./missing-file.ts";
 import { renderReport } from "./report.ts";
 import type { PageResult, RunResult } from "./result.ts";
 import { RunId } from "./run-id.ts";
@@ -12,8 +13,8 @@ import { shootAll, type Shot } from "./shoot.ts";
 import { baselineFile, createRunDir, readBaselines, type Baselines } from "./store.ts";
 import { collectUrls, type Fetcher } from "./urls.ts";
 
-const ignoreMissing = (e: NodeJS.ErrnoException): false => {
-  if (e.code === "ENOENT") return false;
+const ignoreMissing = (e: unknown): false => {
+  if (isMissingFile(e)) return false;
   throw e;
 };
 

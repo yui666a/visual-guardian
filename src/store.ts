@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { BaselineKey } from "./baseline-key.ts";
 import type { Viewport } from "./config.ts";
 import { planAdopt } from "./judge.ts";
+import { isMissingFile } from "./missing-file.ts";
 import type { RunResult } from "./result.ts";
 import { RunId } from "./run-id.ts";
 
@@ -22,7 +23,7 @@ export async function readBaselines(siteId: string): Promise<Baselines> {
       BaselineKey.schema.parse(key), { url: b.url, viewport: b.viewport, runId: RunId.schema.parse(b.runId) },
     ]));
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return new Map();
+    if (isMissingFile(e)) return new Map();
     throw e;
   }
 }
@@ -68,7 +69,7 @@ export async function adopt(siteId: string, rawRunId: string, now = new Date()):
   const backup = join(runDir(siteId, runId), `baselines.bak-${RunId.fromDate(now)}-${String(now.getMilliseconds()).padStart(3, "0")}`);
   await mkdir(join(backup, "baselines"), { recursive: true });
   await cp(join(site, "baselines"), join(backup, "baselines"), { recursive: true }).catch((e) => {
-    if (e.code !== "ENOENT") throw e;
+    if (!isMissingFile(e)) throw e;
   });
   await writeFile(join(backup, "baselines.json"), baselinesToJson(baselines));
 

@@ -2,6 +2,7 @@ import { readFile, readdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
+import { isMissingFile } from "./missing-file.ts";
 
 export const MAX_WIDTH_FACTOR = 4;
 export const MAX_PIXELS = 40_000_000;
@@ -106,7 +107,7 @@ export async function loadSiteById(dir: string, id: string): Promise<SiteConfig>
   try {
     return await loadSite(path);
   } catch (e) {
-    if ((e as { code?: unknown }).code === "ENOENT") throw new Error(`${path} がありません。サイト設定は config/sites/<id>.yaml に置いてください`);
+    if (isMissingFile(e)) throw new Error(`${path} がありません。サイト設定は config/sites/<id>.yaml に置いてください`);
     throw e;
   }
 }
