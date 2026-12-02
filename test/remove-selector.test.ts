@@ -3,7 +3,7 @@ import { after, before, test } from "node:test";
 import { Result } from "@praha/byethrow";
 import type { Browser } from "playwright";
 import { launch, newContext } from "../src/browser.ts";
-import { parseSite } from "../src/config.ts";
+import { parseSite, type SiteInput } from "../src/config.ts";
 import { decodePng } from "../src/diff.ts";
 import { shootPage, type Shot } from "../src/shoot.ts";
 import { startFixture } from "./fixture/server.ts";
@@ -30,10 +30,10 @@ const imageOf = (s: Shot) => {
 };
 const reasonOf = (s: Shot) => s.kind === "unconfirmed" ? s.reason : undefined;
 
-const shootWithRemove = (...selectors: string[]) => shootWithIgnore(selectors.map((selector) => ({ selector, mode: "remove" })));
+const shootWithRemove = (...selectors: string[]) => shootWithIgnore(selectors.map((selector) => ({ selector, mode: "remove" }) as const satisfies NonNullable<SiteInput["ignore"]>[number]));
 
-async function shootWithIgnore(ignore: { selector: string; mode: string }[]): Promise<{ shot: Shot; hits: number }> {
-  const s = Result.unwrap(parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] }, ignore }));
+async function shootWithIgnore(ignore: SiteInput["ignore"]): Promise<{ shot: Shot; hits: number }> {
+  const s = Result.unwrap(parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] }, ignore } as const satisfies SiteInput));
   const { context, log } = await newContext(browser, s, "desktop");
   const before = fx.hits.length;
   try {

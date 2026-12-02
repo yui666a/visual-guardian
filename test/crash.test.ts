@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { Result } from "@praha/byethrow";
 import type { Browser, BrowserContext } from "playwright";
 import { launch, newContext, type NetLog } from "../src/browser.ts";
-import { parseSite, type SiteConfig } from "../src/config.ts";
+import { parseSite, type SiteConfig, type SiteInput } from "../src/config.ts";
 import { shootPage, type Shot } from "../src/shoot.ts";
 import { startFixture } from "./fixture/server.ts";
 
@@ -35,7 +35,7 @@ before(async () => {
 });
 after(async () => { await fx?.close(); });
 
-const site = () => Result.unwrap(parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] } }));
+const site = () => Result.unwrap(parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] } } as const satisfies SiteInput));
 const url = (path: string) => new URL(path, fx.baseUrl).href;
 const hitsOf = (path: string) => fx.hits.filter((h) => h.path === path).length;
 const gone = (path: string) => ({ message: `撮影中にブラウザが落ちました（desktop ${url(path)}）` });
