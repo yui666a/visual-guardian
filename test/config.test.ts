@@ -154,7 +154,7 @@ test("設定ファイルの場所がフォルダのときなど、ファイル�
 });
 
 test("規則に合わない設定の文は、zod の誤りの一覧の JSON", () => {
-  const r = parseSite({ ...minimal, viewports: ["desktop", "desktop"] });
+  const r = parseSite({ ...minimal, viewports: ["desktop", "desktop"] } as const satisfies SiteInput);
   assert.ok(Result.isFailure(r));
   assert.deepEqual(JSON.parse(siteErrorText(r.error)), [{ code: "custom", path: ["viewports"], message: "viewports が重複しています" }]);
 });

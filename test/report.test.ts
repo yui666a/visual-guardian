@@ -69,7 +69,7 @@ test("件数の上限で撮らなかったページと、別のサイトの URL 
 });
 
 test("撮ったページは、どの結果でも詳しい記録を出す", () => {
-  const consoleErrors = { total: 1, items: ["boom"] };
+  const consoleErrors = { total: 1, items: ["boom"] } as const satisfies PageRecord["consoleErrors"];
   for (const page of [changed, unstable, added, unchanged]) assert.match(renderReport(run([{ ...page, consoleErrors }])), /画面のエラー（1 件）.*boom/, page.kind);
 });
 
