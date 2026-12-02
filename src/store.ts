@@ -55,6 +55,7 @@ export async function adopt(siteId: string, rawRunId: string, now = new Date()):
       break;
     case "sitemap_failed":
       throw new Error("ページの一覧を取得できなかった実行は採用できません");
+    // assertNever にしないのは、まだ検証していない result.json が古い形だと kind を持たず、利用者に直し方を伝える文が要るため
     default:
       throw new Error("result.json の形が古いか壊れています。もう一度 run してください");
   }

@@ -36,6 +36,15 @@ test("撮影が確認できなかったページは、基準画像と比べず�
   assert.deepEqual(images, [{ name: `${KEY}.png`, data: image }, { name: `${KEY}.diff.png`, data: unstableDiff }]);
 });
 
+test("途中までしか撮れなかったページは、理由と、撮れた画像だけを残す", () => {
+  const shot = { ...okShot, kind: "unconfirmed", reason: "too_tall" } as const satisfies Shot;
+  const { page, images } = judgeShot(shot, dots(1), OPT);
+  assert.ok(page.kind === "unconfirmed");
+  assert.equal(page.reason, "too_tall");
+  assert.deepEqual(page.files, { after: `${KEY}.png` });
+  assert.deepEqual(images, [{ name: `${KEY}.png`, data: image }]);
+});
+
 test("画像が撮れずに確認できなかったページは、書く画像が無い", () => {
   const { image: _, ...noImage } = okShot;
   const shot = { ...noImage, kind: "unconfirmed", reason: "error", error: "timeout" } as const satisfies Shot;

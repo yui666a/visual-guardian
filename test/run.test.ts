@@ -155,9 +155,9 @@ test("report.html は撮ったサイトに由来する文字列をエスケー�
 
 test("通知の URL は ` と @ を %xx にしてコードスパンで囲み、10 件を超えた分は件数で出す", () => {
   const url = (i: number) => `https://x/p${i}?q=\`@channel`;
-  const pages = Array.from({ length: 12 }, (_, i): PageResult => ({
+  const pages = Array.from({ length: 12 }, (_, i) => ({
     ...record, key: BaselineKey.of(url(i), "mobile"), url: url(i), viewport: "mobile", kind: "changed", files: { after: "a.png", before: "b.png", diff: "d.png" }, regions: [], regionCount: 0,
-  }));
+  } as const satisfies PageResult));
   const msg = buildMessage({ ...completed, pages });
   assert.match(msg, /- 変化あり（スマホ） `https:\/\/x\/p0\?q=%60%40channel`/);
   assert.match(msg, /- ほか 2 件/);
