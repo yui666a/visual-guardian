@@ -38,6 +38,8 @@ pnpm vg adopt --site corphp --run 20261103-090000
 
 ### 環境変数
 
+今対応している通知先は Mattermost です。
+
 | 名前 | 意味 |
 |---|---|
 | `VG_MATTERMOST_WEBHOOK` | Mattermost の incoming webhook の URL。無ければ、通知の文を標準出力に出す |
@@ -71,3 +73,5 @@ pnpm typecheck
 Copyright (C) 2026 yui666a
 
 [GNU Affero General Public License v3.0](LICENSE) のみ（`AGPL-3.0-only`）で公開します。
+
+ただし、`.claude/skills/kamae` と `.claude/skills/kamae-review` は [kamae-ts](https://github.com/iwasa-kosui/kamae-ts)（MIT）から写したもので、それぞれのフォルダの LICENSE に従います。
