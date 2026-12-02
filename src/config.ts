@@ -91,9 +91,10 @@ function isOriginOnly(s: string): boolean {
 }
 
 export type InvalidSite = Readonly<{ kind: "invalid_site"; issues: readonly z.core.$ZodIssue[] }>;
+type BrokenYaml = Readonly<{ kind: "broken_yaml"; message: string }>;
 export type LoadSiteError =
   | InvalidSite
-  | Readonly<{ kind: "broken_yaml"; message: string }>
+  | BrokenYaml
   | Readonly<{ kind: "site_id_mismatch"; file: string; id: string }>;
 export type LoadSiteByIdError =
   | LoadSiteError
@@ -123,9 +124,9 @@ export function parseSite(input: unknown): Result.Result<SiteConfig, InvalidSite
 }
 
 // YAMLParseError に限らないのは、引用符なしの「- *.html」のような未定義の別名で、parse が ReferenceError を投げるため
-const parseYaml = (text: string): Result.Result<unknown, LoadSiteError> => Result.try({
+const parseYaml = (text: string): Result.Result<unknown, BrokenYaml> => Result.try({
   try: (): unknown => parse(text),
-  catch: (e): LoadSiteError => ({ kind: "broken_yaml", message: e instanceof Error ? e.message : String(e) }),
+  catch: (e): BrokenYaml => ({ kind: "broken_yaml", message: e instanceof Error ? e.message : String(e) }),
 });
 
 /** ファイル名（拡張子を除く）と id が一致しない設定は弾く。--site で指定した id とファイルが食い違わないため。 */

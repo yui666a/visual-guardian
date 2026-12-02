@@ -8,7 +8,7 @@ import { loadSite, loadSiteById, parseSite, siteErrorText, type LoadSiteByIdErro
 
 const minimal = { id: "corphp", name: "会社 HP", baseUrl: "https://www.example.co.jp", pages: { sitemap: "/wp-sitemap.xml" } } as const satisfies SiteInput;
 const parsed = (input: SiteInput) => Result.unwrap(parseSite(input));
-// 弾かれる設定は SiteInput に合わないことを確かめるので、型を付けない
+// 未知のキーなど、SiteInput に合わない設定も渡すので、型を付けない
 const rejects = (patch: Record<string, unknown>) => {
   const r = parseSite({ ...minimal, ...patch });
   assert.ok(Result.isFailure(r), JSON.stringify(patch));
@@ -140,8 +140,8 @@ test("規則に合わない設定は、合わない項目と理由を伝える",
   await failsWith(loadSite(await siteFile(t, JSON.stringify({ ...minimal, id: "corp2", baseUrl: "https://www.example.co.jp/sub/" }))), "invalid_site", /"baseUrl"[\s\S]*http\(s\) の origin/);
 });
 
-test("読む権限が無いなど、ファイルが無いこと以外で読めないときは例外のまま投げる", async (t) => {
-  const path = join(await sitesWithOutsider(t), "corp3.yaml");
-  await mkdir(path);
-  await assert.rejects(loadSiteById(join(path, ".."), "corp3"), /EISDIR/);
+test("設定ファイルの場所がフォルダのときなど、ファイルが無いこと以外で読めないときは例外のまま投げる", async (t) => {
+  const dir = await sitesWithOutsider(t);
+  await mkdir(join(dir, "corp3.yaml"));
+  await assert.rejects(loadSiteById(dir, "corp3"), /EISDIR/);
 });
