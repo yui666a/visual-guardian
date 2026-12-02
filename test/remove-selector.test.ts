@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
+import { Result } from "@praha/byethrow";
 import type { Browser } from "playwright";
 import { launch, newContext } from "../src/browser.ts";
-import { parseSite } from "../src/config.ts";
+import { parseSite, type SiteInput } from "../src/config.ts";
 import { decodePng } from "../src/diff.ts";
 import { shootPage, type Shot } from "../src/shoot.ts";
 import { startFixture } from "./fixture/server.ts";
@@ -23,10 +24,16 @@ before(async () => {
 });
 after(async () => { await browser?.close(); await fx?.close(); });
 
-const shootWithRemove = (...selectors: string[]) => shootWithIgnore(selectors.map((selector) => ({ selector, mode: "remove" })));
+const imageOf = (s: Shot) => {
+  assert.ok("image" in s, `画像が無い: ${s.kind}`);
+  return s.image;
+};
+const reasonOf = (s: Shot) => s.kind === "unconfirmed" ? s.reason : undefined;
 
-async function shootWithIgnore(ignore: { selector: string; mode: string }[]): Promise<{ shot: Shot; hits: number }> {
-  const s = parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] }, ignore });
+const shootWithRemove = (...selectors: string[]) => shootWithIgnore(selectors.map((selector) => ({ selector, mode: "remove" }) as const satisfies NonNullable<SiteInput["ignore"]>[number]));
+
+async function shootWithIgnore(ignore: SiteInput["ignore"]): Promise<{ shot: Shot; hits: number }> {
+  const s = Result.unwrap(parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] }, ignore } as const satisfies SiteInput));
   const { context, log } = await newContext(browser, s, "desktop");
   const before = fx.hits.length;
   try {
@@ -43,27 +50,27 @@ for (const selector of [
 ]) {
   test(`remove に CSS の selector でない ${JSON.stringify(selector)} を書くと、サイトを開かずに error にし、理由に selector を残す`, async () => {
     const { shot, hits } = await shootWithRemove(".keep", selector, ".last");
-    assert.deepEqual([shot.status, shot.reason, hits], ["unconfirmed", "error", 0]);
+    assert.deepEqual([shot.kind, reasonOf(shot), hits], ["unconfirmed", "error", 0]);
     assert.ok(shot.error?.endsWith(`ignore の selector を CSS として読めません: ${JSON.stringify(selector)}`), shot.error);
   });
 }
 
 test("どの要素にも当たらない :not(*) は、検査の目印と同じなので受け付けない", async () => {
   const { shot, hits } = await shootWithRemove(":not(*)");
-  assert.deepEqual([shot.status, shot.reason, hits], ["unconfirmed", "error", 0]);
+  assert.deepEqual([shot.kind, reasonOf(shot), hits], ["unconfirmed", "error", 0]);
 });
 
 test("CSS の記号を含む selector や疑似要素も、その要素だけを消し、後ろの remove も効く", async () => {
   const { shot } = await shootWithRemove('[data-x="a}b;{"]', ".sm\\:hidden", ".日本語", ".none, .before::before", "vg-unset", ":has(> img):not(body, html)", ".last");
-  assert.equal(shot.status, "ok");
-  const img = decodePng(shot.image!);
+  assert.equal(shot.kind, "ok");
+  const img = decodePng(imageOf(shot));
   assert.equal(img.height, 1000, "残るのは青の 1000px だけ");
   for (let i = 0; i < img.data.length; i += 4) assert.deepEqual([...img.data.subarray(i, i + 3)].join(), "0,0,255");
 });
 
 test("mask には Playwright だけの selector も書ける", async () => {
   const { shot } = await shootWithIgnore([{ selector: "css=.keep >> visible=true", mode: "mask" }, { selector: ".r, .before", mode: "remove" }]);
-  assert.equal(shot.status, "ok");
-  const { data } = decodePng(shot.image!);
+  assert.equal(shot.kind, "ok");
+  const { data } = decodePng(imageOf(shot));
   assert.notEqual([...data.subarray(0, 3)].join(), "0,0,255", "青が塗られている");
 });

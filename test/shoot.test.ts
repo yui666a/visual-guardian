@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
+import { Result } from "@praha/byethrow";
 import type { Browser } from "playwright";
 import { launch, newContext } from "../src/browser.ts";
-import { parseSite, type Viewport } from "../src/config.ts";
+import { parseSite, type SiteInput, type Viewport } from "../src/config.ts";
 import { decodePng } from "../src/diff.ts";
 import { shootPage, type Shot } from "../src/shoot.ts";
 import { startFixture } from "./fixture/server.ts";
@@ -13,9 +14,9 @@ before(async () => { fx = await startFixture(); browser = await launch(); });
 // before で起動に失敗しても、サーバーを閉じてテストのプロセスを終わらせる
 after(async () => { await browser?.close(); await fx?.close(); });
 
-const site = (extra: Record<string, unknown> = {}) => parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] }, ...extra });
+const site = (extra: Partial<SiteInput> = {}) => Result.unwrap(parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] }, ...extra } as const satisfies SiteInput));
 
-async function shoot(path: string, opts: { viewport?: Viewport; extra?: Record<string, unknown> } = {}): Promise<Shot> {
+async function shoot(path: string, opts: { viewport?: Viewport; extra?: Partial<SiteInput> } = {}): Promise<Shot> {
   const s = site(opts.extra);
   const { context, log } = await newContext(browser, s, opts.viewport ?? "desktop");
   try {
@@ -24,7 +25,12 @@ async function shoot(path: string, opts: { viewport?: Viewport; extra?: Record<s
     await context.close();
   }
 }
-const size = (s: Shot) => { const i = decodePng(s.image!); return [i.width, i.height]; };
+const imageOf = (s: Shot) => {
+  assert.ok("image" in s, `画像が無い: ${s.kind}`);
+  return s.image;
+};
+const reasonOf = (s: Shot) => s.kind === "unconfirmed" ? s.reason : undefined;
+const size = (s: Shot) => { const i = decodePng(imageOf(s)); return [i.width, i.height]; };
 
 /** path を撮り、コンテキストを閉じて少し待ってから、その間にサーバーに届いた GET・HEAD 以外の要求を返す。 */
 async function writesDuring(path: string): Promise<{ writes: typeof fx.hits; hits: typeof fx.hits; shot: Shot }> {
@@ -62,15 +68,15 @@ test("CSP 違反の報告（report-uri・report-to）は送らない", async () 
 test("隠れた lazy 画像があっても、待ちの期限で撮り終える", async () => {
   const t0 = Date.now();
   const s = await shoot("/lazy-hidden.html");
-  assert.equal(s.status, "ok");
+  assert.equal(s.kind, "ok");
   assert.ok(Date.now() - t0 < 60_000);
 });
 
 test("JS で遅れて差し替わる画像（data-src）も、読み込まれてから撮る", async () => {
   const s = await shoot("/lazy-js.html");
-  assert.equal(s.status, "ok");
+  assert.equal(s.kind, "ok");
   assert.equal(s.shots, 2, "1 枚目から読み込まれている");
-  const img = decodePng(s.image!);
+  const img = decodePng(imageOf(s));
   let red = 0;
   for (let i = 0; i < img.data.length; i += 4) if (img.data[i] > 200 && img.data[i + 1] < 50 && img.data[i + 2] < 50) red++;
   assert.ok(red > 30_000, `赤い画素 ${red}`);
@@ -81,7 +87,7 @@ test("block.paths は iframe の文書にも当て、撮るページの本文の
   const s = await shoot("/tracker-frame.html", { extra: { block: { paths: ["/blocked-frame/"] } } });
   assert.ok(!fx.hits.slice(from).some((h) => h.path === "/blocked-frame/x"));
   assert.ok(s.blocked.items.some((b) => b.kind === "tracker"));
-  assert.equal((await shoot("/collect/")).status, "ok", "/collect は解析タグのパスの一覧にあるが、本文の文書なので撮る");
+  assert.equal((await shoot("/collect/")).kind, "ok", "/collect は解析タグのパスの一覧にあるが、本文の文書なので撮る");
 });
 
 test("fetch を包むスクリプトは例外を投げずに動き、包んだ後の keepalive の書き込みも届かない", async () => {
@@ -100,7 +106,7 @@ test("window.open で開かれたページも、撮り終えたら閉じる", as
   const shot = await shootPage(context, log, s, "desktop", new URL("/popup.html", fx.baseUrl).href);
   const left = context.pages().length;
   await context.close();
-  assert.equal(shot.status, "ok");
+  assert.equal(shot.kind, "ok");
   assert.equal(left, 0);
 });
 
@@ -126,7 +132,7 @@ test("User-Agent に visual-guardian を含め、スマホ幅はスマホの UA 
 
 test("時計を 2026-01-01 12:00 JST に固定するので、時刻を出すページも安定し、fixedClock: false なら固定しない", async () => {
   const fixed = await shoot("/clock.html");
-  assert.equal(fixed.status, "ok");
+  assert.equal(fixed.kind, "ok");
   assert.equal(fixed.shots, 2);
   const read = async (fixedClock: boolean) => {
     const s = site({ fixedClock });
@@ -144,8 +150,8 @@ test("時計を 2026-01-01 12:00 JST に固定するので、時刻を出すペ�
 
 test("高さ 27,000px のページを上限ちょうどで撮り、16,384px より下も正しく写る", async () => {
   const s = await shoot("/tall.html");
-  assert.equal(s.status, "ok");
-  const img = decodePng(s.image!);
+  assert.equal(s.kind, "ok");
+  const img = decodePng(imageOf(s));
   assert.deepEqual([img.width, img.height], [1440, 27000]);
   const px = (y: number) => [...img.data.subarray((y * 1440 + 700) * 4, (y * 1440 + 700) * 4 + 3)];
   assert.deepEqual(px(19_000), [255, 255, 255]);
@@ -158,46 +164,46 @@ test("画面より短いページは画面の高さで写る", async () => {
 });
 
 test("maxHeightPx ちょうどは撮れ、1px 超えると too_tall", async () => {
-  const extra = { threshold: { maxHeightPx: { desktop: 3000 } } };
+  const extra = { threshold: { maxHeightPx: { desktop: 3000 } } } as const satisfies Partial<SiteInput>;
   const ok = await shoot("/height-3000.html", { extra });
-  assert.equal(ok.status, "ok");
+  assert.equal(ok.kind, "ok");
   assert.deepEqual(size(ok), [1440, 3000]);
   const tall = await shoot("/height-3001.html", { extra });
-  assert.equal(tall.reason, "too_tall");
+  assert.equal(reasonOf(tall), "too_tall");
   assert.deepEqual(size(tall), [1440, 3000], "上限で切った画像は残す");
 });
 
 test("幅が画面幅の 4 倍を超えると too_large で、幅の上限で切る", async () => {
   const s = await shoot("/wide.html");
-  assert.equal(s.reason, "too_large");
+  assert.equal(reasonOf(s), "too_large");
   assert.equal(size(s)[0], 1440 * 4);
 });
 
 test("毎回変わるページは 4 枚撮って unstable にし、最後の 1 枚と差分画像を残す", async () => {
   const s = await shoot("/unstable.html");
-  assert.equal(s.reason, "unstable");
+  assert.equal(reasonOf(s), "unstable");
   assert.equal(s.shots, 4);
-  assert.ok(s.image && s.unstableDiff);
+  assert.ok("unstableDiff" in s && s.image.length > 0 && s.unstableDiff.length > 0);
 });
 
 test("ignore の mask と remove で、毎回変わる部分を消して安定させる", async () => {
   const s = await shoot("/ignore.html", { extra: { ignore: [{ selector: ".rand" }, { selector: ".news", mode: "remove" }] } });
-  assert.equal(s.status, "ok");
+  assert.equal(s.kind, "ok");
   assert.equal(s.shots, 2);
 });
 
 test("別の origin へ移ったページは撮らずに off_origin", async () => {
   const s = await shoot("/redirect-away");
-  assert.equal(s.reason, "off_origin");
-  assert.equal(s.image, undefined);
+  assert.equal(reasonOf(s), "off_origin");
+  assert.ok(!("image" in s));
 });
 
 test("4xx は再試行せず http_error、5xx は 2 回まで再試行する", async () => {
   const count = (p: string) => fx.hits.filter((h) => h.path === p).length;
   const nf = await shoot("/not-found");
-  assert.deepEqual([nf.reason, nf.httpStatus, count("/not-found")], ["http_error", 404, 1]);
+  assert.deepEqual([reasonOf(nf), nf.httpStatus, count("/not-found")], ["http_error", 404, 1]);
   const e = await shoot("/always-500");
-  assert.deepEqual([e.reason, e.httpStatus, count("/always-500")], ["http_error", 500, 3]);
+  assert.deepEqual([reasonOf(e), e.httpStatus, count("/always-500")], ["http_error", 500, 3]);
   const flaky = await shoot("/flaky");
-  assert.equal(flaky.status, "ok", "3 回目で 200 になれば撮れる");
+  assert.equal(flaky.kind, "ok", "3 回目で 200 になれば撮れる");
 });

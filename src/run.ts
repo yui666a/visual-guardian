@@ -1,69 +1,83 @@
 import { copyFile, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { Result } from "@praha/byethrow";
 import type { BrowserContext } from "playwright";
+import { BaselineKey } from "./baseline-key.ts";
 import { launch, newContext, type NetLog } from "./browser.ts";
 import type { SiteConfig, Viewport } from "./config.ts";
-import { judgeShot } from "./judge.ts";
+import { imageNames, judgeShot, missingEntries, missingPage } from "./judge.ts";
+import { isMissingFile } from "./missing-file.ts";
 import { renderReport } from "./report.ts";
+import type { PageResult, RunResult } from "./result.ts";
+import { RunId } from "./run-id.ts";
 import { shootAll, type Shot } from "./shoot.ts";
-import { baselineFile, createRunDir, makeRunId, readBaselines, type PageResult, type RunResult } from "./store.ts";
+import { baselineFile, createRunDir, readBaselines, type Baselines } from "./store.ts";
 import { collectUrls, type Fetcher } from "./urls.ts";
 
-const ignoreMissing = (e: NodeJS.ErrnoException): false => {
-  if (e.code === "ENOENT") return false;
+const ignoreMissing = (e: unknown): false => {
+  if (isMissingFile(e)) return false;
   throw e;
 };
 
 /** 撮って比べ、result.json と report.html を run のフォルダに書く（poc.md 3.2〜3.6）。 */
-export async function runSite(site: SiteConfig, opts: { now?: Date; fetcher?: Fetcher } = {}): Promise<RunResult> {
+export async function runSite(site: SiteConfig, opts: { now?: Date; fetcher?: Fetcher; onRunDirCreated?: () => void } = {}): Promise<RunResult> {
   const started = opts.now ?? new Date();
-  const runId = makeRunId(started);
-  const dir = await createRunDir(site.id, runId);
+  const runId = RunId.fromDate(started);
+  // 先に run のフォルダを作らないのは、基準画像の一覧が壊れているときに空のフォルダを残さないため
   const baselines = await readBaselines(site.id);
-  const baselineUrls = new Set(Object.values(baselines).map((b) => b.url));
-  const result: RunResult = { runId, siteId: site.id, siteName: site.name, startedAt: started.toISOString(), finishedAt: "", pages: [] };
+  const dir = await createRunDir(site.id, runId);
+  opts.onRunDirCreated?.();
+  const baselineUrls = new Set([...baselines.values()].map((b) => b.url));
+  const head = { runId, siteId: site.id, siteName: site.name, startedAt: started.toISOString() };
 
   const collected = await collectUrls(site, baselineUrls, opts.fetcher);
-  if (!collected.ok) {
-    result.sitemapFailure = collected.failure;
-  } else {
-    Object.assign(result, {
-      urlCount: collected.all.length,
-      selectedCount: collected.selected.length,
-      offOriginCount: collected.offOriginCount,
-      skippedCount: collected.skippedCount,
-    });
-    const browser = await launch();
-    try {
-      const contexts = new Map<Viewport, { context: BrowserContext; log: NetLog }>();
-      for (const v of site.viewports) contexts.set(v, await newContext(browser, site, v));
-      await shootAll(contexts, site, collected.selected, async (shot) => {
-        result.pages.push(await judge(site, dir, shot, baselines[`${shot.pageKey}_${shot.viewport}`] !== undefined));
-      });
-    } finally {
-      await browser.close();
-    }
+  if (Result.isFailure(collected)) return save(dir, { kind: "sitemap_failed", ...head, finishedAt: new Date().toISOString(), sitemapFailure: collected.error });
+  const urls = collected.value;
+  const pages = [...await shootPages(site, dir, baselines, urls.selected), ...await findMissing(site, dir, baselines, urls.all)];
+  return save(dir, {
+    kind: "completed", ...head, finishedAt: new Date().toISOString(),
+    urlCount: urls.all.length,
+    selectedCount: urls.selected.length,
+    offOriginCount: urls.offOriginCount,
+    skippedCount: urls.skippedCount,
+    pages,
+  });
+}
 
-    // 集めた URL（maxPages で切る前）に無いか、画面幅が今の設定に無い基準画像は missing
-    const all = new Set(collected.all);
-    for (const [key, b] of Object.entries(baselines)) {
-      if (all.has(b.url) && site.viewports.includes(b.viewport)) continue;
-      const before = `${key}.before.png`;
-      const copied = await copyFile(baselineFile(site.id, key), join(dir, before)).then(() => true, ignoreMissing);
-      result.pages.push({ key, url: b.url, viewport: b.viewport, outcome: "missing", files: copied ? { before } : {} });
-    }
-  }
-
-  result.finishedAt = new Date().toISOString();
+async function save(dir: string, result: RunResult): Promise<RunResult> {
   await writeFile(join(dir, "result.json"), JSON.stringify(result, null, 2));
   await writeFile(join(dir, "report.html"), renderReport(result));
   return result;
 }
 
+async function shootPages(site: SiteConfig, dir: string, baselines: Baselines, urls: string[]): Promise<PageResult[]> {
+  const pages: PageResult[] = [];
+  const browser = await launch();
+  try {
+    const contexts = new Map<Viewport, { context: BrowserContext; log: NetLog }>();
+    for (const v of site.viewports) contexts.set(v, await newContext(browser, site, v));
+    await shootAll(contexts, site, urls, async (shot) => {
+      pages.push(await judge(site, dir, shot, baselines.has(BaselineKey.of(shot.url, shot.viewport))));
+    });
+  } finally {
+    await browser.close();
+  }
+  return pages;
+}
+
+async function findMissing(site: SiteConfig, dir: string, baselines: Baselines, urls: string[]): Promise<PageResult[]> {
+  const pages: PageResult[] = [];
+  for (const entry of missingEntries(baselines, new Set(urls), site.viewports)) {
+    const copied = await copyFile(baselineFile(site.id, entry.key), join(dir, imageNames(entry.key).before)).then(() => true, ignoreMissing);
+    pages.push(missingPage(entry, copied));
+  }
+  return pages;
+}
+
 async function judge(site: SiteConfig, dir: string, shot: Shot, hasBaseline: boolean): Promise<PageResult> {
   // baselines.json にあって画像が無い（手で消した、戻しに失敗した）ときは、基準画像が無いものとして扱い、撮った結果を捨てない
-  const baselinePng = hasBaseline && shot.status === "ok"
-    ? (await readFile(baselineFile(site.id, `${shot.pageKey}_${shot.viewport}`)).catch(ignoreMissing)) || undefined
+  const baselinePng = hasBaseline && shot.kind === "ok"
+    ? (await readFile(baselineFile(site.id, BaselineKey.of(shot.url, shot.viewport))).catch(ignoreMissing)) || undefined
     : undefined;
   const { page, images } = judgeShot(shot, baselinePng, site.threshold);
   for (const { name, data } of images) await writeFile(join(dir, name), data);

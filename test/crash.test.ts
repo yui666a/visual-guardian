@@ -5,10 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { Result } from "@praha/byethrow";
 import type { Browser, BrowserContext } from "playwright";
 import { launch, newContext, type NetLog } from "../src/browser.ts";
-import { parseSite, type SiteConfig } from "../src/config.ts";
-import { shootPage } from "../src/shoot.ts";
+import { parseSite, type SiteConfig, type SiteInput } from "../src/config.ts";
+import { shootPage, type Shot } from "../src/shoot.ts";
 import { startFixture } from "./fixture/server.ts";
 
 // 壊れた実装では撮影が返らなくなるので、テストの全体を止めないように期限を付ける
@@ -34,7 +35,7 @@ before(async () => {
 });
 after(async () => { await fx?.close(); });
 
-const site = () => parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] } });
+const site = () => Result.unwrap(parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] } } as const satisfies SiteInput));
 const url = (path: string) => new URL(path, fx.baseUrl).href;
 const hitsOf = (path: string) => fx.hits.filter((h) => h.path === path).length;
 const gone = (path: string) => ({ message: `撮影中にブラウザが落ちました（desktop ${url(path)}）` });
@@ -56,6 +57,8 @@ async function withBrowser(run: (env: { browser: Browser; context: BrowserContex
     await browser.close();
   }
 }
+
+const reasonOf = (s: Shot) => s.kind === "unconfirmed" ? s.reason : undefined;
 
 /** newPage だけを差し替えたコンテキスト。 */
 const withNewPage = (context: BrowserContext, newPage: BrowserContext["newPage"]): BrowserContext =>
@@ -95,9 +98,19 @@ test("newPage の失敗と 5xx は、再試行の後そのページの結果に�
   let opened = 0;
   const failing = withNewPage(context, async () => { opened++; throw new Error("開けない\n2 行目"); });
   const shot = await shootPage(failing, log, s, "desktop", url("/"));
-  assert.deepEqual([shot.status, shot.reason, shot.error, opened], ["unconfirmed", "error", "開けない", 3]);
+  assert.deepEqual([shot.kind, reasonOf(shot), shot.error, opened], ["unconfirmed", "error", "開けない", 3]);
   const e = await shootPage(context, log, s, "desktop", url("/500"));
-  assert.deepEqual([e.status, e.reason, e.httpStatus, e.error], ["unconfirmed", "http_error", 500, "HTTP 500"]);
+  assert.deepEqual([e.kind, reasonOf(e), e.httpStatus, e.error], ["unconfirmed", "http_error", 500, "HTTP 500"]);
+}));
+
+test("種類の違う失敗が続いたら、最後の失敗をそのページの結果にする", LIMIT, () => withBrowser(async ({ context, log, s }) => {
+  let opened = 0;
+  const lastFails = withNewPage(context, async () => {
+    if (++opened < 3) return context.newPage();
+    throw new Error("開けない");
+  });
+  const shot = await shootPage(lastFails, log, s, "desktop", url("/500"));
+  assert.deepEqual([shot.kind, reasonOf(shot), shot.httpStatus, shot.error, opened], ["unconfirmed", "error", undefined, "開けない", 3]);
 }));
 
 test("描画のプロセスだけが落ちたページは、再試行の後 error になり、次のページは撮れる", LIMIT, () => withBrowser(async ({ browser, context, log, s }) => {
@@ -114,15 +127,15 @@ test("描画のプロセスだけが落ちたページは、再試行の後 erro
     return p;
   });
   const shot = await shootPage(crashing, log, s, "desktop", url("/a"));
-  assert.deepEqual([shot.status, shot.reason, opened], ["unconfirmed", "error", 3]);
-  assert.equal((await shootPage(context, log, s, "desktop", url("/c"))).status, "ok");
+  assert.deepEqual([shot.kind, reasonOf(shot), opened], ["unconfirmed", "error", 3]);
+  assert.equal((await shootPage(context, log, s, "desktop", url("/c"))).kind, "ok");
   assert.equal(listeners(), listenersBefore, "切断の受け手を残さない");
 }));
 
 test("サイトの JS が測った寸法を壊しても、そのページの error にして例外にしない", LIMIT, () => withBrowser(async ({ context, log, s }) => {
   for (const path of ["/broken-then", "/broken-measure"]) {
     const shot = await shootPage(context, log, s, "desktop", url(path));
-    assert.deepEqual([shot.status, shot.reason, hitsOf(path)], ["unconfirmed", "error", 3], path);
+    assert.deepEqual([shot.kind, reasonOf(shot), hitsOf(path)], ["unconfirmed", "error", 3], path);
   }
 }));
 

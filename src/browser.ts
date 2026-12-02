@@ -102,18 +102,20 @@ export async function newContext(browser: Browser, site: SiteConfig, viewport: V
     const apply = Reflect.apply;
     const getKeepalive = Object.getOwnPropertyDescriptor(Request.prototype, "keepalive")!.get!;
     const getMethod = Object.getOwnPropertyDescriptor(Request.prototype, "method")!.get!;
-    const guard = (inner: typeof fetch) => (input: RequestInfo | URL, init?: RequestInit) => {
+    // inner の引数と戻り値の型を書かないのは、ページの JS が入れた関数の型を、実行時に確かめられないため
+    const guard = (inner: Function) => (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       let r: Request;
       try {
         r = new NativeRequest(input, init);
       } catch (e) {
         return Promise.reject(e);
       }
-      const m = apply(getMethod, r, []) as string;
+      // String() で包んで文字列にしないのは、ページの JS が大域の String を差し替えられるため
+      const m: unknown = apply(getMethod, r, []);
       if (apply(getKeepalive, r, []) && m !== "GET" && m !== "HEAD") {
         return Promise.reject(new TypeError("visual-guardian: keepalive の書き込みは送らない"));
       }
-      return apply(inner, window, [r]) as Promise<Response>;
+      return apply(inner, window, [r]);
     };
     // fetch は書き換えられないようにすると、fetch を包むエラー監視の SDK などが strict mode で例外を投げて画面が変わる。
     // 書き換えは受け付け、入れられた関数もこの判定で包む
@@ -121,7 +123,7 @@ export async function newContext(browser: Browser, site: SiteConfig, viewport: V
     Object.defineProperty(window, "fetch", {
       configurable: false,
       get: () => current,
-      set: (v: unknown) => { current = typeof v === "function" ? guard(v as typeof fetch) : current; },
+      set: (v: unknown) => { current = typeof v === "function" ? guard(v) : current; },
     });
   });
   if (site.fixedClock) await context.clock.install({ time: FIXED_TIME });
