@@ -146,7 +146,7 @@ function chromiumChildren(parent: number): number[] {
   });
 }
 
-test("vg run の途中でブラウザが落ちると、終了コード 1 で止まり、残りのページを開かず、結果も通知も出さない", LIMIT, async (t) => {
+test("vg run の途中でブラウザが落ちると、終了コード 1 で止まり、残りのページを開かず、結果も通知も出さない", { timeout: 120_000 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "vg-crash-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const crashSite = await startFixture({ ...ok, "/b": () => chromiumChildren(child.pid!).forEach((pid) => process.kill(pid, "SIGKILL")) });

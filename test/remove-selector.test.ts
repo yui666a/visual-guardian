@@ -39,7 +39,7 @@ async function shootWithIgnore(ignore: { selector: string; mode: string }[]): Pr
 for (const selector of [
   "x {} h1 { color: red } y", "h1 { color: red; & y", "a}", "@media print", " ",
   "text=foo", ".a >> .b",
-  ":not(*)", "a /*", '[a="b', ":is(a", ":where(&,&[", "--x:is(",
+  "a /*", '[a="b', ":is(a", ":where(&,&[", "--x:is(",
 ]) {
   test(`remove に CSS の selector でない ${JSON.stringify(selector)} を書くと、サイトを開かずに error にし、理由に selector を残す`, async () => {
     const { shot, hits } = await shootWithRemove(".keep", selector, ".last");
@@ -47,6 +47,11 @@ for (const selector of [
     assert.ok(shot.error?.endsWith(`ignore の selector を CSS として読めません: ${JSON.stringify(selector)}`), shot.error);
   });
 }
+
+test("どの要素にも当たらない :not(*) は、検査の目印と同じなので受け付けない", async () => {
+  const { shot, hits } = await shootWithRemove(":not(*)");
+  assert.deepEqual([shot.status, shot.reason, hits], ["unconfirmed", "error", 0]);
+});
 
 test("CSS の記号を含む selector や疑似要素も、その要素だけを消し、後ろの remove も効く", async () => {
   const { shot } = await shootWithRemove('[data-x="a}b;{"]', ".sm\\:hidden", ".日本語", ".none, .before::before", "vg-unset", ":has(> img):not(body, html)", ".last");
