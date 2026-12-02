@@ -158,3 +158,11 @@ test("baselines.json が壊れていると、adopt は理由と直し方を出�
   assert.doesNotMatch(r.stderr, /直前の状態|もう一度 adopt するか/);
   assert.equal(r.status, 1);
 });
+
+test("run は、検証した webhook に投稿する（投稿に失敗したら、文と失敗したことを出す）", async (t) => {
+  const r = start(await siteWithRun(t), ["run", "--site", "fx"], { VG_MATTERMOST_WEBHOOK: "http://127.0.0.1:1/hooks/secret" });
+  assert.match(r.stdout, /^チェックできませんでした（テスト）/);
+  assert.match(r.stdout, /（Mattermost への投稿に失敗しました: /);
+  assert.doesNotMatch(r.stdout + r.stderr, /secret/);
+  assert.equal(r.status, 1);
+});

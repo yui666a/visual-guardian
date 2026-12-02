@@ -14,7 +14,7 @@ const USAGE = `使い方:
 const { positionals, values } = parseArgs({ allowPositionals: true, options: { site: { type: "string" }, run: { type: "string" } } });
 const [command] = positionals;
 
-// 設定を読めずに止まったときは、まだ何も書いていないので、やり直しの案内を出さない
+// 設定か環境変数の誤りで止まったときは、まだ何も書いていないので、やり直しの案内を出さない
 let runStarted = false;
 const stop = (text: string): void => {
   console.error(`止まりました: ${text}`);

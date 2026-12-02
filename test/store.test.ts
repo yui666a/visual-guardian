@@ -196,12 +196,25 @@ test("退避を作る途中で失敗したら例外を投げ、仮のフォル�
   assert.equal(await readFile(baselinesPath, "utf8"), "x");
 });
 
-test("退避は仮の名前のフォルダで作る。書きかけの退避を、正式な名前で残さないため", async () => {
-  // 仮の名前のフォルダの baselines.json をフォルダにして、写し終える前に止める
-  await mkdir(join(runDir(SITE, RUN), "backup-tmp-20261103-100000-123", "baselines.json"), { recursive: true });
+test("同じミリ秒に始まった別の採用が退避を作っていたら、その仮のフォルダに触れず、何も書き換えずに止まる", async () => {
+  const tmp = join(runDir(SITE, RUN), "backup-tmp-20261103-100000-123");
+  await mkdir(tmp);
+  await writeFile(join(tmp, "baselines.json"), "別の採用が書いている途中");
   const original = await snapshot();
-  await assert.rejects(adopt(SITE, RUN, NOW), /EISDIR/);
+  await assert.rejects(adopt(SITE, RUN, NOW), /EEXIST/);
   assert.deepEqual(await snapshot(), original);
+  assert.deepEqual(await readdir(tmp), ["baselines.json"]);
+  assert.equal(await readFile(join(tmp, "baselines.json"), "utf8"), "別の採用が書いている途中");
+});
+
+test("同じミリ秒の退避が既にあれば、その退避を残し、何も書き換えずに止まる", async () => {
+  const done = join(runDir(SITE, RUN), "baselines.bak-20261103-100000-123");
+  await mkdir(done);
+  await writeFile(join(done, "baselines.json"), "先の退避");
+  const original = await snapshot();
+  await assert.rejects(adopt(SITE, RUN, NOW), /ENOTEMPTY|EEXIST/);
+  assert.deepEqual(await snapshot(), original);
+  assert.equal(await readFile(join(done, "baselines.json"), "utf8"), "先の退避");
   assert.deepEqual((await readdir(runDir(SITE, RUN))).filter((n) => n.startsWith("backup-tmp-")), []);
 });
 

@@ -24,10 +24,10 @@ export type PageRecord = Readonly<{
 }>;
 
 // files は run のフォルダの中の画像のファイル名。無い画像を「undefined の項目」にするのは、ほかの枝と合わせて読むと string | undefined になり、確かめ忘れが型エラーになるため
-export type UnchangedPage = PageId & PageRecord & Readonly<{ kind: "unchanged"; files: Readonly<{ after: string }> }>;
-export type NewPage = PageId & PageRecord & Readonly<{ kind: "new"; files: Readonly<{ after: string }> }>;
+type UnchangedPage = PageId & PageRecord & Readonly<{ kind: "unchanged"; files: Readonly<{ after: string }> }>;
+type NewPage = PageId & PageRecord & Readonly<{ kind: "new"; files: Readonly<{ after: string }> }>;
 /** regions は最大 50 件。regionCount は切る前の件数。 */
-export type ChangedPage = PageId & PageRecord & Readonly<{
+type ChangedPage = PageId & PageRecord & Readonly<{
   kind: "changed";
   files: Readonly<{ after: string; before: string; diff: string }>;
   regions: readonly Region[];
@@ -54,6 +54,6 @@ export type CompletedRun = RunHead & Readonly<{
   skippedCount: number;
   pages: readonly PageResult[];
 }>;
-export type SitemapFailedRun = RunHead & Readonly<{ kind: "sitemap_failed"; sitemapFailure: SitemapFailure }>;
+type SitemapFailedRun = RunHead & Readonly<{ kind: "sitemap_failed"; sitemapFailure: SitemapFailure }>;
 /** result.json に書く、run の結果。 */
 export type RunResult = CompletedRun | SitemapFailedRun;

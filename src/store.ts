@@ -38,10 +38,10 @@ const adoptablePageSchema = z
     z.object({ ...pageId, kind: z.literal(["unchanged", "unconfirmed"]) }),
   ])
   .refine((p) => keyMatches(p.key, p), { path: ["key"], message: KEY_MISMATCH });
-const runId = { runId: RunId.schema, siteId: z.string() };
+const runHead = { runId: RunId.schema, siteId: z.string() };
 const adoptableRunSchema = z.discriminatedUnion("kind", [
-  z.object({ ...runId, kind: z.literal("completed"), pages: z.array(adoptablePageSchema).readonly() }),
-  z.object({ ...runId, kind: z.literal("sitemap_failed") }),
+  z.object({ ...runHead, kind: z.literal("completed"), pages: z.array(adoptablePageSchema).readonly() }),
+  z.object({ ...runHead, kind: z.literal("sitemap_failed") }),
 ]);
 /** result.json のうち、採用に使う項目。 */
 export type AdoptableRun = z.infer<typeof adoptableRunSchema>;
@@ -154,8 +154,10 @@ async function createBackup(siteId: string, runId: RunId, baselines: Baselines, 
   // 初めから正式な名前で作らないのは、作りかけが「最も早い退避」に見えると、そこから戻して基準画像を失うため
   const tmp = join(runDir(siteId, runId), `backup-tmp-${stamp}`);
   const source = join(siteDir(siteId), "baselines");
+  // try の中で作らないのは、同じミリ秒に始まった別の採用の仮のフォルダを、後始末で消さないため
+  await mkdir(tmp);
   try {
-    await mkdir(join(tmp, "baselines"), { recursive: true });
+    await mkdir(join(tmp, "baselines"));
     // cp の ENOENT を無視しないのは、写す途中で画像が消えたときにも起き、欠けた退避を完成したものとして残すため
     if (await exists(source)) await cp(source, join(tmp, "baselines"), { recursive: true });
     await writeFile(join(tmp, "baselines.json"), baselinesToJson(baselines));
