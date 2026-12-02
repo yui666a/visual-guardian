@@ -1,11 +1,11 @@
 import { OUTCOME_LABEL, VIEWPORT_LABEL, formatJst, sitemapFailureText } from "./report.ts";
-import type { RunResult } from "./store.ts";
+import { PAGE_OUTCOMES, type RunResult } from "./result.ts";
 
 const URL_LIMIT = 10;
 
 /** 「異常なし」は、ページの結果が 1 件以上あり、全てが unchanged のときだけ。 */
 export function isAllClear(r: RunResult): boolean {
-  return !r.sitemapFailure && r.pages.length > 0 && r.pages.every((p) => p.outcome === "unchanged");
+  return r.kind === "completed" && r.pages.length > 0 && r.pages.every((p) => p.kind === "unchanged");
 }
 
 // コードスパンを閉じさせないよう ` を、メンションにならないよう @ を、同じ URL を表す %xx にする
@@ -19,7 +19,7 @@ export function exitCode(r: RunResult, posted: boolean): 0 | 1 {
 /** 通知の文（poc.md 3.6）。 */
 export function buildMessage(r: RunResult): string {
   const reportPath = `${r.siteId}/runs/${r.runId}/report.html`;
-  if (r.sitemapFailure) {
+  if (r.kind === "sitemap_failed") {
     const f = r.sitemapFailure;
     return [
       `チェックできませんでした（${r.siteName}）：ページの一覧を取得できませんでした`,
@@ -28,12 +28,12 @@ export function buildMessage(r: RunResult): string {
   }
   const head = `チェック結果（${r.siteName}、${formatJst(r.startedAt)}）：`;
   if (isAllClear(r)) return `${head}全 ${r.pages.length} 件異常なし ✅`;
-  const counts = (["changed", "unconfirmed", "new", "missing", "unchanged"] as const)
-    .map((o) => [o, r.pages.filter((p) => p.outcome === o).length] as const)
+  const counts = PAGE_OUTCOMES
+    .map((o) => [o, r.pages.filter((p) => p.kind === o).length] as const)
     .filter(([, n]) => n > 0)
     .map(([o, n]) => `${OUTCOME_LABEL[o]} ${n} 件`);
-  const notable = r.pages.filter((p) => p.outcome === "changed" || p.outcome === "unconfirmed");
-  const lines = notable.slice(0, URL_LIMIT).map((p) => `- ${OUTCOME_LABEL[p.outcome]}（${VIEWPORT_LABEL[p.viewport]}） ${code(p.url)}`);
+  const notable = r.pages.filter((p) => p.kind === "changed" || p.kind === "unconfirmed");
+  const lines = notable.slice(0, URL_LIMIT).map((p) => `- ${OUTCOME_LABEL[p.kind]}（${VIEWPORT_LABEL[p.viewport]}） ${code(p.url)}`);
   if (notable.length > URL_LIMIT) lines.push(`- ほか ${notable.length - URL_LIMIT} 件`);
   return [`${head}${r.pages.length === 0 ? "撮れたページがありません" : counts.join(" / ")}`, ...lines, `結果の画面: ${code(reportPath)}`].join("\n");
 }

@@ -13,27 +13,28 @@ const SCROLL_STEP_MAX_MS = 3_000;
 const MAX_RETRIES = 2;
 const LIST_LIMIT = 50;
 
-export type UnconfirmedReason = "http_error" | "off_origin" | "unstable" | "too_tall" | "too_large" | "error";
 export type Capped<T> = { total: number; items: T[] };
 
-export type Shot = {
+type ShotRecord = Readonly<{
   url: string;
   viewport: Viewport;
-  /** 撮れたら ok。撮れた画像があっても、上限で切れたり安定しなかったりしたら unconfirmed */
-  status: "ok" | "unconfirmed";
-  reason?: UnconfirmedReason;
   httpStatus?: number;
   finalUrl?: string;
   error?: string;
-  /** 結果に使う 1 枚（PNG）。too_tall・too_large・unstable でも、撮れた最後の 1 枚を残す */
-  image?: Buffer;
-  /** unstable のとき、最後の 1 枚に直前の 1 枚との差の赤枠を描いたもの（PNG） */
-  unstableDiff?: Buffer;
   shots: number;
   blocked: Capped<Blocked>;
   failedResources: Capped<string>;
   consoleErrors: Capped<string>;
-};
+}>;
+
+/** 1 ページを 1 つの画面幅で撮った結果。image は、撮れた最後の 1 枚（PNG）。unstableDiff は、直前の 1 枚との差の赤枠を描いたもの（PNG）。 */
+export type Shot = ShotRecord & (
+  | Readonly<{ kind: "ok"; image: Buffer }>
+  | Readonly<{ kind: "unconfirmed"; reason: "unstable"; image: Buffer; unstableDiff: Buffer }>
+  | Readonly<{ kind: "unconfirmed"; reason: "too_tall" | "too_large"; image: Buffer }>
+  | Readonly<{ kind: "unconfirmed"; reason: "http_error" | "off_origin" | "error" }>
+);
+export type UnconfirmedReason = Extract<Shot, { kind: "unconfirmed" }>["reason"];
 
 function cap<T>(items: T[]): Capped<T> {
   return { total: items.length, items: items.slice(0, LIST_LIMIT) };
@@ -165,14 +166,14 @@ export async function shootPage(context: BrowserContext, log: NetLog, site: Site
         consoleErrors.length = 0;
         const got = await captureOnce(page, site, viewport, url);
         if ("reason" in got) {
-          return { ...base, status: "unconfirmed", reason: got.reason, httpStatus: got.httpStatus, finalUrl: got.finalUrl, shots: n - 1, ...records() };
+          return { ...base, kind: "unconfirmed", reason: got.reason, httpStatus: got.httpStatus, finalUrl: got.finalUrl, shots: n - 1, ...records() };
         }
         if (prev) {
           const d = compare(prev.image, got.image, site.threshold);
           if (!d.changed) return finish(base, got, n, page.url(), records());
           if (n === MAX_SHOTS) {
             return {
-              ...base, status: "unconfirmed", reason: "unstable", finalUrl: page.url(), image: got.png,
+              ...base, kind: "unconfirmed", reason: "unstable", finalUrl: page.url(), image: got.png,
               unstableDiff: encodePng(drawRegions(got.image, d.regions)), shots: n, ...records(),
             };
           }
@@ -190,14 +191,14 @@ export async function shootPage(context: BrowserContext, log: NetLog, site: Site
     }
   }
   return {
-    ...base, status: "unconfirmed", reason: lastStatus ? "http_error" : "error", httpStatus: lastStatus, error: lastError,
+    ...base, kind: "unconfirmed", reason: lastStatus ? "http_error" : "error", httpStatus: lastStatus, error: lastError,
     shots: 0, ...lastRecords,
   };
 }
 
 function finish(base: Pick<Shot, "url" | "viewport">, got: Capture, shots: number, finalUrl: string, rec: Pick<Shot, "blocked" | "failedResources" | "consoleErrors">): Shot {
-  const reason = got.cut === "none" ? undefined : got.cut;
-  return { ...base, status: reason ? "unconfirmed" : "ok", ...(reason ? { reason } : {}), httpStatus: got.httpStatus, finalUrl, image: got.png, shots, ...rec };
+  const taken = { ...base, httpStatus: got.httpStatus, finalUrl, image: got.png, shots, ...rec };
+  return got.cut === "none" ? { ...taken, kind: "ok" } : { ...taken, kind: "unconfirmed", reason: got.cut };
 }
 
 /** 画面幅ごとに 1 ページずつ順に撮る。ページの間は 1 秒待つ。 */

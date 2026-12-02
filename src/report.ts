@@ -1,13 +1,13 @@
+import { assertNever } from "./assert-never.ts";
 import type { Viewport } from "./config.ts";
+import { PAGE_OUTCOMES, type PageOutcome, type PageRecord, type PageResult, type RunResult, type UnconfirmedPage } from "./result.ts";
 import type { UnconfirmedReason } from "./shoot.ts";
-import type { PageOutcome, PageResult, RunResult } from "./store.ts";
 import type { SitemapFailure } from "./urls.ts";
 
 export const VIEWPORT_LABEL: Record<Viewport, string> = { desktop: "PC", mobile: "スマホ", tablet: "タブレット" };
 export const OUTCOME_LABEL: Record<PageOutcome, string> = {
   changed: "変化あり", unconfirmed: "確認できなかった", new: "新しいページ", missing: "見つからなくなった", unchanged: "異常なし",
 };
-const ORDER: PageOutcome[] = ["changed", "unconfirmed", "new", "missing", "unchanged"];
 const REASON_LABEL: Record<UnconfirmedReason, string> = {
   http_error: "ページがエラーを返しました",
   off_origin: "別のサイトへ移動しました",
@@ -38,16 +38,17 @@ export function sitemapFailureText(f: SitemapFailure): string {
 
 /** run のフォルダの中の画像だけを相対パスで参照する、1 枚の HTML（poc.md 3.6）。 */
 export function renderReport(r: RunResult): string {
-  const counts = ORDER.map((o) => [o, r.pages.filter((p) => p.outcome === o).length] as const);
-  const summary = r.sitemapFailure
+  const pages = r.kind === "completed" ? r.pages : [];
+  const counts = PAGE_OUTCOMES.map((o) => [o, pages.filter((p) => p.kind === o).length] as const);
+  const summary = r.kind === "sitemap_failed"
     ? `<p class="bad">ページの一覧を取得できなかったため、チェックできませんでした。<br>${e(sitemapFailureText(r.sitemapFailure))}<br><code>${e(r.sitemapFailure.url)}</code></p>`
     : `<ul class="counts">${counts.map(([o, n]) => `<li class="${o}">${OUTCOME_LABEL[o]} <b>${n}</b> 件</li>`).join("")}</ul>`
       + (r.skippedCount ? `<p>件数の上限のため、${r.skippedCount} ページは撮っていません。</p>` : "")
       + (r.offOriginCount ? `<p>別のサイトの URL が ${r.offOriginCount} 件あり、撮っていません。</p>` : "");
-  const sections = ORDER.map((o) => {
-    const pages = r.pages.filter((p) => p.outcome === o);
-    if (pages.length === 0) return "";
-    return `<h2>${OUTCOME_LABEL[o]}（${pages.length} 件）</h2>${pages.map(card).join("")}`;
+  const sections = PAGE_OUTCOMES.map((o) => {
+    const group = pages.filter((p) => p.kind === o);
+    if (group.length === 0) return "";
+    return `<h2>${OUTCOME_LABEL[o]}（${group.length} 件）</h2>${group.map(card).join("")}`;
   }).join("");
   return `<!doctype html>
 <html lang="ja"><head><meta charset="utf-8">
@@ -73,33 +74,47 @@ ${sections}
 }
 
 function card(p: PageResult): string {
-  const imgs: string[] = [];
-  const fig = (file: string | undefined, label: string) => file && imgs.push(`<figure><img src="${e(file)}" alt="${e(label)}" loading="lazy"><figcaption>${e(label)}</figcaption></figure>`);
-  if (p.outcome === "changed") {
-    fig(p.files.before, "前（基準）");
-    fig(p.files.after, "後（今回）");
-    fig(p.files.diff, "違い（赤枠）");
-  } else if (p.outcome === "missing") {
-    fig(p.files.before, "前（基準）");
-  } else {
-    fig(p.files.after, "今回");
-    fig(p.files.diff, "揺れた場所（赤枠）");
+  switch (p.kind) {
+    case "changed":
+      return cardHtml(p, [fig(p.files.before, "前（基準）"), fig(p.files.after, "後（今回）"), fig(p.files.diff, "違い（赤枠）")], "", recordHtml(p));
+    case "unconfirmed":
+      return cardHtml(p, [fig(p.files.after, "今回"), fig(p.files.diff, "揺れた場所（赤枠）")], reasonHtml(p), recordHtml(p));
+    case "new":
+    case "unchanged":
+      return cardHtml(p, [fig(p.files.after, "今回")], "", recordHtml(p));
+    case "missing":
+      return cardHtml(p, [fig(p.files.before, "前（基準）")], "", "");
+    default:
+      return assertNever(p);
   }
-  const reason = p.reason ? `<p>${e(REASON_LABEL[p.reason])}${p.reason === "http_error" && p.httpStatus ? `（${e(p.httpStatus)}）` : ""}${p.finalUrl && p.reason === "off_origin" ? `<br>移動先: <code>${e(p.finalUrl)}</code>` : ""}</p>` : "";
-  const details = [
-    list("止めた通信", p.blocked?.total, p.blocked?.items.map((b) => `${b.method} ${b.url}`)),
-    list("読み込めなかったもの", p.failedResources?.total, p.failedResources?.items),
-    list("画面のエラー", p.consoleErrors?.total, p.consoleErrors?.items),
-    p.error ? `<p>詳細: <code>${e(p.error)}</code></p>` : "",
-  ].join("");
+}
+
+function cardHtml(p: PageResult, figs: string[], reason: string, details: string): string {
+  const imgs = figs.join("");
   return `<div class="card"><div class="url">${e(p.url)}</div><div>${e(VIEWPORT_LABEL[p.viewport])}</div>${reason}`
-    + (imgs.length ? `<div class="imgs">${imgs.join("")}</div>` : "")
+    + (imgs ? `<div class="imgs">${imgs}</div>` : "")
     + (details ? `<details><summary>詳しい記録</summary>${details}</details>` : "")
     + `</div>`;
 }
 
-function list(title: string, total: number | undefined, items: string[] | undefined): string {
-  if (!total || !items) return "";
+const fig = (file: string | undefined, label: string) =>
+  file ? `<figure><img src="${e(file)}" alt="${e(label)}" loading="lazy"><figcaption>${e(label)}</figcaption></figure>` : "";
+
+function reasonHtml(p: UnconfirmedPage): string {
+  return `<p>${e(REASON_LABEL[p.reason])}${p.reason === "http_error" && p.httpStatus ? `（${e(p.httpStatus)}）` : ""}${p.finalUrl && p.reason === "off_origin" ? `<br>移動先: <code>${e(p.finalUrl)}</code>` : ""}</p>`;
+}
+
+function recordHtml(p: PageRecord): string {
+  return [
+    list("止めた通信", p.blocked.total, p.blocked.items.map((b) => `${b.method} ${b.url}`)),
+    list("読み込めなかったもの", p.failedResources.total, p.failedResources.items),
+    list("画面のエラー", p.consoleErrors.total, p.consoleErrors.items),
+    p.error ? `<p>詳細: <code>${e(p.error)}</code></p>` : "",
+  ].join("");
+}
+
+function list(title: string, total: number, items: string[]): string {
+  if (!total) return "";
   const more = total > items.length ? `<li>ほか ${total - items.length} 件</li>` : "";
   return `<p>${e(title)}（${total} 件）</p><ul>${items.map((i) => `<li><code>${e(i)}</code></li>`).join("")}${more}</ul>`;
 }

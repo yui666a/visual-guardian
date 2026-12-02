@@ -19,7 +19,7 @@ function dots(count: number): Buffer {
 const image = dots(0);
 
 const okShot = {
-  url: "https://example.com/a", viewport: "desktop", status: "ok", image, shots: 1, httpStatus: 200,
+  url: "https://example.com/a", viewport: "desktop", kind: "ok", image, shots: 1, httpStatus: 200,
   blocked: { total: 0, items: [] }, failedResources: { total: 0, items: [] }, consoleErrors: { total: 0, items: [] },
 } as const satisfies Shot;
 
@@ -28,9 +28,9 @@ const names = (images: readonly { name: string }[]) => images.map((f) => f.name)
 
 test("撮影が確認できなかったページは、基準画像と比べずに unconfirmed とし、理由と撮れた画像・不安定の差の画像を残す", () => {
   const unstableDiff = Buffer.from("diff");
-  const shot = { ...okShot, status: "unconfirmed", reason: "unstable", unstableDiff } as const satisfies Shot;
+  const shot = { ...okShot, kind: "unconfirmed", reason: "unstable", unstableDiff } as const satisfies Shot;
   const { page, images } = judgeShot(shot, dots(1), OPT);
-  assert.equal(page.outcome, "unconfirmed");
+  assert.ok(page.kind === "unconfirmed");
   assert.equal(page.reason, "unstable");
   assert.deepEqual(page.files, { after: `${KEY}.png`, diff: `${KEY}.diff.png` });
   assert.deepEqual(images, [{ name: `${KEY}.png`, data: image }, { name: `${KEY}.diff.png`, data: unstableDiff }]);
@@ -38,9 +38,9 @@ test("撮影が確認できなかったページは、基準画像と比べず�
 
 test("画像が撮れずに確認できなかったページは、書く画像が無い", () => {
   const { image: _, ...noImage } = okShot;
-  const shot = { ...noImage, status: "unconfirmed", reason: "error", error: "timeout" } as const satisfies Shot;
+  const shot = { ...noImage, kind: "unconfirmed", reason: "error", error: "timeout" } as const satisfies Shot;
   const { page, images } = judgeShot(shot, undefined, OPT);
-  assert.equal(page.outcome, "unconfirmed");
+  assert.ok(page.kind === "unconfirmed");
   assert.equal(page.error, "timeout");
   assert.deepEqual(page.files, {});
   assert.deepEqual(images, []);
@@ -48,30 +48,30 @@ test("画像が撮れずに確認できなかったページは、書く画像�
 
 test("基準画像が無い（baselines.json に無い、または画像のファイルが無い）ページは new で、撮った画像だけを残す", () => {
   const { page, images } = judgeShot(okShot, undefined, OPT);
-  assert.equal(page.outcome, "new");
+  assert.equal(page.kind, "new");
   assert.deepEqual(page.files, { after: `${KEY}.png` });
   assert.deepEqual(names(images), [`${KEY}.png`]);
 });
 
 test("基準画像が PNG として読めない（途中までしか書かれていない）ページは new で、撮った結果を捨てない", () => {
   const { page, images } = judgeShot(okShot, Buffer.from("\x89PNG\r\n"), OPT);
-  assert.equal(page.outcome, "new");
+  assert.equal(page.kind, "new");
   assert.deepEqual(names(images), [`${KEY}.png`]);
 });
 
 test("基準画像と変わらないページは unchanged で、撮った画像だけを残す", () => {
   const { page, images } = judgeShot(okShot, dots(0), OPT);
-  assert.equal(page.outcome, "unchanged");
+  assert.equal(page.kind, "unchanged");
   assert.deepEqual(page.files, { after: `${KEY}.png` });
   assert.deepEqual(names(images), [`${KEY}.png`]);
-  assert.equal(page.regions, undefined);
+  assert.ok(!("regions" in page));
 });
 
 test("基準画像から変わったページは changed で、基準画像と差の画像も残し、領域は 50 件で切って総数を regionCount に残す", () => {
   const baseline = dots(60);
   const { page, images } = judgeShot(okShot, baseline, OPT);
-  assert.equal(page.outcome, "changed");
-  assert.equal(page.regions?.length, 50);
+  assert.ok(page.kind === "changed");
+  assert.equal(page.regions.length, 50);
   assert.equal(page.regionCount, 60);
   assert.deepEqual(page.files, { after: `${KEY}.png`, before: `${KEY}.before.png`, diff: `${KEY}.diff.png` });
   assert.deepEqual(names(images), [`${KEY}.png`, `${KEY}.before.png`, `${KEY}.diff.png`]);

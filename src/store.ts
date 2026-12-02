@@ -2,47 +2,8 @@ import { copyFile, cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/pr
 import { join } from "node:path";
 import { BaselineKey } from "./baseline-key.ts";
 import type { Viewport } from "./config.ts";
-import type { Region } from "./diff.ts";
+import type { RunResult } from "./result.ts";
 import { RunId } from "./run-id.ts";
-import type { Capped, UnconfirmedReason } from "./shoot.ts";
-import type { Blocked } from "./browser.ts";
-import type { SitemapFailure } from "./urls.ts";
-
-export type PageOutcome = "unchanged" | "changed" | "new" | "missing" | "unconfirmed";
-
-export type PageResult = {
-  key: BaselineKey;
-  url: string;
-  viewport: Viewport;
-  outcome: PageOutcome;
-  reason?: UnconfirmedReason;
-  httpStatus?: number;
-  finalUrl?: string;
-  error?: string;
-  /** 変化の領域（最大 50 件）と、切る前の件数 */
-  regions?: Region[];
-  regionCount?: number;
-  shots?: number;
-  blocked?: Capped<Blocked>;
-  failedResources?: Capped<string>;
-  consoleErrors?: Capped<string>;
-  /** run のフォルダの中の画像のファイル名 */
-  files: { after?: string; before?: string; diff?: string };
-};
-
-export type RunResult = {
-  runId: RunId;
-  siteId: string;
-  siteName: string;
-  startedAt: string;
-  finishedAt: string;
-  sitemapFailure?: SitemapFailure;
-  urlCount?: number;
-  selectedCount?: number;
-  offOriginCount?: number;
-  skippedCount?: number;
-  pages: PageResult[];
-};
 
 export type BaselineEntry = Readonly<{ url: string; viewport: Viewport; runId: RunId }>;
 export type Baselines = ReadonlyMap<BaselineKey, BaselineEntry>;
@@ -89,7 +50,14 @@ export async function adopt(siteId: string, rawRunId: string, now = new Date()):
   if (!parsed.success) throw new Error(`runId が不正です: ${rawRunId}`);
   const runId = parsed.data;
   const result = await readResult(siteId, runId);
-  if (result.sitemapFailure) throw new Error("ページの一覧を取得できなかった実行は採用できません");
+  switch (result.kind) {
+    case "completed":
+      break;
+    case "sitemap_failed":
+      throw new Error("ページの一覧を取得できなかった実行は採用できません");
+    default:
+      throw new Error("result.json の形が古いか壊れています。もう一度 run してください");
+  }
   const site = siteDir(siteId);
   const baselines = await readBaselines(siteId);
   const next = new Map(baselines);
@@ -106,11 +74,11 @@ export async function adopt(siteId: string, rawRunId: string, now = new Date()):
   let adopted = 0;
   let removed = 0;
   for (const p of result.pages) {
-    if ((p.outcome === "new" || p.outcome === "changed") && p.files.after) {
+    if (p.kind === "new" || p.kind === "changed") {
       await copyFile(join(runDir(siteId, runId), p.files.after), baselineFile(siteId, p.key));
       next.set(p.key, { url: p.url, viewport: p.viewport, runId });
       adopted++;
-    } else if (p.outcome === "missing") {
+    } else if (p.kind === "missing") {
       await rm(baselineFile(siteId, p.key), { force: true });
       next.delete(p.key);
       removed++;

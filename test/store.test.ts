@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import { BaselineKey } from "../src/baseline-key.ts";
 import { RunId } from "../src/run-id.ts";
-import { adopt, baselineFile, readBaselines, runDir, siteDir, type BaselineEntry, type RunResult } from "../src/store.ts";
+import type { PageRecord, RunResult } from "../src/result.ts";
+import { adopt, baselineFile, readBaselines, runDir, siteDir, type BaselineEntry } from "../src/store.ts";
 
 const SITE = "fx";
 const OLD_RUN = RunId.schema.parse("20261101-090000");
@@ -14,12 +15,13 @@ const NOW = new Date("2026-11-03T01:00:00.123Z");
 
 const entry = (path: string) => ({ url: `https://www.example.co.jp${path}`, viewport: "desktop", runId: OLD_RUN }) as const satisfies BaselineEntry;
 const key = (path: string) => BaselineKey.of(entry(path).url, "desktop");
+const record = { shots: 2, blocked: { total: 0, items: [] }, failedResources: { total: 0, items: [] }, consoleErrors: { total: 0, items: [] } } as const satisfies PageRecord;
 const result = {
-  runId: RUN, siteId: SITE, siteName: "テスト", startedAt: "2026-11-03T00:00:00Z", finishedAt: "2026-11-03T00:10:00Z",
+  kind: "completed", urlCount: 2, selectedCount: 2, offOriginCount: 0, skippedCount: 0, runId: RUN, siteId: SITE, siteName: "テスト", startedAt: "2026-11-03T00:00:00Z", finishedAt: "2026-11-03T00:10:00Z",
   pages: [
-    { key: key("/kept"), url: entry("/kept").url, viewport: "desktop", outcome: "changed", files: { after: `${key("/kept")}.png` } },
-    { key: key("/new"), url: entry("/new").url, viewport: "desktop", outcome: "new", files: { after: `${key("/new")}.png` } },
-    { key: key("/gone"), url: entry("/gone").url, viewport: "desktop", outcome: "missing", files: {} },
+    { key: key("/kept"), url: entry("/kept").url, viewport: "desktop", kind: "changed", ...record, files: { after: `${key("/kept")}.png`, before: `${key("/kept")}.before.png`, diff: `${key("/kept")}.diff.png` }, regions: [], regionCount: 0 },
+    { key: key("/new"), url: entry("/new").url, viewport: "desktop", kind: "new", ...record, files: { after: `${key("/new")}.png` } },
+    { key: key("/gone"), url: entry("/gone").url, viewport: "desktop", kind: "missing", files: {} },
   ],
 } as const satisfies RunResult;
 
