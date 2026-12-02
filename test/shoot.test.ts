@@ -3,7 +3,7 @@ import { after, before, test } from "node:test";
 import { Result } from "@praha/byethrow";
 import type { Browser } from "playwright";
 import { launch, newContext } from "../src/browser.ts";
-import { parseSite, type Viewport } from "../src/config.ts";
+import { parseSite, type SiteInput, type Viewport } from "../src/config.ts";
 import { decodePng } from "../src/diff.ts";
 import { shootPage, type Shot } from "../src/shoot.ts";
 import { startFixture } from "./fixture/server.ts";
@@ -14,9 +14,9 @@ before(async () => { fx = await startFixture(); browser = await launch(); });
 // before で起動に失敗しても、サーバーを閉じてテストのプロセスを終わらせる
 after(async () => { await browser?.close(); await fx?.close(); });
 
-const site = (extra: Record<string, unknown> = {}) => Result.unwrap(parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] }, ...extra }));
+const site = (extra: Partial<SiteInput> = {}) => Result.unwrap(parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] }, ...extra } as const satisfies SiteInput));
 
-async function shoot(path: string, opts: { viewport?: Viewport; extra?: Record<string, unknown> } = {}): Promise<Shot> {
+async function shoot(path: string, opts: { viewport?: Viewport; extra?: Partial<SiteInput> } = {}): Promise<Shot> {
   const s = site(opts.extra);
   const { context, log } = await newContext(browser, s, opts.viewport ?? "desktop");
   try {
@@ -164,7 +164,7 @@ test("画面より短いページは画面の高さで写る", async () => {
 });
 
 test("maxHeightPx ちょうどは撮れ、1px 超えると too_tall", async () => {
-  const extra = { threshold: { maxHeightPx: { desktop: 3000 } } };
+  const extra = { threshold: { maxHeightPx: { desktop: 3000 } } } as const satisfies Partial<SiteInput>;
   const ok = await shoot("/height-3000.html", { extra });
   assert.equal(ok.kind, "ok");
   assert.deepEqual(size(ok), [1440, 3000]);

@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Result } from "@praha/byethrow";
-import { parseSite } from "../src/config.ts";
+import { parseSite, type SiteInput } from "../src/config.ts";
 import { collectUrls, isExcluded, normalizeUrl, orderUrls, parseSitemap, sitemapFailureText, type Fetcher, type SitemapFailure } from "../src/urls.ts";
 
 const BASE = "https://www.example.co.jp/";
-const site = (pages: Record<string, unknown>) => Result.unwrap(parseSite({ id: "t", name: "t", baseUrl: BASE, pages }));
+const site = (pages: SiteInput["pages"]) => Result.unwrap(parseSite({ id: "t", name: "t", baseUrl: BASE, pages } as const satisfies SiteInput));
 
 const urlset = (...locs: string[]) =>
   `<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${locs.map((l) => `<url><loc>${l}</loc></url>`).join("")}</urlset>`;
@@ -86,7 +86,7 @@ test("循環する index は 2 回取得しない", async () => {
   assert.deepEqual(requested, [BASE + "i.xml", BASE + "j.xml", BASE + "u.xml"]);
 });
 
-const failsWith = async (pages: Record<string, unknown>, table: Parameters<typeof fakeFetch>[0], expected: Partial<SitemapFailure>) => {
+const failsWith = async (pages: SiteInput["pages"], table: Parameters<typeof fakeFetch>[0], expected: Partial<SitemapFailure>) => {
   const r = await collectUrls(site(pages), new Set(), fakeFetch(table).fetcher);
   assert.ok(Result.isFailure(r), "失敗になるはず");
   assert.partialDeepStrictEqual(r.error, expected);

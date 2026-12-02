@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { compare, decodePng, drawRegions, encodePng, type Image } from "../src/diff.ts";
+import { compare, decodePng, drawRegions, encodePng, type DiffOptions, type Image } from "../src/diff.ts";
 
-const OPT = { pixelThreshold: 0.1, shiftTolerancePx: 1, dilatePx: 8, minRegionPx: 400 };
-type RGB = [number, number, number];
-const WHITE: RGB = [255, 255, 255];
-const BLACK: RGB = [0, 0, 0];
+const OPT = { pixelThreshold: 0.1, shiftTolerancePx: 1, dilatePx: 8, minRegionPx: 400 } as const satisfies DiffOptions;
+type RGB = readonly [number, number, number];
+const WHITE = [255, 255, 255] as const satisfies RGB;
+const BLACK = [0, 0, 0] as const satisfies RGB;
 
 function blank(width: number, height: number, c: RGB = WHITE): Image {
   const data = new Uint8Array(width * height * 4);

@@ -6,7 +6,7 @@ import { after, before, beforeEach, test } from "node:test";
 import { Result } from "@praha/byethrow";
 import { BaselineKey } from "../src/baseline-key.ts";
 import { RunId } from "../src/run-id.ts";
-import type { PageRecord, RunResult } from "../src/result.ts";
+import type { PageRecord, PageResult, RunResult } from "../src/result.ts";
 import { adopt, adoptErrorText, baselineFile, readBaselines, readResult, runDir, siteDir, type BaselineEntry } from "../src/store.ts";
 
 const SITE = "fx";
@@ -167,7 +167,7 @@ test("baselines.json が無ければ、基準画像は 0 件", async () => {
 });
 
 test("run が書く 5 種類のページと、サイトマップの失敗を、書いたまま読み戻せる", async () => {
-  const id = (path: string) => ({ key: key(path), url: entry(path).url, viewport: "desktop" }) as const;
+  const id = (path: string) => ({ key: key(path), url: entry(path).url, viewport: "desktop" }) as const satisfies Pick<PageResult, "key" | "url" | "viewport">;
   // 撮れなかったページの shots と、応答が無いときの httpStatus は 0 になる
   const written = {
     ...result, pages: [

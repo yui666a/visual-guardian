@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { BaselineKey } from "../src/baseline-key.ts";
+import type { SiteInput } from "../src/config.ts";
 import type { PageRecord, RunResult } from "../src/result.ts";
 import { RunId } from "../src/run-id.ts";
 
@@ -36,7 +37,7 @@ const RUN = RunId.schema.parse("20261103-090000");
 const url = "https://www.example.co.jp/new";
 const key = BaselineKey.of(url, "desktop");
 const record = { shots: 2, blocked: { total: 0, items: [] }, failedResources: { total: 0, items: [] }, consoleErrors: { total: 0, items: [] } } as const satisfies PageRecord;
-const head = { runId: RUN, siteId: "fx", siteName: "テスト", startedAt: "2026-11-03T00:00:00Z", finishedAt: "2026-11-03T00:10:00Z" } as const;
+const head = { runId: RUN, siteId: "fx", siteName: "テスト", startedAt: "2026-11-03T00:00:00Z", finishedAt: "2026-11-03T00:10:00Z" } as const satisfies Pick<RunResult, "runId" | "siteId" | "siteName" | "startedAt" | "finishedAt">;
 const completed = {
   kind: "completed", ...head, urlCount: 1, selectedCount: 1, offOriginCount: 0, skippedCount: 0,
   pages: [{ ...record, key, url, viewport: "desktop", kind: "new", files: { after: `${key}.png` } }],
@@ -49,7 +50,7 @@ async function siteWithRun(t: TestContext, result?: RunResult): Promise<string> 
   const runDir = join(cwd, "data/fx/runs", RUN);
   await mkdir(join(cwd, "config/sites"), { recursive: true });
   // 127.0.0.1:1 にはつながらないので、run はサイトマップの失敗で終わる
-  await writeFile(join(cwd, "config/sites/fx.yaml"), JSON.stringify({ id: "fx", name: "テスト", baseUrl: "http://127.0.0.1:1", pages: { sitemap: "/sitemap.xml" } }));
+  await writeFile(join(cwd, "config/sites/fx.yaml"), JSON.stringify({ id: "fx", name: "テスト", baseUrl: "http://127.0.0.1:1", pages: { sitemap: "/sitemap.xml" } } as const satisfies SiteInput));
   await mkdir(runDir, { recursive: true });
   await writeFile(join(runDir, `${key}.png`), "new");
   if (result) await writeFile(join(runDir, "result.json"), JSON.stringify(result));

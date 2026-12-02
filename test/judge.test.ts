@@ -116,7 +116,7 @@ test("missing のページは、基準画像の写しがあればそのファイ
 });
 
 const record = { shots: 2, blocked: { total: 0, items: [] }, failedResources: { total: 0, items: [] }, consoleErrors: { total: 0, items: [] } } as const satisfies PageRecord;
-const pageOf = (path: string) => ({ key: keyOf(path), url: URL_OF(path), viewport: "desktop" }) as const;
+const pageOf = (path: string) => ({ key: keyOf(path), url: URL_OF(path), viewport: "desktop" }) as const satisfies Pick<PageResult, "key" | "url" | "viewport">;
 const newPage = { ...pageOf("/new"), ...record, kind: "new", files: { after: "new.png" } } as const satisfies PageResult;
 const changedPage = { ...pageOf("/changed"), ...record, kind: "changed", files: { after: "changed.png", before: "b.png", diff: "d.png" }, regions: [], regionCount: 1 } as const satisfies PageResult;
 const missingGone = { ...pageOf("/gone"), kind: "missing", files: {} } as const satisfies PageResult;

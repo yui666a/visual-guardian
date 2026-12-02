@@ -7,7 +7,7 @@ import type { PageRecord, PageResult, RunResult } from "../src/result.ts";
 import { RunId } from "../src/run-id.ts";
 
 const url = "https://www.example.co.jp/a";
-const id = { key: BaselineKey.of(url, "desktop"), url, viewport: "desktop" } as const;
+const id = { key: BaselineKey.of(url, "desktop"), url, viewport: "desktop" } as const satisfies Pick<PageResult, "key" | "url" | "viewport">;
 const record = { shots: 2, blocked: { total: 0, items: [] }, failedResources: { total: 0, items: [] }, consoleErrors: { total: 0, items: [] } } as const satisfies PageRecord;
 
 const changed = { ...id, ...record, kind: "changed", files: { after: "a.png", before: "b.png", diff: "d.png" }, regions: [], regionCount: 1 } as const satisfies PageResult;
