@@ -12,7 +12,7 @@ const BODY = `<!doctype html><html><head><meta charset="utf-8"><style>
   body { margin: 0 } .r, .before::before { display: block; height: 1000px; background: #f00; content: "" } .keep { height: 1000px; background: #00f }
 </style></head><body>
 <div class="r" data-x="a}b;{"></div><div class="r sm:hidden"></div><div class="r 日本語"></div>
-<div class="before"></div><div class="r"><img alt="" src="data:,"></div><div class="keep"></div><div class="r last"></div>
+<div class="before"></div><vg-unset class="r"></vg-unset><div class="r"><img alt="" src="data:,"></div><div class="keep"></div><div class="r last"></div>
 </body></html>`;
 
 let fx: Awaited<ReturnType<typeof startFixture>>;
@@ -39,7 +39,7 @@ async function shootWithIgnore(ignore: { selector: string; mode: string }[]): Pr
 for (const selector of [
   "x {} h1 { color: red } y", "h1 { color: red; & y", "a}", "@media print", " ",
   "text=foo", ".a >> .b",
-  "a /*", '[a="b', ":is(a", ":where(&,&[", "--x:is(",
+  ":not(*)", "a /*", '[a="b', ":is(a", ":where(&,&[", "--x:is(",
 ]) {
   test(`remove に CSS の selector でない ${JSON.stringify(selector)} を書くと、サイトを開かずに error にし、理由に selector を残す`, async () => {
     const { shot, hits } = await shootWithRemove(".keep", selector, ".last");
@@ -49,7 +49,7 @@ for (const selector of [
 }
 
 test("CSS の記号を含む selector や疑似要素も、その要素だけを消し、後ろの remove も効く", async () => {
-  const { shot } = await shootWithRemove('[data-x="a}b;{"]', ".sm\\:hidden", ".日本語", ".none, .before::before", ":has(> img):not(body, html)", ".last");
+  const { shot } = await shootWithRemove('[data-x="a}b;{"]', ".sm\\:hidden", ".日本語", ".none, .before::before", "vg-unset", ":has(> img):not(body, html)", ".last");
   assert.equal(shot.status, "ok");
   const img = decodePng(shot.image!);
   assert.equal(img.height, 1000, "残るのは青の 1000px だけ");

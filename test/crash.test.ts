@@ -78,6 +78,19 @@ test("始める前にブラウザが落ちていたら、ページを開こう�
   await assert.rejects(shootPage(stuck, log, s, "desktop", url("/")), gone("/"));
 }));
 
+test("切断の知らせより先に撮影の結果が返っても、ブラウザが落ちていれば例外にする", LIMIT, () => withBrowser(async ({ browser, context, log, s, crash }) => {
+  // 切断の知らせだけが届かないブラウザ
+  const unnotified = Object.create(browser, { once: { value: () => browser } });
+  const late = Object.create(context, {
+    browser: { value: () => unnotified },
+    newPage: { value: async () => {
+      if (browser.isConnected()) await crash();
+      throw new Error("開けない");
+    } },
+  });
+  await assert.rejects(shootPage(late, log, s, "desktop", url("/")), gone("/"));
+}));
+
 test("newPage の失敗と 5xx は、再試行の後そのページの結果になり、失敗の文の 1 行目を残す", LIMIT, () => withBrowser(async ({ context, log, s }) => {
   let opened = 0;
   const failing = withNewPage(context, async () => { opened++; throw new Error("開けない\n2 行目"); });
@@ -91,14 +104,17 @@ test("描画のプロセスだけが落ちたページは、再試行の後 erro
   // 受け手の数を返す関数は、Playwright の型に無い
   const listeners = (): unknown => Reflect.apply(Reflect.get(browser, "listenerCount"), browser, ["disconnected"]);
   const listenersBefore = listeners();
-  let crashes = true;
-  context.on("page", (p) => p.once("load", () => {
-    if (crashes) void context.newCDPSession(p).then((c) => c.send("Page.crash")).catch(() => {});
-  }));
-  const before = hitsOf("/a");
-  const shot = await shootPage(context, log, s, "desktop", url("/a"));
-  assert.deepEqual([shot.status, shot.reason, hitsOf("/a") - before], ["unconfirmed", "error", 3]);
-  crashes = false;
+  let opened = 0;
+  const crashing = withNewPage(context, async () => {
+    opened++;
+    const p = await context.newPage();
+    // load の後につなぐと、落とす前に撮り終えることがある
+    const cdp = await context.newCDPSession(p);
+    p.on("load", () => void cdp.send("Page.crash").catch(() => {}));
+    return p;
+  });
+  const shot = await shootPage(crashing, log, s, "desktop", url("/a"));
+  assert.deepEqual([shot.status, shot.reason, opened], ["unconfirmed", "error", 3]);
   assert.equal((await shootPage(context, log, s, "desktop", url("/c"))).status, "ok");
   assert.equal(listeners(), listenersBefore, "切断の受け手を残さない");
 }));
@@ -130,7 +146,7 @@ function chromiumChildren(parent: number): number[] {
   });
 }
 
-test("vg run の途中でブラウザが落ちると、終了コード 1 で止まり、残りのページを開かず、結果を書かない", LIMIT, async (t) => {
+test("vg run の途中でブラウザが落ちると、終了コード 1 で止まり、残りのページを開かず、結果も通知も出さない", LIMIT, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "vg-crash-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const crashSite = await startFixture({ ...ok, "/b": () => chromiumChildren(child.pid!).forEach((pid) => process.kill(pid, "SIGKILL")) });
@@ -142,13 +158,17 @@ test("vg run の途中でブラウザが落ちると、終了コード 1 で止�
   const vg = (...args: string[]) => spawn(process.execPath, [fileURLToPath(new URL("../src/cli.ts", import.meta.url)), ...args], { cwd: dir, env });
   const child = vg("run", "--site", "crash");
   t.after(() => { child.kill("SIGKILL"); });
+  let stdout = "";
   let stderr = "";
+  // webhook が無いので、通知を送ると標準出力に出る
+  child.stdout.on("data", (d) => { stdout += d; });
   child.stderr.on("data", (d) => { stderr += d; });
   const code = await new Promise((done) => child.on("close", done));
 
   assert.equal(code, 1);
   assert.ok(stderr.includes(`止まりました: 撮影中にブラウザが落ちました（desktop ${crashSite.baseUrl}b）`), stderr);
   assert.match(stderr, /もう一度 run してください/);
+  assert.equal(stdout, "");
   assert.deepEqual(crashSite.hits.map((h) => h.path).filter((p) => p === "/b" || p === "/c"), ["/b"]);
   const runs = await readdir(join(dir, "data/crash/runs"));
   const files = await readdir(join(dir, "data/crash/runs", runs[0]));

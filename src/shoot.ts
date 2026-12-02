@@ -60,11 +60,12 @@ async function buildRemoveCss(page: Page, selectors: string[]): Promise<string> 
   return page.evaluate((list) => list.map((selector) => {
     const css = `${selector} { display: none !important; }`;
     const sheet = new CSSStyleSheet();
-    sheet.replaceSync("vg-unset {}");
+    // 目印を要素の名前にしないのは、同じ名前の selector まで弾くため。:not(*) はどの要素にも当たらない
+    sheet.replaceSync(":not(*) {}");
     const rule = sheet.cssRules[0];
     if (rule instanceof CSSStyleRule) rule.selectorText = selector;
-    const isSelector = rule instanceof CSSStyleRule && rule.selectorText !== "vg-unset";
-    // selectorText は閉じ忘れを補って受け付けるので、後ろの規則を壊さないことも確かめる
+    const isSelector = rule instanceof CSSStyleRule && rule.selectorText !== ":not(*)";
+    // selectorText だけで済ませないのは、閉じ忘れ（a /*）も補って受け付けるため
     sheet.replaceSync(`${css}\nvg-end {}`);
     if (!isSelector || sheet.cssRules.length !== 2) throw new Error(`ignore の selector を CSS として読めません: ${JSON.stringify(selector)}`);
     return css;
@@ -83,7 +84,7 @@ async function measure(page: Page, removeCss: string): Promise<{ w: number; h: n
     style.remove();
     return { w, h };
   }, removeCss);
-  // サイトの JS が Math.max などを書き換えると、数でない値が返る
+  // 戻り値の型を信じないのは、サイトの JS が Math.max などを書き換えられるため
   if (!Number.isFinite(size.w) || !Number.isFinite(size.h)) throw new Error("ページの大きさを測れませんでした");
   return size;
 }
