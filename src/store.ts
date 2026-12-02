@@ -72,7 +72,7 @@ function parseFile<T>(path: string, json: string, schema: z.ZodType<T>, remedy: 
   return parsed.data;
 }
 
-const BASELINES_REMEDY = "手で直した箇所があれば元に戻してください。できなければ、最後に採用した run の退避から README の「採用を取り消す」の手順で戻し、その run をもう一度 adopt してください";
+const BASELINES_REMEDY = "手で直した箇所があれば元に戻してください。できなければ、最後に採用した run の退避から README の「採用を取り消す」の手順で戻してください。その採用を取り消していなければ、続けてその run をもう一度 adopt してください（adopt できなければ、もう一度 run してください）";
 const RESULT_REMEDY = "もう一度 run してください";
 
 /** 基準画像の一覧。baselines.json が無ければ空。 */

@@ -44,19 +44,21 @@ export function buildMessage(r: RunResult): string {
   return [`${head}${r.pages.length === 0 ? "撮れたページがありません" : counts.join(" / ")}`, ...lines, `結果の画面: ${code(reportPath)}`].join("\n");
 }
 
-const envSchema = z.object({
-  VG_MATTERMOST_WEBHOOK: z.union([z.literal("").transform(() => undefined), z.url({ protocol: /^https?$/ })]).optional(),
-  VG_MATTERMOST_CHANNEL: z.string().transform((s) => s || undefined).optional(),
-});
+const envSchema = z
+  .object({
+    VG_MATTERMOST_WEBHOOK: z.union([z.literal("").transform(() => undefined), z.url({ protocol: /^https?$/ })]).optional(),
+    VG_MATTERMOST_CHANNEL: z.string().transform((s) => s || undefined).optional(),
+  })
+  .transform((env) => ({ webhook: env.VG_MATTERMOST_WEBHOOK, channel: env.VG_MATTERMOST_CHANNEL }));
 /** 投稿先。webhook が無ければ投稿しない。 */
-export type NotifyEnv = Readonly<{ webhook?: string; channel?: string }>;
+export type NotifyEnv = Readonly<Partial<z.infer<typeof envSchema>>>;
 // 値を持たないのは、webhook の URL が投稿の認証情報で、エラーの文に出さないため
 export type NotifyEnvError = Readonly<{ kind: "invalid_env"; names: readonly string[] }>;
 
 export function parseNotifyEnv(env: NodeJS.ProcessEnv): Result.Result<NotifyEnv, NotifyEnvError> {
   const parsed = envSchema.safeParse(env);
   if (!parsed.success) return Result.fail({ kind: "invalid_env", names: [...new Set(parsed.error.issues.map((i) => String(i.path[0])))] });
-  return Result.succeed({ webhook: parsed.data.VG_MATTERMOST_WEBHOOK, channel: parsed.data.VG_MATTERMOST_CHANNEL });
+  return Result.succeed(parsed.data);
 }
 
 export function notifyEnvErrorText(e: NotifyEnvError): string {

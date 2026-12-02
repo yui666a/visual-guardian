@@ -152,7 +152,7 @@ for (const [name, json, message] of brokenBaselines) {
       await assert.rejects(read(), (e: Error) => {
         assert.match(e.message, message);
         assert.match(e.message, /^data\/fx\/baselines\.json /);
-        assert.match(e.message, /README の「採用を取り消す」の手順で戻し、その run をもう一度 adopt してください$/);
+        assert.match(e.message, /README の「採用を取り消す」の手順で戻してください。その採用を取り消していなければ、続けてその run をもう一度 adopt してください（adopt できなければ、もう一度 run してください）$/);
         return true;
       });
     }
