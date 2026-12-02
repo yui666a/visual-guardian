@@ -123,8 +123,9 @@ test("run のフォルダを作った後に止まったら、もう一度 run �
 
 test("run のフォルダを作る前に止まったら、途中で止まった run は無いので、やり直しを案内しない", async (t) => {
   const cwd = await siteWithRun(t);
-  await rm(join(cwd, "data"), { recursive: true });
-  await writeFile(join(cwd, "data"), "x");
+  // 一覧は読めて、run のフォルダを作るところで止まるように、runs/ の場所をファイルにする
+  await rm(join(cwd, "data/fx/runs"), { recursive: true });
+  await writeFile(join(cwd, "data/fx/runs"), "x");
   const r = start(cwd, ["run", "--site", "fx"]);
   assert.match(r.stderr, /^止まりました: .+\n$/);
   assert.doesNotMatch(r.stderr, /もう一度 run/);

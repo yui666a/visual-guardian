@@ -41,7 +41,7 @@ export type UnconfirmedPage = PageId & PageRecord & Readonly<{ kind: "unconfirme
 export type PageResult = ChangedPage | UnconfirmedPage | NewPage | MissingPage | UnchangedPage;
 
 type NotCovered<T extends never> = T;
-// 並びと PageResult を別々に書いたままにしないのは、片方にだけ種類を足すと、そのページが結果の画面と件数から黙って消えるため
+// 並びと PageResult を照合せずに別々に書かないのは、片方にだけ種類を足すと、そのページが結果の画面と件数から黙って消えるため
 export type _AllOutcomesListed = NotCovered<Exclude<PageResult["kind"], PageOutcome> | Exclude<PageOutcome, PageResult["kind"]>>;
 
 type RunHead = Readonly<{ runId: RunId; siteId: string; siteName: string; startedAt: string; finishedAt: string }>;
