@@ -51,3 +51,19 @@ test("結果は、変化あり・確認できなかった・新しい・見つ�
   const html = renderReport(run([unchanged, missing, added, failed, changed]));
   assert.deepEqual([...html.matchAll(/<h2>([^（]+)（1 件）<\/h2>/g)].map((m) => m[1]), ["変化あり", "確認できなかった", "新しいページ", "見つからなくなった", "異常なし"]);
 });
+
+test("件数の上限で撮らなかったページと、別のサイトの URL の数を、画面に出す", () => {
+  const html = renderReport({ ...run([unchanged]), skippedCount: 3, offOriginCount: 2 });
+  assert.match(html, /件数の上限のため、3 ページは撮っていません。/);
+  assert.match(html, /別のサイトの URL が 2 件あり、撮っていません。/);
+});
+
+test("撮ったページは、どの結果でも詳しい記録を出す", () => {
+  const consoleErrors = { total: 1, items: ["boom"] };
+  for (const page of [changed, unstable, added, unchanged]) assert.match(renderReport(run([{ ...page, consoleErrors }])), /画面のエラー（1 件）.*boom/, page.kind);
+});
+
+test("別のサイトへ移動したページは、移動先を出す", () => {
+  const moved = { ...id, ...record, kind: "unconfirmed", reason: "off_origin", finalUrl: "https://other.example/x", files: {} } as const satisfies PageResult;
+  assert.match(renderReport(run([moved])), /別のサイトへ移動しました<br>移動先: <code>https:\/\/other\.example\/x<\/code>/);
+});

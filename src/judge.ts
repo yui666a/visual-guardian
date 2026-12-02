@@ -34,42 +34,46 @@ export function judgeShot(shot: Shot, baselinePng: Buffer | undefined, opt: Diff
     ...(shot.error ? { error: shot.error } : {}),
     blocked: shot.blocked, failedResources: shot.failedResources, consoleErrors: shot.consoleErrors,
   };
-  if (shot.kind === "unconfirmed") {
-    switch (shot.reason) {
-      case "unstable":
-        return {
-          page: { ...page, kind: "unconfirmed", reason: shot.reason, files: { after: name.after, diff: name.diff } },
-          images: [{ name: name.after, data: shot.image }, { name: name.diff, data: shot.unstableDiff }],
-        };
-      case "too_tall":
-      case "too_large":
-        return {
-          page: { ...page, kind: "unconfirmed", reason: shot.reason, files: { after: name.after } },
-          images: [{ name: name.after, data: shot.image }],
-        };
-      case "http_error":
-      case "off_origin":
-      case "error":
-        return { page: { ...page, kind: "unconfirmed", reason: shot.reason, files: {} }, images: [] };
-      default:
-        return assertNever(shot);
+  switch (shot.kind) {
+    case "ok": {
+      const after = { name: name.after, data: shot.image };
+      // 読めない基準画像（adopt を途中で止めて壊れた PNG）は、基準画像が無いものとして扱い、撮った結果を捨てない
+      const before = baselinePng ? tryDecode(baselinePng) : undefined;
+      if (!baselinePng || !before) return { page: { ...page, kind: "new", files: { after: name.after } }, images: [after] };
+      const taken = decodePng(shot.image);
+      const d = compare(before, taken, opt);
+      if (!d.changed) return { page: { ...page, kind: "unchanged", files: { after: name.after } }, images: [after] };
+      return {
+        page: {
+          ...page, kind: "changed", files: { after: name.after, before: name.before, diff: name.diff },
+          regions: d.regions.slice(0, REGION_LIMIT), regionCount: d.regions.length,
+        },
+        images: [after, { name: name.before, data: baselinePng }, { name: name.diff, data: encodePng(drawRegions(taken, d.regions)) }],
+      };
     }
+    case "unconfirmed":
+      switch (shot.reason) {
+        case "unstable":
+          return {
+            page: { ...page, kind: "unconfirmed", reason: shot.reason, files: { after: name.after, diff: name.diff } },
+            images: [{ name: name.after, data: shot.image }, { name: name.diff, data: shot.unstableDiff }],
+          };
+        case "too_tall":
+        case "too_large":
+          return {
+            page: { ...page, kind: "unconfirmed", reason: shot.reason, files: { after: name.after } },
+            images: [{ name: name.after, data: shot.image }],
+          };
+        case "http_error":
+        case "off_origin":
+        case "error":
+          return { page: { ...page, kind: "unconfirmed", reason: shot.reason, files: {} }, images: [] };
+        default:
+          return assertNever(shot);
+      }
+    default:
+      return assertNever(shot);
   }
-
-  const after = { name: name.after, data: shot.image };
-  // 読めない基準画像（adopt を途中で止めて壊れた PNG）は、基準画像が無いものとして扱い、撮った結果を捨てない
-  const before = baselinePng ? tryDecode(baselinePng) : undefined;
-  if (!baselinePng || !before) return { page: { ...page, kind: "new", files: { after: name.after } }, images: [after] };
-  const taken = decodePng(shot.image);
-  const d = compare(before, taken, opt);
-  if (!d.changed) return { page: { ...page, kind: "unchanged", files: { after: name.after } }, images: [after] };
-  return {
-    page: {
-      ...page, kind: "changed", files: { after: name.after, before: name.before, diff: name.diff },
-      regions: d.regions.slice(0, REGION_LIMIT), regionCount: d.regions.length,
-    },
-    images: [after, { name: name.before, data: baselinePng }, { name: name.diff, data: encodePng(drawRegions(taken, d.regions)) }],
-  };
 }
 
 export type MissingEntry = Readonly<{ key: BaselineKey; url: string; viewport: Viewport }>;

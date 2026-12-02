@@ -123,6 +123,7 @@ test("run → adopt → run の一周", async (t) => {
     assert.ok(failed.kind === "sitemap_failed");
     assert.ok(!("pages" in failed));
     assert.equal(failed.sitemapFailure.status, 503);
+    assert.equal(exitCode(failed, true), 1, "通知を送れても 1");
     assert.match(buildMessage(failed), /^チェックできませんでした（テスト）：ページの一覧を取得できませんでした\n- `.+sitemap\.xml` サーバーがエラーを返しました（503）$/);
     await assert.rejects(adopt("fx", failed.runId, now()), /採用できません/);
   });
