@@ -1,0 +1,147 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import type { Browser, BrowserContext } from "playwright";
+import { launch, newContext, type NetLog } from "../src/browser.ts";
+import { parseSite, type SiteConfig } from "../src/config.ts";
+import { shootPage } from "../src/shoot.ts";
+import { startFixture } from "./fixture/server.ts";
+
+// 壊れた実装では撮影が返らなくなるので、テストの全体を止めないように期限を付ける
+const LIMIT = { timeout: 60_000 };
+
+const html = (body: string) => `<!doctype html><html><head><meta charset="utf-8"></head><body>${body}</body></html>`;
+const ok: Parameters<typeof startFixture>[0] = Object.fromEntries(
+  ["/", "/a", "/c"].map((p) => [p, (_q, r) => { r.writeHead(200, { "content-type": "text/html; charset=utf-8" }); r.end(html(`<h1>${p}</h1>`)); }]),
+);
+const page = (body: string): NonNullable<typeof ok>[string] => (_q, r) => { r.writeHead(200, { "content-type": "text/html; charset=utf-8" }); r.end(html(body)); };
+
+let onHang = () => {};
+let fx: Awaited<ReturnType<typeof startFixture>>;
+before(async () => {
+  fx = await startFixture({
+    ...ok,
+    "/hang": () => onHang(),
+    "/broken-then": page(`<h1>壊す</h1><script>Object.prototype.then = (f) => f(undefined)</script>`),
+    "/broken-measure": page(`<h1>壊す</h1><script>let n = 0; const c = document.createElement.bind(document);
+      document.createElement = (t, ...a) => { if (t === "style" && ++n === 2) Math.max = () => NaN; return c(t, ...a); };</script>`),
+  });
+});
+after(async () => { await fx?.close(); });
+
+const site = () => parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] } });
+const url = (path: string) => new URL(path, fx.baseUrl).href;
+const hitsOf = (path: string) => fx.hits.filter((h) => h.path === path).length;
+const gone = (path: string) => ({ message: `撮影中にブラウザが落ちました（desktop ${url(path)}）` });
+
+/** ブラウザを起動して渡し、終わったら必ず閉じる。crash はブラウザの本体を落とす。 */
+async function withBrowser(run: (env: { browser: Browser; context: BrowserContext; log: NetLog; s: SiteConfig; crash: () => Promise<void> }) => Promise<void>): Promise<void> {
+  const browser = await launch();
+  try {
+    const s = site();
+    const { context, log } = await newContext(browser, s, "desktop");
+    const cdp = await browser.newBrowserCDPSession();
+    const crash = async () => {
+      const down = new Promise((done) => browser.once("disconnected", done));
+      void cdp.send("Browser.crash").catch(() => {});
+      await down;
+    };
+    await run({ browser, context, log, s, crash });
+  } finally {
+    await browser.close();
+  }
+}
+
+/** newPage だけを差し替えたコンテキスト。 */
+const withNewPage = (context: BrowserContext, newPage: BrowserContext["newPage"]): BrowserContext =>
+  Object.create(context, { newPage: { value: newPage } });
+
+test("読み込みの最中にブラウザが落ちたら、再試行せずに例外にする", LIMIT, () => withBrowser(async ({ context, log, s, crash }) => {
+  onHang = () => void crash();
+  await assert.rejects(shootPage(context, log, s, "desktop", url("/hang")), gone("/hang"));
+  assert.equal(hitsOf("/hang"), 1);
+}));
+
+test("newPage が返らないままブラウザが落ちても、例外にする", LIMIT, () => withBrowser(async ({ context, log, s, crash }) => {
+  const stuck = withNewPage(context, () => { void crash(); return new Promise(() => {}); });
+  await assert.rejects(shootPage(stuck, log, s, "desktop", url("/")), gone("/"));
+}));
+
+test("始める前にブラウザが落ちていたら、ページを開こうとせずに例外にする", LIMIT, () => withBrowser(async ({ context, log, s, crash }) => {
+  await crash();
+  const stuck = withNewPage(context, () => new Promise(() => {}));
+  await assert.rejects(shootPage(stuck, log, s, "desktop", url("/")), gone("/"));
+}));
+
+test("描画のプロセスだけが落ちたページは、再試行の後 error になり、次のページは撮れる", LIMIT, () => withBrowser(async ({ browser, context, log, s }) => {
+  // 受け手の数を返す関数は、Playwright の型に無い
+  const listeners = (): unknown => Reflect.apply(Reflect.get(browser, "listenerCount"), browser, ["disconnected"]);
+  const listenersBefore = listeners();
+  let crashes = true;
+  context.on("page", (p) => p.once("load", () => {
+    if (crashes) void context.newCDPSession(p).then((c) => c.send("Page.crash")).catch(() => {});
+  }));
+  const before = hitsOf("/a");
+  const shot = await shootPage(context, log, s, "desktop", url("/a"));
+  assert.deepEqual([shot.status, shot.reason, hitsOf("/a") - before], ["unconfirmed", "error", 3]);
+  crashes = false;
+  assert.equal((await shootPage(context, log, s, "desktop", url("/c"))).status, "ok");
+  assert.equal(listeners(), listenersBefore, "切断の受け手を残さない");
+}));
+
+test("サイトの JS が測った寸法を壊しても、そのページの error にして例外にしない", LIMIT, () => withBrowser(async ({ context, log, s }) => {
+  for (const path of ["/broken-then", "/broken-measure"]) {
+    const shot = await shootPage(context, log, s, "desktop", url(path));
+    assert.deepEqual([shot.status, shot.reason, hitsOf(path)], ["unconfirmed", "error", 3], path);
+  }
+}));
+
+test("ページの外の例外（撮った PNG の復号）は、再試行せずにそのまま投げる", LIMIT, () => withBrowser(async ({ context, log, s }) => {
+  const broken = withNewPage(context, async () => {
+    const p = await context.newPage();
+    p.screenshot = async () => Buffer.from("PNG ではない");
+    return p;
+  });
+  const before = hitsOf("/c");
+  await assert.rejects(shootPage(broken, log, s, "desktop", url("/c")), (e: Error) => !e.message.includes("ブラウザが落ちました"));
+  assert.equal(hitsOf("/c") - before, 1);
+  assert.equal(context.pages().length, 0, "ページは閉じる");
+}));
+
+/** parent を親に持つ Chromium（起動したブラウザの本体）の pid。ほかの Chromium には触らない。 */
+function chromiumChildren(parent: number): number[] {
+  return execFileSync("ps", ["-A", "-o", "pid=,ppid=,command="], { encoding: "utf8" }).split("\n").flatMap((line) => {
+    const [pid, ppid, ...command] = line.trim().split(/\s+/);
+    return Number(ppid) === parent && /chrom|headless/i.test(command.join(" ")) ? [Number(pid)] : [];
+  });
+}
+
+test("vg run の途中でブラウザが落ちると、終了コード 1 で止まり、残りのページを開かず、結果を書かない", LIMIT, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "vg-crash-"));
+  const crashSite = await startFixture({ ...ok, "/b": () => chromiumChildren(child.pid!).forEach((pid) => process.kill(pid, "SIGKILL")) });
+  // 実装が壊れて run が最後まで進んだときに、本物の通知を送らない
+  const { VG_MATTERMOST_WEBHOOK: _webhook, ...env } = process.env;
+  await mkdir(join(dir, "config/sites"), { recursive: true });
+  await writeFile(join(dir, "config/sites/crash.yaml"), `id: crash\nname: テスト\nbaseUrl: ${crashSite.baseUrl}\npages: { include: [/a, /b, /c] }\nviewports: [desktop]\n`);
+  const vg = (...args: string[]) => spawn(process.execPath, [fileURLToPath(new URL("../src/cli.ts", import.meta.url)), ...args], { cwd: dir, env });
+  const child = vg("run", "--site", "crash");
+  t.after(async () => { child.kill("SIGKILL"); await crashSite.close(); await rm(dir, { recursive: true, force: true }); });
+  let stderr = "";
+  child.stderr.on("data", (d) => { stderr += d; });
+  const code = await new Promise((done) => child.on("close", done));
+
+  assert.equal(code, 1);
+  assert.ok(stderr.includes(`止まりました: 撮影中にブラウザが落ちました（desktop ${crashSite.baseUrl}b）`), stderr);
+  assert.match(stderr, /もう一度 run してください/);
+  assert.deepEqual(crashSite.hits.map((h) => h.path).filter((p) => p === "/b" || p === "/c"), ["/b"]);
+  const runs = await readdir(join(dir, "data/crash/runs"));
+  const files = await readdir(join(dir, "data/crash/runs", runs[0]));
+  assert.ok(!files.includes("result.json") && !files.includes("report.html"), files.join());
+
+  const adopt = vg("adopt", "--site", "crash", "--run", runs[0]);
+  assert.equal(await new Promise((done) => adopt.on("close", done)), 1, "採用できない");
+});
