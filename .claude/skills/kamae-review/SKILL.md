@@ -10,6 +10,7 @@ description: |
 license: MIT
 metadata:
     github-path: skills/kamae-review
+    github-pinned: v1.4.0
     github-ref: refs/tags/v1.4.0
     github-repo: https://github.com/iwasa-kosui/kamae-ts
     github-tree-sha: 0a68f91131d1d18684c9a006e3ef592359c3d08e
