@@ -168,7 +168,7 @@ test("サイトマップが無ければ include だけを撮る", async () => {
 
 test("サイトマップの失敗の文は、種類ごとに決まり、転送先があれば添える", () => {
   const url = BASE + "s.xml";
-  const texts: [SitemapFailure, string][] = [
+  const texts = [
     [{ kind: "http_status", url, status: 503 }, "サーバーがエラーを返しました（503）"],
     [{ kind: "http_status", url, status: 301, location: BASE + "x.xml" }, `サーバーがエラーを返しました（301 → ${BASE}x.xml）`],
     [{ kind: "network", url }, "つながりませんでした"],
@@ -177,6 +177,6 @@ test("サイトマップの失敗の文は、種類ごとに決まり、転送�
     [{ kind: "empty", url }, "このサイトのページが 1 件も載っていません"],
     [{ kind: "too_many_sitemaps", url }, "一覧のファイルが多すぎます"],
     [{ kind: "too_many_urls", url }, "ページが多すぎます（5,000 件超）"],
-  ];
+  ] as const satisfies readonly (readonly [SitemapFailure, string])[];
   for (const [failure, text] of texts) assert.equal(sitemapFailureText(failure), text);
 });
