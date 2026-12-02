@@ -103,6 +103,16 @@ test("newPage の失敗と 5xx は、再試行の後そのページの結果に�
   assert.deepEqual([e.kind, reasonOf(e), e.httpStatus, e.error], ["unconfirmed", "http_error", 500, "HTTP 500"]);
 }));
 
+test("種類の違う失敗が続いたら、最後の失敗をそのページの結果にする", LIMIT, () => withBrowser(async ({ context, log, s }) => {
+  let opened = 0;
+  const lastFails = withNewPage(context, async () => {
+    if (++opened < 3) return context.newPage();
+    throw new Error("開けない");
+  });
+  const shot = await shootPage(lastFails, log, s, "desktop", url("/500"));
+  assert.deepEqual([shot.kind, reasonOf(shot), shot.httpStatus, shot.error, opened], ["unconfirmed", "error", undefined, "開けない", 3]);
+}));
+
 test("描画のプロセスだけが落ちたページは、再試行の後 error になり、次のページは撮れる", LIMIT, () => withBrowser(async ({ browser, context, log, s }) => {
   // 受け手の数を返す関数は、Playwright の型に無い
   const listeners = (): unknown => Reflect.apply(Reflect.get(browser, "listenerCount"), browser, ["disconnected"]);

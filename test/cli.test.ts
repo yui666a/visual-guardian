@@ -158,6 +158,7 @@ test("baselines.json が壊れていると、run は理由と直し方を出し�
   await writeFile(join(cwd, "data/fx/baselines.json"), "null");
   const r = start(cwd, ["run", "--site", "fx"]);
   assert.match(r.stderr, /^止まりました: data\/fx\/baselines\.json の形が正しくありません/);
+  assert.match(r.stderr, /README の「採用を取り消す」の手順で戻してください/);
   assert.doesNotMatch(r.stderr, /途中で止まった run/);
   assert.equal(r.status, 1);
   assert.deepEqual(await readdir(join(cwd, "data/fx/runs")), [RUN]);
