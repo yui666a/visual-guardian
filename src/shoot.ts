@@ -42,7 +42,7 @@ function cap<T>(items: T[]): Capped<T> {
   return { total: items.length, items: items.slice(0, LIST_LIMIT) };
 }
 
-/** 再試行してよい、そのページだけの失敗。 */
+/** 再試行してよい、そのページだけの失敗（poc.md 3.2-7 の「ページの失敗」と 5xx）。 */
 type PageFailure = Readonly<{ kind: "server_error"; httpStatus: number }> | Readonly<{ kind: "page_error"; message: string }>;
 
 // Playwright が公開するエラーのクラスは TimeoutError だけで、種類では見分けられない。ページを操作する範囲から出た例外は全てページの失敗にする
