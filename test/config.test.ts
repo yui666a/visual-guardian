@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
 import { loadSiteById, parseSite } from "../src/config.ts";
 
 const minimal = { id: "corphp", name: "会社 HP", baseUrl: "https://www.example.co.jp", pages: { sitemap: "/wp-sitemap.xml" } };
@@ -76,4 +79,31 @@ test("画面幅 × maxHeightPx は MAX_PIXELS まで", () => {
 
 test("設定ファイルが無いときは、置き場所を確かめるよう案内する", async () => {
   await assert.rejects(loadSiteById("/nonexistent-vg-sites", "abc"), /\/nonexistent-vg-sites\/abc\.yaml がありません。サイト設定は config\/sites\/<id>\.yaml に置いてください/);
+});
+
+async function sitesWithOutsider(t: TestContext): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), "vg-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = join(root, "sites");
+  await mkdir(dir);
+  await writeFile(join(dir, "corp1.yaml"), JSON.stringify({ ...minimal, id: "corp1" }));
+  await writeFile(join(root, "x.yaml"), JSON.stringify({ ...minimal, id: "x" }));
+  return dir;
+}
+
+test("id と同じ名前の設定を置き場所から読む", async (t) => {
+  assert.equal((await loadSiteById(await sitesWithOutsider(t), "corp1")).id, "corp1");
+});
+
+test("置き場所の外の設定を指す id を弾く", async (t) => {
+  const dir = await sitesWithOutsider(t);
+  for (const id of ["../x", "x/../../x"]) await assert.rejects(loadSiteById(dir, id), /サイト id が不正です/, id);
+});
+
+test("空の id と、英小文字と数字以外を含む id を弾く", async (t) => {
+  const dir = await sitesWithOutsider(t);
+  // 失敗したことだけを見ないのは、id の検証が消えても「ファイルが無い」で失敗する id があるため
+  for (const id of ["Corp", "corp-hp", "/corp1", "", "corp1\n"]) {
+    await assert.rejects(loadSiteById(dir, id), /サイト id が不正です/, JSON.stringify(id));
+  }
 });
