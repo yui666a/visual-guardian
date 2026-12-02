@@ -9,16 +9,16 @@
 
 ### 前提
 - GCP 上に自前で作る見た目監視（visual regression）システム。5 サイト × 100 ページ程度
-- 小さな運用チーム（TypeScript / Terraform / Google Workspace / Mattermost）が作って保守する
+- 小さな運用チームが、TypeScript と Terraform で作って保守する
 - GitHub の Free プランの private リポジトリでは environment・ブランチ保護が使えない。v1 は GitHub Actions と GCP を連携しない
-- Mattermost はインターネットから HTTPS で届く
+- 通知先の Mattermost は、インターネットから HTTPS で届くサーバーを想定する
 - 構成の要点: Cloud Workflows → サイト別の撮影ジョブ vg-cap-<site>（最小権限）→ 取り込み vg-ingest（シャードごとの task）→ vg-ops の finalize（集計のみ）。結果画面は Cloud Run（IAP 直結）
 
 ### 決定事項（再議論しない）
 - 業務システム本番は、更新権限つきアカウントしか無い場合も、リスクを受け入れて撮る
 - 顧客情報が写った画像も、導入する組織の Mattermost に投稿してよい
 - リリース前チェックは STG のデプロイ前後比較（kind: app のみ）
-- SaaS ではなく自前（費用以外の理由。総費用で高いことは spec 2 章に明示。構想作成者との合意は §9 の未決事項）
+- SaaS ではなく自前（費用以外の理由。総費用では安いと言えないことは spec 2 章に明示。導入を決める人との合意は §9）
 - CI 連携は v1 から外す。リリース前チェックと本番デプロイの判定・記録は画面で行う
 - visual-guardian のデプロイは指名 2 名が手元から deploy.sh で行う
 - 途中で止まった実行は再開しない（撮り直しは新しい run）
@@ -217,7 +217,7 @@
 - resolve の削除: spec 5.5・5.6-4、plan 2.5・3.1・P3・P6・release.test・store.test。差し戻しは古い「後」への `scope: run` の確認不要（理由付き）で片付ける
 - `scope: unconfirmed` の追加: spec 5.5・5.6-4、plan 3.1（approvals の scope と decision の制約）・P6・release.test・store.test
 - DM の経路: `users/me` で bot ID、対応表は `sites/<generation>.json` の `mattermostUsers` に同梱、DM 失敗時は通知チャンネルに宛先付きで投稿し `dm_unresolved`（アラートに追加）、`notify: false` でも DM、P0 は実 ID で DM（同じチームにいない人を含む）、対応表の経路は P6（spec 4.1・5.7・7、plan 2.3・3.2・4・P0・P6・10.2）
-- low: `assumeNotFoundEnded` を vg-run の入力と unlock の args に通す、URL の直列化と重複除去を撮影側で行う（spec 5.2-1、plan 2.1-4・urls.test）、ingest 前の拒否の版は「読めない値」、監視のアラート数。工数は P6 を 9 人日にして合計 57 人日（spec 2 章も 57 人日・約 68 か月・C 案 47 人日）
+- low: `assumeNotFoundEnded` を vg-run の入力と unlock の args に通す、URL の直列化と重複除去を撮影側で行う（spec 5.2-1、plan 2.1-4・urls.test）、ingest 前の拒否の版は「読めない値」、監視のアラート数。工数は P6 を 9 人日にして合計 57 人日（spec 2 章も 57 人日・C 案 47 人日）
 
 ## R38（7 観点 + Codex。全観点での確認）
 
