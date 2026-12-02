@@ -1,6 +1,5 @@
 // テスト用のサイト。受けた要求を全て記録し、ページは PAGES の表から返す。
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
 
 export type Hit = { method: string; path: string };
 type Handler = (req: IncomingMessage, res: ServerResponse, count: number) => void;
@@ -109,7 +108,9 @@ export async function startFixture(pages: Record<string, Handler> = PAGES) {
     socket.destroy();
   });
   await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
-  PORT.value = (server.address() as AddressInfo).port;
+  const address = server.address();
+  if (address === null || typeof address === "string") throw new Error("サーバーのポートを取得できません");
+  PORT.value = address.port;
   return {
     // localhost と 127.0.0.1 は別の origin なので、別ドメインへの移動の試験に使える
     baseUrl: `http://localhost:${PORT.value}/`,

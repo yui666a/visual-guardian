@@ -39,6 +39,11 @@ test("maxHeightPx は書かれていない画面幅にだけ既定値を補う",
   assert.deepEqual(s.threshold.maxHeightPx, { desktop: 27000, mobile: 1000, tablet: 48000 });
 });
 
+test("maxHeightPx の画面幅に undefined を渡しても、その画面幅の既定値を補う", () => {
+  const s = parsed({ ...minimal, threshold: { maxHeightPx: { desktop: undefined, mobile: 1000 } } });
+  assert.deepEqual(s.threshold.maxHeightPx, { desktop: 27000, mobile: 1000, tablet: 48000 });
+});
+
 test("ignore の mode の既定は mask", () => {
   assert.deepEqual(parsed({ ...minimal, ignore: [{ selector: ".a" }] }).ignore, [{ selector: ".a", mode: "mask" }]);
 });

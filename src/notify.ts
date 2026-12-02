@@ -87,7 +87,8 @@ export async function notify(text: string, { webhook, channel }: NotifyEnv, fetc
     console.log(`${text}\n（Mattermost への投稿に失敗しました: HTTP ${res.status}）`);
   } catch (err) {
     // 例外の文には webhook の URL（投稿の認証情報）が入ることがあるので、種類と原因のコード（ENOTFOUND など）だけを出す
-    const code = err instanceof Error ? (err.cause as { code?: unknown } | undefined)?.code : undefined;
+    const cause = err instanceof Error ? err.cause : undefined;
+    const code = typeof cause === "object" && cause !== null && "code" in cause ? cause.code : undefined;
     console.log(`${text}\n（Mattermost への投稿に失敗しました: ${err instanceof Error ? err.name : "error"}${typeof code === "string" ? ` ${code}` : ""}）`);
   }
   return false;

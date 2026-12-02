@@ -18,7 +18,6 @@ export const VIEWPORTS = {
   tablet: { width: 820, height: 1180, mobile: true },
 } as const satisfies Record<Viewport, { width: number; height: number; mobile: boolean }>;
 
-const DEFAULT_MAX_HEIGHT: Record<Viewport, number> = { desktop: 27000, mobile: 60000, tablet: 48000 };
 const positiveInt = z.number().int().positive();
 
 const siteSchema = z
@@ -51,7 +50,7 @@ const siteSchema = z
         dilatePx: z.number().int().min(0).default(8),
         minRegionPx: positiveInt.default(400),
         maxHeightPx: z
-          .strictObject({ desktop: positiveInt.optional(), mobile: positiveInt.optional(), tablet: positiveInt.optional() })
+          .strictObject({ desktop: positiveInt.default(27000), mobile: positiveInt.default(60000), tablet: positiveInt.default(48000) })
           .prefault({}),
       })
       .prefault({}),
@@ -64,19 +63,11 @@ const siteSchema = z
       ctx.addIssue({ code: "custom", path: ["pages", "maxPages"], message: "maxPages × 画面幅の数は 600 以下にしてください" });
     }
     for (const v of viewportSchema.options) {
-      const h = s.threshold.maxHeightPx[v] ?? DEFAULT_MAX_HEIGHT[v];
-      if (VIEWPORTS[v].width * h > MAX_PIXELS) {
+      if (VIEWPORTS[v].width * s.threshold.maxHeightPx[v] > MAX_PIXELS) {
         ctx.addIssue({ code: "custom", path: ["threshold", "maxHeightPx", v], message: `画面幅 × maxHeightPx が ${MAX_PIXELS} を超えます` });
       }
     }
-  })
-  .transform((s) => ({
-    ...s,
-    threshold: {
-      ...s.threshold,
-      maxHeightPx: { ...DEFAULT_MAX_HEIGHT, ...s.threshold.maxHeightPx } as Record<Viewport, number>,
-    },
-  }));
+  });
 
 export type SiteInput = z.input<typeof siteSchema>;
 export type SiteConfig = z.output<typeof siteSchema>;

@@ -180,6 +180,22 @@ test("投稿に失敗したら、文と理由を標準出力に出して false �
   assert.equal(ok2, true);
 });
 
+test("通信できずに投稿に失敗したら、種類と原因のコードだけを出し、webhook の URL（投稿の認証情報）を出さない", async (t) => {
+  const log = t.mock.method(console, "log", () => {});
+  const failWith = (error: unknown) => notify("本文", { webhook: WEBHOOK }, () => Promise.reject(error));
+  const codes = [
+    [new TypeError(`fetch failed ${WEBHOOK}`, { cause: Object.assign(new Error(WEBHOOK), { code: "ENOTFOUND" }) }), "TypeError ENOTFOUND"],
+    [new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } }), "TypeError ECONNREFUSED"],
+    [new TypeError("fetch failed", { cause: { code: 1 } }), "TypeError"],
+    [new TypeError("fetch failed", { cause: null }), "TypeError"],
+    [new TypeError("fetch failed", { cause: "ENOTFOUND" }), "TypeError"],
+    [new TypeError("fetch failed"), "TypeError"],
+    ["文字列の例外", "error"],
+  ] as const;
+  for (const [error, text] of codes) assert.equal(await failWith(error), false, text);
+  assert.deepEqual(log.mock.calls.map((c) => c.arguments[0]), codes.map(([, text]) => `本文\n（Mattermost への投稿に失敗しました: ${text}）`));
+});
+
 test("channel を渡すと、webhook の既定のチャンネルの代わりにそこへ投稿する", async () => {
   const ok = await notify("本文", { webhook: WEBHOOK, channel: "@someone" }, async (_u, init) => {
     assert.deepEqual(JSON.parse(String(init?.body)), { text: "本文", channel: "@someone" });
