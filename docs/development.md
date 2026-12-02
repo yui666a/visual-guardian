@@ -36,7 +36,7 @@ node --test test/diff.test.ts           # 1 ファイルだけ
 | `result.ts` | ページの結果と run の結果の型、結果の並び | 無し |
 | `run-id.ts` | `runId`（日本時間の `YYYYMMDD-HHmmss`）の型と組み立て | 無し |
 | `baseline-key.ts` | 基準画像の鍵の型と組み立て | 無し |
-| `missing-file.ts` | 「ファイルが無い」例外かどうかの判定 | 無し |
+| `missing-file.ts` | ファイルかフォルダが無い（ENOENT）例外かどうかの判定 | 無し |
 | `assert-never.ts` | 判別共用体の枝を全て扱ったことを確かめる関数 | 無し |
 | `run.ts` | 撮る、比べる、結果を書くまでの流れ | ファイルを読み書きする、ブラウザ、通信する |
 | `store.ts` | `data/` の置き場所、基準画像、採用（adopt） | ファイルを読み書きする |
