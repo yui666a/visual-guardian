@@ -16,7 +16,7 @@ for (const file of files ?? []) {
     if (Result.isFailure(site)) reject(file, siteErrorText(site.error));
     else console.log(`ok   ${file}`);
   } catch (e) {
-    // 読む権限が無いファイルなどがあっても、残りの設定の検証を続ける
+    // 例外のまま投げないのは、読めないファイルが 1 つあるだけで、残りの設定を検証できなくなるため
     reject(file, e instanceof Error ? e.message : String(e));
   }
 }

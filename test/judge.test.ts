@@ -48,6 +48,19 @@ test("途中までしか撮れなかったページは、理由と、撮れた�
   assert.deepEqual(images, [{ name: `${KEY}.png`, data: image }]);
 });
 
+test("撮影の HTTP ステータスと最終 URL を、ページの結果に写す", () => {
+  const { image: _, ...noImage } = okShot;
+  const httpError = { ...noImage, kind: "unconfirmed", reason: "http_error", httpStatus: 404 } as const satisfies Shot;
+  const offOrigin = { ...noImage, kind: "unconfirmed", reason: "off_origin", httpStatus: 200, finalUrl: "https://other.example/x" } as const satisfies Shot;
+  const pageOfShot = (shot: Shot) => {
+    const { page } = judgeShot(shot, undefined, OPT);
+    assert.ok(page.kind === "unconfirmed");
+    return [page.reason, page.httpStatus, page.finalUrl];
+  };
+  assert.deepEqual(pageOfShot(httpError), ["http_error", 404, undefined]);
+  assert.deepEqual(pageOfShot(offOrigin), ["off_origin", 200, "https://other.example/x"]);
+});
+
 test("画像が撮れずに確認できなかったページは、書く画像が無い", () => {
   const { image: _, ...noImage } = okShot;
   const shot = { ...noImage, kind: "unconfirmed", reason: "error", error: "timeout" } as const satisfies Shot;
@@ -129,7 +142,7 @@ const runOf = (pages: PageResult[]) => ({
 
 test("new と changed は画像を写して基準画像にし、runId を記録する", () => {
   const plan = planAdopt(runOf([newPage, changedPage]), baselinesOf("/changed"));
-  assert.deepEqual(plan.copies, [{ key: keyOf("/new"), file: "new.png" }, { key: keyOf("/changed"), file: "changed.png" }]);
+  assert.deepEqual(plan.copies, [keyOf("/new"), keyOf("/changed")]);
   assert.deepEqual(plan.removes, []);
   assert.deepEqual(plan.baselines, new Map([
     [keyOf("/changed"), { url: URL_OF("/changed"), viewport: "desktop", runId: RUN }],
