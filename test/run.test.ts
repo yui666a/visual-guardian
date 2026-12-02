@@ -254,7 +254,7 @@ test("壊れた基準画像（途中までしか書かれていない PNG）の�
 });
 
 test("見つからなくなったページの基準画像が無くても、実行を止めず、画像の無い missing にする", async () => {
-  const s = Result.unwrap(parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { include: ["/a"] }, viewports: ["desktop"] }));
+  const s = Result.unwrap(parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { include: ["/a"] }, viewports: ["desktop"] } as const satisfies SiteInput));
   const key = [...await readBaselines("fx")].find(([, b]) => b.url.endsWith("/c"))![0];
   await rm(join(siteDir("fx"), "baselines", `${key}.png`));
   const page = pagesOf(await runSite(s, { now: now() })).find((p) => p.key === key);
@@ -263,7 +263,7 @@ test("見つからなくなったページの基準画像が無くても、実�
 
 test("集めた・撮った・別のサイトだった・件数の上限で撮らなかった URL の数を、run の結果に残す", async () => {
   const include = ["/a", "/b", "/c", "/x", "https://other.example/1", "https://other.example/2"];
-  const s = Result.unwrap(parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { include, maxPages: 1 }, viewports: ["desktop"] }));
+  const s = Result.unwrap(parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { include, maxPages: 1 }, viewports: ["desktop"] } as const satisfies SiteInput));
   const r = await runSite(s, { now: now() });
   assert.ok(r.kind === "completed");
   assert.deepEqual([r.urlCount, r.selectedCount, r.offOriginCount, r.skippedCount], [4, 1, 2, 3]);

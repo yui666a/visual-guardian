@@ -8,12 +8,14 @@ import { loadSite, loadSiteById, parseSite, siteErrorText, type LoadSiteByIdErro
 
 const minimal = { id: "corphp", name: "会社 HP", baseUrl: "https://www.example.co.jp", pages: { sitemap: "/wp-sitemap.xml" } } as const satisfies SiteInput;
 const parsed = (input: SiteInput) => Result.unwrap(parseSite(input));
-// 未知のキーなど、SiteInput に合わない設定も渡すので、型を付けない
-const rejects = (patch: Record<string, unknown>) => {
-  const r = parseSite({ ...minimal, ...patch });
-  assert.ok(Result.isFailure(r), JSON.stringify(patch));
+const rejectsInput = (input: unknown) => {
+  const r = parseSite(input);
+  assert.ok(Result.isFailure(r), JSON.stringify(input));
   assert.equal(r.error.kind, "invalid_site");
 };
+const rejects = (patch: Partial<SiteInput>) => rejectsInput({ ...minimal, ...patch });
+// 未知のキーなど、SiteInput に合わない設定を渡すので、型を付けない
+const rejectsUntyped = (patch: Record<string, unknown>) => rejectsInput({ ...minimal, ...patch });
 const failsWith = async (loaded: Result.ResultAsync<SiteConfig, LoadSiteByIdError>, kind: LoadSiteByIdError["kind"], text: RegExp, label?: string) => {
   const r = await loaded;
   assert.ok(Result.isFailure(r), label);
@@ -49,8 +51,8 @@ test("ignore の mode の既定は mask", () => {
 });
 
 test("未知のキーを弾く", () => {
-  rejects({ unknown: 1 });
-  rejects({ pages: { sitemap: "/s.xml", typo: 1 } });
+  rejectsUntyped({ unknown: 1 });
+  rejectsUntyped({ pages: { sitemap: "/s.xml", typo: 1 } });
 });
 
 test("id は英小文字と数字だけで 20 文字まで", () => {
@@ -77,7 +79,7 @@ test("sitemap が無く include が空なら弾く", () => {
 test("viewports は 1 つ以上で重複しない", () => {
   rejects({ viewports: [] });
   rejects({ viewports: ["desktop", "desktop"] });
-  rejects({ viewports: ["watch"] });
+  rejectsUntyped({ viewports: ["watch"] });
 });
 
 test("maxPages × 画面幅の数は 600 まで", () => {

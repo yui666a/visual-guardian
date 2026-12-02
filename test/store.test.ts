@@ -105,7 +105,7 @@ test("result.json の無い run（無いか、途中で止まった run）の採
 });
 
 const [changedPage, newPage] = result.pages;
-// RunResult に合わない値も渡すので、JSON にする前の値に型を付けない
+// RunResult に合わない値には型を付けない。型に合い、値だけが食い違うものには付ける
 const broken = [
   ["JSON として読めない result.json", "{", /JSON として読めません/],
   ["空の result.json", "", /JSON として読めません/],
@@ -115,9 +115,9 @@ const broken = [
   ["ページの kind が無い、古い形の result.json", JSON.stringify({ ...result, pages: [{ ...newPage, kind: undefined, outcome: "new" }] }), /形が正しくありません/],
   ["知らないページの kind がある result.json", JSON.stringify({ ...result, pages: [{ ...newPage, kind: "extra" }] }), /形が正しくありません/],
   ["採用する画像の名前が無い result.json", JSON.stringify({ ...result, pages: [{ ...changedPage, files: {} }] }), /形が正しくありません/],
-  ["鍵が URL と画面幅に合わないページがある result.json", JSON.stringify({ ...result, pages: [{ ...newPage, key: key("/other") }] }), /鍵が URL と画面幅に合いません/],
-  ["runId がフォルダの名前と違う result.json", JSON.stringify({ ...result, runId: OLD_RUN }), /runId/],
-  ["siteId が置き場所と違う result.json", JSON.stringify({ ...result, siteId: "other" }), /siteId/],
+  ["鍵が URL と画面幅に合わないページがある result.json", JSON.stringify({ ...result, pages: [{ ...newPage, key: key("/other") }] } as const satisfies RunResult), /鍵が URL と画面幅に合いません/],
+  ["runId がフォルダの名前と違う result.json", JSON.stringify({ ...result, runId: OLD_RUN } as const satisfies RunResult), /runId/],
+  ["siteId が置き場所と違う result.json", JSON.stringify({ ...result, siteId: "other" } as const satisfies RunResult), /siteId/],
 ] as const satisfies readonly (readonly [string, string, RegExp])[];
 for (const [name, json, message] of broken) {
   test(`${name}を採用しようとしたら例外を投げ、基準画像も一覧も変えず、退避も作らない`, async () => {
@@ -134,7 +134,7 @@ for (const [name, json, message] of broken) {
   });
 }
 
-// BaselineEntry に合わない値も渡すので、JSON にする前の値に型を付けない
+// BaselineEntry に合わない値には型を付けない。型に合い、値だけが食い違うものには付ける
 const brokenBaselines = [
   ["JSON として読めない", "{", /JSON として読めません/],
   ["空の", "", /JSON として読めません/],
@@ -142,8 +142,8 @@ const brokenBaselines = [
   ["配列の", "[]", /形が正しくありません/],
   ["画面幅の名前が違う", JSON.stringify({ [key("/kept")]: { ...entry("/kept"), viewport: "Desktop" } }), /viewport/],
   ["鍵の形が違う", JSON.stringify({ kept_desktop: entry("/kept") }), /kept_desktop/],
-  ["鍵と画面幅が食い違う", JSON.stringify({ [key("/kept")]: { ...entry("/kept"), viewport: "mobile" } }), /鍵が URL と画面幅に合いません/],
-  ["鍵と URL が食い違う", JSON.stringify({ [key("/kept")]: { ...entry("/kept"), url: entry("/gone").url } }), /鍵が URL と画面幅に合いません/],
+  ["鍵と画面幅が食い違う", JSON.stringify({ [key("/kept")]: { ...entry("/kept"), viewport: "mobile" } as const satisfies BaselineEntry }), /鍵が URL と画面幅に合いません/],
+  ["鍵と URL が食い違う", JSON.stringify({ [key("/kept")]: { ...entry("/kept"), url: entry("/gone").url } as const satisfies BaselineEntry }), /鍵が URL と画面幅に合いません/],
   ["runId の形が違う", JSON.stringify({ [key("/kept")]: { ...entry("/kept"), runId: "latest" } }), /runId/],
 ] as const satisfies readonly (readonly [string, string, RegExp])[];
 for (const [name, json, message] of brokenBaselines) {
