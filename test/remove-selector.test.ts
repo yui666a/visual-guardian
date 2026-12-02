@@ -23,8 +23,10 @@ before(async () => {
 });
 after(async () => { await browser?.close(); await fx?.close(); });
 
-async function shootWithRemove(...selectors: string[]): Promise<{ shot: Shot; hits: number }> {
-  const s = parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] }, ignore: selectors.map((selector) => ({ selector, mode: "remove" })) });
+const shootWithRemove = (...selectors: string[]) => shootWithIgnore(selectors.map((selector) => ({ selector, mode: "remove" })));
+
+async function shootWithIgnore(ignore: { selector: string; mode: string }[]): Promise<{ shot: Shot; hits: number }> {
+  const s = parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] }, ignore });
   const { context, log } = await newContext(browser, s, "desktop");
   const before = fx.hits.length;
   try {
@@ -52,4 +54,11 @@ test("CSS の記号を含む selector や疑似要素も、その要素だけを
   const img = decodePng(shot.image!);
   assert.equal(img.height, 1000, "残るのは青の 1000px だけ");
   for (let i = 0; i < img.data.length; i += 4) assert.deepEqual([...img.data.subarray(i, i + 3)].join(), "0,0,255");
+});
+
+test("mask には Playwright だけの selector も書ける", async () => {
+  const { shot } = await shootWithIgnore([{ selector: "css=.keep >> visible=true", mode: "mask" }, { selector: ".r, .before", mode: "remove" }]);
+  assert.equal(shot.status, "ok");
+  const { data } = decodePng(shot.image!);
+  assert.notEqual([...data.subarray(0, 3)].join(), "0,0,255", "青が塗られている");
 });
