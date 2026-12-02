@@ -1,4 +1,4 @@
-import { copyFile, cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Result } from "@praha/byethrow";
 import { assertNever } from "./assert-never.ts";
@@ -79,6 +79,11 @@ export function adoptErrorText(e: AdoptError): string {
   }
 }
 
+const exists = (path: string) => stat(path).then(() => true, (e) => {
+  if (isMissingFile(e)) return false;
+  throw e;
+});
+
 /** 今の基準画像と一覧を、run のフォルダの baselines.bak-<時刻>/ に写す。 */
 async function createBackup(siteId: string, runId: RunId, baselines: Baselines, now: Date): Promise<string> {
   // 同じ秒に続けて採用しても別の名前になるよう、ミリ秒まで付ける
@@ -86,11 +91,11 @@ async function createBackup(siteId: string, runId: RunId, baselines: Baselines, 
   const backup = join(runDir(siteId, runId), `baselines.bak-${stamp}`);
   // 初めから正式な名前で作らないのは、作りかけが「最も早い退避」に見えると、そこから戻して基準画像を失うため
   const tmp = join(runDir(siteId, runId), `backup-tmp-${stamp}`);
+  const source = join(siteDir(siteId), "baselines");
   try {
     await mkdir(join(tmp, "baselines"), { recursive: true });
-    await cp(join(siteDir(siteId), "baselines"), join(tmp, "baselines"), { recursive: true }).catch((e) => {
-      if (!isMissingFile(e)) throw e;
-    });
+    // cp の ENOENT を無視しないのは、写す途中で画像が消えたときにも起き、欠けた退避を完成したものとして残すため
+    if (await exists(source)) await cp(source, join(tmp, "baselines"), { recursive: true });
     await writeFile(join(tmp, "baselines.json"), baselinesToJson(baselines));
     await rename(tmp, backup);
   } catch (e) {

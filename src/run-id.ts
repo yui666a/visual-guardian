@@ -1,5 +1,6 @@
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
+import { assertNever } from "./assert-never.ts";
 
 const RunIdBrand = Symbol();
 const schema = z.string().regex(/^\d{8}-\d{6}$/).brand<typeof RunIdBrand>();
@@ -21,4 +22,11 @@ export const RunId = {
   },
 } as const;
 
-export const runIdErrorText = (e: RunIdError): string => `runId が不正です: ${e.raw}`;
+export function runIdErrorText(e: RunIdError): string {
+  switch (e.kind) {
+    case "invalid_run_id":
+      return `runId が不正です: ${e.raw}`;
+    default:
+      return assertNever(e.kind);
+  }
+}

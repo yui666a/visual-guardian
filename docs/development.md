@@ -34,7 +34,7 @@ node --test test/diff.test.ts           # 1 ファイルだけ
 | `diff.ts` | 2 枚の画像の比較と、変化の領域の算出 | 無し |
 | `judge.ts` | ページの結果、見つからなくなったページ、採用で行うことの判定 | 無し |
 | `result.ts` | ページの結果と run の結果の型、結果の並び | 無し |
-| `run-id.ts` | `runId`（日本時間の `YYYYMMDD-HHmmss`）の型と組み立て | 無し |
+| `run-id.ts` | `runId`（日本時間の `YYYYMMDD-HHmmss`）の型、組み立て、文字列の検査 | 無し |
 | `baseline-key.ts` | 基準画像の鍵の型と組み立て | 無し |
 | `missing-file.ts` | ファイルかフォルダが無い（ENOENT）例外かどうかの判定 | 無し |
 | `assert-never.ts` | 判別共用体の枝を全て扱ったことを確かめる関数 | 無し |

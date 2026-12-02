@@ -130,6 +130,23 @@ test("退避を作る途中で失敗したら例外を投げ、仮のフォル�
   assert.equal(await readFile(baselinesPath, "utf8"), "x");
 });
 
+test("退避は仮の名前のフォルダで作る。書きかけの退避を、正式な名前で残さないため", async () => {
+  // 仮の名前のフォルダの baselines.json をフォルダにして、写し終える前に止める
+  await mkdir(join(runDir(SITE, RUN), "backup-tmp-20261103-100000-123", "baselines.json"), { recursive: true });
+  const original = await snapshot();
+  await assert.rejects(adopt(SITE, RUN, NOW), /EISDIR/);
+  assert.deepEqual(await snapshot(), original);
+  assert.deepEqual((await readdir(runDir(SITE, RUN))).filter((n) => n.startsWith("backup-tmp-")), []);
+});
+
+test("初めての採用（基準画像のフォルダが無い）でも退避を作れる", async () => {
+  await rm(join(siteDir(SITE), "baselines"), { recursive: true });
+  await rm(join(siteDir(SITE), "baselines.json"));
+  const { backup } = Result.unwrap(await adopt(SITE, RUN, NOW));
+  assert.deepEqual(await readdir(join(backup, "baselines")), []);
+  assert.deepEqual(JSON.parse(await readFile(join(backup, "baselines.json"), "utf8")), {});
+});
+
 /** /new の画像を書く先をフォルダにして、/kept を書き換えた後で止まるようにする。 */
 const blockNewImage = () => mkdir(baselineFile(SITE, key("/new")));
 
