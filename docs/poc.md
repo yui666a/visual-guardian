@@ -80,7 +80,7 @@ threshold: { pixelThreshold: 0.1, shiftTolerancePx: 1, dilatePx: 8, minRegionPx:
    - 止めたリクエストは件数と URL を記録する。
 4. **撮る**
    - 最下部までスクロールして戻り、`document.fonts.ready` と画像の読み込み完了を待ち、`animations: "disabled"` で撮る。
-   - ignore の `mask` は `mask` で塗り、`remove` は screenshot の `style` で `display: none !important` にする。
+   - ignore の `mask` は `mask` で塗り、`remove` は screenshot の `style` で `display: none !important` にする。`remove` に CSS の selector として読めないものがあれば、サイトを開かず、ページの失敗にする（7）。
    - 撮る前に remove を当てた状態でページの幅と高さを測る。幅は `body` と `documentElement` の `scrollWidth`・`offsetWidth`・`clientWidth` の最大値、高さは同じく `scrollHeight`・`offsetHeight`・`clientHeight` の最大値とする（Playwright の全画面の撮影と同じ式。このため画面より短いページは画面の高さで写る）。
    - `clipW = min(幅, MAX_WIDTH_FACTOR × 画面幅)`、`clipH = min(maxHeightPx, floor(MAX_PIXELS / clipW))` の `clip` を、`fullPage: true` と合わせて常に渡す。
    - 撮った後に remove を当て直して測り直す。画像が `clipW`・`clipH` に達していて実寸がそれを超えていれば、切れたものとする。高さの上限だけに当たったら `too_tall`、それ以外は `too_large` にする。

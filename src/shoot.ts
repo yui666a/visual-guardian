@@ -51,6 +51,26 @@ type PageFailure = { kind: "page_failure"; error: string; httpStatus?: number };
 // Playwright が公開するエラーのクラスは TimeoutError だけで、種類では見分けられない。ページを操作する範囲から出た例外は全てページの失敗にする
 const pageFailure = (e: unknown): PageFailure => ({ kind: "page_failure", error: e instanceof Error ? e.message.split("\n")[0] : String(e) });
 
+/**
+ * remove の selector から CSS を作る。selector として読めないものは例外にする。サイトの JS が結果を変えられないように、サイトを開く前の page で呼ぶ。
+ * page.locator で要素を引いて隠さないのは、後から JS が入れた要素、iframe の中、疑似要素に効かないため。
+ * 記号の有無で弾かないのは、[data-x="a;b"] のような正しい selector まで弾き、閉じ忘れの a /* は通してしまうため。
+ */
+async function buildRemoveCss(page: Page, selectors: string[]): Promise<string> {
+  return page.evaluate((list) => list.map((selector) => {
+    const css = `${selector} { display: none !important; }`;
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync("vg-unset {}");
+    const rule = sheet.cssRules[0];
+    if (rule instanceof CSSStyleRule) rule.selectorText = selector;
+    const isSelector = rule instanceof CSSStyleRule && rule.selectorText !== "vg-unset";
+    // selectorText は閉じ忘れを補って受け付けるので、後ろの規則を壊さないことも確かめる
+    sheet.replaceSync(`${css}\nvg-end {}`);
+    if (!isSelector || sheet.cssRules.length !== 2) throw new Error(`ignore の selector を CSS として読めません: ${JSON.stringify(selector)}`);
+    return css;
+  }).join("\n"), selectors);
+}
+
 /** remove を当てた状態で、Playwright の全画面の撮影と同じ式でページの大きさを測る。 */
 async function measure(page: Page, removeCss: string): Promise<{ w: number; h: number }> {
   const size = await page.evaluate((css) => {
@@ -108,7 +128,7 @@ type Raw = { png: Buffer; clip: { w: number; h: number }; after: { w: number; h:
 type Capture = { image: Image; png: Buffer; cut: "none" | "too_tall" | "too_large"; httpStatus: number };
 
 /** ここから出た例外はページの失敗になる。撮った画像の処理は、誤りがあれば run を止めるように、ここに入れない。 */
-async function captureOnce(page: Page, site: SiteConfig, viewport: Viewport, url: string): Promise<Raw | PageFailure | { reason: "http_error" | "off_origin"; httpStatus?: number; finalUrl: string }> {
+async function captureOnce(page: Page, site: SiteConfig, viewport: Viewport, url: string, removeCss: string): Promise<Raw | PageFailure | { reason: "http_error" | "off_origin"; httpStatus?: number; finalUrl: string }> {
   if (site.fixedClock) await page.clock.setSystemTime(FIXED_TIME);
   const res = await page.goto(url, { waitUntil: "load", timeout: PAGE_TIMEOUT_MS });
   const status = res?.status() ?? 0;
@@ -120,7 +140,6 @@ async function captureOnce(page: Page, site: SiteConfig, viewport: Viewport, url
   const maxH = site.threshold.maxHeightPx[viewport];
   const vw = VIEWPORTS[viewport].width;
   await settle(page, maxH);
-  const removeCss = site.ignore.filter((i) => i.mode === "remove").map((i) => `${i.selector} { display: none !important; }`).join("\n");
   const before = await measure(page, removeCss);
   const clipW = Math.min(before.w, MAX_WIDTH_FACTOR * vw);
   const clipH = Math.min(maxH, Math.floor(MAX_PIXELS / clipW));
@@ -184,6 +203,11 @@ async function shootWithRetries(context: BrowserContext, log: NetLog, site: Site
         fail(page);
         continue;
       }
+      const removeCss = await buildRemoveCss(page, site.ignore.filter((i) => i.mode === "remove").map((i) => i.selector)).catch(pageFailure);
+      if (typeof removeCss !== "string") {
+        fail(removeCss);
+        continue;
+      }
       page.on("requestfailed", (r) => {
         if (log.aborted.has(r)) return;
         // 画像と動画の打ち切りは、ページの JS が差し替えるたびに起きるので数えない
@@ -202,7 +226,7 @@ async function shootWithRetries(context: BrowserContext, log: NetLog, site: Site
         log.blocked.length = 0;
         failed.length = 0;
         consoleErrors.length = 0;
-        const raw = await captureOnce(page, site, viewport, url).catch(pageFailure);
+        const raw = await captureOnce(page, site, viewport, url, removeCss).catch(pageFailure);
         if ("kind" in raw) {
           fail(raw);
           continue attempts;
