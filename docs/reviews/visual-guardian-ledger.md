@@ -5,12 +5,12 @@
 ### 対象
 - docs/spec.md（上位）
 - docs/implementation-plan.md（spec と食い違えば spec に従う）
-- docs/concept.md（構想。参考）
+- docs/concept.md（利用者の目線で書いた構想。参考）
 
 ### 前提
 - GCP 上に自前で作る見た目監視（visual regression）システム。5 サイト × 100 ページ程度
 - 小さな運用チーム（TypeScript / Terraform / Google Workspace / Mattermost）が作って保守する
-- GitHub の Free プラン（private リポジトリで environment・ブランチ保護が使えない）。v1 は GitHub Actions と GCP を連携しない
+- GitHub の Free プランの private リポジトリでは environment・ブランチ保護が使えない。v1 は GitHub Actions と GCP を連携しない
 - Mattermost はインターネットから HTTPS で届く
 - 構成の要点: Cloud Workflows → サイト別の撮影ジョブ vg-cap-<site>（最小権限）→ 取り込み vg-ingest（シャードごとの task）→ vg-ops の finalize（集計のみ）。結果画面は Cloud Run（IAP 直結）
 
