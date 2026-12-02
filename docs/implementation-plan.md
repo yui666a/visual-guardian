@@ -14,6 +14,7 @@
 - テストには Node 標準の `node:test` を使います。テスト用のフレームワークは入れません。
 - 依存するパッケージは次に限ります。連結成分（近い差分をまとめる処理）と glob は数十行で書けるので、自前で書きます。
   - `playwright` `pixelmatch` `pngjs` `zod` `yaml`
+  - `@praha/byethrow`（Result 型。`docs/development.md`）
   - `@google-cloud/firestore` `@google-cloud/storage` `@google-cloud/workflows` `@google-cloud/secret-manager`
   - `graphql`（`allowPost` の本文の解析。§5.3）
   - `google-auth-library` `hono` `@hono/node-server`
