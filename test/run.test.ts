@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import { after, before, test } from "node:test";
 import { chromium } from "playwright";
 import { BaselineKey } from "../src/baseline-key.ts";
+import { Result } from "@praha/byethrow";
 import { parseSite } from "../src/config.ts";
 import { buildMessage, exitCode, isAllClear, notify } from "../src/notify.ts";
 import { renderReport } from "../src/report.ts";
@@ -63,7 +64,7 @@ test("run → adopt → run の一周", async (t) => {
     assert.equal(isAllClear(first), false);
   });
 
-  const adopted = await adopt("fx", first.runId, now());
+  const adopted = Result.unwrap(await adopt("fx", first.runId, now()));
   await t.test("adopt は new を基準画像にし、採用前の状態を残す", async () => {
     assert.equal(adopted.adopted, 4);
     assert.equal((await readBaselines("fx")).size, 4);
@@ -101,7 +102,7 @@ test("run → adopt → run の一周", async (t) => {
     const keyOf = (path: string) => pagesOf(third).find((p) => p.url.endsWith(path))!.key;
     const png = (path: string) => readFile(join(siteDir("fx"), "baselines", `${keyOf(path)}.png`));
     const [bBefore, yBefore] = [await png("/b"), await png("/y")];
-    const r = await adopt("fx", third.runId, now());
+    const r = Result.unwrap(await adopt("fx", third.runId, now()));
     assert.deepEqual([r.adopted, r.removed], [2, 1]);
     assert.deepEqual(await readFile(join(r.backup, "baselines", `${keyOf("/b")}.png`)), bBefore, "退避の baselines/ の直下に基準画像がある");
     const baselines = await readBaselines("fx");
@@ -124,7 +125,7 @@ test("run → adopt → run の一周", async (t) => {
     assert.ok(!("pages" in failed));
     assert.deepEqual(failed.sitemapFailure, { kind: "http_status", url: `${fx.baseUrl}sitemap.xml`, status: 503 });
     assert.match(buildMessage(failed), /^チェックできませんでした（テスト）：ページの一覧を取得できませんでした\n- `.+sitemap\.xml` サーバーがエラーを返しました（503）$/);
-    await assert.rejects(adopt("fx", failed.runId, now()), /採用できません/);
+    assert.deepEqual(await adopt("fx", failed.runId, now()), Result.fail({ kind: "sitemap_failed_run" }));
   });
   state.sitemapStatus = 200;
 
@@ -211,9 +212,9 @@ test("壊れた基準画像（途中までしか書かれていない PNG）の�
 
 test("同じ run を同じ秒に 2 回 adopt しても、退避は別の名前になる", async () => {
   const dirs = (await readdir(join(siteDir("fx"), "runs"))).sort();
-  const last = dirs.at(-1)!;
+  const last = RunId.schema.parse(dirs.at(-1));
   const t0 = new Date(Date.parse("2026-12-02T00:00:00.100Z"));
-  const a = await adopt("fx", last, t0);
-  const b = await adopt("fx", last, new Date(t0.getTime() + 1));
+  const a = Result.unwrap(await adopt("fx", last, t0));
+  const b = Result.unwrap(await adopt("fx", last, new Date(t0.getTime() + 1)));
   assert.notEqual(a.backup, b.backup);
 });

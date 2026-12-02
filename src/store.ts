@@ -1,5 +1,7 @@
 import { copyFile, cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { Result } from "@praha/byethrow";
+import { assertNever } from "./assert-never.ts";
 import { BaselineKey } from "./baseline-key.ts";
 import type { Viewport } from "./config.ts";
 import { planAdopt } from "./judge.ts";
@@ -39,45 +41,95 @@ export async function createRunDir(siteId: string, runId: RunId): Promise<string
   return dir;
 }
 
-export async function readResult(siteId: string, runId: RunId): Promise<RunResult> {
-  return JSON.parse(await readFile(join(runDir(siteId, runId), "result.json"), "utf8")) as RunResult;
+export type RunNotFound = Readonly<{ kind: "run_not_found"; runId: RunId }>;
+
+export async function readResult(siteId: string, runId: RunId): Result.ResultAsync<RunResult, RunNotFound> {
+  let json: string;
+  try {
+    json = await readFile(join(runDir(siteId, runId), "result.json"), "utf8");
+  } catch (e) {
+    if (isMissingFile(e)) return Result.fail({ kind: "run_not_found", runId });
+    throw e;
+  }
+  const result: RunResult = JSON.parse(json);
+  return Result.succeed(result);
 }
 
-/**
- * 実行の new・changed を基準画像にし、missing を外す（poc.md 3.5）。
- * 書き換える前に、その時点の基準画像を run のフォルダの baselines.bak-<時刻>/ に写す。
- */
-export async function adopt(siteId: string, rawRunId: string, now = new Date()): Promise<{ adopted: number; removed: number; backup: string }> {
-  const parsed = RunId.schema.safeParse(rawRunId);
-  if (!parsed.success) throw new Error(`runId が不正です: ${rawRunId}`);
-  const runId = parsed.data;
-  const result = await readResult(siteId, runId);
-  switch (result.kind) {
+/** backup は、この adopt を始める直前の基準画像と一覧を写したフォルダ。 */
+export type Adopted = Readonly<{ adopted: number; removed: number; backup: string }>;
+export type AdoptError =
+  | RunNotFound
+  | Readonly<{ kind: "sitemap_failed_run" }>
+  | Readonly<{ kind: "adopt_interrupted"; backup: string; cause: unknown }>;
+
+export function adoptErrorText(e: AdoptError): string {
+  switch (e.kind) {
+    case "run_not_found":
+      return `run が無いか、途中で止まっています（result.json がありません）: ${e.runId}`;
+    case "sitemap_failed_run":
+      return "ページの一覧を取得できなかった実行は採用できません";
+    case "adopt_interrupted":
+      return [
+        e.cause instanceof Error ? e.cause.message : String(e.cause),
+        "もう一度 adopt するか、README の「採用を取り消す」の手順で戻してください。",
+        `この adopt を始める直前の状態は ${e.backup} にあります。同じ run を続けて採用した中で時刻が最も早い退避が、採用前の状態です。`,
+      ].join("\n");
+    default:
+      return assertNever(e);
+  }
+}
+
+/** 今の基準画像と一覧を、run のフォルダの baselines.bak-<時刻>/ に写す。 */
+async function createBackup(siteId: string, runId: RunId, baselines: Baselines, now: Date): Promise<string> {
+  // 同じ秒に続けて採用しても別の名前になるよう、ミリ秒まで付ける
+  const stamp = `${RunId.fromDate(now)}-${String(now.getMilliseconds()).padStart(3, "0")}`;
+  const backup = join(runDir(siteId, runId), `baselines.bak-${stamp}`);
+  // 初めから正式な名前で作らないのは、作りかけが「最も早い退避」に見えると、そこから戻して基準画像を失うため
+  const tmp = join(runDir(siteId, runId), `backup-tmp-${stamp}`);
+  try {
+    await mkdir(join(tmp, "baselines"), { recursive: true });
+    await cp(join(siteDir(siteId), "baselines"), join(tmp, "baselines"), { recursive: true }).catch((e) => {
+      if (!isMissingFile(e)) throw e;
+    });
+    await writeFile(join(tmp, "baselines.json"), baselinesToJson(baselines));
+    await rename(tmp, backup);
+  } catch (e) {
+    // 片付けの失敗は捨てる。元の原因を隠さないため
+    await rm(tmp, { recursive: true, force: true }).catch(() => {});
+    throw e;
+  }
+  return backup;
+}
+
+/** 実行の new・changed を基準画像にし、missing を外す（poc.md 3.5）。書き換える前に、その時点の基準画像を退避する。 */
+export async function adopt(siteId: string, runId: RunId, now = new Date()): Result.ResultAsync<Adopted, AdoptError> {
+  const read = await readResult(siteId, runId);
+  if (Result.isFailure(read)) return read;
+  const run = read.value;
+  switch (run.kind) {
     case "completed":
       break;
     case "sitemap_failed":
-      throw new Error("ページの一覧を取得できなかった実行は採用できません");
+      return Result.fail({ kind: "sitemap_failed_run" });
     // assertNever にしないのは、まだ検証していない result.json が古い形だと kind を持たず、利用者に直し方を伝える文が要るため
     default:
       throw new Error("result.json の形が古いか壊れています。もう一度 run してください");
   }
   const site = siteDir(siteId);
   const baselines = await readBaselines(siteId);
-  const plan = planAdopt(result, baselines);
+  const plan = planAdopt(run, baselines);
+  const backup = await createBackup(siteId, runId, baselines, now);
 
-  // 同じ秒に続けて採用しても別の名前になるよう、ミリ秒まで付ける
-  const backup = join(runDir(siteId, runId), `baselines.bak-${RunId.fromDate(now)}-${String(now.getMilliseconds()).padStart(3, "0")}`);
-  await mkdir(join(backup, "baselines"), { recursive: true });
-  await cp(join(site, "baselines"), join(backup, "baselines"), { recursive: true }).catch((e) => {
-    if (!isMissingFile(e)) throw e;
-  });
-  await writeFile(join(backup, "baselines.json"), baselinesToJson(baselines));
-
-  await mkdir(join(site, "baselines"), { recursive: true });
-  for (const { key, file } of plan.copies) await copyFile(join(runDir(siteId, runId), file), baselineFile(siteId, key));
-  for (const key of plan.removes) await rm(baselineFile(siteId, key), { force: true });
-  // 書く途中で落ちても壊れた baselines.json を残さないよう、別の名前に書いてから置き換える
-  await writeFile(join(site, "baselines.json.tmp"), baselinesToJson(plan.baselines));
-  await rename(join(site, "baselines.json.tmp"), join(site, "baselines.json"));
-  return { adopted: plan.copies.length, removed: plan.removes.length, backup };
+  // ここから先の失敗を例外のままにしないのは、基準画像が書きかけになり、退避から戻すかを利用者が決めるため
+  try {
+    await mkdir(join(site, "baselines"), { recursive: true });
+    for (const { key, file } of plan.copies) await copyFile(join(runDir(siteId, runId), file), baselineFile(siteId, key));
+    for (const key of plan.removes) await rm(baselineFile(siteId, key), { force: true });
+    // 書く途中で落ちても壊れた baselines.json を残さないよう、別の名前に書いてから置き換える
+    await writeFile(join(site, "baselines.json.tmp"), baselinesToJson(plan.baselines));
+    await rename(join(site, "baselines.json.tmp"), join(site, "baselines.json"));
+  } catch (cause) {
+    return Result.fail({ kind: "adopt_interrupted", backup, cause });
+  }
+  return Result.succeed({ adopted: plan.copies.length, removed: plan.removes.length, backup });
 }

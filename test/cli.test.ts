@@ -1,18 +1,29 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { BaselineKey } from "../src/baseline-key.ts";
+import type { PageRecord, RunResult } from "../src/result.ts";
+import { RunId } from "../src/run-id.ts";
 
 const script = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+// 手元の webhook に投稿しないよう、子プロセスに VG_ の変数を渡さない
+const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("VG_")));
+const start = (cwd: string, args: string[]) => spawnSync(process.execPath, [script, ...args], { cwd, env, encoding: "utf8", timeout: 30_000 });
+
+async function workDir(t: TestContext): Promise<string> {
+  const cwd = await mkdtemp(join(tmpdir(), "vg-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  return cwd;
+}
 
 for (const args of [["run", "--site", "../x"], ["adopt", "--site", "../x", "--run", "r"]]) {
   test(`不正なサイト id の ${args[0]} は、何も書かず、やり直しを案内せずに終了コード 1`, async (t) => {
-    const cwd = await mkdtemp(join(tmpdir(), "vg-"));
-    t.after(() => rm(cwd, { recursive: true, force: true }));
-    const r = spawnSync(process.execPath, [script, ...args], { cwd, encoding: "utf8", timeout: 30_000 });
+    const cwd = await workDir(t);
+    const r = start(cwd, args);
     assert.match(r.stderr, /^止まりました: サイト id が不正です: \.\.\/x$/m);
     assert.doesNotMatch(r.stderr, /もう一度/);
     // ブラウザの起動を直接見ないのは、run が起動より前に data/ を作るので、何も書いていなければ起動もしていないため
@@ -20,3 +31,101 @@ for (const args of [["run", "--site", "../x"], ["adopt", "--site", "../x", "--ru
     assert.equal(r.status, 1);
   });
 }
+
+const RUN = RunId.schema.parse("20261103-090000");
+const url = "https://www.example.co.jp/new";
+const key = BaselineKey.of(url, "desktop");
+const record = { shots: 2, blocked: { total: 0, items: [] }, failedResources: { total: 0, items: [] }, consoleErrors: { total: 0, items: [] } } as const satisfies PageRecord;
+const head = { runId: RUN, siteId: "fx", siteName: "テスト", startedAt: "2026-11-03T00:00:00Z", finishedAt: "2026-11-03T00:10:00Z" } as const;
+const completed = {
+  kind: "completed", ...head, urlCount: 1, selectedCount: 1, offOriginCount: 0, skippedCount: 0,
+  pages: [{ ...record, key, url, viewport: "desktop", kind: "new", files: { after: `${key}.png` } }],
+} as const satisfies RunResult;
+const sitemapFailed = { kind: "sitemap_failed", ...head, sitemapFailure: { kind: "network", url: "https://www.example.co.jp/s.xml" } } as const satisfies RunResult;
+
+/** サイト設定 fx と、採用できる run を置いたフォルダ。result を渡さなければ result.json を作らない。 */
+async function siteWithRun(t: TestContext, result?: RunResult): Promise<string> {
+  const cwd = await workDir(t);
+  const runDir = join(cwd, "data/fx/runs", RUN);
+  await mkdir(join(cwd, "config/sites"), { recursive: true });
+  // 127.0.0.1:1 にはつながらないので、run はサイトマップの失敗で終わる
+  await writeFile(join(cwd, "config/sites/fx.yaml"), JSON.stringify({ id: "fx", name: "テスト", baseUrl: "http://127.0.0.1:1", pages: { sitemap: "/sitemap.xml" } }));
+  await mkdir(runDir, { recursive: true });
+  await writeFile(join(runDir, `${key}.png`), "new");
+  if (result) await writeFile(join(runDir, "result.json"), JSON.stringify(result));
+  return cwd;
+}
+const ADOPT = ["adopt", "--site", "fx", "--run", RUN];
+
+/** 何も書き換えずに断ったときの出力: 理由だけで、戻し方もやり直しも案内しない。 */
+function assertRefused(r: ReturnType<typeof start>, reason: RegExp) {
+  assert.match(r.stderr, reason);
+  assert.doesNotMatch(r.stderr, /もう一度 adopt|README|直前の状態/);
+  assert.equal(r.stdout, "");
+  assert.equal(r.status, 1);
+}
+
+test("採用できたら、件数と、採用を始める直前の状態の場所を出して終了コード 0", async (t) => {
+  const r = start(await siteWithRun(t, completed), ADOPT);
+  assert.match(r.stdout, /^基準画像を 1 件採用し、0 件外しました。この adopt を始める直前の状態は data\/fx\/runs\/20261103-090000\/baselines\.bak-\d{8}-\d{6}-\d{3} にあります。$/m);
+  assert.equal(r.status, 0);
+});
+
+test("採用する runId の形が違えば、理由だけを出す", async (t) => {
+  assertRefused(start(await siteWithRun(t, completed), ["adopt", "--site", "fx", "--run", "r"]), /^止まりました: runId が不正です: r\n$/);
+});
+
+test("採用する run が無ければ、理由だけを出す", async (t) => {
+  assertRefused(start(await siteWithRun(t), ADOPT), /^止まりました: run が無いか、途中で止まっています（result\.json がありません）: 20261103-090000\n$/);
+});
+
+test("サイトマップを取得できなかった run を採用しようとしたら、理由だけを出す", async (t) => {
+  assertRefused(start(await siteWithRun(t, sitemapFailed), ADOPT), /^止まりました: ページの一覧を取得できなかった実行は採用できません\n$/);
+});
+
+test("採用する run の result.json が壊れていれば、何も書き換えていないので、戻し方を案内しない", async (t) => {
+  const cwd = await siteWithRun(t, completed);
+  await writeFile(join(cwd, "data/fx/runs", RUN, "result.json"), "{");
+  assertRefused(start(cwd, ADOPT), /^止まりました: /);
+});
+
+test("採用するサイトの設定が無ければ、理由だけを出す", async (t) => {
+  assertRefused(start(await workDir(t), ADOPT), /^止まりました: config\/sites\/fx\.yaml がありません。/);
+});
+
+test("書き換えの途中で止まったら、原因と、やり直しか戻し方と、退避の場所を案内する", async (t) => {
+  const cwd = await siteWithRun(t, completed);
+  await mkdir(join(cwd, "data/fx/baselines", `${key}.png`), { recursive: true });
+  const r = start(cwd, ADOPT);
+  assert.match(r.stderr, /^止まりました: .+\nもう一度 adopt するか、README の「採用を取り消す」の手順で戻してください。\nこの adopt を始める直前の状態は data\/fx\/runs\/20261103-090000\/baselines\.bak-\d{8}-\d{6}-\d{3} にあります。/);
+  assert.equal(r.status, 1);
+});
+
+test("run がサイトマップの失敗で終わったら、通知の文と結果の画面の場所を出し、やり直しは案内しない", async (t) => {
+  const r = start(await siteWithRun(t), ["run", "--site", "fx"]);
+  assert.match(r.stdout, /^チェックできませんでした（テスト）/m);
+  assert.match(r.stdout, /^結果の画面: data\/fx\/runs\/.+\/report\.html$/m);
+  assert.equal(r.stderr, "");
+  assert.equal(r.status, 1);
+});
+
+test("run がサイト設定を読んだ後に止まったら、もう一度 run するよう案内する", async (t) => {
+  const cwd = await siteWithRun(t);
+  await rm(join(cwd, "data"), { recursive: true });
+  await writeFile(join(cwd, "data"), "x");
+  const r = start(cwd, ["run", "--site", "fx"]);
+  assert.match(r.stderr, /^止まりました: .+\nもう一度 run してください（途中で止まった run は採用できません）。\n$/);
+  assert.equal(r.status, 1);
+});
+
+test("run するサイトの設定が無ければ、理由だけを出し、やり直しは案内しない", async (t) => {
+  const r = start(await workDir(t), ["run", "--site", "fx"]);
+  assert.match(r.stderr, /^止まりました: config\/sites\/fx\.yaml がありません。.+\n$/);
+  assert.equal(r.status, 1);
+});
+
+test("コマンドや引数が足りなければ、使い方を出して終了コード 2", async (t) => {
+  const r = start(await workDir(t), ["adopt", "--site", "fx"]);
+  assert.match(r.stderr, /^使い方:/);
+  assert.equal(r.status, 2);
+});

@@ -3,10 +3,11 @@ import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/pr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
+import { Result } from "@praha/byethrow";
 import { BaselineKey } from "../src/baseline-key.ts";
 import { RunId } from "../src/run-id.ts";
 import type { PageRecord, RunResult } from "../src/result.ts";
-import { adopt, baselineFile, readBaselines, runDir, siteDir, type BaselineEntry } from "../src/store.ts";
+import { adopt, adoptErrorText, baselineFile, readBaselines, runDir, siteDir, type BaselineEntry } from "../src/store.ts";
 
 const SITE = "fx";
 const OLD_RUN = RunId.schema.parse("20261101-090000");
@@ -46,7 +47,7 @@ beforeEach(async () => {
 
 test("退避には採用前の一覧と画像が入り、README の手順で戻すと採用前と同じになる", async () => {
   const original = await readBaselines(SITE);
-  const { backup } = await adopt(SITE, RUN, NOW);
+  const { backup } = Result.unwrap(await adopt(SITE, RUN, NOW));
   assert.deepEqual([...(await readBaselines(SITE)).keys()].sort(), [key("/kept"), key("/new")].sort());
 
   for (const name of ["baselines", "baselines.json"]) {
@@ -74,18 +75,43 @@ const sitemapFailed = {
   kind: "sitemap_failed", runId: RUN, siteId: SITE, siteName: "テスト", startedAt: "2026-11-03T00:00:00Z", finishedAt: "2026-11-03T00:10:00Z",
   sitemapFailure: { kind: "http_status", url: "https://www.example.co.jp/sitemap.xml", status: 503 },
 } as const satisfies RunResult;
-const refused: [string, string | null, RegExp][] = [
-  ["サイトマップを取得できなかった run", JSON.stringify(sitemapFailed), /採用できません/],
-  ["result.json が無い run", null, /ENOENT/],
+const writeResult = (json: string) => writeFile(join(runDir(SITE, RUN), "result.json"), json);
+
+test("採用は、写した件数・外した件数・今作った退避の場所を返す", async () => {
+  const backup = join(runDir(SITE, RUN), "baselines.bak-20261103-100000-123");
+  assert.deepEqual(await adopt(SITE, RUN, NOW), Result.succeed({ adopted: 2, removed: 1, backup }));
+  assert.deepEqual((await snapshot()).backups, ["baselines.bak-20261103-100000-123"]);
+});
+
+test("サイトマップを取得できなかった run の採用は断り、基準画像も一覧も変えず、退避も作らない", async () => {
+  await writeResult(JSON.stringify(sitemapFailed));
+  const original = await snapshot();
+  const r = await adopt(SITE, RUN, NOW);
+  assert.ok(Result.isFailure(r));
+  assert.deepEqual(r.error, { kind: "sitemap_failed_run" });
+  assert.equal(adoptErrorText(r.error), "ページの一覧を取得できなかった実行は採用できません");
+  assert.deepEqual(await snapshot(), original);
+  assert.deepEqual(original.backups, []);
+});
+
+test("result.json の無い run（無いか、途中で止まった run）の採用は断り、何も変えない", async () => {
+  await rm(join(runDir(SITE, RUN), "result.json"));
+  const original = await snapshot();
+  const r = await adopt(SITE, RUN, NOW);
+  assert.ok(Result.isFailure(r));
+  assert.deepEqual(r.error, { kind: "run_not_found", runId: RUN });
+  assert.equal(adoptErrorText(r.error), `run が無いか、途中で止まっています（result.json がありません）: ${RUN}`);
+  assert.deepEqual(await snapshot(), original);
+});
+
+const broken = [
   ["JSON として読めない result.json", "{", /JSON/],
   ["run の kind が無い、古い形の result.json", JSON.stringify(oldForm), /もう一度 run してください/],
   ["知らないページの kind がある result.json", JSON.stringify({ ...result, pages: [...result.pages, { ...result.pages[0], kind: "extra" }] }), /想定していない値です/],
-];
-for (const [name, json, message] of refused) {
-  test(`${name}を採用しようとしても、基準画像も一覧も変わらず、退避も作られない`, async () => {
-    const path = join(runDir(SITE, RUN), "result.json");
-    if (json === null) await rm(path);
-    else await writeFile(path, json);
+] as const satisfies readonly (readonly [string, string, RegExp])[];
+for (const [name, json, message] of broken) {
+  test(`${name}を採用しようとしたら例外を投げ、基準画像も一覧も変えず、退避も作らない`, async () => {
+    await writeResult(json);
     const original = await snapshot();
     await assert.rejects(adopt(SITE, RUN, NOW), message);
     assert.deepEqual(await snapshot(), original);
@@ -93,8 +119,47 @@ for (const [name, json, message] of refused) {
   });
 }
 
-test("runId の形が違えば、採用せずに断る", async () => {
-  const original = await snapshot();
-  await assert.rejects(adopt(SITE, "../20261103-090000", NOW), /runId が不正です/);
-  assert.deepEqual(await snapshot(), original);
+test("退避を作る途中で失敗したら例外を投げ、仮のフォルダも正式な名前の退避も残さない", async () => {
+  // 基準画像のフォルダの場所がファイルだと、退避へ写すところで失敗する
+  const baselinesPath = join(siteDir(SITE), "baselines");
+  await rm(baselinesPath, { recursive: true });
+  await writeFile(baselinesPath, "x");
+  const original = await readdir(runDir(SITE, RUN));
+  await assert.rejects(adopt(SITE, RUN, NOW));
+  assert.deepEqual(await readdir(runDir(SITE, RUN)), original);
+  assert.equal(await readFile(baselinesPath, "utf8"), "x");
+});
+
+/** /new の画像を書く先をフォルダにして、/kept を書き換えた後で止まるようにする。 */
+const blockNewImage = () => mkdir(baselineFile(SITE, key("/new")));
+
+test("基準画像を書き換える途中で止まったら、今作った退避を持つ失敗を返し、一覧は書き換えない", async () => {
+  await blockNewImage();
+  const json = await readFile(join(siteDir(SITE), "baselines.json"), "utf8");
+  const r = await adopt(SITE, RUN, NOW);
+  assert.ok(Result.isFailure(r) && r.error.kind === "adopt_interrupted");
+  assert.equal(r.error.backup, join(runDir(SITE, RUN), "baselines.bak-20261103-100000-123"));
+  assert.equal(await readFile(baselineFile(SITE, key("/kept")), "utf8"), "new /kept", "止まる前の画像は書き換わっている");
+  assert.equal(await readFile(join(siteDir(SITE), "baselines.json"), "utf8"), json);
+  assert.equal(await readFile(join(r.error.backup, "baselines", `${key("/kept")}.png`), "utf8"), "old /kept");
+  assert.equal(await readFile(join(r.error.backup, "baselines.json"), "utf8"), json);
+});
+
+test("続けて 2 回止まっても、それぞれ別の退避を作り、最も早い退避に採用前の状態が残る", async () => {
+  await blockNewImage();
+  const first = await adopt(SITE, RUN, NOW);
+  const second = await adopt(SITE, RUN, new Date(NOW.getTime() + 1));
+  assert.ok(Result.isFailure(first) && first.error.kind === "adopt_interrupted");
+  assert.ok(Result.isFailure(second) && second.error.kind === "adopt_interrupted");
+  assert.ok(first.error.backup < second.error.backup);
+  assert.equal(await readFile(join(first.error.backup, "baselines", `${key("/kept")}.png`), "utf8"), "old /kept");
+  assert.equal(await readFile(join(second.error.backup, "baselines", `${key("/kept")}.png`), "utf8"), "new /kept");
+});
+
+test("途中で止まったときの文は、原因、やり直しか戻し方、今作った退避の場所、退避の選び方を伝える", () => {
+  assert.equal(adoptErrorText({ kind: "adopt_interrupted", backup: "data/fx/b", cause: new Error("disk full") }), [
+    "disk full",
+    "もう一度 adopt するか、README の「採用を取り消す」の手順で戻してください。",
+    "この adopt を始める直前の状態は data/fx/b にあります。同じ run を続けて採用した中で時刻が最も早い退避が、採用前の状態です。",
+  ].join("\n"));
 });
