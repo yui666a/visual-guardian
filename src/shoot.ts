@@ -1,5 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
+import { Result } from "@praha/byethrow";
 import type { BrowserContext, Page } from "playwright";
+import { assertNever } from "./assert-never.ts";
 import { FIXED_TIME, type Blocked, type NetLog } from "./browser.ts";
 import { MAX_PIXELS, MAX_SHOTS, MAX_WIDTH_FACTOR, VIEWPORTS, type SiteConfig, type Viewport } from "./config.ts";
 import { compare, decodePng, drawRegions, encodePng, type Image } from "./diff.ts";
@@ -41,10 +43,13 @@ function cap<T>(items: T[]): Capped<T> {
 }
 
 /** 再試行してよい、そのページだけの失敗。 */
-type PageFailure = { kind: "page_failure"; error: string; httpStatus?: number };
+type PageFailure = Readonly<{ kind: "server_error"; httpStatus: number }> | Readonly<{ kind: "page_error"; message: string }>;
 
 // Playwright が公開するエラーのクラスは TimeoutError だけで、種類では見分けられない。ページを操作する範囲から出た例外は全てページの失敗にする
-const pageFailure = (e: unknown): PageFailure => ({ kind: "page_failure", error: e instanceof Error ? e.message.split("\n")[0] : String(e) });
+const tryOnPage = <T>(operate: () => Promise<T>): Result.ResultAsync<T, PageFailure> => Result.try({
+  try: operate,
+  catch: (e): PageFailure => ({ kind: "page_error", message: e instanceof Error ? e.message.split("\n")[0] : String(e) }),
+});
 
 /**
  * remove の selector から CSS を作る。selector として読めないものは例外にする。サイトの JS が結果を変えられないように、サイトを開く前の page で呼ぶ。
@@ -120,18 +125,20 @@ async function settle(page: Page, maxHeight: number): Promise<void> {
   }, [maxHeight, IMAGE_WAIT_MS, SCROLL_PAUSE_MS, SCROLL_STEP_MAX_MS] as const);
 }
 
-type Raw = { png: Buffer; clip: { w: number; h: number }; after: { w: number; h: number }; httpStatus: number };
+type Raw = Readonly<{ kind: "captured"; png: Buffer; clip: { w: number; h: number }; after: { w: number; h: number }; httpStatus: number }>;
+/** 撮らずに、そのページの結果を決める。 */
+type Skipped = Readonly<{ kind: "skipped"; reason: "http_error" | "off_origin"; httpStatus: number; finalUrl: string }>;
 type Capture = { image: Image; png: Buffer; cut: "none" | "too_tall" | "too_large"; httpStatus: number };
 
 /** ここから出た例外はページの失敗になる。撮った画像の処理は、誤りがあれば run を止めるように、ここに入れない。 */
-async function captureOnce(page: Page, site: SiteConfig, viewport: Viewport, url: string, removeCss: string): Promise<Raw | PageFailure | { reason: "http_error" | "off_origin"; httpStatus?: number; finalUrl: string }> {
+async function captureOnce(page: Page, site: SiteConfig, viewport: Viewport, url: string, removeCss: string): Result.ResultAsync<Raw | Skipped, PageFailure> {
   if (site.fixedClock) await page.clock.setSystemTime(FIXED_TIME);
   const res = await page.goto(url, { waitUntil: "load", timeout: PAGE_TIMEOUT_MS });
   const status = res?.status() ?? 0;
   const finalUrl = page.url();
-  if (new URL(finalUrl).origin !== new URL(site.baseUrl).origin) return { reason: "off_origin", httpStatus: status, finalUrl };
-  if (status >= 500) return { kind: "page_failure", error: `HTTP ${status}`, httpStatus: status };
-  if (status >= 400) return { reason: "http_error", httpStatus: status, finalUrl };
+  if (new URL(finalUrl).origin !== new URL(site.baseUrl).origin) return Result.succeed({ kind: "skipped", reason: "off_origin", httpStatus: status, finalUrl });
+  if (status >= 500) return Result.fail({ kind: "server_error", httpStatus: status });
+  if (status >= 400) return Result.succeed({ kind: "skipped", reason: "http_error", httpStatus: status, finalUrl });
 
   const maxH = site.threshold.maxHeightPx[viewport];
   const vw = VIEWPORTS[viewport].width;
@@ -149,7 +156,7 @@ async function captureOnce(page: Page, site: SiteConfig, viewport: Viewport, url
   });
   // screenshot の style は撮り終えると外れるので、当て直して測る
   const after = await measure(page, removeCss);
-  return { png, clip: { w: clipW, h: clipH }, after, httpStatus: status };
+  return Result.succeed({ kind: "captured", png, clip: { w: clipW, h: clipH }, after, httpStatus: status });
 }
 
 function toCapture({ png, clip, after, httpStatus }: Raw, maxH: number): Capture {
@@ -181,27 +188,26 @@ export async function shootPage(context: BrowserContext, log: NetLog, site: Site
 
 async function shootWithRetries(context: BrowserContext, log: NetLog, site: SiteConfig, viewport: Viewport, url: string): Promise<Shot> {
   const base: Pick<Shot, "url" | "viewport"> = { url, viewport };
-  let lastError = "";
-  let lastStatus: number | undefined;
+  let lastFailure: PageFailure | undefined;
   let lastRecords: Pick<Shot, "blocked" | "failedResources" | "consoleErrors"> = { blocked: cap([]), failedResources: cap([]), consoleErrors: cap([]) };
   attempts: for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
     const failed: string[] = [];
     const consoleErrors: string[] = [];
     const records = () => ({ blocked: cap([...log.blocked]), failedResources: cap(failed), consoleErrors: cap(consoleErrors) });
     const fail = (f: PageFailure) => {
-      lastError = f.error;
-      lastStatus = f.httpStatus;
+      lastFailure = f;
       lastRecords = records();
     };
     try {
-      const page = await context.newPage().catch(pageFailure);
-      if ("kind" in page) {
-        fail(page);
+      const opened = await tryOnPage(() => context.newPage());
+      if (Result.isFailure(opened)) {
+        fail(opened.error);
         continue;
       }
-      const removeCss = await buildRemoveCss(page, site.ignore.filter((i) => i.mode === "remove").map((i) => i.selector)).catch(pageFailure);
-      if (typeof removeCss !== "string") {
-        fail(removeCss);
+      const page = opened.value;
+      const removeCss = await tryOnPage(() => buildRemoveCss(page, site.ignore.filter((i) => i.mode === "remove").map((i) => i.selector)));
+      if (Result.isFailure(removeCss)) {
+        fail(removeCss.error);
         continue;
       }
       page.on("requestfailed", (r) => {
@@ -222,12 +228,13 @@ async function shootWithRetries(context: BrowserContext, log: NetLog, site: Site
         log.blocked.length = 0;
         failed.length = 0;
         consoleErrors.length = 0;
-        const raw = await captureOnce(page, site, viewport, url, removeCss).catch(pageFailure);
-        if ("kind" in raw) {
-          fail(raw);
+        const visited = Result.pipe(await tryOnPage(() => captureOnce(page, site, viewport, url, removeCss.value)), Result.andThen((inner) => inner));
+        if (Result.isFailure(visited)) {
+          fail(visited.error);
           continue attempts;
         }
-        if ("reason" in raw) {
+        const raw = visited.value;
+        if (raw.kind === "skipped") {
           return { ...base, kind: "unconfirmed", reason: raw.reason, httpStatus: raw.httpStatus, finalUrl: raw.finalUrl, shots: n - 1, ...records() };
         }
         const got = toCapture(raw, site.threshold.maxHeightPx[viewport]);
@@ -249,10 +256,20 @@ async function shootWithRetries(context: BrowserContext, log: NetLog, site: Site
       for (const other of context.pages()) await other.close().catch(() => {});
     }
   }
-  return {
-    ...base, kind: "unconfirmed", reason: lastStatus ? "http_error" : "error", httpStatus: lastStatus, error: lastError,
-    shots: 0, ...lastRecords,
-  };
+  if (!lastFailure) throw new Error("unreachable");
+  return failedShot(base, lastFailure, lastRecords);
+}
+
+function failedShot(base: Pick<Shot, "url" | "viewport">, f: PageFailure, rec: Pick<Shot, "blocked" | "failedResources" | "consoleErrors">): Shot {
+  const failed = { ...base, kind: "unconfirmed", shots: 0, ...rec } as const;
+  switch (f.kind) {
+    case "server_error":
+      return { ...failed, reason: "http_error", httpStatus: f.httpStatus, error: `HTTP ${f.httpStatus}` };
+    case "page_error":
+      return { ...failed, reason: "error", error: f.message };
+    default:
+      return assertNever(f);
+  }
 }
 
 function finish(base: Pick<Shot, "url" | "viewport">, got: Capture, shots: number, finalUrl: string, rec: Pick<Shot, "blocked" | "failedResources" | "consoleErrors">): Shot {

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { Result } from "@praha/byethrow";
 import type { Browser, BrowserContext } from "playwright";
 import { launch, newContext, type NetLog } from "../src/browser.ts";
 import { parseSite, type SiteConfig } from "../src/config.ts";
@@ -34,7 +35,7 @@ before(async () => {
 });
 after(async () => { await fx?.close(); });
 
-const site = () => parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] } });
+const site = () => Result.unwrap(parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] } }));
 const url = (path: string) => new URL(path, fx.baseUrl).href;
 const hitsOf = (path: string) => fx.hits.filter((h) => h.path === path).length;
 const gone = (path: string) => ({ message: `撮影中にブラウザが落ちました（desktop ${url(path)}）` });

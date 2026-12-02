@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
+import { Result } from "@praha/byethrow";
 import type { Browser } from "playwright";
 import { launch, newContext } from "../src/browser.ts";
 import { parseSite } from "../src/config.ts";
@@ -32,7 +33,7 @@ const reasonOf = (s: Shot) => s.kind === "unconfirmed" ? s.reason : undefined;
 const shootWithRemove = (...selectors: string[]) => shootWithIgnore(selectors.map((selector) => ({ selector, mode: "remove" })));
 
 async function shootWithIgnore(ignore: { selector: string; mode: string }[]): Promise<{ shot: Shot; hits: number }> {
-  const s = parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] }, ignore });
+  const s = Result.unwrap(parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] }, ignore }));
   const { context, log } = await newContext(browser, s, "desktop");
   const before = fx.hits.length;
   try {
