@@ -21,8 +21,8 @@ jobs:
       # ubuntu 24.04 は AppArmor が権限の無いユーザー名前空間を止めるので、chromiumSandbox: true の Chromium が起動しない。
       # サンドボックスは外さず、CI の中だけでこの制限を外す（docs/poc.md 4 章）
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      # 既定の systemd-coredump は、落ちた Chromium のプロセスを写し終えるまで終わらせず、ブラウザに落ちたことが届かない。
-      # テストの期限は延ばさない（写すのに何秒かかるかが決まらないため）
+      # このランナーの systemd-coredump は、落ちた Chromium のプロセスを写し終えるまで終わらせず、ブラウザに落ちたことが届かない。
+      # テストの期限は延ばさない（60 秒では終わらず、終わるまでの時間は測っていない）。ulimit -c が 0 なので core ファイルは残らない
       - run: sudo sysctl -w kernel.core_pattern=core
       - name: chromiumSandbox を付けて Chromium が起動するか
         run: |
