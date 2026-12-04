@@ -156,6 +156,18 @@ test("report.html は撮ったサイトに由来する文字列をエスケー�
   assert.match(html, /Content-Security-Policy/);
 });
 
+test("report.html はページの URL を読める文字に戻して出し、区切りの %2F と壊れた %xx は元のまま出す", () => {
+  const urls = ["https://x/%E6%B1%82%E4%BA%BA/a%2Fb/", "https://x/%E3/", "https://x/%3Cscript%3E/"];
+  const html = renderReport({
+    ...completed, pages: urls.map((url) => ({
+      ...record, key: BaselineKey.of(url, "desktop"), url, viewport: "desktop", kind: "unconfirmed", reason: "error", files: {},
+    } as const satisfies PageResult)),
+  });
+  assert.match(html, /https:\/\/x\/求人\/a%2Fb\//);
+  assert.match(html, /https:\/\/x\/%E3\//);
+  assert.match(html, /https:\/\/x\/&lt;script&gt;\//);
+});
+
 test("通知の URL は ` と @ を %xx にしてコードスパンで囲み、10 件を超えた分は件数で出す", () => {
   const url = (i: number) => `https://x/p${i}?q=\`@channel`;
   const pages = Array.from({ length: 12 }, (_, i) => ({
@@ -165,6 +177,17 @@ test("通知の URL は ` と @ を %xx にしてコードスパンで囲み、1
   assert.match(msg, /- 変化あり（スマホ） `https:\/\/x\/p0\?q=%60%40channel`/);
   assert.match(msg, /- ほか 2 件/);
   assert.equal(msg.split("\n").filter((l) => l.startsWith("- 変化あり")).length, 10);
+});
+
+test("通知の URL は読める文字に戻して出し、戻すと改行や文字の向きを変える文字が出るものは元のまま出す", () => {
+  const urls = ["https://x/%E6%B1%82%E4%BA%BA/", "https://x/a%0A-%20@channel/", "https://x/%E2%80%AEgpj.exe/"];
+  const pages = urls.map((url) => ({
+    ...record, key: BaselineKey.of(url, "mobile"), url, viewport: "mobile", kind: "changed", files: { after: "a.png", before: "b.png", diff: "d.png" }, regions: [], regionCount: 0,
+  } as const satisfies PageResult));
+  const msg = buildMessage({ ...completed, pages });
+  assert.match(msg, /`https:\/\/x\/求人\/`/);
+  assert.match(msg, /`https:\/\/x\/a%0A-%20%40channel\/`/);
+  assert.match(msg, /`https:\/\/x\/%E2%80%AEgpj\.exe\/`/);
 });
 
 test("撮れたページが 0 件なら異常なしにしない", () => {

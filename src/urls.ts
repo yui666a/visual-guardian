@@ -218,6 +218,17 @@ export async function collectUrls(site: SiteConfig, baselineUrls: Set<string>, f
   return Result.succeed({ all, selected, offOriginCount, skippedCount: ordered.length - selected.length });
 }
 
+// decodeURIComponent にしないのは、%2F や %3F まで戻すと、別の URL に読めてしまうため。
+// 改行や文字の向きを変える文字が出てくるときに戻さないのは、通知の行を崩したり、URL を別物に見せたりするため
+export function displayUrl(url: string): string {
+  try {
+    const decoded = decodeURI(url);
+    return /[\p{Cc}\p{Cf}]/u.test(decoded) ? url : decoded;
+  } catch {
+    return url;
+  }
+}
+
 export function sitemapFailureText(f: SitemapFailure): string {
   switch (f.kind) {
     case "http_status":
