@@ -11,7 +11,15 @@ const send = (res: ServerResponse, status: number, body: string, type = "text/ht
   res.end(body);
 };
 
+// /slow.html に同時に来ている要求の数と、その最大
+export const slow = { open: 0, maxOpen: 0 };
+
 export const PAGES: Record<string, Handler> = {
+  // 応答を遅らせ、同時に開いたときに要求が重なるようにする
+  "/slow.html": (_q, r) => {
+    slow.maxOpen = Math.max(slow.maxOpen, ++slow.open);
+    setTimeout(() => { slow.open--; send(r, 200, html(`<h1>遅い</h1>`)); }, 300);
+  },
   "/": (_q, r) => send(r, 200, html(`<h1>トップ</h1><p>本文</p>`)),
   "/write.html": (_q, r) => send(r, 200, html(`<h1>書き込み</h1><form id="f" method="post" action="/form"><input name="a" value="1"></form>
 <script>

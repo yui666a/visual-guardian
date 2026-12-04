@@ -15,7 +15,7 @@ export type Judgement = Readonly<{ page: PageResult; images: readonly ImageFile[
 /** run のフォルダに書く画像のファイル名。 */
 export const imageNames = (key: BaselineKey) => ({ after: `${key}.png`, before: `${key}.before.png`, diff: `${key}.diff.png` });
 
-const tryDecode = (png: Buffer) => {
+export const tryDecode = (png: Buffer) => {
   try {
     return decodePng(png);
   } catch {

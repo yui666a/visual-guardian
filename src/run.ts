@@ -56,8 +56,12 @@ async function shootPages(site: SiteConfig, dir: string, baselines: Baselines, u
   try {
     const contexts = new Map<Viewport, { context: BrowserContext; log: NetLog }>();
     for (const v of site.viewports) contexts.set(v, await newContext(browser, site, v));
-    await shootAll(contexts, site, urls, async (shot) => {
-      pages.push(await judge(site, dir, shot, baselines.has(BaselineKey.of(shot.url, shot.viewport))));
+    // baselines.json にあって画像が無い（手で消した、戻しに失敗した）ときは、基準画像が無いものとして扱い、撮った結果を捨てない
+    const baselineOf = async (url: string, viewport: Viewport) => baselines.has(BaselineKey.of(url, viewport))
+      ? (await readFile(baselineFile(site.id, BaselineKey.of(url, viewport))).catch(ignoreMissing)) || undefined
+      : undefined;
+    await shootAll(contexts, site, urls, baselineOf, async (shot, baselinePng) => {
+      pages.push(await judge(dir, shot, baselinePng, site));
     });
   } finally {
     await browser.close();
@@ -74,11 +78,7 @@ async function findMissing(site: SiteConfig, dir: string, baselines: Baselines, 
   return pages;
 }
 
-async function judge(site: SiteConfig, dir: string, shot: Shot, hasBaseline: boolean): Promise<PageResult> {
-  // baselines.json にあって画像が無い（手で消した、戻しに失敗した）ときは、基準画像が無いものとして扱い、撮った結果を捨てない
-  const baselinePng = hasBaseline && shot.kind === "ok"
-    ? (await readFile(baselineFile(site.id, BaselineKey.of(shot.url, shot.viewport))).catch(ignoreMissing)) || undefined
-    : undefined;
+async function judge(dir: string, shot: Shot, baselinePng: Buffer | undefined, site: SiteConfig): Promise<PageResult> {
   const { page, images } = judgeShot(shot, baselinePng, site.threshold);
   for (const { name, data } of images) await writeFile(join(dir, name), data);
   return page;

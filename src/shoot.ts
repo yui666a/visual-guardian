@@ -5,6 +5,7 @@ import { assertNever } from "./assert-never.ts";
 import { FIXED_TIME, type Blocked, type NetLog } from "./browser.ts";
 import { MAX_PIXELS, MAX_SHOTS, MAX_WIDTH_FACTOR, VIEWPORTS, type SiteConfig, type Viewport } from "./config.ts";
 import { compare, decodePng, drawRegions, encodePng, type Image } from "./diff.ts";
+import { tryDecode } from "./judge.ts";
 
 const PAGE_TIMEOUT_MS = 60_000;
 const IMAGE_WAIT_MS = 10_000;
@@ -168,7 +169,7 @@ function toCapture({ png, clip, after, httpStatus }: Raw, maxH: number): Capture
 }
 
 /** 1 ページを 1 つの画面幅で撮る（poc.md 3.2-4〜7）。log はこのページのあいだだけ使う。ブラウザが落ちたら例外を投げる。 */
-export async function shootPage(context: BrowserContext, log: NetLog, site: SiteConfig, viewport: Viewport, url: string): Promise<Shot> {
+export async function shootPage(context: BrowserContext, log: NetLog, site: SiteConfig, viewport: Viewport, url: string, baseline?: Image): Promise<Shot> {
   const browser = context.browser();
   if (!browser) throw new Error("ブラウザの無いコンテキストでは撮れません");
   const gone = () => new Error(`撮影中にブラウザが落ちました（${viewport} ${url}）`);
@@ -178,7 +179,7 @@ export async function shootPage(context: BrowserContext, log: NetLog, site: Site
   const onDisconnected = () => disconnected.resolve(undefined);
   browser.once("disconnected", onDisconnected);
   try {
-    const shot = await Promise.race([shootWithRetries(context, log, site, viewport, url), disconnected.promise]);
+    const shot = await Promise.race([shootWithRetries(context, log, site, viewport, url, baseline), disconnected.promise]);
     if (!shot || !browser.isConnected()) throw gone();
     return shot;
   } finally {
@@ -186,7 +187,7 @@ export async function shootPage(context: BrowserContext, log: NetLog, site: Site
   }
 }
 
-async function shootWithRetries(context: BrowserContext, log: NetLog, site: SiteConfig, viewport: Viewport, url: string): Promise<Shot> {
+async function shootWithRetries(context: BrowserContext, log: NetLog, site: SiteConfig, viewport: Viewport, url: string, baseline: Image | undefined): Promise<Shot> {
   const base: Pick<Shot, "url" | "viewport"> = { url, viewport };
   let lastFailure: PageFailure | undefined;
   let lastRecords: Pick<Shot, "blocked" | "failedResources" | "consoleErrors"> = { blocked: cap([]), failedResources: cap([]), consoleErrors: cap([]) };
@@ -238,6 +239,8 @@ async function shootWithRetries(context: BrowserContext, log: NetLog, site: Site
           return { ...base, kind: "unconfirmed", reason: raw.reason, httpStatus: raw.httpStatus, finalUrl: raw.finalUrl, shots: n - 1, ...records() };
         }
         const got = toCapture(raw, site.threshold.maxHeightPx[viewport]);
+        // 開き直して確かめないのは、基準画像と同じに写った時点で、揺れる場所があっても「異常なし」と決まるため
+        if (baseline && !compare(baseline, got.image, site.threshold).changed) return finish(base, got, n, page.url(), records());
         if (prev) {
           const d = compare(prev.image, got.image, site.threshold);
           if (!d.changed) return finish(base, got, n, page.url(), records());
@@ -277,20 +280,22 @@ function finish(base: Pick<Shot, "url" | "viewport">, got: Capture, shots: numbe
   return got.cut === "none" ? { ...taken, kind: "ok" } : { ...taken, kind: "unconfirmed", reason: got.cut };
 }
 
-/** 画面幅ごとに 1 ページずつ順に撮る。ページの間は 1 秒待つ。 */
+/** 1 ページずつ、全ての画面幅を同時に撮る。ページの間は 1 秒待つ。baselineOf は基準画像の PNG を返す（無ければ undefined）。 */
 export async function shootAll(
   contexts: Map<Viewport, { context: BrowserContext; log: NetLog }>,
   site: SiteConfig,
   urls: string[],
-  onShot: (shot: Shot) => Promise<void>,
+  baselineOf: (url: string, viewport: Viewport) => Promise<Buffer | undefined>,
+  onShot: (shot: Shot, baselinePng: Buffer | undefined) => Promise<void>,
 ): Promise<void> {
-  let first = true;
-  for (const url of urls) {
-    for (const viewport of site.viewports) {
-      if (!first) await sleep(1000);
-      first = false;
+  for (const [i, url] of urls.entries()) {
+    if (i > 0) await sleep(1000);
+    const shots = await Promise.all(site.viewports.map(async (viewport) => {
       const c = contexts.get(viewport)!;
-      await onShot(await shootPage(c.context, c.log, site, viewport, url));
-    }
+      const png = await baselineOf(url, viewport);
+      // 読めない基準画像は無いものとして撮る。judgeShot も同じく「新しいページ」にする
+      return { shot: await shootPage(c.context, c.log, site, viewport, url, png && tryDecode(png)), png };
+    }));
+    for (const { shot, png } of shots) await onShot(shot, png);
   }
 }
