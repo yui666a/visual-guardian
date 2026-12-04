@@ -4,9 +4,9 @@ import { Result } from "@praha/byethrow";
 import type { Browser } from "playwright";
 import { launch, newContext } from "../src/browser.ts";
 import { parseSite, type SiteInput, type Viewport } from "../src/config.ts";
-import { decodePng } from "../src/diff.ts";
-import { shootPage, type Shot } from "../src/shoot.ts";
-import { startFixture } from "./fixture/server.ts";
+import { decodePng, type Image } from "../src/diff.ts";
+import { shootAll, shootPage, type Shot } from "../src/shoot.ts";
+import { slow, startFixture } from "./fixture/server.ts";
 
 let fx: Awaited<ReturnType<typeof startFixture>>;
 let browser: Browser;
@@ -16,11 +16,11 @@ after(async () => { await browser?.close(); await fx?.close(); });
 
 const site = (extra: Partial<SiteInput> = {}) => Result.unwrap(parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] }, ...extra } as const satisfies SiteInput));
 
-async function shoot(path: string, opts: { viewport?: Viewport; extra?: Partial<SiteInput> } = {}): Promise<Shot> {
+async function shoot(path: string, opts: { viewport?: Viewport; extra?: Partial<SiteInput>; baseline?: Image } = {}): Promise<Shot> {
   const s = site(opts.extra);
   const { context, log } = await newContext(browser, s, opts.viewport ?? "desktop");
   try {
-    return await shootPage(context, log, s, opts.viewport ?? "desktop", new URL(path, fx.baseUrl).href);
+    return await shootPage(context, log, s, opts.viewport ?? "desktop", new URL(path, fx.baseUrl).href, opts.baseline);
   } finally {
     await context.close();
   }
@@ -186,6 +186,20 @@ test("毎回変わるページは 4 枚撮って unstable にし、最後の 1 �
   assert.ok("unstableDiff" in s && s.image.length > 0 && s.unstableDiff.length > 0);
 });
 
+test("基準画像と同じに写ったら、開き直さずに 1 枚で終える", async () => {
+  const baseline = decodePng(imageOf(await shoot("/")));
+  const s = await shoot("/", { baseline });
+  assert.equal(s.kind, "ok");
+  assert.equal(s.shots, 1);
+});
+
+test("基準画像と違って写ったら、開き直して揺れていないかを確かめる", async () => {
+  const baseline = decodePng(imageOf(await shoot("/wide.html")));
+  const s = await shoot("/", { baseline });
+  assert.equal(s.kind, "ok");
+  assert.equal(s.shots, 2);
+});
+
 test("ignore の mask と remove で、毎回変わる部分を消して安定させる", async () => {
   const s = await shoot("/ignore.html", { extra: { ignore: [{ selector: ".rand" }, { selector: ".news", mode: "remove" }] } });
   assert.equal(s.kind, "ok");
@@ -206,4 +220,18 @@ test("4xx は再試行せず http_error、5xx は 2 回まで再試行する", a
   assert.deepEqual([reasonOf(e), e.httpStatus, count("/always-500")], ["http_error", 500, 3]);
   const flaky = await shoot("/flaky");
   assert.equal(flaky.kind, "ok", "3 回目で 200 になれば撮れる");
+});
+
+test("1 つのページを、全ての画面幅で同時に撮る", async () => {
+  const s = site({ viewports: ["desktop", "mobile"] });
+  const contexts = new Map(await Promise.all(s.viewports.map(async (v) => [v, await newContext(browser, s, v)] as const)));
+  const shots: Shot[] = [];
+  try {
+    slow.maxOpen = 0;
+    await shootAll(contexts, s, [new URL("/slow.html", fx.baseUrl).href], async () => undefined, async (shot) => { shots.push(shot); });
+  } finally {
+    for (const c of contexts.values()) await c.context.close();
+  }
+  assert.equal(slow.maxOpen, 2);
+  assert.deepEqual(shots.map((x) => [x.viewport, x.kind]), [["desktop", "ok"], ["mobile", "ok"]]);
 });

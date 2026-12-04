@@ -75,6 +75,7 @@ test("run → adopt → run の一周", async (t) => {
   const second = await runSite(site(), { now: now() });
   await t.test("変わっていなければ全て異常なしで、通知は 1 行", () => {
     assert.deepEqual(outcomes(second), { "/a": "unchanged", "/b": "unchanged", "/x": "unchanged", "/y": "unchanged" });
+    assert.ok(pagesOf(second).every((p) => "shots" in p && p.shots === 1), "基準画像と同じに写ったページは 1 枚で終える");
     assert.equal(isAllClear(second), true);
     assert.equal(exitCode(second, true), 0);
     assert.equal(exitCode(second, false), 1, "投稿に失敗したら 1");
