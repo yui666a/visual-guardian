@@ -3,7 +3,7 @@ import { z } from "zod";
 import { assertNever } from "./assert-never.ts";
 import { OUTCOME_LABEL, VIEWPORT_LABEL, formatJst } from "./report.ts";
 import { PAGE_OUTCOMES, type RunResult } from "./result.ts";
-import { sitemapFailureText } from "./urls.ts";
+import { displayUrl, sitemapFailureText } from "./urls.ts";
 
 const URL_LIMIT = 10;
 
@@ -13,7 +13,7 @@ export function isAllClear(r: RunResult): boolean {
 }
 
 // コードスパンを閉じさせないよう ` を、メンションにならないよう @ を、同じ URL を表す %xx にする
-const code = (url: string) => "`" + url.replaceAll("`", "%60").replaceAll("@", "%40") + "`";
+const code = (url: string) => "`" + displayUrl(url).replaceAll("`", "%60").replaceAll("@", "%40") + "`";
 
 /** 終了コードは「異常なし」で、通知も送れたときだけ 0。 */
 export function exitCode(r: RunResult, posted: boolean): 0 | 1 {

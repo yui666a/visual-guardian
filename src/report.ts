@@ -2,7 +2,7 @@ import { assertNever } from "./assert-never.ts";
 import type { Viewport } from "./config.ts";
 import { PAGE_OUTCOMES, type PageOutcome, type PageRecord, type PageResult, type RunResult, type UnconfirmedPage } from "./result.ts";
 import type { UnconfirmedReason } from "./shoot.ts";
-import { sitemapFailureText } from "./urls.ts";
+import { displayUrl, sitemapFailureText } from "./urls.ts";
 
 export const VIEWPORT_LABEL: Record<Viewport, string> = { desktop: "PC", mobile: "スマホ", tablet: "タブレット" };
 export const OUTCOME_LABEL: Record<PageOutcome, string> = {
@@ -77,7 +77,7 @@ function card(p: PageResult): string {
 
 function cardHtml(p: PageResult, figs: string[], reason: string, details: string): string {
   const imgs = figs.join("");
-  return `<div class="card"><div class="url">${e(p.url)}</div><div>${e(VIEWPORT_LABEL[p.viewport])}</div>${reason}`
+  return `<div class="card"><div class="url">${e(displayUrl(p.url))}</div><div>${e(VIEWPORT_LABEL[p.viewport])}</div>${reason}`
     + (imgs ? `<div class="imgs">${imgs}</div>` : "")
     + (details ? `<details><summary>詳しい記録</summary>${details}</details>` : "")
     + `</div>`;
@@ -87,7 +87,7 @@ const fig = (file: string | undefined, label: string) =>
   file ? `<figure><img src="${e(file)}" alt="${e(label)}" loading="lazy"><figcaption>${e(label)}</figcaption></figure>` : "";
 
 function reasonHtml(p: UnconfirmedPage): string {
-  return `<p>${e(REASON_LABEL[p.reason])}${p.reason === "http_error" && p.httpStatus ? `（${e(p.httpStatus)}）` : ""}${p.finalUrl && p.reason === "off_origin" ? `<br>移動先: <code>${e(p.finalUrl)}</code>` : ""}</p>`;
+  return `<p>${e(REASON_LABEL[p.reason])}${p.reason === "http_error" && p.httpStatus ? `（${e(p.httpStatus)}）` : ""}${p.finalUrl && p.reason === "off_origin" ? `<br>移動先: <code>${e(displayUrl(p.finalUrl))}</code>` : ""}</p>`;
 }
 
 function recordHtml(p: PageRecord): string {
