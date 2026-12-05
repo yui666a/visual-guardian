@@ -119,7 +119,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
    - Cloud Run Jobs コネクタ（`googleapis.run.v2.projects.locations.jobs.run`）を `connector_params: { skip_polling: true }` で呼びます。`skip_polling` は、最初の要求が受け付けられたら、長時間処理の完了を待たずに戻るコネクタの設定です（https://cloud.google.com/workflows/docs/reference/googleapis の `connector_params`）。戻り値の Operation のメタデータ（Execution）から実行名を取り、名前の末尾（`projects/.../executions/` を除いた短い実行名。`CLOUD_RUN_EXECUTION` と同じ形）に正規化します。Firestore コネクタのトランザクションで、ロックの `workflowExecution` が自分の実行 ID と一致することを確かめてから、そのシャードのロックの `jobExecution` と `runs/{runId}.jobExecutions.<siteId>` に書きます。書いた直後に、`vg-ops` を `args: [cleanup, --run=<runId>, --sites=<siteId>, --exec=<execId>, --steps=dedupe]` で起動し、そのサイトの記録した名前ではない撮影ジョブの実行（コネクタの再試行で二重に起動したもの）を取り消します。待ちの終わり（2.1-5）まで残すと、重複した撮影ジョブが数時間、本番の業務システムを重ねて撮り、ログインも重ねて送るためです（§5.5）。この起動の失敗は記録だけして先に進み、待ちの終わりの重複の取り消し（2.1-5）でもう一度拾います。
    - その後、`googleapis.run.v2.projects.locations.jobs.executions.get` を 30 秒おきに呼び、Execution が終わるまで待ちます。終わりの判定は、`completionTime` が入っているか、`conditions` の `Completed` が終わりの状態（成功・失敗・取り消し）を示しているかのどちらかで行います。取り消した Execution に `completionTime` が入るかは公式に記載が無いため、両方を見ます。待ちの上限は 4 時間です。撮影ジョブの task が失敗しても、Execution が終わるだけで例外にはなりません。例外になるのは、待ちの上限に達したときだけです。この方式なら、起動直後に実行名が残るので、Workflows がどの時点で止まっても、後始末で撮影ジョブを取り消せます。
    - `skip_polling` で Operation のメタデータから実行名を取れることは、P1 のスタブで確かめます。取れなければ、Cloud Run Admin API の `jobs.run` を `http.post`（`auth: { type: OAuth2 }`）で呼び、返る Operation のメタデータから同じように実行名を取ります。
-   - 1 つの task が 1 つのシャードを受け持ちます。task の中では、画面幅とロールを順に撮ります。ジョブはサイトごとで `parallelism` は 1 なので、同じサイトへの同時アクセスは 1 のままです。
+   - 1 つの task が 1 つのシャードを受け持ちます。task の中では、ロールを順に撮ります。ログインの無いサイトは 1 つのページを全ての画面幅で同時に撮り、ログインのあるロールは画面幅も順に撮ります（§4 の並列化）。ジョブはサイトごとで `parallelism` は 1 なので、同じサイトへの同時アクセスは画面幅の数までです。
    - 撮影ジョブは Firestore を読み書きしません。入力は `gs://<p>-capture/<siteId>/in/runs/<runId>/config.json` の、引数で受け取った generation だけ（2.1-2）で、出力は `gs://<p>-capture/<siteId>/out/runs/<runId>/<CLOUD_RUN_EXECUTION>/<shardId>/` の下に置く画像（PNG）と `manifest.json` と `requests.ndjson` だけです。画像は 1 ページにつき結果に使う 1 枚だけを `<pageKey>_<role>_<viewport>.png` で出力し、`manifest.json` にはパスを書きません。安定化の途中の画像（最大 `MAX_SHOTS` = 4 枚。§5.2-5）はメモリの中で比べ、出力しません。ページの再試行も出力の前に行うので、同じ名前を 2 回作らず、上書きできない作成（`ifGenerationMatch: 0`）が 412 で失敗することはありません。
    - task は起動したら、環境変数 `VG_IMAGE_DIGEST` が `config.json` の `imageDigest` と一致することを確かめ、違えば撮影せずに直ちに終わります。prepare の後に本システムがデプロイされた場合に起きます（§5.5）。
    - フェンシングは取り込む側（`vg-ops`）で行います。撮影ジョブの出力のフォルダ名は自分の実行名なので、ロックと `runs/{runId}.jobExecutions` に記録された実行名と違う撮影ジョブ（取り消し損ねた古い実行や、Workflows が実行名を記録する前に止まって残った実行）の出力は、ingest が取り込みません（2.1-5）。撮り続けているそうした実行は、後始末の手順 2（2.2）が取り消します。
@@ -496,7 +496,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
     - Web Worker（Dedicated・Shared）の中からの POST が `route` で止まるかを guard.test で確かめる。止まらなければ、`addInitScript` で `Worker` と `SharedWorker` の生成を止める（§5.3）
     - 解析タグ・広告のドメインとパスの一覧
     - User-Agent に `visual-guardian` を含める
-    - 同時アクセスは 1、ページ間に 1 秒の待ち
+    - 同時に開くのは 1 ページ（ログインの無いサイトはそのページを全ての画面幅で同時に）、ページ間に 1 秒の待ち（§5.3）
   - `capture/src/shoot.ts`（撮影ジョブ。入力は `config.json`、出力は capture バケットの自分の実行名のフォルダだけ。Firestore には触れない。2.1-4）
     - URL を集める（サイトマップを再帰的にたどる、include、exclude）。origin が `baseUrl` と違う URL を除外して `offOriginUrlCount` に数える。並べ方と `maxPages` の取り方は §5.2-1 のとおり（include、基準画像がある URL、残りの順）。省いた件数を `skippedUrlCount` に入れる
     - ページを開いた後の最終 URL の origin が `baseUrl` と違えば、撮らずに `unconfirmed`（`off_origin`）にする
