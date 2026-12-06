@@ -10,7 +10,7 @@ import { captureImagePath, captureOutDir, pageKey, shardId } from "@vg/shared/mo
 import type { Browser } from "playwright";
 import { parseCaptureInput, type CaptureInput } from "./contract-draft.ts";
 import {
-  capList, encodeManifest, LIST_KEYS, LIST_MAX_BYTES, listUrl, MANIFEST_LISTS_MAX_BYTES, pageHasImage, TEXT_MAX, truncateText,
+  capList, encodeManifest, LIST_KEYS, listUrl, MANIFEST_LISTS_MAX_BYTES, pageHasImage, TEXT_MAX, truncateText,
   type CaptureUnconfirmedReason, type FailedResource, type HealthIssue, type IgnoreCandidate, type Manifest, type ManifestPage,
 } from "@vg/shared/manifest";
 import type { Sink } from "./sink.ts";
