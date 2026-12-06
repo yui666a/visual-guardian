@@ -220,6 +220,15 @@ test("途中でロックが外されていれば、apply せずに止め、理�
   }
 });
 
+test("apply の後・切り替えの前にロックが外されていれば、sites/active を書かずにロックの解放を試みて止める", () => {
+  const r = deploy([], { STUB_ACTIVE: "old", STUB_GENERATIONS: `old ${TOKEN} stale`, STUB_LOCK_LOST_AT: "2" });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /別の人が取り直しています/);
+  assert.ok(has(r, "terraform -chdir=infra apply"));
+  assert.ok(!r.log.some((l) => l.startsWith("gcloud storage cp ") && l.endsWith("sites/active")));
+  assert.ok(fsCalls(r).includes(`release ${TOKEN}`));
+});
+
 test("切り替えの後にロックが外されていれば、切り替えは済んでいると出し、古い世代の削除だけを飛ばして 0 で終える", () => {
   const r = deploy([], { STUB_ACTIVE: "old", STUB_GENERATIONS: `old ${TOKEN} stale`, STUB_LOCK_LOST_AT: "3" });
   assert.equal(r.status, 0, r.stderr);

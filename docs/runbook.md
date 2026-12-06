@@ -32,7 +32,7 @@
 組織管理者に、次のものを依頼済みであること（計画 4.2-1）。
 
 - 段 A を行う人に、組織かフォルダの `roles/resourcemanager.projectCreator` と、請求先アカウントの `roles/billing.user` を一時的に付けること（プロジェクトを作り、請求先アカウントにつなぐため）
-- 段 A の後、段 C の前に、請求先アカウントの `roles/billing.costsManager` を `vg-tf-admin` に付けること（Terraform は plan と apply のたびにプロジェクトの請求先アカウントを読み、予算も Terraform で作るため）
+- 請求先アカウントの `roles/billing.costsManager` を `vg-tf-admin` に付けること（予算を Terraform で作るため。P4 で予算を作る前まで）
 - 組織ポリシーの確認（`gcp.resourceLocations`、`iam.allowedPolicyMemberDomains`、`run.allowedIngress`）。あわせて `iam.disableServiceAccountKeyCreation` を有効にしてもらいます（`vg-tf-admin` は owner なので、鍵を作れると、借りる権限を外した人も鍵で使い続けられるため）
 
 ### 段 A: プロジェクトと土台（組織管理者から借りた権限、手元の state）
@@ -57,7 +57,7 @@ terraform -chdir=infra apply -var capture_digest=$Z -var web_digest=$Z \
   -target=google_service_account_iam_member.deployers
 ```
 
-`capture_digest`・`web_digest` は対象のリソースが使わないので、0 を並べた値を渡します。
+`capture_digest`・`web_digest` は対象のリソースが使わないので、0 を並べた値を渡します。`-target` は依存先もたどるので、`vg-ops`・`vg-launcher`・`vg-scheduler`・`vg-web` のサービスアカウントと、カスタムロール `vgJobWatcher`・`vgSecretEditor` もここで作られます（`project_roles` の map がそれらを参照するため。段 C で作るものと同じです）。
 
 組織管理者がプロジェクトを作った場合（`create_project = false`）は、`-target=google_project.vg` を外します。このときは projectCreator と billing.user の代わりに、組織管理者が段 A・B を行う人にそのプロジェクトの `roles/owner` を一時的に付けます。段 D では、組織管理者と段 A・B を行った人の `roles/owner` を、それぞれ 1 行目のコマンドで外し（`--member` を替えて 2 回）、確認のコマンドはデプロイ担当が行います（`vg-tf-admin` を借りられるのはデプロイ担当だけのため）。
 
@@ -129,21 +129,23 @@ gcloud projects get-iam-policy vg-example-123456 \
 
 Terraform が付けたもの（`infra/iam.tf`。`vg-cap-*` のシークレットの付与は条件付き）と Google のサービスエージェントだけであることを確かめます。
 
-フォルダや組織から継承したロールは、`vg-tf-admin` の権限では読めないので、組織の `roles/iam.securityReviewer` を持つ組織管理者に、次のコマンドを自分の権限で実行してもらい、結果を受け取ります。
+フォルダや組織から継承した権限は、`vg-tf-admin` の権限では読めません。組織の `roles/iam.securityReviewer` と、Policy Analyzer（`cloudasset.googleapis.com`）を使える組織管理者に、次のコマンドを自分の権限で実行してもらい、結果を受け取ります。ロールの名前ではなく権限で問うのは、同じ結果に届くロール（カスタムロールを含む）を一覧で取りこぼさないためです。
 
 ```sh
-gcloud projects get-ancestors-iam-policy vg-example-123456 --flatten='policy.bindings[].members' \
-  --format='table(id,type,policy.bindings.role,policy.bindings.members)'
+P='resourcemanager.projects.setIamPolicy,iam.serviceAccounts.getAccessToken,iam.serviceAccounts.setIamPolicy,iam.serviceAccounts.actAs,iam.serviceAccountKeys.create,iam.roles.update,run.jobs.runWithOverrides,run.jobs.update,workflows.workflows.update,secretmanager.versions.access,datastore.entities.update,storage.objects.create'
+gcloud asset analyze-iam-policy --organization=<組織 ID> \
+  --full-resource-name=//cloudresourcemanager.googleapis.com/projects/vg-example-123456 \
+  --permissions="$P" --expand-groups --expand-resources
 ```
 
-`type` が `folder`・`organization` の行（プロジェクト自身の行は上の表で確かめ済み）について、組織管理者以外の主体が、次のロールを継承していないことを確かめます。どれかがあると、上書き付きの起動で環境変数を差し込んで Secret を読めるか、Firestore に書けるか、自分に権限を付け直せます（計画 4.1）。見つけたら、組織管理者に外してもらいます。
+この権限のどれかに届く主体が、次のものだけであることを確かめます。
 
-- 編集者・オーナー
-- `run.developer`・`run.admin`・`run.jobsExecutorWithOverrides`
-- `secretmanager.secretAccessor`・`secretmanager.admin`
-- `iam.serviceAccountTokenCreator`・`iam.serviceAccountUser`
-- `datastore.user`・`datastore.owner`
-- `resourcemanager.projectIamAdmin`・`iam.securityAdmin`
+- 組織管理者
+- `vg-tf-admin`（owner）
+- `infra/iam.tf` が付けたサービスアカウント（`vg-ops`・`vg-web`・`vg-launcher` の `datastore.user`、`vg-launcher` の `run.jobsExecutorWithOverrides`、`vg-cap-*` の条件付きの `secretmanager.secretAccessor`、`vg-ops` などのバケットの付与）
+- Google のサービスエージェント
+
+これ以外の主体がいると、上書き付きの起動で環境変数を差し込んで Secret を読めるか、`vg-run` や撮影ジョブの定義を書き換えられるか、Firestore や設定・tfstate のバケットに書けるか、自分に権限を付け直せます（計画 4.1）。見つけたら、組織管理者に外してもらいます。
 
 あわせて、段 A のために借りた `projectCreator` と `billing.user` を、組織管理者に外してもらいます。
 
@@ -265,7 +267,7 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
    done
    ```
 
-4. 段 D の全てのロールの表をもう一度出し、外した人や知らない主体が無いことを確かめます。
+4. 段 D の全てのロールの表と、Policy Analyzer の結果（組織管理者に依頼）をもう一度出し、外した人や知らない主体が無いことを確かめます。
 
 ### ロックを外す
 
