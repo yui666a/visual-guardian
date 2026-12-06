@@ -400,7 +400,11 @@ test("撮るシャードが 0 件なら capture・ingest・dedupe を飛ばし�
   assert.ok(JSON.stringify(noShards).includes(`\\"finalize\\"`) || JSON.stringify(after).includes(`\\"finalize\\"`), "finalize へ進む");
 });
 
-test("外側の except は unlock を呼んでから状態を返し、ERROR のログを出す", () => {
+test("撮影の種類の例外は外側の except が unlock を呼んでから状態を返し、ERROR のログを出す。入力の検証の例外と unlock の失敗は実行の失敗になる", () => {
+  const top = asList(asObj(workflow.main).steps).map((st) => Object.keys(asObj(st))[0]);
+  assert.ok(top.indexOf("checkInput") < top.indexOf("capture"), "入力の検証は外側の try の外");
+  const unlockAfterError = bodies("main").find(({ step }) => step === "unlockAfterError");
+  assert.ok(unlockAfterError && unlockAfterError.body.call === "run_ops" && !("try" in unlockAfterError.body), "unlock の失敗は外に出す");
   const capture = tryOf("main", "run_capture");
   assert.ok(capture, "run_capture を try で囲む");
   const handler = JSON.stringify(capture.body.except);
@@ -429,7 +433,7 @@ test("起動を拒まれたとみなすのは 408・429 を除く 4xx だけで�
   );
 });
 
-test("実行名は、ロックの runId・workflowExecution が自分のもので run が active のときだけ書き、409・429・500 系と接続のエラーだけをやり直す", () => {
+test("実行名は、ロックの runId・workflowExecution が自分のもので run が active のときだけ書き、409・429・500 系と接続のエラーで 5 回までやり直し、失敗したトランザクションは rollback してから例外を戻す", () => {
   assert.deepEqual(conditionsOf("record_execution", "owner").map((c) => [c.condition, c.next]), [
     ['${map.get(lock, ["fields", "runId", "stringValue"]) == runId and map.get(lock, ["fields", "workflowExecution", "stringValue"]) == execId and map.get(run, ["fields", "state", "stringValue"]) == "active"}', "commit"],
   ]);
@@ -437,6 +441,8 @@ test("実行名は、ロックの runId・workflowExecution が自分のもの�
   assert.equal(asObj(transaction?.body.retry).predicate, "${is_retryable_transaction}");
   assert.ok(exprsOf("is_retryable_transaction").includes('map.get(e, "code") in [409, 429, 500, 502, 503, 504]'));
   assert.ok(!exprsOf("is_retryable_transaction").some((e) => e.includes("lock_lost")), "lock_lost はやり直さない");
+  assert.equal(asObj(transaction?.body.retry).max_retries, 5);
+  assert.deepEqual(asObj(transaction?.body.retry).backoff, { initial_delay: 1, max_delay: 16, multiplier: 2 });
   const attempt = bodies("record_execution").find(({ step }) => step === "attempt");
   assert.deepEqual(asList(asObj(attempt?.body.try).steps).map((st) => Object.keys(asObj(st))[0]).slice(0, 2), ["resetTransaction", "begin"], "やり直しのたびに前の回のトランザクションを忘れてから begin する");
   assert.deepEqual(conditionsOf("record_execution", "abandoned").map((c) => [c.condition, c.raise]), [
@@ -454,15 +460,29 @@ test("既にある run は撮らずに返し、撮るのは自分のロックの
   ]);
 });
 
-test("Firestore の patch は、どれも 500 系を含めてやり直す", () => {
+test("Firestore の patch は、どれも 500 系と接続のエラーでやり直す", () => {
   const patches = all.filter(({ body }) => tryCalls(body).includes("googleapis.firestore.v1.projects.databases.documents.patch"));
   assert.equal(patches.length, calls("googleapis.firestore.v1.projects.databases.documents.patch").length);
   for (const { step, body } of patches) assert.equal(asObj(body.retry).predicate, "${is_retryable_get}", String(step));
+});
+
+test("ingestShards を書けなければ、取り込む一覧の無い run を finalize に渡さず外側の except に回す", () => {
   const write = bodies("run_capture").find(({ step }) => step === "writeIngestShards");
-  assert.ok(write && !("except" in write.body), "ingestShards を書けなければ、取り込む一覧の無い run を finalize に渡さず外側の except に回す");
+  assert.ok(write && !("except" in write.body));
+});
+
+test("取り込みの実行名の記録は、1 回 10 秒・6 回・待ちの合計 30 秒までで、取り込みの task が待つ 2 分に収まる", () => {
   const record = bodies("run_capture").find(({ step }) => step === "recordIngest");
-  assert.deepEqual(asObj(record?.body.retry).backoff, { initial_delay: 2, max_delay: 8, multiplier: 2 }, "やり直しの待ちは合計 30 秒まで");
-  assert.equal(asObj(asObj(asObj(record?.body.try).args).connector_params).timeout, 10, "1 回の呼び出しは 10 秒まで");
+  const retry = asObj(record?.body.retry);
+  assert.equal(retry.max_retries, 5);
+  assert.deepEqual(retry.backoff, { initial_delay: 2, max_delay: 8, multiplier: 2 });
+  assert.equal(asObj(asObj(asObj(record?.body.try).args).connector_params).timeout, 10);
+});
+
+test("やり直しの判定は、接続のエラーなら code を見ずにやり直す", () => {
+  for (const sub of ["is_retryable_get", "is_retryable_transaction"]) {
+    assert.deepEqual(conditionsOf(sub, "check")[0], { condition: "${connection}", return: true }, sub);
+  }
 });
 
 test("取り込みの except は、実行名があるときだけ止めてから finalize に進み、通常の経路は 0 件の書き込みを飛ばす", () => {
@@ -485,7 +505,7 @@ test("unlock は、runId と assumeNotFoundEnded の組ごとに決まった arg
   ]);
 });
 
-test("Terraform は vg-daily だけを daily_paused で動かし、vg-check-daily は止めたままにする", () => {
+test("Terraform は vg-daily だけを daily_paused（既定は止める、null を受け付けない）で動かし、vg-check-daily は止めたままにする", () => {
   const main = readFileSync(join(import.meta.dirname, "../../infra/main.tf"), "utf8");
   assert.match(main, /^\s*paused = each\.key == "vg-daily" \? var\.daily_paused : true$/m);
   const variables = readFileSync(join(import.meta.dirname, "../../infra/variables.tf"), "utf8");
