@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Result } from "@praha/byethrow";
 import {
-  capList, encodeManifest, TEXT_MAX, fitsImageLimits, LIST_MAX_BYTES, listItemBytes, listUrl, MANIFEST_LISTS_MAX_BYTES, MANIFEST_MAX_BYTES, manifestSchema,
+  capList, encodeManifest, releaseVersion, TEXT_MAX, fitsImageLimits, LIST_MAX_BYTES, listItemBytes, listUrl, MANIFEST_LISTS_MAX_BYTES, MANIFEST_MAX_BYTES, manifestSchema,
   pageHasImage, parseManifest, truncateText, type HealthIssue, type Manifest, type ManifestExpect, type ManifestPage,
 } from "../src/manifest.ts";
 import { UNCONFIRMED_REASONS } from "../src/models.ts";
@@ -36,7 +36,7 @@ const ok = (extra: Partial<Extract<Manifest, { status: "ok" }>> = {}): Manifest 
 
 const expect: ManifestExpect = {
   runId: "daily-20261207-1", shardId: "corphp_prod", imageDigest: "sha256:abc", baseUrl: `${BASE}/`,
-  roles: ["anon"], viewports: ["desktop"], kind: "daily", shardCount: 3,
+  roles: ["anon"], viewports: ["desktop"], kind: "daily", shardCount: 3, maxPages: 2,
 };
 
 const releaseBefore: ManifestExpect = { ...expect, kind: "release-before", shardCount: 1 };
@@ -166,7 +166,7 @@ test("listUrl の出力は、どんな入力でも、取り込みのスキーマ
   const blockedUrl = (u: string) => ok({ pages: [page("/", { blockedRequests: { items: [{ reason: "write", method: "POST", url: u }], total: 1 } }), page("/a")] });
   const inputs = [
     "https://u:p@cdn.example.com/a.png?token=secret#x", "data:image/png;base64,AAAA", "not a url", `${BASE}/会?q=1`, `${BASE}/${"x".repeat(3_000)}`,
-    `https://${"a".repeat(2_100)}.example/x`, `https://${"bücher".repeat(400)}.example/x`, "wss://www.example.com/s#f", "javascript:alert(1)",
+    `https://${"a".repeat(2_100)}.example/x`, `${"a".repeat(2_048)}:x`, `https://${"bücher".repeat(400)}.example/x`, "wss://www.example.com/s#f", "javascript:alert(1)",
   ];
   for (const u of inputs) assertAccepted(blockedUrl(listUrl(u)));
 });
@@ -200,7 +200,7 @@ test("capList で上限ちょうどまで切った一覧と、使い切った 7.
   assert.ok(pages.some((p) => p.blockedRequests.items.length === 0 && p.blockedRequests.total === 50), "予算を使い切った後のページが無い");
   const m = ok({ urls, urlCount: pageCount, skippedUrlCount: 0, pages });
   assert.equal(manifestSchema.safeParse(m).success, true);
-  assertAccepted(m);
+  assertAccepted(m, { ...expect, maxPages: pageCount });
 });
 
 test("スキーマは、全ページの一覧の合計が 7.5 MiB を超える manifest を拒否する", () => {
@@ -233,10 +233,33 @@ test("取り込みは、ok でロールと画面幅の組ごとのページの�
   assertRejected(ok({ pages: [page("/", { role: "a" }), page("/a", { role: "a" }), page("/", { role: "b" }), page("/a", { role: "a", viewport: "desktop", url: `${BASE}/b` })] }), /b desktop のページが 1 件で、2 件と合いません/, twoRoles);
 });
 
+test("取り込みは、ロールと画面幅が複数あっても、全ての組を撮った ok を受け付ける", () => {
+  const roles = ["a", "b"];
+  const viewports = ["desktop", "mobile"] as const;
+  const pages = roles.flatMap((role) => viewports.flatMap((viewport) => ["/", "/a"].map((p) => page(p, { role, viewport }))));
+  assertAccepted(ok({ pages }), { ...expect, roles, viewports: [...viewports] });
+});
+
+test("取り込みは、maxPages で省く件数と合わない skippedUrlCount を拒否する", () => {
+  assertRejected(ok({ skippedUrlCount: 3, pages: [] }), /skippedUrlCount: maxPages 2 で省く件数と合いません/);
+  assertAccepted(ok({ skippedUrlCount: 0, pages: [page("/"), page("/a"), page("/b")] }), { ...expect, maxPages: 5 });
+});
+
+test("取り込みは、読み込めなかったリソースの HTTP ステータスを 400〜999 で受け付け、注意ありの原因は 4xx・5xx だけを受け付ける", () => {
+  const failure = (status: number) => ({ cause: "http_status" as const, method: "GET", url: `${BASE}/x`, resourceType: "image", status });
+  assertAccepted(ok({ pages: [page("/", { failedResources: { items: [failure(999)], total: 1 } }), page("/a")] }));
+  assertRejected(ok({ pages: [page("/", { healthIssues: { items: [failure(600)], total: 1 } }), page("/a")] }), /healthIssues\.items\.0\.status/);
+});
+
+test("取り込みは、ページの HTTP ステータスを 100〜999 で受け付ける", () => {
+  assertRejected(ok({ pages: [page("/", { httpStatus: 0 }), page("/a")] }), /pages\.0\.httpStatus/);
+  assertAccepted(ok({ pages: [page("/", { httpStatus: 999 }), page("/a")] }));
+});
+
 test("取り込みは、version_changed では撮った分だけのページを受け付け、撮った URL の数を超えるものを拒否する", () => {
   const vc = { ...ok({ stgVersionBefore: SHA }), status: "version_changed" as const };
   assertAccepted({ ...vc, pages: [] }, releaseBefore);
-  assertRejected({ ...vc, skippedUrlCount: 2 }, /anon desktop のページが 2 件で、1 件と合いません/, releaseBefore);
+  assertRejected({ ...vc, pages: [page("/"), page("/a"), page("/b")] }, /anon desktop のページが 3 件で、2 件と合いません/, releaseBefore);
 });
 
 test("取り込みは、prereject をシャードが 1 つのリリース前チェックでだけ、種類に合う理由でだけ受け付ける", () => {
@@ -245,6 +268,10 @@ test("取り込みは、prereject をシャードが 1 つのリリース前チ�
   assertRejected(prereject, /status: prereject は/, { ...releaseBefore, shardCount: 2 });
   assertRejected(prereject, /error: release-after では起きない理由です/, releaseAfter);
   assertRejected({ ...prereject, error: "version_mismatch" }, /error: release-before では起きない理由です/, releaseBefore);
+  for (const kind of ["update-before", "update-after"] as const) {
+    assertRejected(prereject, /status: prereject は/, { ...expect, kind, shardCount: 1 });
+    assertRejected({ ...ok(), status: "version_changed", pages: [page("/")] }, /status: version_changed はリリース前チェックでだけ/, { ...expect, kind, shardCount: 1 });
+  }
   assertRejected({ ...prereject, observedVersion: SHA }, /observedVersion: version_mismatch でだけ持てます/, releaseBefore);
   assertRejected({ ...prereject, error: "version_mismatch", observedVersion: "v".repeat(TEXT_MAX.version + 1) }, /^observedVersion: Too big/, releaseAfter);
   assertRejected({ ...ok(), versionAtClose: SHA }, /Unrecognized key.*versionAtClose/);
@@ -301,6 +328,7 @@ test("listUrl は、クエリ・フラグメント・利用者名・パスワー
   assert.equal(listUrl("data:image/png;base64,AAAA"), "data:");
   assert.equal(listUrl("blob:https://www.example.com/0f8e"), "blob:");
   assert.equal(listUrl("wss://www.example.com/socket?t=1"), "wss://www.example.com/socket");
+  assert.equal(listUrl(`${"a".repeat(2_048)}:x`), "");
   assert.equal(listUrl(`${prefix}${pad}yz`).length, 2_048);
 });
 
@@ -317,6 +345,22 @@ test("encodeManifest は、20 MiB を超える manifest を、大きさの issue
   assert.match(r.error.issues[0], /バイトで、20971520 バイトを超えています/);
 });
 
+test("encodeManifest は、撮影ジョブが書きうる最大の manifest（URL・ページ・文字列・一覧の予算を上限まで埋めたもの）も 20 MiB に収めて受け付ける", () => {
+  const prefix = `${BASE}/`;
+  const longUrl = (i: number) => `${prefix}${String(i).padStart(4, "0")}${"x".repeat(2_048 - prefix.length - 4)}`;
+  const urls = Array.from({ length: 5_000 }, (_, i) => longUrl(i));
+  const control = (n: number) => "\u0001".repeat(n);
+  let budget = MANIFEST_LISTS_MAX_BYTES;
+  const pages = urls.slice(0, 600).map((url) => {
+    const { capped, bytes } = capList(Array.from({ length: 50 }, () => control(TEXT_MAX.console)), Math.min(LIST_MAX_BYTES, budget));
+    budget -= bytes;
+    return { ...page("/"), url, error: control(TEXT_MAX.pageError), console: capped };
+  });
+  const m = ok({ runId: control(TEXT_MAX.id), shardId: control(TEXT_MAX.id), imageDigest: control(TEXT_MAX.id), urls, urlCount: 5_000, skippedUrlCount: 4_400, pages });
+  const json = Result.unwrap(encodeManifest(m));
+  assert.ok(Buffer.byteLength(json) > 19 * 1024 * 1024, "上限まで埋まっていない");
+});
+
 test("encodeManifest は、スキーマに合わない manifest を失敗にする", () => {
   assert.ok(Result.isFailure(encodeManifest(ok({ urlCount: 9 }))));
 });
@@ -328,6 +372,12 @@ test("fitsImageLimits は、幅（画面幅の 4 倍）・高さ（maxHeightPx�
   assert.equal(fitsImageLimits({ width: 5761, height: 100 }, "desktop", 27_000), false);
   assert.equal(fitsImageLimits({ width: 4000, height: 10_000 }, "desktop", 27_000), true);
   assert.equal(fitsImageLimits({ width: 4000, height: 10_001 }, "desktop", 27_000), false);
+});
+
+test("releaseVersion は、前後の空白を除いて 40 桁の 16 進なら返し、それ以外は undefined を返す", () => {
+  assert.equal(releaseVersion(` ${SHA}\n`), SHA);
+  assert.equal(releaseVersion(SHA.toUpperCase()), undefined);
+  assert.equal(releaseVersion("<html>"), undefined);
 });
 
 test("pageHasImage は、理由が無いページと unstable・too_tall・too_large のページでだけ真", () => {

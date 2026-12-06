@@ -1,7 +1,9 @@
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import { MAX_PIXELS, MAX_SHOTS_PER_SHARD, MAX_WIDTH_FACTOR, VIEWPORTS, viewportSchema, type Viewport } from "./config.ts";
-import { isCanonicalUrl, pageKey, UNCONFIRMED_REASONS, type RunKind, type UnconfirmedReason } from "./models.ts";
+import { isCanonicalUrl, pageKey, UNCONFIRMED_REASONS, URL_MAX_BYTES, type RunKind, type UnconfirmedReason } from "./models.ts";
+
+export { URL_MAX_BYTES } from "./models.ts";
 
 const KiB = 1024;
 const MiB = 1024 * KiB;
@@ -11,7 +13,6 @@ export const MANIFEST_MAX_BYTES = 20 * MiB;
 export const IMAGE_MAX_BYTES = 50 * MiB;
 export const SHARD_IMAGES_MAX_BYTES = 6 * GiB;
 export const MAX_URLS = 5_000;
-export const URL_MAX_BYTES = 2_048;
 export const LIST_MAX_ITEMS = 50;
 export const LIST_MAX_BYTES = 64 * KiB;
 export const MANIFEST_LISTS_MAX_BYTES = 7.5 * MiB;
@@ -27,6 +28,11 @@ export const TEXT_MAX = {
   pageError: 200,
 } as const;
 export const RELEASE_SHA = /^[0-9a-f]{40}$/;
+/** versionUrl などから読んだ版の値。前後の空白を除いて 40 桁の 16 進なら返す */
+export const releaseVersion = (raw: string): string | undefined => {
+  const v = raw.trim();
+  return RELEASE_SHA.test(v) ? v : undefined;
+};
 const ISSUES_MAX = 20;
 const ISSUE_TEXT_MAX = 200;
 
@@ -52,7 +58,7 @@ const isListUrl = (s: string): boolean => {
 export const listUrl = (href: string): string => {
   const u = URL.parse(href);
   if (!u) return "";
-  if (!LIST_URL_PROTOCOLS.includes(u.protocol)) return u.protocol;
+  if (!LIST_URL_PROTOCOLS.includes(u.protocol)) return u.protocol.length <= URL_MAX_BYTES ? u.protocol : "";
   u.search = "";
   u.hash = "";
   u.username = "";
@@ -90,11 +96,12 @@ const url = z.string().max(URL_MAX_BYTES).refine(isListUrl, "listUrl の形で�
 const resourceType = text(TEXT_MAX.resourceType);
 
 const blockedRequestSchema = z.strictObject({ reason: z.enum(["write", "tracker", "websocket"]), method, url });
-const httpStatusFailure = z.strictObject({ cause: z.literal("http_status"), method, url, resourceType, status: z.number().int().min(400).max(599) });
+const httpStatusFailure = (maxStatus: number) =>
+  z.strictObject({ cause: z.literal("http_status"), method, url, resourceType, status: z.number().int().min(400).max(maxStatus) });
 const requestFailure = z.strictObject({ cause: z.literal("request_failed"), method, url, resourceType, errorText: text(TEXT_MAX.errorText) });
-const failedResourceSchema = z.discriminatedUnion("cause", [httpStatusFailure, requestFailure]);
+const failedResourceSchema = z.discriminatedUnion("cause", [httpStatusFailure(999), requestFailure]);
 const healthIssueSchema = z.discriminatedUnion("cause", [
-  httpStatusFailure,
+  httpStatusFailure(599),
   requestFailure,
   z.strictObject({ cause: z.literal("blocked"), reason: z.enum(["write", "websocket"]), method, url }),
 ]);
@@ -119,14 +126,13 @@ export type CaptureUnconfirmedReason = z.output<typeof captureUnconfirmedReasonS
 /** ページの一覧の名前。撮影ジョブは、この順に manifest の一覧の予算（MANIFEST_LISTS_MAX_BYTES）を使う */
 export const LIST_KEYS = ["healthIssues", "blockedRequests", "failedResources", "console", "ignoreCandidates"] as const;
 
-// URL の長さを文字数で確かめれば足りるのは、正規化した値が ASCII だけからなり、文字数と UTF-8 のバイト数が等しいため
-const canonicalUrlSchema = z.string().max(URL_MAX_BYTES).refine(isCanonicalUrl, "正規化されていない URL");
+const canonicalUrlSchema = z.string().refine(isCanonicalUrl, "正規化されていない URL");
 
 const pageSchema = z.strictObject({
   url: canonicalUrlSchema,
   role: z.string().max(TEXT_MAX.id),
   viewport: viewportSchema,
-  httpStatus: z.number().int().min(100).max(599).optional(),
+  httpStatus: z.number().int().min(100).max(999).optional(),
   error: text(TEXT_MAX.pageError).optional(),
   unconfirmedReason: captureUnconfirmedReasonSchema.optional(),
   healthIssues: capped(healthIssueSchema),
@@ -220,7 +226,10 @@ export type ManifestExpect = Readonly<{
   roles: readonly string[];
   viewports: readonly Viewport[];
   kind: RunKind;
+  /** `runs/{runId}.shards` の件数 */
   shardCount: number;
+  /** 設定の `pages.maxPages` */
+  maxPages: number;
 }>;
 
 const checkExpect = (m: Manifest, e: ManifestExpect, ctx: z.RefinementCtx): void => {
@@ -252,6 +261,7 @@ const checkExpect = (m: Manifest, e: ManifestExpect, ctx: z.RefinementCtx): void
         const k = `${p.role} ${p.viewport}`;
         shots.set(k, (shots.get(k) ?? 0) + 1);
       });
+      if (m.skippedUrlCount !== Math.max(0, m.urlCount - e.maxPages)) issue(["skippedUrlCount"], `maxPages ${e.maxPages} で省く件数と合いません`);
       const expected = m.urlCount - m.skippedUrlCount;
       const shotUrls = new Set(m.pages.map((p) => keyOf(p.url)));
       if (m.status === "ok" && shotUrls.size !== expected) issue(["pages"], `撮った URL が ${shotUrls.size} 件で、${expected} 件と合いません`);

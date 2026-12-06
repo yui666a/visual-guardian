@@ -42,9 +42,9 @@ test("canonicalUrl は、%xx の 16 進を大文字にそろえ、非予約文�
   for (const [raw, base, expected] of canonicalCases) assert.equal(canonical(raw, base), expected, raw);
 });
 
-test("canonicalUrl は、後ろに 16 進 2 桁が続かない % を含む URL を失敗にする（戻した文字と新しい %xx を作らないため）", () => {
+test("canonicalUrl は、後ろに 16 進 2 桁が続かない % を含む URL を失敗にする", () => {
   for (const raw of ["https://a.example/%4%31", "https://a.example/%%61b", "https://a.example/a%zz", "https://a.example/a?q=50%", "https://a.example/a%"]) {
-    assert.deepEqual(canonicalUrl(raw), Result.fail({ kind: "invalid_url", input: raw }), raw);
+    assert.deepEqual(canonicalUrl(raw), Result.fail({ kind: "invalid_url" }), raw);
   }
 });
 
@@ -60,6 +60,13 @@ test("canonicalUrl は冪等で、返す値は ASCII だけからなる", () => 
     assert.equal(canonical(once), once, raw);
     assert.match(once, /^[\x21-\x7e]+$/, raw);
   }
+});
+
+test("canonicalUrl は、正規化した後に 2,048 文字を超える URL を失敗にし、2,048 文字ちょうどまでを受け付ける", () => {
+  const prefix = "https://a.example/";
+  assert.equal(canonical(prefix + "x".repeat(2_048 - prefix.length)).length, 2_048);
+  assert.equal(Result.isFailure(canonicalUrl(prefix + "x".repeat(2_049 - prefix.length))), true);
+  assert.equal(Result.isFailure(canonicalUrl(prefix + "会".repeat(300))), true);
 });
 
 test("isCanonicalUrl は、正規化しても変わらない URL だけを真にする", () => {

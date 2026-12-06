@@ -92,7 +92,7 @@ export type ResultDoc = Readonly<{
   viewport: Viewport;
   status: ResultStatus;
   unconfirmedReason?: UnconfirmedReason;
-  healthIssues: readonly HealthIssue[];
+  healthIssues: readonly Readonly<HealthIssue>[];
   regions: readonly Readonly<Pick<Region, "x" | "y" | "w" | "h">>[];
   heightDelta?: number;
   widthDelta?: number;
@@ -100,9 +100,9 @@ export type ResultDoc = Readonly<{
   baselineVersion?: number;
   beforeMatchesBaseline?: boolean;
   images: Readonly<{ shot?: string; base?: string; diff?: string }>;
-  errors: Readonly<{ httpStatus?: number; pageError?: string; console: readonly string[]; failedResources: readonly FailedResource[] }>;
-  blockedRequests: readonly BlockedRequest[];
-  ignoreCandidates: readonly IgnoreCandidate[];
+  errors: Readonly<{ httpStatus?: number; pageError?: string; console: readonly string[]; failedResources: readonly Readonly<FailedResource>[] }>;
+  blockedRequests: readonly Readonly<BlockedRequest>[];
+  ignoreCandidates: readonly Readonly<IgnoreCandidate>[];
   firstSeenAt: Timestamp;
   carriedFrom?: string;
   regionsTotal?: number;
@@ -198,7 +198,9 @@ export type ShardLock = Readonly<{ runId: string; workflowExecution: string; job
 export type DataClass = SiteConfig["dataClass"];
 export type ArtifactImage = "shot" | "base" | "diff";
 
-export type InvalidUrl = Readonly<{ kind: "invalid_url"; input: string }>;
+export type InvalidUrl = Readonly<{ kind: "invalid_url" }>;
+
+export const URL_MAX_BYTES = 2_048;
 
 const UNRESERVED = /^[A-Za-z0-9\-._~]$/;
 const LONE_PERCENT = /%(?![0-9A-Fa-f]{2})/;
@@ -212,14 +214,15 @@ const normalizePercent = (s: string): string =>
 // 予約文字の %xx（/a%2Fb と /a/b）はサーバーが別のページとして扱いうるので、そろえない
 export function canonicalUrl(raw: string, base?: string): Result.Result<string, InvalidUrl> {
   const u = URL.parse(raw.trim(), base);
-  const invalid = Result.fail({ kind: "invalid_url", input: raw } as const);
+  const invalid = Result.fail({ kind: "invalid_url" } as const);
   if (!u || (u.protocol !== "http:" && u.protocol !== "https:") || u.username || u.password) return invalid;
   // 16 進 2 桁が続かない % を残すと、戻した文字と組んで新しい %xx になり、2 回目の正規化で値が変わる
   if (LONE_PERCENT.test(u.pathname + u.search)) return invalid;
   u.hash = "";
   u.pathname = normalizePercent(u.pathname);
   u.search = normalizePercent(u.search);
-  return Result.succeed(u.href);
+  // Buffer.byteLength で数えないのは、返す値が ASCII だけで、文字数と UTF-8 のバイト数が等しいため
+  return u.href.length > URL_MAX_BYTES ? invalid : Result.succeed(u.href);
 }
 
 export const isCanonicalUrl = (url: string): boolean => {
@@ -229,7 +232,7 @@ export const isCanonicalUrl = (url: string): boolean => {
 
 export const pageKey = (url: string): string => {
   const c = canonicalUrl(url);
-  if (Result.isFailure(c)) throw new Error(`pageKey に正規化できない URL が渡されました: ${url}`);
+  if (Result.isFailure(c)) throw new Error("pageKey に正規化できない URL が渡されました");
   const u = new URL(c.value);
   return createHash("sha1").update(u.pathname + u.search).digest("hex").slice(0, 16);
 };
