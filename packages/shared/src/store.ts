@@ -767,12 +767,14 @@ async function fenceHolds(db: Firestore, tx: Transaction, fence: IngestFence): P
   );
 }
 
-export type FencedWriteError = Readonly<{ kind: "discarded" } | { kind: "conflict" }>;
+export type FencedWriteError = Readonly<{ kind: "discarded" } | { kind: "conflict" } | { kind: "wrong_shard" }>;
 export type FenceDiscarded = Readonly<{ kind: "discarded" }>;
 // status と ingest を必須にするのは、途中で落ちたシャードが成功に見えないよう、2 つを同じ書き込みで書くため
 export type IngestedShard = Shard & Readonly<{ status: ShardStatus; ingest: "ok" | "failed" }>;
 
 export async function fencedCreateResult(deps: Pick<Deps, "db">, fence: IngestFence, resultId: string, doc: ResultDoc): Result.ResultAsync<void, FencedWriteError> {
+  // 別のシャードの結果を自分のフェンスで書くと、そのシャードの集計に数えられてしまうので、境界でも確かめる
+  if (shardId(doc.siteId, doc.env) !== fence.shard) return Result.fail({ kind: "wrong_shard" });
   const ref = runRef(deps.db, fence.runId).collection("results").doc(resultId);
   return deps.db.runTransaction(async (tx): Result.ResultAsync<void, FencedWriteError> => {
     if (!(await fenceHolds(deps.db, tx, fence))) return Result.fail({ kind: "discarded" });

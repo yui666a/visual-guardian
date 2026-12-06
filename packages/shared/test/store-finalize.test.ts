@@ -85,7 +85,7 @@ const seedIngesting = async (db: Firestore) => {
   await seedLock(db, "s1_prod", R, "exec-run");
 };
 
-emulatorTest("フェンスが合えば result と shard を書き、同じ内容の result の 2 回目も成功にし、違う内容は食い違いにする", async (db) => {
+emulatorTest("フェンスが合えば result と shard を書き、同じ内容の result の 2 回目も成功にし、違う内容は食い違い、別のシャードの result は書かない", async (db) => {
   await seedIngesting(db);
   const deps = testDeps(db);
   assert.ok(Result.isSuccess(await fencedCreateResult(deps, fence(), "r1", resultDoc("new"))));
@@ -93,6 +93,9 @@ emulatorTest("フェンスが合えば result と shard を書き、同じ内容
   const conflict = await fencedCreateResult(deps, fence(), "r1", resultDoc("changed"));
   assert.ok(Result.isFailure(conflict));
   assert.equal(conflict.error.kind, "conflict");
+  const wrong = await fencedCreateResult(deps, fence(), "r2", resultDoc("new", { siteId: "s2" }));
+  assert.ok(Result.isFailure(wrong) && wrong.error.kind === "wrong_shard");
+  assert.equal((await db.doc(`runs/${R}/results/r2`).get()).exists, false);
   assert.ok(Result.isSuccess(await fencedWriteShard(deps, fence(), { status: "ok", ingest: "ok", urlCount: 3 })));
   assert.deepEqual((await db.doc(`runs/${R}/shards/s1_prod`).get()).data(), { status: "ok", ingest: "ok", urlCount: 3 });
 });
@@ -103,7 +106,7 @@ emulatorTest("フェンスの条件は、それぞれ単独で外れても書か
   await seedRun(db, "w", { ...twoSites, workflowExecution: "exec-w" });
   await seedLock(db, "w1_prod", "w", "exec-run");
   for (const f of [fence({ runId: "f", shard: "f1_prod" }), fence({ runId: "w", shard: "w1_prod" })]) {
-    const created = await fencedCreateResult(testDeps(db), f, "r1", resultDoc("new"));
+    const created = await fencedCreateResult(testDeps(db), f, "r1", resultDoc("new", { siteId: f.shard.split("_")[0] }));
     assert.ok(Result.isFailure(created) && created.error.kind === "discarded", JSON.stringify(f));
   }
   assert.equal((await db.collection("runs/f/results").get()).size + (await db.collection("runs/w/results").get()).size, 0);
@@ -115,7 +118,7 @@ emulatorTest("run が active でない・作った実行や取り込みの実行
   await seedLock(db, "s2_prod", R, "exec-old");
   const cases = [fence({ runId: "failed-run" }), fence({ execId: "exec-old" }), fence({ ingestExecution: "vg-ingest-dup" }), fence({ shard: "s2_prod" })];
   for (const f of cases) {
-    const created = await fencedCreateResult(testDeps(db), f, "r1", resultDoc("new"));
+    const created = await fencedCreateResult(testDeps(db), f, "r1", resultDoc("new", { siteId: f.shard.split("_")[0] }));
     assert.ok(Result.isFailure(created) && created.error.kind === "discarded", JSON.stringify(f));
     const wrote = await fencedWriteShard(testDeps(db), f, { status: "ok", ingest: "ok" });
     assert.ok(Result.isFailure(wrote) && wrote.error.kind === "discarded");
