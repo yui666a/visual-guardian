@@ -120,7 +120,7 @@ const FUNCTIONS = [
 ];
 const KEYWORDS = ["and", "or", "not", "in", "true", "false", "null"];
 
-test("call の行き先は、定義した subworkflow か、使うと決めたコネクタと標準ライブラリだけ", { todo: "ステップ 2" }, () => {
+test("call の行き先は、定義した subworkflow か、使うと決めたコネクタと標準ライブラリだけ", () => {
   for (const { sub, body } of all) {
     if (body.call === undefined) continue;
     assert.ok([...subworkflows, ...CONNECTORS].includes(String(body.call)), `${sub}: call ${body.call}`);
@@ -165,7 +165,7 @@ test("式で読む変数は、その subworkflow の params・assign・result・
   }
 });
 
-test("式は 400 文字以内、try の直下に for を置かず、loop と parallel の中で return しない", { todo: "ステップ 2" }, () => {
+test("式は 400 文字以内、try の直下に for を置かず、loop と parallel の中で return しない", () => {
   for (const s of strings(workflow)) {
     const e = expr(s);
     if (e !== null) assert.ok(e.length <= 400, `${e.length} 文字: ${e.slice(0, 60)}`);
@@ -186,7 +186,7 @@ const PATTERNS: Record<string, { ok: string[]; ng: string[] }> = {
   uiTriggeredPattern: { ok: ["someone@example.com"], ng: ["someone", "a b@example.com", "a@b@example.com", "someone@example.com\n", "a\tb@example.com"] },
 };
 
-test("入力の検証の正規表現は ^…$ で囲まれ、正例を通し負例を拒む（JavaScript と RE2 で意味が変わらない書き方）", { todo: "ステップ 2" }, () => {
+test("入力の検証の正規表現は ^…$ で囲まれ、正例を通し負例を拒む（JavaScript と RE2 で意味が変わらない書き方）", () => {
   const assigned = Object.assign({}, ...bodies("validate_input").flatMap(({ step, body }) => (step === "patterns" ? asList(body.assign) : []))) as Obj;
   assert.deepEqual(Object.keys(assigned).sort(), Object.keys(PATTERNS).sort());
   for (const [name, { ok, ng }] of Object.entries(PATTERNS)) {
@@ -222,7 +222,7 @@ const KEYS: Record<string, { allowed: string[]; required: string[] }> = {
   unlock: { allowed: ["kind", "runId", "siteIds", "env", "assumeNotFoundEnded"], required: ["kind"] },
 };
 
-test("種類ごとに受け付けるキーと必須のキーが、仕様の表と一致する", { todo: "ステップ 2" }, () => {
+test("種類ごとに受け付けるキーと必須のキーが、仕様の表と一致する", () => {
   const assigned = Object.assign({}, ...bodies("validate_input").flatMap(({ step, body }) => (step === "keySets" ? asList(body.assign) : []))) as Obj;
   const sorted = (m: unknown): Record<string, string[]> =>
     Object.fromEntries(Object.entries(asObj(m)).map(([k, v]) => [k, asList(v).map(String).sort()]));
@@ -230,7 +230,7 @@ test("種類ごとに受け付けるキーと必須のキーが、仕様の表�
   assert.deepEqual(sorted(assigned.requiredKeys), sorted(Object.fromEntries(Object.entries(KEYS).map(([k, v]) => [k, v.required]))));
 });
 
-test("runId は、キーの無い daily・ops-・ui- の 3 つの式で組み立てる（3.1 の表）", { todo: "ステップ 2" }, () => {
+test("runId は、キーの無い daily・ops-・ui- の 3 つの式で組み立てる（3.1 の表）", () => {
   const e = exprsOf("validate_input");
   for (const want of [
     `"daily-" + text.replace_all(text.substring(time.format(sys.now(), "Asia/Tokyo"), 0, 10), "-", "") + "-1"`,
@@ -261,12 +261,37 @@ test("Job に渡す args は、ほかのレーンとの契約（仕様 5 章）�
   assert.deepEqual([...got].sort(), [...ARGV].sort());
 });
 
-test("validate_input は、ほかの subworkflow が req から読む全てのキーを返す", { todo: "ステップ 2" }, () => {
+test("validate_input は、ほかの subworkflow が req から読む全てのキーを返す", () => {
   const returned = bodies("validate_input").find(({ step }) => step === "normalized");
   const keys = Object.keys(asObj(returned?.body.return));
   for (const sub of subworkflows) {
     for (const e of exprsOf(sub)) for (const [, k] of withoutStrings(e).matchAll(/\breq\.(\w+)/g)) assert.ok(keys.includes(k!), `${sub}: req.${k}`);
   }
+});
+
+test("入力の検証は、kind ごとの env、キーの接頭辞と triggeredBy の組、all の予約、unlock の排他、acceptShrink の条件を確かめる", () => {
+  const conditions = bodies("validate_input").flatMap(({ body }) => asList(body.switch).map((c) => String(asObj(c).condition)));
+  for (const want of [
+    '${kind == "daily" and env != "prod"}',
+    '${(kind == "release-before" or kind == "release-after") and env != "stg"}',
+    '${kind != "daily" and text.match_regex(key, uiKeyPattern)}',
+    '${text.match_regex(key, opsKeyPattern) and text.match_regex(triggeredBy, opsTriggeredPattern)}',
+    '${text.match_regex(key, uiKeyPattern) and text.match_regex(triggeredBy, uiTriggeredPattern)}',
+    '${not(text.match_regex(siteId, sitePattern)) or siteId == "all"}',
+    '${not(text.match_regex(s, sitePattern)) or s == "all"}',
+    '${map.get(input, "runId") != null and siteIds == null and env == null}',
+    '${map.get(input, "runId") == null and siteIds != null and env != null}',
+    '${map.get(input, "acceptShrink") == true and siteId == null}',
+  ]) {
+    assert.ok(conditions.includes(want), want);
+  }
+});
+
+test("run_ops は、待ちが例外になったら vg-ops の実行を止めてから元の例外を投げ直す", () => {
+  const waitTry = tryOf("run_ops", "wait");
+  assert.ok(waitTry);
+  const handler = asList(asObj(waitTry.body.except).steps).map((s) => Object.entries(asObj(s))[0]!);
+  assert.deepEqual(handler.map(([, b]) => tryCalls(asObj(b))[0] === "stop" || asObj(b).raise), [true, "${e}"]);
 });
 
 test("acceptShrink は true か false の文字列で渡す", { todo: "ステップ 3a" }, () => {
@@ -287,7 +312,7 @@ test("ポーリングは、撮影 4 時間・取り込み 2 時間・vg-ops 3 �
   assert.deepEqual(got, ["10x1140", "10x60", "30x240", "30x480"]);
 });
 
-test("executions.get は 500 を含めてやり直す", { todo: "ステップ 2" }, () => {
+test("executions.get は 500 を含めてやり直す", () => {
   const poll = tryOf("wait", "googleapis.run.v2.projects.locations.jobs.executions.get");
   assert.ok(poll);
   const retry = asObj(poll.body.retry);
@@ -296,7 +321,15 @@ test("executions.get は 500 を含めてやり直す", { todo: "ステップ 2"
   assert.ok(exprsOf("is_retryable_get").some((e) => e.includes("in [429, 500, 502, 503, 504]")));
 });
 
-test("Firestore の読み取りは、いつも mask.fieldPaths で絞る", { todo: "ステップ 2" }, () => {
+test("Execution の終わりは、completionTime か Completed の終わりの状態で、取り消しの途中（CANCELLING）でないこととする", () => {
+  const e = exprsOf("is_done").join("\n");
+  for (const want of ['map.get(execution, "completionTime") != null', '"CONDITION_SUCCEEDED", "CONDITION_FAILED"', 'map.get(c, "executionReason") == "CANCELLING"', "completed and not(cancelling)"]) {
+    assert.ok(e.includes(want), want);
+  }
+  assert.ok(callArgs("is_done").length >= 1 && calls("is_done").every(({ sub }) => sub === "wait"), "終わりの判定は wait だけが is_done で行う");
+});
+
+test("Firestore の読み取りは、いつも mask.fieldPaths で絞る", () => {
   const gets = callArgs("googleapis.firestore.v1.projects.databases.documents.get");
   assert.ok(gets.length >= 1);
   for (const a of gets) assert.ok(asObj(a.mask).fieldPaths !== undefined, JSON.stringify(a));
