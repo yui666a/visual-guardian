@@ -1,0 +1,352 @@
+import { lstat, readFile, readdir } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { Result } from "@praha/byethrow";
+import { parse } from "yaml";
+import { z } from "zod";
+import { assertNever } from "./assert-never.ts";
+import { isMissingFile } from "./missing-file.ts";
+
+export const MAX_WIDTH_FACTOR = 4;
+export const MAX_PIXELS = 40_000_000;
+export const MAX_SHOTS = 4;
+export const MAX_SHOTS_PER_SHARD = 600;
+
+export const ALL_SITES = "all";
+export const ANON_ROLE = "anon";
+
+export const envSchema = z.enum(["stg", "prod"]);
+export type Env = z.infer<typeof envSchema>;
+
+export const viewportSchema = z.enum(["desktop", "mobile", "tablet"]);
+export type Viewport = z.infer<typeof viewportSchema>;
+export const VIEWPORTS = {
+  desktop: { width: 1440, height: 900, mobile: false },
+  mobile: { width: 390, height: 844, mobile: true },
+  tablet: { width: 820, height: 1180, mobile: true },
+} as const satisfies Record<Viewport, { width: number; height: number; mobile: boolean }>;
+
+const DEFAULT_SITEMAP = "/wp-sitemap.xml";
+const HTTP_METHODS = ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"] as const;
+
+const positiveInt = z.number().int().positive();
+const nonEmpty = z.string().min(1);
+const idSchema = z.string().regex(/^[a-z0-9]+$/).max(20);
+const pathSchema = z.string().startsWith("/");
+const headerNameSchema = z.string().regex(/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/);
+
+// 正規化した形だけを受け付けるのは、実行時に `new URL(req).origin` と文字列の一致で比べるため（末尾の /、大文字の host、既定のポートを書いた値は一致しない）
+const isOriginString = (v: string): boolean => URL.canParse(v) && new URL(v).origin === v;
+const httpsOriginSchema = z.string().refine((v) => isOriginString(v) && v.startsWith("https://"), "https の origin を書いてください（末尾の / なし、host は小文字、IDN は punycode）");
+
+// 「/ で始まる」で判定しないのは、scheme を省いた //host/ が別の origin を指すため。
+// baseUrl が読めないときに違うとしないのは、baseUrl の誤りに加えて、正しく書いた項目にも誤りを出さないため
+function differsFrom(v: string, baseUrl: string): boolean {
+  if (!URL.canParse(baseUrl)) return false;
+  return !(URL.canParse(v, baseUrl) && new URL(v, baseUrl).origin === new URL(baseUrl).origin);
+}
+
+function isOriginOnly(s: string): boolean {
+  if (!URL.canParse(s)) return false;
+  const u = new URL(s);
+  return (u.protocol === "http:" || u.protocol === "https:") && u.pathname === "/" && !u.search && !u.hash && !u.username && !u.password;
+}
+
+const environmentSchema = z.strictObject({
+  baseUrl: z.string().refine(isOriginOnly, "http(s) の origin（パスは / だけ）を書いてください"),
+  basicAuthSecret: z.string().optional(),
+  versionUrl: nonEmpty.optional(),
+  versionHeader: headerNameSchema.optional(),
+  apiOrigins: z.array(z.union([httpsOriginSchema, z.strictObject({ origin: httpsOriginSchema, versionHeader: headerNameSchema.optional() })])).default([]),
+  expectedErrors: z
+    .array(z.strictObject({ origin: z.string().optional(), method: z.enum(HTTP_METHODS).optional(), path: pathSchema, status: z.number().int().min(400).max(599) }))
+    .default([]),
+});
+export type EnvironmentConfig = z.output<typeof environmentSchema>;
+
+const selectorSchema = nonEmpty;
+const roleSchema = z.strictObject({
+  id: idSchema.refine((id) => id !== ANON_ROLE, `${ANON_ROLE} は予約語なのでロール id に使えません`),
+  label: nonEmpty,
+  secret: nonEmpty,
+  login: z.strictObject({
+    url: nonEmpty,
+    postUrl: nonEmpty.optional(),
+    username: selectorSchema,
+    password: selectorSchema,
+    submit: selectorSchema,
+    success: z.union([selectorSchema, z.strictObject({ desktop: selectorSchema.optional(), mobile: selectorSchema.optional(), tablet: selectorSchema.optional() })]),
+  }),
+});
+
+const maxHeightObjectSchema = z.strictObject({ desktop: positiveInt.default(27000), mobile: positiveInt.default(60000), tablet: positiveInt.default(48000) });
+
+export const secretName = (template: string, env: Env): string => template.replaceAll("{env}", env);
+
+function isSecretFor(name: string, siteId: string, env: Env): boolean {
+  const prefix = `vg-${siteId}-${env}-`;
+  return name.startsWith(prefix) && /^[a-z0-9-]+$/.test(name.slice(prefix.length));
+}
+
+const siteSchema = z
+  .strictObject({
+    id: idSchema.refine((id) => id !== ALL_SITES, `${ALL_SITES} は予約語なのでサイト id に使えません`),
+    name: nonEmpty,
+    kind: z.enum(["wordpress", "app"]),
+    dataClass: z.enum(["public", "confidential"]),
+    environments: z
+      .strictObject({ stg: environmentSchema.optional(), prod: environmentSchema.optional() })
+      .refine((e) => e.stg !== undefined || e.prod !== undefined, "environments に stg か prod を書いてください"),
+    pages: z
+      .strictObject({
+        sitemap: nonEmpty.optional(),
+        include: z.array(z.string()).default([]),
+        exclude: z.array(z.string()).default([]),
+        maxPages: positiveInt.default(100),
+      })
+      .prefault({}),
+    viewports: z
+      .array(viewportSchema)
+      .min(1)
+      .refine((v) => new Set(v).size === v.length, "viewports が重複しています")
+      .default(["desktop", "mobile"]),
+    ignore: z
+      .array(z.strictObject({ selector: selectorSchema, mode: z.enum(["mask", "remove"]).default("mask") }))
+      .default([]),
+    allowPost: z
+      .array(
+        z.union([
+          z.strictObject({ path: pathSchema, graphql: z.strictObject({ operations: z.array(nonEmpty).min(1) }) }),
+          z.strictObject({ path: pathSchema, form: z.strictObject({ field: nonEmpty, values: z.array(nonEmpty).min(1) }) }),
+        ]),
+      )
+      .default([]),
+    block: z
+      .strictObject({ hosts: z.array(z.string()).default([]), paths: z.array(z.string()).default([]) })
+      .prefault({}),
+    keepAllImages: z.boolean().default(false),
+    notify: z.boolean().default(true),
+    fixedClock: z.boolean().default(true),
+    roles: z.array(roleSchema).default([]),
+    threshold: z
+      .strictObject({
+        pixelThreshold: z.number().min(0).max(1).default(0.1),
+        shiftTolerancePx: z.number().int().min(0).default(1),
+        dilatePx: z.number().int().min(0).default(8),
+        minRegionPx: positiveInt.default(400),
+        maxHeightPx: z
+          .union([positiveInt.transform((n) => ({ desktop: n, mobile: n, tablet: n })), maxHeightObjectSchema])
+          .prefault({}),
+      })
+      .prefault({}),
+  })
+  .superRefine((s, ctx) => {
+    const issue = (path: (string | number)[], message: string) => ctx.addIssue({ code: "custom", path, message });
+    if (s.kind === "app") {
+      if (s.pages.sitemap !== undefined) issue(["pages", "sitemap"], "kind: app は sitemap を使いません。撮る URL は include に書いてください");
+      if (s.pages.include.length === 0) issue(["pages", "include"], "kind: app は include に撮る URL を書いてください");
+      if (s.environments.stg && s.environments.stg.versionUrl === undefined) issue(["environments", "stg", "versionUrl"], "kind: app の stg には versionUrl が要ります（リリース前チェックで使う）");
+    }
+    for (const env of envSchema.options) {
+      const e = s.environments[env];
+      if (!e) continue;
+      const releaseEnv = s.kind === "app" && env === "stg";
+      if (e.versionHeader !== undefined && !releaseEnv) issue(["environments", env, "versionHeader"], "versionHeader は kind: app の stg にだけ書けます");
+      if (s.pages.sitemap !== undefined && differsFrom(s.pages.sitemap, e.baseUrl)) issue(["pages", "sitemap"], `sitemap は ${env} の baseUrl と同じ origin にしてください`);
+      if (e.versionUrl !== undefined && differsFrom(e.versionUrl, e.baseUrl)) issue(["environments", env, "versionUrl"], "versionUrl は baseUrl と同じ origin にしてください");
+      if (e.basicAuthSecret !== undefined && !isSecretFor(e.basicAuthSecret, s.id, env)) issue(["environments", env, "basicAuthSecret"], `シークレット名は vg-${s.id}-${env}- で始めてください`);
+      const origins = new Set(URL.canParse(e.baseUrl) ? [new URL(e.baseUrl).origin] : []);
+      e.apiOrigins.forEach((a, i) => {
+        if (typeof a === "string") {
+          origins.add(a);
+          return;
+        }
+        origins.add(a.origin);
+        if (a.versionHeader !== undefined && !releaseEnv) issue(["environments", env, "apiOrigins", i, "versionHeader"], "versionHeader は kind: app の stg にだけ書けます");
+      });
+      e.expectedErrors.forEach((x, i) => {
+        if (x.origin !== undefined && URL.canParse(e.baseUrl) && !(isOriginString(x.origin) && origins.has(x.origin))) {
+          issue(["environments", env, "expectedErrors", i, "origin"], "origin は baseUrl の origin か apiOrigins のどれかを書いてください");
+        }
+      });
+      s.roles.forEach((r, i) => {
+        if (!isSecretFor(secretName(r.secret, env), s.id, env)) issue(["roles", i, "secret"], `${env} のシークレット名が vg-${s.id}-${env}- で始まりません（環境は {env} と書けます）`);
+        for (const key of ["url", "postUrl"] as const) {
+          const v = r.login[key];
+          if (v !== undefined && differsFrom(v, e.baseUrl)) issue(["roles", i, "login", key], `${env} の baseUrl と同じ origin にしてください`);
+        }
+      });
+    }
+    const roleIds = s.roles.map((r) => r.id);
+    if (new Set(roleIds).size !== roleIds.length) issue(["roles"], "ロール id が重複しています");
+    s.roles.forEach((r, i) => {
+      const success = r.login.success;
+      if (typeof success === "string") return;
+      for (const v of s.viewports) if (success[v] === undefined) issue(["roles", i, "login", "success", v], `viewports にある ${v} の success が要ります`);
+    });
+    if (s.keepAllImages && s.dataClass !== "public") issue(["keepAllImages"], "keepAllImages は dataClass: public のサイトだけに使えます");
+    if (s.pages.maxPages * s.viewports.length * Math.max(s.roles.length, 1) > MAX_SHOTS_PER_SHARD) {
+      issue(["pages", "maxPages"], `maxPages × 画面幅の数 × ロールの数は ${MAX_SHOTS_PER_SHARD} 以下にしてください`);
+    }
+    for (const v of viewportSchema.options) {
+      if (VIEWPORTS[v].width * s.threshold.maxHeightPx[v] > MAX_PIXELS) {
+        issue(["threshold", "maxHeightPx", v], `画面幅 × maxHeightPx が ${MAX_PIXELS} を超えます`);
+      }
+    }
+  })
+  .transform((s) => (s.kind === "wordpress" && s.pages.sitemap === undefined ? { ...s, pages: { ...s.pages, sitemap: DEFAULT_SITEMAP } } : s));
+
+export type SiteInput = z.input<typeof siteSchema>;
+export type SiteConfig = z.output<typeof siteSchema>;
+
+export type InvalidSite = Readonly<{ kind: "invalid_site"; issues: readonly z.core.$ZodIssue[] }>;
+type BrokenYaml = Readonly<{ kind: "broken_yaml"; message: string }>;
+export type LoadSiteError =
+  | InvalidSite
+  | BrokenYaml
+  | Readonly<{ kind: "site_id_mismatch"; file: string; id: string }>;
+export type LoadSiteByIdError =
+  | LoadSiteError
+  | Readonly<{ kind: "invalid_site_id"; id: string }>
+  | Readonly<{ kind: "site_not_found"; path: string }>;
+
+export function siteErrorText(e: LoadSiteByIdError): string {
+  switch (e.kind) {
+    case "invalid_site":
+      return JSON.stringify(e.issues, null, 2);
+    case "broken_yaml":
+      return e.message;
+    case "site_id_mismatch":
+      return `${e.file} の id が ${e.id} になっています`;
+    case "invalid_site_id":
+      return `サイト id が不正です: ${e.id}`;
+    case "site_not_found":
+      return `${e.path} がありません。サイト設定は config/sites/<id>.yaml に置いてください`;
+    default:
+      return assertNever(e);
+  }
+}
+
+export function parseSite(input: unknown): Result.Result<SiteConfig, InvalidSite> {
+  const parsed = siteSchema.safeParse(input);
+  return parsed.success ? Result.succeed(parsed.data) : Result.fail({ kind: "invalid_site", issues: parsed.error.issues });
+}
+
+// YAMLParseError に限らないのは、引用符なしの「- *.html」のような未定義の別名で、parse が ReferenceError を投げるため
+const parseYaml = (text: string): Result.Result<unknown, BrokenYaml> => Result.try({
+  try: (): unknown => parse(text),
+  catch: (e): BrokenYaml => ({ kind: "broken_yaml", message: e instanceof Error ? e.message : String(e) }),
+});
+
+/** ファイル名（拡張子を除く）と id が一致しない設定は弾く。--site で指定した id とファイルが食い違わないため。 */
+export async function loadSite(path: string): Result.ResultAsync<SiteConfig, LoadSiteError> {
+  const site = Result.pipe(parseYaml(await readFile(path, "utf8")), Result.andThen(parseSite));
+  if (Result.isFailure(site)) return site;
+  if (basename(path, ".yaml") !== site.value.id) return Result.fail({ kind: "site_id_mismatch", file: basename(path), id: site.value.id });
+  return site;
+}
+
+/** サイト設定の置き場所。example.yaml 以外は .gitignore で git の管理から外している。 */
+export const SITES_DIR = "config/sites";
+
+export async function loadSiteById(dir: string, id: string): Result.ResultAsync<SiteConfig, LoadSiteByIdError> {
+  if (!/^[a-z0-9]+$/.test(id)) return Result.fail({ kind: "invalid_site_id", id });
+  const path = join(dir, `${id}.yaml`);
+  try {
+    return await loadSite(path);
+  } catch (e) {
+    if (isMissingFile(e)) return Result.fail({ kind: "site_not_found", path });
+    throw e;
+  }
+}
+
+
+export const MATTERMOST_USERS_PATH = "config/mattermost-users.yaml";
+export const EXAMPLE_SITE_FILE = "example.yaml";
+
+// メールを小文字に限るのは、大文字と小文字だけが違う 2 行を書けて、引く側がどちらを使うか決まらないため
+const mattermostUsersSchema = z.strictObject({
+  users: z.record(z.email().refine((m) => m === m.toLowerCase(), "メールは小文字で書いてください"), z.string().regex(/^[a-z0-9]{26}$/)),
+});
+export type MattermostUsers = Readonly<Record<string, string>>;
+
+export type SiteFileCheck = Readonly<{ kind: "ok"; file: string; site: SiteConfig } | { kind: "ng"; file: string; text: string }>;
+export type UsersCheck = Readonly<{ kind: "ok"; users: MattermostUsers } | { kind: "missing" } | { kind: "ng"; text: string }>;
+export type SitesCheck = Readonly<{ kind: "unreadable"; text: string } | { kind: "listed"; files: readonly SiteFileCheck[] }>;
+export type ConfigCheck = Readonly<{ sites: SitesCheck; users: UsersCheck }>;
+
+const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+export async function checkConfig(sitesDir: string, usersPath: string): Promise<ConfigCheck> {
+  return { sites: await checkSites(sitesDir), users: await checkUsers(usersPath) };
+}
+
+async function checkSites(dir: string): Promise<SitesCheck> {
+  const names = await readdir(dir).catch((e: unknown) => errorText(e));
+  if (typeof names === "string") return { kind: "unreadable", text: names };
+  // .yaml 以外の拡張子の YAML を数えずに済ませないのは、build でそのサイトが黙って本番の世代から消えるため
+  const misnamed = names
+    .filter((f) => /\.ya?ml$/i.test(f) && !f.endsWith(".yaml"))
+    .map((f) => ({ kind: "ng", file: join(dir, f), text: "拡張子は .yaml にしてください" }) as const);
+  const files = await Promise.all(names.filter((f) => f.endsWith(".yaml")).map((f) => checkSiteFile(join(dir, f))));
+  return { kind: "listed", files: [...misnamed, ...files] };
+}
+
+async function checkSiteFile(file: string): Promise<SiteFileCheck> {
+  try {
+    const site = await loadSite(file);
+    return Result.isSuccess(site) ? { kind: "ok", file, site: site.value } : { kind: "ng", file, text: siteErrorText(site.error) };
+  } catch (e) {
+    // 例外のまま投げないのは、読めないファイルが 1 つあるだけで、残りの設定を検証できなくなるため
+    return { kind: "ng", file, text: errorText(e) };
+  }
+}
+
+async function checkUsers(path: string): Promise<UsersCheck> {
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (e) {
+    // リンク切れを「無い」としないのは、build の「users: {} のファイルを置く」の案内で、リンクを置き換えさせないため
+    const exists = await lstat(path).then(() => true, () => false);
+    return isMissingFile(e) && !exists ? { kind: "missing" } : { kind: "ng", text: errorText(e) };
+  }
+  const parsed = Result.pipe(parseYaml(text), Result.andThen((v) => {
+    const r = mattermostUsersSchema.safeParse(v);
+    return r.success ? Result.succeed(r.data.users) : Result.fail({ kind: "invalid_users" as const, message: JSON.stringify(r.error.issues, null, 2) });
+  }));
+  return Result.isSuccess(parsed) ? { kind: "ok", users: parsed.value } : { kind: "ng", text: parsed.error.message };
+}
+
+// 対応表が無いことは問わない。CI の端末には対応表が無いため
+export const checkPassed = (c: ConfigCheck): boolean =>
+  c.sites.kind === "listed" && c.sites.files.length > 0 && c.sites.files.every((s) => s.kind === "ok") && c.users.kind !== "ng";
+
+export type SitesBundle = Readonly<{ sites: readonly SiteConfig[]; mattermostUsers: MattermostUsers }>;
+
+export type BundleError = Readonly<{ kind: "check_failed" } | { kind: "users_missing" } | { kind: "no_sites" }>;
+
+export function bundleErrorText(e: BundleError): string {
+  switch (e.kind) {
+    case "check_failed":
+      return "検証が通らない設定があります";
+    case "users_missing":
+      return "対応表のファイルがありません。空でよければ users: {} のファイルを置いてください";
+    case "no_sites":
+      return `${EXAMPLE_SITE_FILE} のほかにサイト設定がありません`;
+    default:
+      return assertNever(e);
+  }
+}
+
+// 対応表が無い・サイトが 0 件の世代を作らないのは、それを持たない端末からのデプロイで、本番の対応表や全サイトの撮影が黙って消えるため
+export function buildBundle(c: ConfigCheck): Result.Result<SitesBundle, BundleError> {
+  if (!checkPassed(c)) return Result.fail({ kind: "check_failed" });
+  if (c.users.kind !== "ok") return Result.fail({ kind: "users_missing" });
+  const sites = (c.sites.kind === "listed" ? c.sites.files : []).flatMap((s) => (s.kind === "ok" && basename(s.file) !== EXAMPLE_SITE_FILE ? [s.site] : []));
+  if (sites.length === 0) return Result.fail({ kind: "no_sites" });
+  const byKey = <T>(entries: [string, T][]) => entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return Result.succeed({
+    sites: [...sites].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
+    mattermostUsers: Object.fromEntries(byKey(Object.entries(c.users.users))),
+  });
+}

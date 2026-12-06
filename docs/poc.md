@@ -34,6 +34,8 @@ POC は手元の端末で手動で動かす。毎日の自動実行は試さな�
 
 ### 3.1 サイト設定
 
+> 設定の書式は v1 の書式（`docs/spec.md` §4.1）に移した。POC は `environments.prod` の `baseUrl` を撮る。`kind` はサイトマップの扱いを変える（`wordpress` は既定で `/wp-sitemap.xml` を読み、`app` は `include` だけを撮る）。使わない項目は README に挙げている。移し方は README にある。この節の例は、POC を作ったときの書式の記録である。
+
 `config/sites/<id>.yaml`（`example.yaml` 以外は git の管理外）に書き、zod の strict スキーマで検証する。次の例の値が既定値である（`id`・`name`・`baseUrl` と、`sitemap` か `include` の少なくとも一方は必須）。
 
 ```yaml
@@ -150,10 +152,10 @@ data/<siteId>/
 ### 3.7 コマンドと導入
 
 ```
-pnpm exec playwright install chromium   # 初回だけ
+pnpm --filter @vg/capture exec playwright install chromium   # 初回だけ
 pnpm vg run --site corphp               # 撮って比べ、report.html を作り、通知する
 pnpm vg adopt --site corphp --run 20261103-090000
-pnpm check:config                       # config/sites の *.yaml を全て検証する
+pnpm check:config                       # config/sites の *.yaml と、あれば config/mattermost-users.yaml を検証する（v1 の pnpm vg config check と同じ）
 ```
 
 - Node は 24.12 以上（`engines` に書く。型ストリップと `path.matchesGlob` が stable になった版）。パッケージ管理は pnpm で、`pnpm-workspace.yaml` の `minimumReleaseAge` で公開から 1 週間経っていない版を入れない。
