@@ -63,6 +63,7 @@ test("入れ子のオブジェクトの同じ名前のキーは、トップレ�
 test("フォームは、指定のフィールドがちょうど 1 回で値が許可リストにあるときだけ、その値を添えて通す", () => {
   assert.deepEqual(match(ajax("action=search&q=%E9%9D%B4")), { matchedBy: "search" });
   assert.deepEqual(match(ajax("action=search&action_nonce=1&filter[cat]=2")), { matchedBy: "search" }, "名前の一部が同じだけのフィールドは止めない");
+  assert.deepEqual(match(ajax("action=search", { cookieNames: ["wordpress_logged_in", "session"] })), { matchedBy: "search" }, "別の名前の Cookie は止めない");
   assert.deepEqual(match(ajax("action=search", { headers: { "content-type": "application/x-www-form-urlencoded; charset=UTF-8" } })), { matchedBy: "search" });
 });
 
@@ -87,6 +88,10 @@ test("フォームで通さないもの", async (t) => {
     ["クエリの _method", ajax("action=search", { url: `${BASE}wp-admin/admin-ajax.php?_method=DELETE` })],
     ["; で区切ったクエリの _method", ajax("action=search", { url: `${BASE}wp-admin/admin-ajax.php?x=1;_method=DELETE` })],
     ["X-HTTP-Method", ajax("action=search", { headers: { ...form, "x-http-method": "DELETE" } })],
+    ["X-Original-URL", ajax("action=search", { headers: { ...form, "x-original-url": "/wp-admin/post.php" } })],
+    ["X-Rewrite-URL", ajax("action=search", { headers: { ...form, "x-rewrite-url": "/wp-admin/post.php" } })],
+    ["同じ名前の Cookie", ajax("action=search", { cookieNames: ["action"] })],
+    ["_method の Cookie", ajax("action=search", { cookieNames: ["_method"] })],
     ["Content-Encoding", ajax("action=search", { headers: { ...form, "content-encoding": "gzip" } })],
     ["Content-Type がフォームでない", ajax("action=search", { headers: { "content-type": "multipart/form-data; boundary=x" } })],
     ["本文が無い", ajax("action=search", { body: null })],

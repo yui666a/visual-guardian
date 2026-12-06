@@ -2,10 +2,11 @@ import { Kind, parse, type DocumentNode } from "graphql";
 import type { SiteConfig } from "@vg/shared/config";
 
 export type AllowPostRule = SiteConfig["allowPost"][number];
-export type PostRequest = Readonly<{ url: string; headers: Readonly<Record<string, string>>; body: string | null }>;
+/** cookieNames は、送られる Cookie の名前（値は持たない）。 */
+export type PostRequest = Readonly<{ url: string; headers: Readonly<Record<string, string>>; body: string | null; cookieNames?: readonly string[] }>;
 
-// Playwright の request.headers() は名前を小文字で返す
-const METHOD_OVERRIDE_HEADERS = ["x-http-method-override", "x-http-method", "x-method-override"];
+// Playwright の request.headers() は名前を小文字で返す。メソッドとパスを上書きさせるヘッダーは、判定と違う処理に回りうるので止める
+const OVERRIDE_HEADERS = ["x-http-method-override", "x-http-method", "x-method-override", "x-original-url", "x-rewrite-url"];
 const MAX_GRAPHQL_TOKENS = 50_000;
 
 /**
@@ -96,11 +97,13 @@ function matchForm(field: string, values: readonly string[], url: URL, req: Post
   // 判定は & で区切った値で行い、名前を調べるときは ; でも区切る（区切り方の違うサーバーで、隠れた 2 つ目のフィールドを見落とさないため）
   const bodyKeys = req.body.split(/[&;]/).filter((p) => p !== "").map((p) => [...new URLSearchParams(p).keys()][0] ?? "");
   const query = queryKeys(url);
-  if ([...bodyKeys, ...query].some(isMethodOverride)) return null;
+  // PHP の $_REQUEST は、php.ini の request_order が空なら Cookie も混ぜ、Cookie が本文の値を上書きする（variables_order の既定 EGPCS）
+  const cookies = req.cookieNames ?? [];
+  if ([...bodyKeys, ...query, ...cookies].some(isMethodOverride)) return null;
   const target = nameSkeletons(field)[0];
   const sameName = (k: string) => nameSkeletons(k).includes(target);
   // 同じ名前になりうるキーは、本文のちょうど 1 つの、そのままの名前のフィールドだけを許す
-  if (query.some(sameName) || bodyKeys.filter(sameName).length !== 1) return null;
+  if (query.some(sameName) || cookies.some(sameName) || bodyKeys.filter(sameName).length !== 1) return null;
   const hits = body.filter(([k]) => sameName(k));
   if (hits.length !== 1 || hits[0][0] !== field || !values.includes(hits[0][1])) return null;
   return hits[0][1];
@@ -115,7 +118,7 @@ export function matchAllowPost(rules: readonly AllowPostRule[], baseUrl: string,
     return null;
   }
   if (url.origin !== new URL(baseUrl).origin) return null;
-  if (METHOD_OVERRIDE_HEADERS.some((h) => h in req.headers) || !plainUtf8(req.headers)) return null;
+  if (OVERRIDE_HEADERS.some((h) => h in req.headers) || !plainUtf8(req.headers)) return null;
   for (const rule of rules) {
     if (url.pathname !== rule.path) continue;
     const matchedBy = "graphql" in rule ? matchGraphql(rule.graphql.operations, url, req) : matchForm(rule.form.field, rule.form.values, url, req);

@@ -102,8 +102,19 @@ test("同じ /graphql への POST のうち、許可した operation の query �
 test("フォームは許可した値の 1 回だけが届き、同じフィールドの重複や読み替えで同じ名前になるキーは届かない", async () => {
   const bodies = ["action=search", "action=delete", "action=search&action=delete", "action=search&%20action=delete", "action=search&action[]=delete", "action=search&_method=DELETE"];
   const send = [...bodies.map((b) => post("/ajax", "application/x-www-form-urlencoded", b)), post("/ajax?action=delete", "application/x-www-form-urlencoded", "action=search")].join("\n");
-  const { got } = await during(send);
+  const { got, entries } = await during(send);
   assert.deepEqual(got.map((g) => g.body), ["action=search"]);
+  assert.deepEqual(entries.filter((e) => e.decision === "allowed" && e.method === "POST").map((e) => [e.reason, e.matchedBy]), [["allow_post", "search"]]);
+});
+
+test("ページの JS が同じ名前の Cookie を置いてから送ったフォームは届かない", async () => {
+  const { got } = await during(`document.cookie = "action=delete; path=/";\n${post("/ajax", "application/x-www-form-urlencoded", "action=search")}`);
+  assert.deepEqual(got, []);
+});
+
+test("名前の空の Cookie（値だけで送られ、PHP が名前として読む）で同じ名前を置いたフォームも届かない", async () => {
+  const { got } = await during(`document.cookie = "action; path=/";\n${post("/ajax", "application/x-www-form-urlencoded", "action=search")}`);
+  assert.deepEqual(got, []);
 });
 
 test("ログインの送信先への POST は、フラグを開いている間だけ届く", async () => {
@@ -141,10 +152,13 @@ test("ログインの送信先に baseUrl と別の origin を渡すと例外に
 });
 
 test("block に当たる POST と GET は届かず、write ではなく tracker として止める", async () => {
-  const send = `${post("/wp-json/analytics/hit", "text/plain", "x")}\nawait fetch("/wp-json/analytics/hit").catch(() => {});`;
+  const send = `${post("/wp-json/analytics/hit", "text/plain", "x")}\nawait fetch("/wp-json/analytics/hit").catch(() => {});
+try { new WebSocket("ws://" + location.host + "/wp-json/analytics/ws"); } catch (e) {}
+await new Promise((r) => setTimeout(r, 300));`;
   const { got, blocked } = await during(send);
   assert.equal(got.length, 0);
-  assert.deepEqual(blocked.map((b) => [b.method, b.kind]), [["POST", "tracker"], ["GET", "tracker"]]);
+  assert.deepEqual(blocked.map((b) => [b.method, b.kind]), [["POST", "tracker"], ["GET", "tracker"], ["WEBSOCKET", "tracker"]]);
+  assert.deepEqual(healthIssues({ failed: [], blocked }, site()), [], "block で止めたものは注意ありにしない");
 });
 
 test("通信の一覧は決めた項目だけを持ち、クエリ・本文・Cookie・Authorization を含まない", async () => {

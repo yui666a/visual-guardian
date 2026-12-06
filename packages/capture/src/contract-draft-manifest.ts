@@ -51,10 +51,11 @@ const PRINTABLE_ASCII = /^[\x21-\x7e]*$/;
 const isListUrl = (s: string): boolean => {
   if (s === "" || SCHEME_ONLY.test(s)) return true;
   const u = URL.parse(s);
-  return u !== null && PRINTABLE_ASCII.test(s) && !/[?#]/.test(s) && LIST_URL_PROTOCOLS.includes(u.protocol) && u.username === "" && u.password === "";
+  return u !== null && u.href === s && PRINTABLE_ASCII.test(s) && !/[?#]/.test(s) && LIST_URL_PROTOCOLS.includes(u.protocol) && u.username === "" && u.password === "";
 };
 
-// http(s)・ws(s) 以外の URL の本体（data: の中身、blob: の内側）を残さないのは、画面がリンクにしてよい形だけを results に入れるため
+// http(s)・ws(s) 以外の URL の本体（data: の中身、blob: の内側）を残さないのは、トークンや任意のスクリプトを results に残さないため。
+// scheme だけの値（javascript: を含む）は残るので、画面はこの値をリンクにせず文字列として出す（spec §5.8）
 export const listUrl = (href: string): string => {
   const u = URL.parse(href);
   if (!u) return "";
@@ -68,7 +69,11 @@ export const listUrl = (href: string): string => {
   if (cut.length === full.length) return cut;
   const pct = cut.lastIndexOf("%");
   const cleanCut = pct >= cut.length - 2 ? cut.slice(0, pct) : cut;
-  return isListUrl(cleanCut) ? cleanCut : u.protocol;
+  if (isListUrl(cleanCut)) return cleanCut;
+  // 切った値をすぐ scheme だけにしないのは、切った位置が . の区切りに当たっただけの値（解析し直すと区切りが消える）でも、パスを残せるため
+  const reparsed = URL.parse(cleanCut);
+  const ok = reparsed !== null && reparsed.origin === u.origin && reparsed.href.length <= URL_MAX_BYTES && isListUrl(reparsed.href);
+  return ok ? reparsed.href : u.protocol;
 };
 
 export const listItemBytes = (item: unknown): number => Buffer.byteLength(JSON.stringify(item));
@@ -76,7 +81,9 @@ const listBytes = (items: readonly unknown[]): number => items.reduce<number>((n
 
 export type Capped<T> = { items: T[]; total: number };
 
-export function capList<T>(items: readonly T[], maxBytes: number = LIST_MAX_BYTES): Readonly<{ capped: Capped<T>; bytes: number }> {
+/** budget は manifest の一覧の予算の残り。1 つの一覧は LIST_MAX_BYTES を超えない */
+export function capList<T>(items: readonly T[], budget: number = Number.POSITIVE_INFINITY): Readonly<{ capped: Capped<T>; bytes: number }> {
+  const maxBytes = Math.min(budget, LIST_MAX_BYTES);
   const taken: T[] = [];
   let bytes = 0;
   for (const item of items) {

@@ -6,7 +6,7 @@ import { decodePng } from "@vg/shared/diff";
 import { captureConfigPath } from "@vg/shared/models";
 import type { Browser } from "playwright";
 import { launch } from "./browser.ts";
-import { runCaptureJob, TASK_MARGIN_MS, TASK_TIMEOUT_MS, type JobLog } from "./shoot.ts";
+import { runCaptureJob, taskDeadline, type JobLog } from "./shoot.ts";
 import { gcsSink, localSink, readGcsConfig, readLocalConfig, type Sink } from "./sink.ts";
 
 const MODES = new Set(["prepare", "capture", "ingest", "finalize", "check-daily", "unlock", "cleanup"]);
@@ -64,8 +64,7 @@ async function capture([runId, execId, generation]: string[]): Promise<void> {
     process.exitCode = 2;
     return;
   }
-  // task が始まってからの時間で数える。task の timeout は Job の定義（infra/run.tf）と同じ値
-  const deadline = Date.now() - performance.now() + TASK_TIMEOUT_MS - TASK_MARGIN_MS;
+  const deadline = taskDeadline(Date.now(), performance.now());
   try {
     const dir = process.env.VG_CAPTURE_DIR;
     let config: Buffer;

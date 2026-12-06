@@ -137,10 +137,15 @@ export async function newContext(
         opts.onRequest?.({ ...entry, decision: "allowed", reason: "login" });
         return route.continue().catch(() => {});
       }
-      const allowed = matchAllowPost(site.allowPost, site.baseUrl, { url, headers: request.headers(), body: request.postDataBuffer()?.toString("utf8") ?? null });
+      const body = request.postDataBuffer();
+      // Cookie はページの JS が送る直前にも書けるので、ここで見ても防ぎきれない（issue #72）。先に置いた Cookie だけを止める。
+      // 名前が空の Cookie は値だけで送られ、PHP はその値（最初の = より前）を名前として読むので、そこを名前として扱う
+      const cookieNames = site.allowPost.length > 0 ? (await context.cookies(url).catch(() => null))?.map((c) => (c.name === "" ? c.value.split("=")[0] : c.name)) : [];
+      const allowed = cookieNames && matchAllowPost(site.allowPost, site.baseUrl, { url, headers: request.headers(), body: body?.toString("utf8") ?? null, cookieNames });
       if (allowed) {
         opts.onRequest?.({ ...entry, decision: "allowed", reason: "allow_post", matchedBy: allowed.matchedBy });
-        return route.continue().catch(() => {});
+        // 判定したバイト列だけを送る。Playwright は本文のうちバイト列でない部分（File など）を postDataBuffer から落とすため
+        return route.continue({ postData: body ?? undefined }).catch(() => {});
       }
     }
     // ページを閉じた後は continue・abort が失敗する。離脱時に送られうる通信は初期化スクリプトで止めているので、失敗は捨ててよい

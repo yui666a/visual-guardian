@@ -8,8 +8,8 @@ import { Result } from "@praha/byethrow";
 import type { SiteInput } from "@vg/shared/config";
 import { FIXED_TIME } from "../src/browser.ts";
 import { pageKey } from "../src/contract-draft.ts";
-import { parseManifest, type Manifest } from "../src/contract-draft-manifest.ts";
-import { runCaptureJob, type CaptureJobArgs } from "../src/shoot.ts";
+import { LIST_KEYS, listItemBytes, parseManifest, type Manifest } from "../src/contract-draft-manifest.ts";
+import { runCaptureJob, taskDeadline, TASK_MARGIN_MS, TASK_TIMEOUT_MS, type CaptureJobArgs } from "../src/shoot.ts";
 import { localSink } from "../src/sink.ts";
 import { startFixture } from "./fixture/server.ts";
 
@@ -36,6 +36,7 @@ const PAGES = {
     fetch("/api500?token=secret-q");
     for (let i = 0; i < 60; i++) fetch("/write?token=secret-q&i=" + i, { method: "POST", body: "secret-body" }).catch(() => {});
     for (let i = 0; i < 60; i++) console.error("err " + i + " " + "x".repeat(400));
+    fetch("/long-" + "a".repeat(5000)).catch(() => {});
   </script>`),
   "/api500": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(500); r.end(); },
   "/sitemap.xml": (_q: IncomingMessage, r: ServerResponse) => {
@@ -156,9 +157,12 @@ test("一覧は止めた書き込みと注意ありの原因をクエリ無し�
   assert.equal(first.blockedRequests.total, 60);
   assert.ok(first.blockedRequests.items.length > 0 && first.blockedRequests.items.every((b) => b.url === fx.baseUrl + "write"));
   assert.ok(first.healthIssues.total >= 61, "止めた書き込みも原因になる");
-  assert.equal(third.healthIssues.items.length, 0, "予算を使い切った");
+  const used = okPages(manifest).flatMap((p) => LIST_KEYS.flatMap((k) => p[k].items as unknown[])).reduce<number>((n, i) => n + listItemBytes(i), 0);
+  assert.ok(used <= 20_000, `合計の予算の内: ${used}`);
+  assert.ok(third.healthIssues.items.length < third.healthIssues.total, "予算を使い切った後のページは一覧を切る");
   assert.ok(third.healthIssues.total >= 61, "件数は残る");
   assert.ok(third.console.total >= 60);
+  assert.ok(requests.every((r) => typeof r.url === "string" && r.url.length <= 2_048), "通信の一覧の URL も 2,048 文字で切る");
   const text = JSON.stringify({ manifest, requests });
   assert.ok(!text.includes("secret-q") && !text.includes("secret-body"));
 });
@@ -212,4 +216,15 @@ test("撮らずに終える条件では、何も書かずに理由を返す", as
       assert.deepEqual(files, []);
     });
   }
+});
+
+test("fixedTime は時刻として比べ、表記が違っても同じ時刻なら撮る", async () => {
+  const { result } = await run({ config: { fixedTime: "2026-01-01T03:00:00.000Z" } });
+  assert.deepEqual(result, Result.succeed("ok"));
+});
+
+test("task の締め切りは、task が始まった時刻から timeout の 10 分前", () => {
+  assert.equal(TASK_TIMEOUT_MS, 3 * 60 * 60_000, "infra/run.tf の vg-cap-* の timeout（10800s）と同じ");
+  assert.equal(taskDeadline(1_000_000_000, 5_000), 1_000_000_000 - 5_000 + TASK_TIMEOUT_MS - TASK_MARGIN_MS);
+  assert.equal(TASK_MARGIN_MS, 10 * 60_000);
 });

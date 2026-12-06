@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { after, before, test } from "node:test";
 import type { Browser } from "playwright";
 import { launch, newContext } from "../src/browser.ts";
-import { shootPage, type ShootLimits } from "../src/shoot.ts";
+import { isCandidateSelector, shootPage, type ShootOptions } from "../src/shoot.ts";
 import { startFixture } from "./fixture/server.ts";
 import { testSite } from "./site.ts";
 
@@ -29,11 +29,11 @@ let browser: Browser;
 before(async () => { fx = await startFixture(PAGES); browser = await launch(); });
 after(async () => { await browser?.close(); await fx?.close(); });
 
-async function shoot(path: string, limits: Partial<ShootLimits> = {}) {
+async function shoot(path: string, options: ShootOptions = {}) {
   const s = testSite({ id: "t", name: "t", kind: "app", baseUrl: fx.baseUrl, pages: { include: ["/"] } });
   const { context, log } = await newContext(browser, s, "desktop");
   try {
-    return await shootPage(context, log, s, "desktop", new URL(path, fx.baseUrl).href, undefined, limits);
+    return await shootPage(context, log, s, "desktop", new URL(path, fx.baseUrl).href, undefined, { ignoreCandidates: true, ...options });
   } finally {
     await context.close();
   }
@@ -68,4 +68,17 @@ test("候補を探す処理をページの JS が止めても、期限で打ち�
   const shot = await shoot("/stuck-candidates.html", { candidatesMs: 1_000 });
   assert.equal(shot.kind === "unconfirmed" && shot.reason, "unstable");
   assert.deepEqual(shot.ignoreCandidates, []);
+});
+
+test("ignore の候補を探すのは、頼まれたときだけ（PoC は探さない）", async () => {
+  const shot = await shoot("/banner.html", { ignoreCandidates: false });
+  assert.equal(shot.kind === "unconfirmed" && shot.reason, "unstable");
+  assert.equal(shot.ignoreCandidates, undefined);
+});
+
+test("候補に受け付けるのは、作ったセレクタの形だけで、全体に当たる値や形の違う値は捨てる", () => {
+  const ok = ["#top", "main > section > div.slide.current", "div:nth-of-type(2)", "#a\\:b > span.x\\.y", "a > b > c > d > e", "#\\31 ", "div.\\32 col", "foreignObject", "div.見出し"];
+  for (const s of ok) assert.ok(isCandidateSelector(s), s);
+  const ng = ["", "*", "html", "body", "HTML", "body > div", "div, html", "#a,html", "div.x,body", "#a~*", "#a+b", "#a[x]", "div *", "a > b > c > d > e > f", "[data-x]", "div:not(.a)", "#a\"b", "x".repeat(1_025)];
+  for (const s of ng) assert.ok(!isCandidateSelector(s), s);
 });
