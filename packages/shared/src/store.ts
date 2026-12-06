@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { FieldPath, FieldValue, Timestamp, type DocumentSnapshot, type Firestore, type Transaction } from "@google-cloud/firestore";
+import type { Bucket } from "@google-cloud/storage";
 import { Result } from "@praha/byethrow";
+import type { GoogleAuth } from "google-auth-library";
 import { z } from "zod";
 import { captureInputBytes, FIXED_TIME, type CaptureInput } from "./capture-input.ts";
 import { ALL_SITES, canonicalJson, configHash, envSchema, siteSchema, type Env, type SiteConfig, type SitesBundle } from "./config.ts";
@@ -944,4 +946,213 @@ export async function recordNotifyFailure(
     tx.update(ref, { notifyAttempts: attempts, ...(notifyFailed ? { notifyFailed: true } : {}) });
     return { kind: "recorded", attempts, notifyFailed };
   });
+}
+
+// ---- 毎朝の完了確認（check-daily）の部品 ----
+
+const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
+
+/** JST の日の始まり（UTC の Date）。offsetDays で前後の日に動かす */
+export const jstDayStart = (now: Date, offsetDays = 0): Date =>
+  new Date(Math.floor((now.getTime() + JST_OFFSET_MS) / DAY_MS) * DAY_MS - JST_OFFSET_MS + offsetDays * DAY_MS);
+
+export type RunCleanupReport = Readonly<{ runId: string; outcome: CleanupOutcome } | { runId: string; error: string }>;
+
+export async function cleanupActiveRuns(deps: Deps, execId: string): Promise<readonly RunCleanupReport[]> {
+  const active = await deps.db.collection("runs").where("state", "==", "active").get();
+  const reports: RunCleanupReport[] = [];
+  for (const d of active.docs) {
+    const report = await cleanupRun(deps, { runId: d.id, execId, steps: "all" }).then(
+      (outcome) => ({ runId: d.id, outcome }),
+      (e: unknown) => ({ runId: d.id, error: messageOf(e) }),
+    );
+    reports.push(report);
+  }
+  return reports;
+}
+
+const NOTIFY_RESEND_AFTER_MS = 60 * 60 * 1000;
+
+export type ResendReport = Readonly<{ runId: string; result: "notified" | "failed" | "gave_up" | "skipped" | "error"; error?: string }>;
+
+const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+// 1 つの run の記録の失敗で残りの run の送り直しを止めない。送れた後の記録の失敗を送信の失敗として数えないよう、送信と記録の try を分ける
+export async function resendNotifications(
+  deps: Pick<Deps, "db" | "now">,
+  send: (runId: string, run: RunDoc) => Promise<void>,
+): Promise<readonly ResendReport[]> {
+  const before = Timestamp.fromMillis(deps.now().getTime() - NOTIFY_RESEND_AFTER_MS);
+  const finalized = await deps.db.collection("runs").where("state", "==", "finalized").where("completedAt", "<=", before).get();
+  const reports: ResendReport[] = [];
+  for (const d of finalized.docs) {
+    const report = await resendOne(deps, d.id, d.data(), send).catch((e: unknown): ResendReport => ({ runId: d.id, result: "error", error: messageOf(e) }));
+    if (report !== undefined) reports.push(report);
+  }
+  return reports;
+}
+
+async function resendOne(
+  deps: Pick<Deps, "db">,
+  runId: string,
+  data: unknown,
+  send: (runId: string, run: RunDoc) => Promise<void>,
+): Promise<ResendReport | undefined> {
+  const summary = parseDoc(runSummaryNotifyDocSchema, await deps.db.collection("runSummaries").doc(runId).get());
+  if (summary?.notifyFailed === true) return undefined;
+  const run = runDocSchema.parse(data);
+  const sent = await send(runId, run).then(
+    () => undefined,
+    (e: unknown) => messageOf(e),
+  );
+  if (sent === undefined) return { runId, result: (await markNotified(deps, runId)) ? "notified" : "skipped" };
+  const failure = await recordNotifyFailure(deps, runId);
+  const result = failure.kind !== "recorded" ? "skipped" : failure.notifyFailed ? "gave_up" : "failed";
+  return { runId, result, error: sent };
+}
+
+const prodSiteIds = (sites: readonly SiteConfig[]): readonly string[] => sites.filter((s) => s.environments.prod !== undefined).map((s) => s.id);
+const isCompleted = (r: RunDoc): boolean => r.state === "finalized" || r.state === "notified";
+
+async function dailyRunsSince(db: Firestore, from: Date): Promise<readonly (RunDoc & { id: string })[]> {
+  const snap = await db.collection("runs").where("kind", "==", "daily").where("startedAt", ">=", Timestamp.fromDate(from)).get();
+  return snap.docs.map((d) => ({ id: d.id, ...runDocSchema.parse(d.data()) }));
+}
+
+export async function missingDailySites(deps: Pick<Deps, "db" | "now">, sites: readonly SiteConfig[]): Promise<readonly string[]> {
+  const today = jstDayStart(deps.now());
+  const covered = new Set((await dailyRunsSince(deps.db, today)).filter(isCompleted).flatMap((r) => r.siteIds));
+  return prodSiteIds(sites).filter((id) => !covered.has(id));
+}
+
+const REPEAT_DAYS = 3;
+
+export type RepeatedFailures = Readonly<{ sitemapFailed: readonly string[]; loginFailed: readonly Readonly<{ siteId: string; roleId: string }>[] }>;
+
+export async function repeatedFailures(deps: Pick<Deps, "db" | "now">, sites: readonly SiteConfig[]): Promise<RepeatedFailures> {
+  const now = deps.now();
+  const days = Array.from({ length: REPEAT_DAYS }, (_, i) => jstDayStart(now, -i).getTime());
+  const runs = (await dailyRunsSince(deps.db, jstDayStart(now, 1 - REPEAT_DAYS))).filter(isCompleted);
+  const sitemapFailed: string[] = [];
+  const loginFailed: { siteId: string; roleId: string }[] = [];
+  for (const siteId of prodSiteIds(sites)) {
+    const perDay = await Promise.all(
+      days.map(async (start) => {
+        const latest = runs
+          .filter((r) => r.siteIds.includes(siteId) && r.startedAt.toMillis() >= start && r.startedAt.toMillis() < start + DAY_MS)
+          .sort((a, b) => b.startedAt.toMillis() - a.startedAt.toMillis())[0];
+        return latest === undefined ? undefined : parseDoc(shardDocSchema, await shardRef(deps.db, latest.id, shardId(siteId, "prod")).get());
+      }),
+    );
+    // 集計済みの run が無い日やシャードの記録が無い日があれば、続いたとはみなさない
+    if (perDay.every((s) => s?.status === "sitemap_failed")) sitemapFailed.push(siteId);
+    const [first, ...rest] = perDay.map((s) => s?.loginFailedRoles ?? []);
+    for (const roleId of first ?? []) if (rest.every((roles) => roles.includes(roleId))) loginFailed.push({ siteId, roleId });
+  }
+  return { sitemapFailed, loginFailed };
+}
+
+// ---- 本物のアダプタ ----
+
+export type GcpLocation = Readonly<{ project: string; location: string }>;
+
+const WORKFLOW_STATES = ["STATE_UNSPECIFIED", "ACTIVE", "SUCCEEDED", "FAILED", "CANCELLED", "UNAVAILABLE", "QUEUED"] as const;
+const GRPC_NOT_FOUND = 5;
+
+export type ExecutionsClientLike = Readonly<{
+  executionPath(project: string, location: string, workflow: string, execution: string): string;
+  getExecution(request: { name: string }): Promise<readonly [{ state?: string | number | null }, ...unknown[]]>;
+}>;
+
+export function workflowsApi(where: GcpLocation & Readonly<{ workflow: string }>, client: ExecutionsClientLike): WorkflowsApi {
+  return {
+    executionState: async (execId) => {
+      try {
+        const [execution] = await client.getExecution({ name: client.executionPath(where.project, where.location, where.workflow, execId) });
+        const state = typeof execution.state === "number" ? (WORKFLOW_STATES[execution.state] ?? String(execution.state)) : String(execution.state ?? "STATE_UNSPECIFIED");
+        return { kind: "state", state };
+      } catch (e) {
+        if (z.object({ code: z.literal(GRPC_NOT_FOUND) }).safeParse(e).success) return { kind: "not_found" };
+        throw e;
+      }
+    },
+  };
+}
+
+export type HttpRequest = (opts: Readonly<{ url: string; method: "GET" | "POST"; data?: unknown }>) => Promise<Readonly<{ status: number; data: unknown }>>;
+
+/** GoogleAuth で認証した HTTP の要求。状態コードは呼び出し側で見るので、2xx 以外でも例外にしない */
+export const googleAuthRequest = (auth: Readonly<{ request: GoogleAuth["request"] }>): HttpRequest => async (opts) => {
+  const res = await auth.request({ ...opts, validateStatus: () => true });
+  return { status: res.status, data: res.data };
+};
+
+const executionListSchema = z.object({ executions: z.array(jobExecutionSchema).optional(), nextPageToken: z.string().optional() });
+
+const httpError = (status: number, data: unknown, what: string): Error => new Error(`${what} が ${status} を返しました: ${JSON.stringify(data).slice(0, 500)}`);
+
+export function cloudRunJobsApi(where: GcpLocation, request: HttpRequest): JobsApi {
+  const base = (job: string) => `https://run.googleapis.com/v2/projects/${where.project}/locations/${where.location}/jobs/${job}/executions`;
+  return {
+    get: async (job, execution) => {
+      const res = await request({ url: `${base(job)}/${encodeURIComponent(execution)}`, method: "GET" });
+      if (res.status === 404) return { kind: "not_found" };
+      if (res.status !== 200) throw httpError(res.status, res.data, `executions.get ${job}/${execution}`);
+      return { kind: "found", execution: jobExecutionSchema.parse(res.data) };
+    },
+    list: async (job) => {
+      const executions: JobExecution[] = [];
+      let pageToken: string | undefined;
+      do {
+        const query = new URLSearchParams({ pageSize: "100", ...(pageToken === undefined ? {} : { pageToken }) });
+        const res = await request({ url: `${base(job)}?${query}`, method: "GET" });
+        if (res.status === 404) return { kind: "job_not_found" };
+        if (res.status !== 200) throw httpError(res.status, res.data, `executions.list ${job}`);
+        const page = executionListSchema.parse(res.data);
+        executions.push(...(page.executions ?? []));
+        pageToken = page.nextPageToken === "" ? undefined : page.nextPageToken;
+      } while (pageToken !== undefined);
+      return { kind: "found", executions };
+    },
+    cancel: async (job, execution) => {
+      const res = await request({ url: `${base(job)}/${encodeURIComponent(execution)}:cancel`, method: "POST", data: {} });
+      if (res.status !== 200) throw httpError(res.status, res.data, `executions.cancel ${job}/${execution}`);
+    },
+  };
+}
+
+const HTTP_PRECONDITION_FAILED = 412;
+const HTTP_NOT_FOUND = 404;
+const gcsErrorCode = (e: unknown): number | undefined => z.object({ code: z.number() }).safeParse(e).data?.code;
+
+export function captureBucketApi(bucket: Bucket): CaptureBucket {
+  return {
+    createOnce: async (path, bytes) => {
+      const file = bucket.file(path);
+      try {
+        await file.save(bytes, { resumable: false, contentType: "application/json", preconditionOpts: { ifGenerationMatch: 0 } });
+        const generation = file.metadata.generation;
+        // 世代が取れないまま進むと、撮影ジョブに読めない世代を渡して全シャードが失敗するので、ここで止める
+        if (generation === undefined || generation === null || generation === "") throw new Error(`${path} を作った後の generation が取れません`);
+        return { kind: "created", generation: String(generation) };
+      } catch (e) {
+        if (gcsErrorCode(e) !== HTTP_PRECONDITION_FAILED) throw e;
+        const [metadata] = await file.getMetadata();
+        const [existing] = await bucket.file(path, { generation: metadata.generation }).download();
+        return { kind: "exists", generation: String(metadata.generation), bytes: existing };
+      }
+    },
+    read: async (path, maxBytes) => {
+      const file = bucket.file(path);
+      try {
+        const [metadata] = await file.getMetadata();
+        if (Number(metadata.size) > maxBytes) return { kind: "too_large" };
+        const [bytes] = await bucket.file(path, { generation: metadata.generation }).download();
+        return { kind: "found", bytes };
+      } catch (e) {
+        if (gcsErrorCode(e) === HTTP_NOT_FOUND) return { kind: "not_found" };
+        throw e;
+      }
+    },
+  };
 }
