@@ -10,6 +10,8 @@ const BEFORE_KINDS = ["release-before", "update-before"] as const;
 const BEFORE_TTL_MS = 24 * 60 * 60 * 1000;
 const IDLE_LIMIT_MS = 60 * 60 * 1000;
 const IDLE_POLL_MS = 30 * 1000;
+const RELEASE_ATTEMPTS = 3;
+const RELEASE_RETRY_MS = 2 * 1000;
 
 export type Deps = {
   project: string;
@@ -130,19 +132,21 @@ export const acquire = async (deps: Deps, token: string, holder: string): Promis
   }
 };
 
+// 1 回の失敗で諦めないのは、残ったロックが --unlock まで全ての撮影を断り続けるため。やり直すたびに読み直すので、
+// 削除がサーバーでは成功して応答だけ失われた場合や、--unlock の後に別の人が取り直した場合に、他人のロックを消さない
 export const release = async (deps: Deps, token: string): Promise<number> => {
   const fs = client(deps);
-  const held = await fs.get(LOCK);
-  if (!held || decodeFields(held.fields).token !== token) return EXIT.ok;
-  try {
-    await fs.commit({ delete: `${fs.root}/${LOCK}`, currentDocument: { updateTime: held.updateTime } });
-  } catch (e) {
-    // 削除がサーバーでは成功して応答だけ失われた場合と、読んだ後に --unlock で外されて別の人が取り直した場合は、自分のロックはもう無い
-    const now = await fs.get(LOCK);
-    if (!now || decodeFields(now.fields).token !== token) return EXIT.ok;
-    throw e;
+  for (let attempt = 1; ; attempt++) {
+    const held = await fs.get(LOCK);
+    if (!held || decodeFields(held.fields).token !== token) return EXIT.ok;
+    try {
+      await fs.commit({ delete: `${fs.root}/${LOCK}`, currentDocument: { updateTime: held.updateTime } });
+      return EXIT.ok;
+    } catch (e) {
+      if (attempt >= RELEASE_ATTEMPTS) throw e;
+      await deps.sleep(RELEASE_RETRY_MS);
+    }
   }
-  return EXIT.ok;
 };
 
 export const show = async (deps: Deps): Promise<number> => {
@@ -181,7 +185,8 @@ export const deployedSinceBefore = (before: Fields, latest: Deployment | null): 
 export const isPairable = (before: Fields, summary: Fields | null, latestDeployments: (Deployment | null)[]): boolean => {
   if (before.state !== "finalized" && before.state !== "notified") return false;
   if (summary && Array.isArray(summary.failedShards) && summary.failedShards.length > 0) return false;
-  if (before.kind === "release-before" && latestDeployments.some((d) => deployedSinceBefore(before, d))) return false;
+  // 一部のサイトだけで当たる「前」を外さないのは、当たらないサイトでは組にできうるため（止まる側に倒す）
+  if (before.kind === "release-before" && latestDeployments.length > 0 && latestDeployments.every((d) => deployedSinceBefore(before, d))) return false;
   return true;
 };
 

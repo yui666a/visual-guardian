@@ -174,11 +174,23 @@ test("release は、読んだ後に外されて別の人が取り直していれ
   assert.equal(fake.store.get("systemLocks/deploy")?.fields.token, "other");
 });
 
-test("release は、削除に失敗して自分のロックが残っていれば例外にする", async () => {
+test("release は、削除の一時的な失敗を 2 秒おきに 3 回までやり直し、それでも自分のロックが残っていれば例外にする", async () => {
   const fake = fakeFirestore({ "systemLocks/deploy": { token: "u1" } }, {
     beforeCommit: () => new Response(JSON.stringify({ error: { status: "UNAVAILABLE" } }), { status: 503 }),
   });
-  await assert.rejects(release(deps(fake).d, "u1"), /503/);
+  const sleeps: number[] = [];
+  await assert.rejects(release(deps(fake, { sleep: async (ms) => void sleeps.push(ms) }).d, "u1"), /503/);
+  assert.deepEqual(sleeps, [2000, 2000]);
+  assert.equal(fake.calls.filter((c) => c.url.endsWith(":commit")).length, 3);
+});
+
+test("release は、2 回目のやり直しで消せれば 0 を返す", async () => {
+  let failures = 1;
+  const fake = fakeFirestore({ "systemLocks/deploy": { token: "u1" } }, {
+    beforeCommit: () => (failures-- > 0 ? new Response(JSON.stringify({ error: { status: "ABORTED" } }), { status: 409 }) : undefined),
+  });
+  assert.equal(await release(deps(fake).d, "u1"), EXIT.ok);
+  assert.equal(fake.store.has("systemLocks/deploy"), false);
 });
 
 test("release は token が違うロックも、無いロックも消さずに 0 を返す", async () => {
@@ -188,10 +200,11 @@ test("release は token が違うロックも、無いロックも消さずに 0
   assert.equal(await release(deps(fakeFirestore({})).d, "u1"), EXIT.ok);
 });
 
-test("show はロックを出して最後の行に updateTime を出し、無ければ 3 を返す", async () => {
+test("show はロックを token: <値> の形で出して最後の行に updateTime を出し、無ければ 3 を返す", async () => {
   const fake = fakeFirestore({ "systemLocks/deploy": { token: "u1", holder: "a@example.com", acquiredAt: "2026-12-06T10:00:00Z" } });
   const { d, out } = deps(fake);
   assert.equal(await show(d), EXIT.ok);
+  assert.ok(out[0]!.includes("token: u1"), "deploy.sh の still_mine がこの形で自分のロックかを見分ける");
   assert.equal(out.at(-1), "systemLocks/deploy@1");
   assert.equal(await show(deps(fakeFirestore({})).d), EXIT.absent);
 });
@@ -221,7 +234,9 @@ test("isPairable は集計済みで、撮影に失敗したシャードが無く
   assert.equal(isPairable(ok, { failedShards: ["s_prod"] }, []), false);
   assert.equal(isPairable(ok, null, []), true, "failedShards を読めない「前」は一覧に残す");
   const later = { recordedAt: "2026-12-06T11:00:00Z", sha: "b".repeat(40) };
-  assert.equal(isPairable(ok, { failedShards: [] }, [null, later]), false);
+  assert.equal(isPairable(ok, { failedShards: [] }, [later]), false);
+  assert.equal(isPairable(ok, { failedShards: [] }, [later, later]), false);
+  assert.equal(isPairable(ok, { failedShards: [] }, [null, later]), true, "一部のサイトだけで当たる「前」は一覧に残す");
   assert.equal(isPairable({ ...ok, kind: "update-before" }, { failedShards: [] }, [later]), true);
 });
 
@@ -268,6 +283,26 @@ test("check は release-before の撮影の後に本番に別の版が出てい�
     "deployments/s_1": { recordedAt: "2026-12-06T11:30:00Z", sha: "b".repeat(40) },
   });
   assert.equal(await check(deps(fake).d), EXIT.ok);
+});
+
+test("check は、deploymentGuards に記録が無いか、指すデプロイ記録が無い release-before を一覧に残す", async () => {
+  const base = { state: "notified", kind: "release-before", siteIds: ["s"], env: "stg", completedAt: "2026-12-06T12:00:00Z", startedAt: "2026-12-06T11:00:00Z", stgVersionBefore: "a".repeat(40) };
+  for (const guard of [{}, { latestDeploymentId: "s_missing" }]) {
+    const fake = fakeFirestore({ "runs/rb": base, "runSummaries/rb": { failedShards: [] }, "deploymentGuards/s": guard });
+    assert.equal(await check(deps(fake).d), EXIT.found, JSON.stringify(guard));
+  }
+});
+
+test("acquire は、前提条件で失敗して読み直したらロックが既に消えていても、取れなかったとして 2 を返す", async () => {
+  const fake = fakeFirestore({ "systemLocks/deploy": { token: "other" } }, {
+    beforeCommit: () => {
+      fake.store.delete("systemLocks/deploy");
+      return new Response(JSON.stringify({ error: { status: "ALREADY_EXISTS" } }), { status: 409 });
+    },
+  });
+  const { d, out } = deps(fake);
+  assert.equal(await acquire(d, "u1", "a@example.com"), EXIT.held);
+  assert.match(out.join("\n"), /直後に外れました/);
 });
 
 test("check は何も無ければ何も出さずに 0 を返す", async () => {
