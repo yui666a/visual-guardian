@@ -402,7 +402,7 @@ test("撮るシャードが 0 件なら capture・ingest・dedupe を飛ばし�
 
 test("撮影の種類の例外は外側の except が unlock を呼んでから状態を返し、ERROR のログを出す。入力の検証の例外と unlock の失敗は実行の失敗になる", () => {
   const top = asList(asObj(workflow.main).steps).map((st) => Object.keys(asObj(st))[0]);
-  assert.ok(top.indexOf("checkInput") < top.indexOf("capture"), "入力の検証は外側の try の外");
+  assert.ok(top.includes("checkInput") && top.indexOf("checkInput") < top.indexOf("capture"), "入力の検証は外側の try の外");
   const unlockAfterError = bodies("main").find(({ step }) => step === "unlockAfterError");
   assert.ok(unlockAfterError && unlockAfterError.body.call === "run_ops" && !("try" in unlockAfterError.body), "unlock の失敗は外に出す");
   const capture = tryOf("main", "run_capture");
@@ -449,6 +449,9 @@ test("実行名は、ロックの runId・workflowExecution が自分のもの�
     ['${tx == null or get_type(map.get(te, "code")) == "string"}', "${te}"],
   ]);
   assert.equal(bodies("record_execution").find(({ step }) => step === "rethrowTransaction")?.body.raise, "${te}");
+  const handler = asList(asObj(attempt?.body.except).steps).map((st) => Object.entries(asObj(st))[0]!);
+  assert.deepEqual(handler.map(([name]) => name), ["abandoned", "rollbackAfterError", "rethrowTransaction"]);
+  assert.deepEqual(tryCalls(asObj(handler[1]![1])), ["googleapis.firestore.v1.projects.databases.documents.rollback"]);
   assert.ok(exprsOf("is_connection_error").includes('"ConnectionError" in tags or "ConnectionFailedError" in tags or "TimeoutError" in tags'));
   assert.deepEqual(calls("is_connection_error").map(({ sub }) => sub).sort(), ["is_retryable_get", "is_retryable_transaction"]);
 });
@@ -460,7 +463,7 @@ test("既にある run は撮らずに返し、撮るのは自分のロックの
   ]);
 });
 
-test("Firestore の patch は、どれも 500 系と接続のエラーでやり直す", () => {
+test("Firestore の patch は、どれも 429・500 系と接続のエラーでやり直す", () => {
   const patches = all.filter(({ body }) => tryCalls(body).includes("googleapis.firestore.v1.projects.databases.documents.patch"));
   assert.equal(patches.length, calls("googleapis.firestore.v1.projects.databases.documents.patch").length);
   for (const { step, body } of patches) assert.equal(asObj(body.retry).predicate, "${is_retryable_get}", String(step));
@@ -511,4 +514,22 @@ test("Terraform は vg-daily だけを daily_paused（既定は止める、null 
   const variables = readFileSync(join(import.meta.dirname, "../../infra/variables.tf"), "utf8");
   const block = variables.slice(variables.indexOf('variable "daily_paused"'));
   assert.match(block.slice(0, block.indexOf("\n}")), /nullable\s*=\s*false[\s\S]*default\s*=\s*true/);
+});
+
+test("撮影ジョブ・取り込みの実行名は、jobs.run の応答の Execution 名（metadata.name）の最後の要素にする", () => {
+  assert.ok(exprsOf("launch").includes('text.split(operation.metadata.name, "/")'));
+  assert.equal(bodies("launch").find(({ step }) => step === "done")?.body.return, "${parts[len(parts) - 1]}");
+});
+
+test("vg-ops が成功で終わらなければ ops_failed として例外にする", () => {
+  assert.deepEqual(conditionsOf("run_ops", "result").map((c) => [c.condition, asObj(c.raise).code]), [["${not(ok)}", "ops_failed"]]);
+});
+
+test("実行を成功のまま返す失敗（後始末・取り消しの失敗）と workflow_error は、ERROR のログに出す", () => {
+  const logs = calls("sys.log").map(({ body }) => asObj(body.args));
+  for (const event of ["workflow_error", "cleanup_failed", "ingest_cancel_failed", "stop_failed"]) {
+    const found = logs.filter((a) => asObj(a.json).event === event);
+    assert.ok(found.length > 0, event);
+    for (const a of found) assert.equal(a.severity, "ERROR", event);
+  }
 });

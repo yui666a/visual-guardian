@@ -200,7 +200,7 @@ unset T
      --format='value(sourceContents)' | grep -c validate_input
    ```
 
-   0 なら、`scripts/deploy.sh` が `vg-run` を更新し終える前に、途中で止まったか apply が失敗しています。出力の最後に表示された理由を見ます。apply が `vg-run` の定義を拒んだ（Workflows がデプロイの時点で構文を拒んだなど）ときは、流し直しても直らないので、`infra/workflows/vg-run.yaml` を直す PR をマージしてから流し直します。それ以外は「止まったとき」に従って片付けてから流し直します。流し直して deploy.sh が最後まで成功しても 0 のままなら、`terraform plan` に `google_workflows_workflow.vg_run` の変更が出るかを確かめます（出なければ、gcloud で入れたスタブとの差を Terraform が見ていない。`gcloud workflows deploy` でリポジトリの `infra/workflows/vg-run.yaml` を入れ直します）。
+   0 なら、`scripts/deploy.sh` が `vg-run` を更新し終える前に、途中で止まったか apply が失敗しています。出力の最後に表示された理由を見ます。apply が `vg-run` の定義を拒んだ（Workflows がデプロイの時点で構文を拒んだなど）ときは、流し直しても直らないので、`infra/workflows/vg-run.yaml` を直す PR をマージしてから流し直します。それ以外は「止まったとき」に従って片付けてから流し直します。流し直して deploy.sh が最後まで成功しても 0 のままなら、`terraform plan` に `google_workflows_workflow.vg_run` の変更が出るかを確かめます（出なければ、gcloud で入れたスタブとの差を Terraform が見ていない。「スタブの間の確認」と同じ `gcloud workflows deploy` のフラグ（`--service-account`・`--impersonate-service-account`）で、`--source=infra/workflows/vg-run.yaml` を入れ直します）。
 
 ### 消すとき
 
@@ -288,9 +288,11 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
 
 ### `vg-run` の失敗を見る
 
-撮影の種類（`daily` など）の `vg-run` は、途中で例外になると、`unlock` で後始末をしてから値（`outcome: error`）を返して終わります。そのため Workflows の実行の一覧では「成功」と表示されます。エラーは、Cloud Logging で `resource.type="workflows.googleapis.com/Workflow" severity>=ERROR` のログを見ます（`workflow_error` のほか、撮影の枝の取り消しの失敗 `cleanup_failed`、取り込みや vg-ops を止められなかった `ingest_cancel_failed`・`stop_failed` も、実行は「成功」のまま ERROR で出ます）。Workflows の ERROR のアラートは P4 で監視を作ってから届くので、それまでは、このログと、`unlock` が投稿する「撮影が途中で止まりました」で気づきます。この投稿は run を作った後に止まったときだけ届きます。prepare が run を作る前に止まったときと、通知の後に止まったときは投稿が無いので、毎日の見守りでは朝の投稿が来ないことを手がかりに、このログを見ます。
+撮影の種類（`daily` など）の `vg-run` は、途中で例外になっても、`unlock` で後始末をしてから値（`outcome: error`）を返して終わります。そのため Workflows の実行の一覧では「成功」と表示されます。エラーは、Cloud Logging で `resource.type="workflows.googleapis.com/Workflow" severity>=ERROR` のログを見ます。ログの `event`（`workflow_error`・`cleanup_failed`・`ingest_cancel_failed`・`stop_failed`）と `error` に理由が出ます。Workflows の ERROR のアラートは P4 で監視を作ってから届き、それまでは check-daily も動いていません。毎日の見守りの朝の投稿が来なかった日は、このログを見ます。
 
-撮影の種類で実行が「失敗」と表示されるのは、入力の検証で拒んだとき（`invalid_input`。何も起動していないので後始末は要りません）と、後始末そのもの（`unlock`）が失敗したとき（撮影のロックが残っているかもしれないので、`vg-run` を `kind: unlock` で起動して外します。計画 9 章）です。`check-daily` と `unlock` の種類は、vg-ops が失敗するとそのまま「失敗」と表示されます。vg-ops の実行（Cloud Run Jobs の `vg-ops`）のログで理由を見て、直してから起動し直します。
+ERROR のログを見たら、撮影のロックが残っていないかを確かめ、残っていれば `vg-run` を `kind: unlock` で起動して外します（計画 9 章。持ち主の実行が動いていれば、unlock は何もしません）。
+
+実行の一覧で「失敗」と表示されたときは、まず実行のエラー（`gcloud workflows executions describe`）を見ます。撮影の種類では、入力の検証で拒んだとき（`invalid_input`。何も起動していません）と、後始末の `unlock` が失敗したときに失敗と表示されます。後者は撮影のロックが残りうるので、上と同じく `kind: unlock` で外します。`check-daily` と `unlock` の種類は、入力の検証で拒んだときと、vg-ops の起動・実行や結果の読み取りが失敗したときに失敗と表示されます。エラーが `ops_failed` なら vg-ops の実行（Cloud Run Jobs の `vg-ops`）のログで理由を見ます。
 
 ### デプロイ担当を替える
 
