@@ -2,9 +2,11 @@ import { createHash } from "node:crypto";
 import { Result } from "@praha/byethrow";
 import type { Env, SiteConfig, Viewport } from "./config.ts";
 import type { Region } from "./diff.ts";
+import type { BlockedRequest, FailedResource, HealthIssue, IgnoreCandidate } from "./manifest.ts";
 
-// ID を素の string にし、文書を状態ごとの判別共用体に分けていないのは、Firestore を読む境界のスキーマを作る P2 で、実際の読み書きに合わせて決めるため。
-// 可変の配列（healthIssues・blockedRequests・ignoreCandidates・console・failedResources）の要素を string にしているのも仮で、P2 で manifest の型と一緒に決める
+export type { BlockedRequest, FailedResource, HealthIssue, IgnoreCandidate } from "./manifest.ts";
+
+// ID を素の string にし、文書を状態ごとの判別共用体に分けていないのは、Firestore を読む境界のスキーマを作る P2 で、実際の読み書きに合わせて決めるため
 
 // @google-cloud/firestore の Timestamp を import しないのは、P1 ではまだ Firestore を使わず依存を足さないため。読み書きする P2 で置き換える
 export type Timestamp = Readonly<{ toMillis(): number }>;
@@ -90,7 +92,7 @@ export type ResultDoc = Readonly<{
   viewport: Viewport;
   status: ResultStatus;
   unconfirmedReason?: UnconfirmedReason;
-  healthIssues: readonly string[];
+  healthIssues: readonly HealthIssue[];
   regions: readonly Readonly<Pick<Region, "x" | "y" | "w" | "h">>[];
   heightDelta?: number;
   widthDelta?: number;
@@ -98,9 +100,9 @@ export type ResultDoc = Readonly<{
   baselineVersion?: number;
   beforeMatchesBaseline?: boolean;
   images: Readonly<{ shot?: string; base?: string; diff?: string }>;
-  errors: Readonly<{ httpStatus?: number; console: readonly string[]; failedResources: readonly string[] }>;
-  blockedRequests: readonly string[];
-  ignoreCandidates: readonly string[];
+  errors: Readonly<{ httpStatus?: number; pageError?: string; console: readonly string[]; failedResources: readonly FailedResource[] }>;
+  blockedRequests: readonly BlockedRequest[];
+  ignoreCandidates: readonly IgnoreCandidate[];
   firstSeenAt: Timestamp;
   carriedFrom?: string;
   regionsTotal?: number;
