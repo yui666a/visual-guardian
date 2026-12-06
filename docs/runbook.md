@@ -129,13 +129,13 @@ gcloud projects get-iam-policy vg-example-123456 \
 
 Terraform が付けたもの（`infra/iam.tf`。`vg-cap-*` のシークレットの付与は条件付き）と Google のサービスエージェントだけであることを確かめます。
 
-フォルダや組織から継承した権限は、`vg-tf-admin` の権限では読めません。組織の `roles/cloudasset.viewer` を持ち、Cloud Asset API を有効にしたプロジェクトで `serviceusage.serviceUsageConsumer` を持つ組織管理者に、次の 2 つのコマンドを自分の権限で実行してもらい、結果を受け取ります（1 回に問える権限は 10 個までなので 2 回に分けます）。ロールの名前ではなく権限で問うのは、同じ結果に届くロール（カスタムロールを含む）を一覧で取りこぼさないためです。
+フォルダや組織から継承した権限は、`vg-tf-admin` の権限では読めません。組織の `roles/cloudasset.viewer` と `roles/iam.roleViewer`（カスタムロールの中身を読むため）を持ち、Cloud Asset API を有効にしたプロジェクトで `serviceusage.serviceUsageConsumer` を持つ組織管理者に、次の 2 つのコマンドを自分の権限で実行してもらい、結果を受け取ります（1 回に問える権限は 10 個までなので 2 回に分けます）。ロールの名前ではなく権限で問うのは、同じ結果に届くロール（カスタムロールを含む）を一覧で取りこぼさないためです。
 
 ```sh
 for P in \
   'resourcemanager.projects.setIamPolicy,iam.serviceAccounts.getAccessToken,iam.serviceAccounts.setIamPolicy,iam.serviceAccounts.actAs,iam.serviceAccountKeys.create,iam.roles.update' \
   'run.jobs.runWithOverrides,run.jobs.update,workflows.workflows.update,secretmanager.versions.access,datastore.entities.update,storage.objects.create'; do
-  gcloud asset analyze-iam-policy --organization=<組織 ID> \
+  gcloud asset analyze-iam-policy --organization=<組織 ID> --billing-project=<Cloud Asset API を有効にしたプロジェクト> \
     --full-resource-name=//cloudresourcemanager.googleapis.com/projects/vg-example-123456 \
     --permissions="$P" --expand-groups --expand-resources
 done
