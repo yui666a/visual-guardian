@@ -30,6 +30,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 - `packages/shared`：撮影ジョブ・取り込み・画面で共通に使うもの
 - `packages/capture`：ブラウザを動かす撮影。`src/poc/` は POC のコマンド（`pnpm vg`）だけが使うもの
 - `packages/web`：画面
+- ルートの `scripts/`：デプロイ担当が手元で使う道具（`deploy.sh`・`build-base.sh` と、それが呼ぶ `deploy-firestore.ts`）。テストは `scripts/test/` に置く。パッケージではないので、道具は実行時に `@vg/shared` を import しない（型と、テストでの値の照合だけに使う）。パッケージの中の道具（計測など）は `packages/<名前>/scripts/` に置く
 
 各パッケージの中は、処理の段階ごとに 1 ファイルにしている。
 入出力の欄には、呼び出す先で行うものも含める。

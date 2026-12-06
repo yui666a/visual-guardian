@@ -1,0 +1,294 @@
+# visual-guardian 運用手順（runbook）
+
+この手順書は、本システムの GCP の構築とデプロイを、運用チームとデプロイ担当が手元で行う手順を定めます。設計の理由は `docs/implementation-plan.md`（以下「計画」）の 4 章と 10 章にあります。
+
+例の値は次のとおりです。手元の値に読み替えてください。
+
+| 例 | 意味 |
+|---|---|
+| `vg-example-123456` | プロジェクト ID（`infra/terraform.tfvars` の `project_id`） |
+| `asia-northeast1-docker.pkg.dev/vg-example-123456/vg` | Artifact Registry のリポジトリ（以下 `<AR>`） |
+
+## 1. 端末の準備
+
+デプロイ担当の端末に、次のものを用意します。
+
+- コマンド: `terraform`（1.16 以上 2.0 未満）、`gcloud`、`docker`（buildx を含む）、`node`（`package.json` の `engines` の版。`.ts` をそのまま実行します）、`pnpm`、`jq`
+- 依存: リポジトリのルートで `pnpm install --frozen-lockfile`
+- 認証: `gcloud auth login` と `gcloud auth application-default login`。Terraform は後者の認証情報で `vg-tf-admin` を借ります
+- git 管理外のファイル（公開リポジトリに置けないため、デプロイ担当が手元に持ちます）
+  - `infra/terraform.tfvars`: `infra/terraform.tfvars.example` を写して値を入れます
+  - `config/sites/*.yaml`: サイト設定（`example.yaml` は書式の見本で、撮影しません）
+  - `config/mattermost-users.yaml`: メールから Mattermost の利用者 ID への対応表。空でも `users: {}` と書いたファイルを置きます（`vg config build` はファイルが無いと失敗します）。メールは小文字で書きます
+
+2 名のデプロイ担当の手元の設定をどう揃えるかは、issue #1 で決めます。それまでは、`scripts/deploy.sh` が出す設定の差と `terraform plan` を見て、知らない追加・変更・削除があれば止めてください。
+
+`infra/*_override.tf` は ignore していません。残っていると `scripts/deploy.sh` が止まります。
+
+## 2. 最初の構築（計画 4.2）
+
+### 前提
+
+組織管理者に、次のものを依頼済みであること（計画 4.2-1）。
+
+- 段 A を行う人に、組織かフォルダの `roles/resourcemanager.projectCreator` と、請求先アカウントの `roles/billing.user` を一時的に付けること（プロジェクトを作り、請求先アカウントにつなぐため）
+- P4 の前までに、請求先アカウントの `roles/billing.costsManager` を `vg-tf-admin` に付けること（請求先アカウント単位の予算を Terraform で作るため。P1 の構築には要らない。P4 で予算をこのプロジェクトだけに限るなら、プロジェクトの owner で作れるので要らない）
+- 組織ポリシーの確認（`gcp.resourceLocations`、`iam.allowedPolicyMemberDomains`、`run.allowedIngress`）。あわせて `iam.disableServiceAccountKeyCreation` を有効にしてもらいます（`vg-tf-admin` は owner なので、鍵を作れると、借りる権限を外した人も鍵で使い続けられるため）
+
+### 段 A: プロジェクトと土台（組織管理者から借りた権限、手元の state）
+
+1 章の `infra/terraform.tfvars` を用意してから行います。
+
+```sh
+cat > infra/backend_override.tf <<'EOF'
+terraform {
+  backend "local" {}
+}
+EOF
+terraform -chdir=infra init
+Z=sha256:0000000000000000000000000000000000000000000000000000000000000000
+terraform -chdir=infra apply -var capture_digest=$Z -var web_digest=$Z \
+  -target=google_project.vg \
+  -target=google_project_service.apis \
+  -target=google_storage_bucket.tfstate \
+  -target=google_artifact_registry_repository.vg \
+  -target=google_service_account.tf_admin \
+  -target='google_project_iam_member.project["tf_admin/owner"]' \
+  -target=google_service_account_iam_member.deployers
+```
+
+`capture_digest`・`web_digest` は対象のリソースが使わないので、0 を並べた値を渡します。`-target` は依存先もたどるので、`vg-ops`・`vg-launcher`・`vg-scheduler`・`vg-web` のサービスアカウントと、カスタムロール `vgJobWatcher`・`vgSecretEditor` もここで作られます（`project_roles` の map がそれらを参照するため。段 C で作るものと同じです）。
+
+組織管理者がプロジェクトを作った場合（`create_project = false`）は、`-target=google_project.vg` を外します。このときは projectCreator と billing.user の代わりに、組織管理者が段 A・B を行う人にそのプロジェクトの `roles/owner` を一時的に付けます。段 D では、組織管理者と段 A・B を行った人の `roles/owner` を、それぞれ 1 行目のコマンドで外し（`--member` を替えて 2 回）、確認のコマンドはデプロイ担当が行います（`vg-tf-admin` を借りられるのはデプロイ担当だけのため）。
+
+### 段 B: 手作業
+
+1. IAP のサービスエージェントを作ります。段 C で `vg-web` の invoker に付けるので、その前に要ります。
+
+   ```sh
+   gcloud beta services identity create --service=iap.googleapis.com --project=vg-example-123456
+   ```
+
+2. `mattermost-bot-token` を作ります（3 章）。版の番号を `infra/terraform.tfvars` の `mattermost_token_version` に書きます。
+
+3. スタブのイメージを push します。1 回のビルドに 2 つのタグを付けます（2 回ビルドすると、ダイジェストが食い違うことがあるため）。
+
+   ```sh
+   gcloud auth print-access-token | docker login -u oauth2accesstoken --password-stdin https://asia-northeast1-docker.pkg.dev
+   docker buildx build --platform linux/amd64 -f packages/stub/Dockerfile \
+     -t <AR>/vg-capture:stub -t <AR>/vg-web:stub --push .
+   docker logout https://asia-northeast1-docker.pkg.dev
+   gcloud artifacts docker images describe <AR>/vg-capture:stub --format='value(image_summary.digest)'
+   gcloud artifacts docker images describe <AR>/vg-web:stub --format='value(image_summary.digest)'
+   ```
+
+   2 つのダイジェストが同じであることを確かめ、控えます。
+
+4. state を GCS に移します。
+
+   ```sh
+   rm infra/backend_override.tf
+   terraform -chdir=infra init -migrate-state -backend-config=bucket=vg-example-123456-tfstate
+   ```
+
+### 段 C: 全体の apply（`vg-tf-admin` を借りる）
+
+段 C からは、デプロイ担当が自分の端末で行います（`vg-tf-admin` を借りられるのはデプロイ担当だけのため）。段 B と別の端末なら、1 章の準備をしてから始めます。
+
+```sh
+export GOOGLE_IMPERSONATE_SERVICE_ACCOUNT=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+terraform -chdir=infra init -backend-config=bucket=vg-example-123456-tfstate
+S=<段 B で控えたスタブのダイジェスト>
+terraform -chdir=infra apply -var capture_digest=$S -var web_digest=$S
+unset GOOGLE_IMPERSONATE_SERVICE_ACCOUNT
+```
+
+手で `terraform apply` するのは、この 1 回だけです。以後は `scripts/deploy.sh` から行います（ダイジェストの変数を取り違えないため）。シークレットや IAM の反映を待たずに Job を作ろうとして失敗したときは、もう一度実行します。
+
+### 段 D: 作った人の owner を外す
+
+プロジェクトを作った人には、`roles/owner` が自動で付きます。運用チームに基本ロールを付けないので（計画 4.1）、外します。
+
+```sh
+gcloud projects remove-iam-policy-binding vg-example-123456 --member=user:<作った人> --role=roles/owner \
+  --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+gcloud projects get-iam-policy vg-example-123456 --flatten='bindings[].members' \
+  --filter='bindings.role=roles/owner' --format='value(bindings.members)' \
+  --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+```
+
+2 つ目のコマンドの出力が `serviceAccount:vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` だけであることを確かめます（owner を外した後は自分の権限では読めないので、`vg-tf-admin` を借ります）。
+
+続けて、プロジェクトに付いた全てのロールを出します。
+
+```sh
+gcloud projects get-iam-policy vg-example-123456 \
+  --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com \
+  --flatten='bindings[].members' --format='table(bindings.role,bindings.members,bindings.condition.title)'
+```
+
+Terraform が付けたもの（`infra/iam.tf`。`vg-cap-*` のシークレットの付与は条件付き）と Google のサービスエージェントだけであることを確かめます。
+
+フォルダや組織から継承した権限は、`vg-tf-admin` の権限では読めません。組織の `roles/cloudasset.viewer` と `roles/iam.roleViewer`（カスタムロールの中身を読むため）を持ち、Cloud Asset API を有効にしたプロジェクトで `serviceusage.serviceUsageConsumer` を持つ組織管理者に、次の 2 つのコマンドを自分の権限で実行してもらい、結果を受け取ります（1 回に問える権限は 10 個までなので 2 回に分けます）。ロールの名前ではなく権限で問うのは、同じ結果に届くロール（カスタムロールを含む）を一覧で取りこぼさないためです。
+
+```sh
+for P in \
+  'resourcemanager.projects.setIamPolicy,iam.serviceAccounts.getAccessToken,iam.serviceAccounts.setIamPolicy,iam.serviceAccounts.actAs,iam.serviceAccountKeys.create,iam.roles.update' \
+  'run.jobs.runWithOverrides,run.jobs.update,workflows.workflows.update,secretmanager.versions.access,datastore.entities.update,storage.objects.create'; do
+  gcloud asset analyze-iam-policy --organization=<組織 ID> --billing-project=<Cloud Asset API を有効にしたプロジェクト> \
+    --full-resource-name=//cloudresourcemanager.googleapis.com/projects/vg-example-123456 \
+    --permissions="$P" --expand-groups --expand-resources
+done
+```
+
+両方の結果で、どれかの権限に届く主体が、次のものだけであることを確かめます。
+
+- 組織管理者
+- `vg-tf-admin`（owner）
+- デプロイ担当（`deployers`。`vg-tf-admin` の `serviceAccountTokenCreator` で `iam.serviceAccounts.getAccessToken` に届く）
+- `infra/iam.tf` が付けたサービスアカウント（`vg-ops`・`vg-web`・`vg-launcher` の `datastore.user`、`vg-launcher` の `run.jobsExecutorWithOverrides`、`vg-cap-*` の条件付きの `secretmanager.secretAccessor`、`mattermost-bot-token` の `vg-ops`・`vg-web` の `secretmanager.secretAccessor`、`vg-ops` などのバケットの付与）
+- Google のサービスエージェント
+
+これ以外の主体がいると、上書き付きの起動で環境変数を差し込んで Secret を読めるか、`vg-run` や撮影ジョブの定義を書き換えられるか、Firestore や設定・tfstate のバケットに書けるか、自分に権限を付け直せます（計画 4.1）。見つけたら、組織管理者に外してもらいます。
+
+あわせて、段 A のために借りた `projectCreator` と `billing.user` を、組織管理者に外してもらいます。
+
+### スタブの間の確認
+
+段 C の後、段 E の前に、計画 P1 の完了条件の 8 番目（終わっていない撮影ジョブの実行の引数）と 11 番目（`vg-run` から起動した実行名、取り消し、`ACTIVE`）を確かめます。段 E で撮影ジョブが本物のイメージに替わると、待つ引数（`--sleep=`）を受け付けないためです。
+
+```sh
+gcloud workflows execute vg-run --location=asia-northeast1 --project=vg-example-123456 \
+  --data='{"siteId":"<サイト id>","env":"prod","sleepSeconds":600}'
+```
+
+`execute` は実行を作ってすぐ戻るので、待っている 600 秒のあいだに、撮影ジョブの実行の引数、取り消し、Workflows の実行の `ACTIVE` を確かめます。
+
+`vg-run` の実行が `ACTIVE` でなくなったら（`gcloud workflows executions list vg-run --location=asia-northeast1 --project=vg-example-123456` で確かめる）、Firestore の `locks` コレクションに文書が残っていないことを確かめます。スタブは、Workflows の実行を取り消したとき、撮影ジョブの状態を読めずに失敗したとき、4 時間の上限に達したときに、自分の書いたロックを消さずに終わります。残ったままだと、P2 の撮影がそのサイトで動きません。
+
+人のアカウントは Firestore に書けないので、デプロイ担当が `vg-tf-admin` を借りて確かめ、消します。
+
+```sh
+T=$(gcloud auth print-access-token --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com)
+D='https://firestore.googleapis.com/v1/projects/vg-example-123456/databases/(default)/documents'
+curl -s -H "Authorization: Bearer $T" "$D/locks"
+curl -s -X DELETE -H "Authorization: Bearer $T" "$D/locks/<サイト id>_<環境>"
+unset T
+```
+
+1 つ目の curl で残っている文書を出し、残っていれば 2 つ目で消します。
+
+### 段 E: ベースイメージと最初のデプロイ
+
+1. `scripts/build-base.sh` でベースイメージを作ります。出力された `ARG BASE_DIGEST=...` の行で `packages/capture/Dockerfile` の同じ行を置き換える PR を出し、レビューを経てマージします。
+2. main を取り、4 章の手順で `scripts/deploy.sh` を実行します。
+
+### 消すとき
+
+`terraform destroy` は、次のもので止まります。
+
+- `vg-ops`・`vg-ingest`・`vg-web` と Workflows の `vg-run` の `deletion_protection`、バケットの `force_destroy = false`（中身のあるバケット）
+- 監査ログのバケット（P3）はロックするので、プロジェクトを消すまで残ります
+
+## 3. `mattermost-bot-token`
+
+Terraform はこのシークレットを作らず、IAM だけを付けます（計画 4 章）。値は標準入力から渡し、シェルの履歴に残さないでください。
+
+### 作る
+
+```sh
+gcloud secrets create mattermost-bot-token --replication-policy=user-managed --locations=asia-northeast1 --project=vg-example-123456
+read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-token --data-file=- --project=vg-example-123456; unset T
+```
+
+2 つ目のコマンドは、入力を表示せずにトークンを読みます（貼り付けて Enter）。出力された版の番号を `mattermost_token_version` に書きます。
+
+### トークンを替える
+
+1. 同じ手順で版を足します。運用チームは `vgSecretEditor` で版を足せますが、値は読めません。
+2. デプロイ担当の 2 名とも、手元の `infra/terraform.tfvars` の `mattermost_token_version` を新しい番号に替えます。片方だけ替えると、もう 1 人のデプロイで古い版に戻ります。
+3. デプロイ担当が `scripts/deploy.sh --infra-only` で反映します。
+4. 反映を確かめてから、デプロイ担当が古い版を無効にします。
+
+   ```sh
+   gcloud secrets versions disable <古い版の番号> --secret=mattermost-bot-token --project=vg-example-123456 \
+     --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+   ```
+
+## 4. デプロイ担当の手順（計画 10.2）
+
+### どれを使うか
+
+| 変えたもの | コマンド |
+|---|---|
+| コード | `scripts/deploy.sh` |
+| サイト設定・`config/mattermost-users.yaml` だけ | `scripts/deploy.sh --config-only` |
+| IAM・Terraform・`mattermost_token_version` だけ | `scripts/deploy.sh --infra-only` |
+| サイトの追加 | `scripts/deploy.sh --infra-only` で撮影ジョブとサービスアカウントを作ってから、`scripts/deploy.sh --config-only`（`--config-only` だけでは新しいサイトの撮影ジョブが無く、撮影が失敗します） |
+| サイトの削除 | 手元の `config/sites/` からそのサイトの YAML を消し、追加と逆の順に、先に `scripts/deploy.sh --config-only` で今の設定から外してから、`scripts/deploy.sh --infra-only` で撮影ジョブとサービスアカウントを消します（逆にすると、そのあいだの撮影が、撮影ジョブの無いサイトで失敗します）。コードの変更と同じデプロイに含めません（通常のデプロイは撮影ジョブを消してから設定を切り替えるので、疎通確認で止まると、設定にあるのに撮影ジョブの無いサイトが残ります） |
+
+毎日の見守りの時間帯（3:00〜5:00）を避けます。`--unlock` 以外は、ロックを取る前に `vg config build` で手元の設定を確かめるので、`config/mattermost-users.yaml` を含めて設定が正しいことが前提です。
+
+### 実行する
+
+1. main の最新を取り、CI が通っていることを GitHub で確かめます。
+2. スクリプトを実行します。スクリプトは `vg-tf-admin` を借りて動きます。
+3. 設定の差（`--infra-only` ではサイトの差）と `terraform plan` が出たら、知らない追加・変更・削除が無いことを確かめて `yes` を入力します。
+
+### 止まったとき
+
+| 表示 | すること |
+|---|---|
+| HEAD が origin/main と一致しない、未コミットか未追跡のファイルがある | main の最新を取り、手元の変更を片付けてから実行し直します |
+| `*.auto.tfvars` などがある | Terraform だけが別の値を読むので、消してから実行し直します |
+| 別のデプロイがロックを持っている | 表示された持ち主に連絡します |
+| 実行中の run か組にできる「前」がある | 一覧の撮った人（`triggeredBy`）と最新の「後」を見て、本人に確かめます。デプロイで「前」が使えなくなってよければ `--force` を付けて実行し直します |
+| 実行中の run と「前」を確かめられない | `--force` でも続けません。時間をおいて実行し直します。最初の構築の直後は、Firestore の複合インデックスの作成が終わるまで（数分）この表示で止まることがあります |
+| 実行中の run が終わらない（`--infra-only`） | 60 分待っても終わらない run を確かめます（運用チームの `vg-run` の `unlock`） |
+| `--config-only` で、今のイメージの `vg-ops` が `--self-check` に失敗した | イメージは変えていません。今動いている版そのものが壊れているので、直した版をマージして `scripts/deploy.sh` を実行します |
+| vg-web が Ready でない、`vg-ops --self-check` が失敗した（通常のデプロイ） | apply は済んでいて、Job と service はもう新しいイメージで動いています（`sites/active` だけが前の世代のままです）。次の毎日の見守り（3:00）までに、main でその変更を revert するか直した版をマージして、`scripts/deploy.sh` を実行し直します（`--infra-only` は今のイメージ、つまり失敗した版のまま apply するので、戻すのには使えません） |
+| ロックが残りました | 下の「ロックを外す」 |
+| デプロイのロックが外されています・別の人が取り直しています | 誰かが `--unlock` しました。`sites/active` は前の世代のままです（通常のデプロイで apply の後なら、Job と service はもう新しいイメージです）。ロックの持ち主に確かめてから、`scripts/deploy.sh` を流し直します |
+| 切り替えは済んでいます。ロックが自分のものと確かめられないので、古い世代の削除だけを飛ばしました | デプロイは終わっています（終了コードは 0）。残った世代は次のデプロイが消します |
+| `sites/active` の書き込みで `412`（Precondition Failed）などのエラー | 切り替えの直前に別の書き込みがありました。`sites/active` は前の世代のままです（通常のデプロイなら apply は済んでいて、Job と service はもう新しいイメージです。`--config-only` はイメージも Terraform も変えていません）。ほかのデプロイが動いていないことを確かめてから、同じモードで流し直します |
+| 環境変数 `TF_...` があります | シェルに Terraform の環境変数が残っています。`unset` してから実行し直します。`TF_CLI_CONFIG_FILE` の中身（provider の mirror など）が要るなら、`~/.terraformrc` に移します |
+| `Error acquiring the state lock`（Terraform） | apply の途中で端末が落ちると、Terraform の state のロックが残ります。表示された Lock ID を、ほかのデプロイ担当が動かしていないことを確かめてから、`GOOGLE_IMPERSONATE_SERVICE_ACCOUNT=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com terraform -chdir=infra force-unlock <Lock ID>` で外します（デプロイのロックとは別のものです） |
+| 古い設定の世代を消せませんでした | デプロイは終わっています。残った世代は次のデプロイが消します |
+
+### デプロイ担当を替える
+
+1. 2 名とも、手元の `infra/terraform.tfvars` の `deployers` を新しい顔ぶれに替えます。片方だけ替えると、もう 1 人のデプロイで外した人の権限が付け直されます。
+2. `scripts/deploy.sh --infra-only` で反映します。
+3. 外した人が `vg-tf-admin` を借りられないことと、どの SA にも利用者が作った鍵と知らない主体への付与（`serviceAccountTokenCreator`・`serviceAccountUser`）が無いことを確かめます（owner を借りていたあいだは、全ての SA の鍵を作り、借りる権限を付けられたため）。
+
+   ```sh
+   I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+   gcloud iam service-accounts get-iam-policy vg-tf-admin@vg-example-123456.iam.gserviceaccount.com --project=vg-example-123456 $I
+   for sa in $(gcloud iam service-accounts list --project=vg-example-123456 $I --format='value(email)'); do
+     echo "== $sa"
+     gcloud iam service-accounts keys list --iam-account="$sa" --managed-by=user --project=vg-example-123456 $I
+     gcloud iam service-accounts get-iam-policy "$sa" --project=vg-example-123456 $I
+   done
+   ```
+
+4. 段 D の全てのロールの表と、Policy Analyzer の結果（組織管理者に依頼）をもう一度出し、外した人や知らない主体が無いことを確かめます。
+
+### ロックを外す
+
+端末が落ちるなどで、デプロイのロックが外れ損ねたときに使います。外れるまで、新しい撮影は全て「デプロイ中です」で拒否されます。
+
+```sh
+scripts/deploy.sh --unlock
+```
+
+持ち主と取得時刻が出ます。持ち主のデプロイが動いていないことを確かめてから `yes` を入力します。
+
+### ベースイメージを作り直す（計画 10.3）
+
+月 1 回の基盤の更新のときだけ行います。
+
+1. 本番の「更新前を撮る」
+2. `scripts/build-base.sh` を実行し、出力された `ARG BASE_DIGEST=...` の行で `packages/capture/Dockerfile` の同じ行を置き換える PR を出して、マージします
+3. `scripts/deploy.sh`（自分の `update-before` の一覧で止まるので、一覧が自分の更新前だけであることを確かめて `--force`）
+4. 本番の「更新後を撮って比べる」
+5. 全体のずれを確かめて一括承認します

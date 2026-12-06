@@ -1,0 +1,11 @@
+# infra/terraform.tfvars にコピーして値を入れる（terraform.tfvars はコミットしない）
+project_id      = "vg-example-123456"
+billing_account = "000000-000000-000000"
+org_id          = "000000000000"
+
+mattermost_url           = "https://mattermost.example.com"
+mattermost_channel_id    = "abcdefghijklmnopqrstuvwxyz"
+mattermost_token_version = "1"
+
+ops_group = "group:vg-ops@example.com"
+deployers = ["user:deployer-a@example.com", "user:deployer-b@example.com"]

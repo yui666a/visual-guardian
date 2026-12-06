@@ -1,0 +1,383 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+
+const SCRIPTS = join(import.meta.dirname, "..");
+const STUBBED = ["git", "gcloud", "docker", "terraform", "pnpm", "uuidgen", "node"];
+const TOKEN = "abcdef-0001";
+const CAPTURE = `sha256:${"1".padStart(64, "0")}`;
+const WEB = `sha256:${"2".padStart(64, "0")}`;
+
+type Run = { status: number | null; stderr: string; stdout: string; log: string[]; root: string };
+
+type Options = { env?: Record<string, string>; input?: string; files?: Record<string, string> };
+const run = (script: string, args: string[], { env = {}, input = "yes\nyes\n", files = {} }: Options = {}): Run => {
+  const root = mkdtempSync(join(tmpdir(), "vg-deploy-"));
+  mkdirSync(join(root, "scripts"));
+  mkdirSync(join(root, "infra"));
+  mkdirSync(join(root, "bin"));
+  copyFileSync(join(SCRIPTS, script), join(root, "scripts", script));
+  writeFileSync(join(root, "infra", "terraform.tfvars"), 'project_id      = "vg-example-123456"\n');
+  for (const [path, body] of Object.entries(files)) writeFileSync(join(root, path), body);
+  for (const name of STUBBED) symlinkSync(join(SCRIPTS, "test", "fixture", "stub.sh"), join(root, "bin", name));
+  const log = join(root, "stub.log");
+  writeFileSync(log, "");
+  const res = spawnSync(join(root, "scripts", script), args, {
+    input,
+    encoding: "utf8",
+    env: { PATH: `${join(root, "bin")}:${process.env.PATH}`, HOME: root, STUB_LOG: log, ...env },
+  });
+  const lines = readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => l.replaceAll(root, "<root>"));
+  return { status: res.status, stderr: res.stderr, stdout: res.stdout, log: lines, root };
+};
+
+const deploy = (args: string[], env: Record<string, string> = {}, input?: string) => run("deploy.sh", args, { env, ...(input === undefined ? {} : { input }) });
+const fsCalls = (r: Run) => r.log.filter((l) => l.startsWith("node ")).map((l) => l.split(" ").slice(3).join(" "));
+const has = (r: Run, prefix: string) => r.log.some((l) => l.startsWith(prefix));
+const indexOf = (r: Run, prefix: string) => r.log.findIndex((l) => l.startsWith(prefix));
+
+test("通常のデプロイは、ロック → 確認 → ビルド → 設定の世代 → plan と apply → 疎通確認 → 切り替え → 古い世代の削除 → ロックの解放の順に行う", () => {
+  const r = deploy([], { STUB_ACTIVE: "old", STUB_GENERATIONS: `old ${TOKEN} stale failed` });
+  assert.equal(r.status, 0, r.stderr);
+  // show は apply の前、切り替えの前、古い世代の削除の前に、ロックがまだ自分のものかを確かめる
+  assert.deepEqual(fsCalls(r), [`acquire ${TOKEN} dev@example.com`, "check", "show", "show", "show", `release ${TOKEN}`]);
+  const order = [
+    "pnpm vg config build --out /",
+    `node <root>/scripts/deploy-firestore.ts vg-example-123456 acquire ${TOKEN}`,
+    "node <root>/scripts/deploy-firestore.ts vg-example-123456 check",
+    "docker login -u oauth2accesstoken --password-stdin https://asia-northeast1-docker.pkg.dev",
+    "docker build --platform linux/amd64 -f packages/capture/Dockerfile --build-arg BASE_REPO=asia-northeast1-docker.pkg.dev/vg-example-123456/vg",
+    "docker push asia-northeast1-docker.pkg.dev/vg-example-123456/vg/vg-capture:",
+    "docker build --platform linux/amd64 -f packages/web/Dockerfile",
+    "docker push asia-northeast1-docker.pkg.dev/vg-example-123456/vg/vg-web:",
+    "gcloud artifacts docker images describe asia-northeast1-docker.pkg.dev/vg-example-123456/vg/vg-capture:",
+    "gcloud storage cp --if-generation-match=0 ",
+    `terraform -chdir=infra plan -input=false -var capture_digest=${CAPTURE} -var web_digest=${WEB} -out=/`,
+    "node <root>/scripts/deploy-firestore.ts vg-example-123456 show",
+    "terraform -chdir=infra apply -input=false /",
+    "gcloud run jobs execute vg-ops --region asia-northeast1 --args=--self-check --task-timeout=600s --wait",
+    "gcloud storage cp --if-generation-match=7 ",
+    "gcloud storage rm ",
+    `node <root>/scripts/deploy-firestore.ts vg-example-123456 release ${TOKEN}`,
+  ];
+  const positions = order.map((p) => indexOf(r, p));
+  assert.ok(positions.every((p) => p >= 0), JSON.stringify(order.filter((_, i) => positions[i]! < 0)));
+  assert.deepEqual(positions, [...positions].sort((a, b) => a - b));
+  assert.ok(r.log.some((l) => l.startsWith("gcloud storage cp --if-generation-match=0 ") && l.endsWith(`gs://vg-example-123456-config/sites/${TOKEN}.json`)));
+  assert.ok(has(r, "docker logout https://asia-northeast1-docker.pkg.dev"));
+});
+
+test("NODE_EXTRA_CA_CERTS があるときだけ、capture と web のビルドに CA を secret で渡す", () => {
+  const withCa = deploy([], { STUB_GENERATIONS: TOKEN, NODE_EXTRA_CA_CERTS: "/etc/ca.pem" });
+  assert.equal(withCa.status, 0, withCa.stderr);
+  const builds = withCa.log.filter((l) => l.startsWith("docker build "));
+  assert.equal(builds.length, 2);
+  assert.ok(builds.every((l) => l.includes(" --secret id=ca,src=/etc/ca.pem ")));
+  const without = deploy([], { STUB_GENERATIONS: TOKEN });
+  assert.ok(without.log.filter((l) => l.startsWith("docker build ")).every((l) => !l.includes("--secret")));
+});
+
+test("古い世代の削除は、新しい世代と直前の世代を残し、残りを消す", () => {
+  const r = deploy([], { STUB_ACTIVE: "old", STUB_GENERATIONS: `old ${TOKEN} stale failed` });
+  const removed = r.log.filter((l) => l.startsWith("gcloud storage rm ")).map((l) => l.split("/").at(-1));
+  assert.deepEqual(removed.sort(), ["failed.json", "stale.json"]);
+});
+
+test("切り替えは、疎通確認の後に読み直した sites/active の generation を前提条件にする", () => {
+  const r = deploy([], { STUB_ACTIVE: "old", STUB_ACTIVE_GENERATIONS: "7 9", STUB_GENERATIONS: TOKEN });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.log.some((l) => l.startsWith("gcloud storage cp --if-generation-match=9 ") && l.endsWith("sites/active")));
+});
+
+test("sites/active がまだ無ければ、generation 0 を前提条件にして切り替える", () => {
+  const r = deploy([], { STUB_GENERATIONS: TOKEN });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.log.some((l) => l.startsWith("gcloud storage cp --if-generation-match=0 ") && l.endsWith("sites/active")));
+});
+
+test("作業ツリーが main の最新と一致しないか、未コミットのファイルがあれば、ロックを取らずに止める", () => {
+  for (const env of [{ STUB_HEAD: "deadbeef" }, { STUB_DIRTY: "?? infra/backend_override.tf\n" }] as Record<string, string>[]) {
+    const r = deploy([], env);
+    assert.equal(r.status, 1);
+    assert.deepEqual(fsCalls(r), []);
+  }
+});
+
+test("Terraform だけが読む tfvars があれば、ロックを取らずに止める", () => {
+  for (const file of ["x.auto.tfvars", "x.auto.tfvars.json", "terraform.tfvars.json"]) {
+    const r = run("deploy.sh", [], { files: { [`infra/${file}`]: "" } });
+    assert.equal(r.status, 1, file);
+    assert.ok(r.stderr.includes(file), file);
+    assert.deepEqual(fsCalls(r), []);
+  }
+});
+
+test("tfvars が無いか、project_id が読めなければ、理由を出して止める", () => {
+  const bad = run("deploy.sh", [], { files: { "infra/terraform.tfvars": 'project_id = "Bad_Project"\n' } });
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /project_id を読めません/);
+  const r = run("deploy.sh", [], { files: { "infra/terraform.tfvars": "" } });
+  rmSync(join(r.root, "infra", "terraform.tfvars"));
+  const missing = spawnSync(join(r.root, "scripts", "deploy.sh"), [], { encoding: "utf8", env: { PATH: `${join(r.root, "bin")}:${process.env.PATH}`, HOME: r.root, STUB_LOG: join(r.root, "stub.log") } });
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /terraform\.tfvars がありません/);
+});
+
+test("Terraform だけが読む環境変数がシェルに残っていれば、ロックを取らずに止める", () => {
+  for (const name of ["TF_VAR_iap_enabled", "TF_CLI_ARGS_plan", "TF_WORKSPACE", "TF_DATA_DIR", "TF_CLI_CONFIG_FILE"]) {
+    const r = deploy([], { [name]: "x" });
+    assert.equal(r.status, 1, name);
+    assert.ok(r.stderr.includes(name), name);
+    assert.deepEqual(fsCalls(r), [], name);
+  }
+});
+
+test("Terraform の override ファイルがあれば、git が無視していてもロックを取らずに止める", () => {
+  const r = run("deploy.sh", [], { files: { "infra/backend_override.tf": "" } });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /backend_override\.tf/);
+  assert.deepEqual(fsCalls(r), []);
+});
+
+test("設定に誤りがあれば（vg config build の失敗）、ロックを取る前に止める", () => {
+  const r = deploy([], { STUB_PNPM_RC: "1" });
+  assert.equal(r.status, 1);
+  assert.deepEqual(fsCalls(r), []);
+});
+
+test("別のデプロイがロックを持っていれば止め、相手のロックには触れない", () => {
+  const r = deploy([], { STUB_FS_ACQUIRE: "2" });
+  assert.equal(r.status, 1);
+  // release は token が一致するときだけ消すので、呼んでも相手のロックは消えない
+  assert.deepEqual(fsCalls(r), [`acquire ${TOKEN} dev@example.com`, `release ${TOKEN}`]);
+  assert.ok(!has(r, "docker build"));
+});
+
+test("acquire が通信のエラーで終わっても、release を呼ぶ", () => {
+  const r = deploy([], { STUB_FS_ACQUIRE: "1" });
+  assert.equal(r.status, 1);
+  assert.deepEqual(fsCalls(r), [`acquire ${TOKEN} dev@example.com`, `release ${TOKEN}`]);
+});
+
+test("実行中の run か組にできる「前」があれば止めてロックを外し、--force なら続ける", () => {
+  const stopped = deploy([], { STUB_FS_CHECK: "4" });
+  assert.equal(stopped.status, 1);
+  assert.match(stopped.stderr, /--force/);
+  assert.deepEqual(fsCalls(stopped), [`acquire ${TOKEN} dev@example.com`, "check", `release ${TOKEN}`]);
+  assert.ok(!has(stopped, "docker build"));
+
+  const forced = deploy(["--force"], { STUB_FS_CHECK: "4", STUB_GENERATIONS: TOKEN });
+  assert.equal(forced.status, 0, forced.stderr);
+  assert.ok(has(forced, "terraform -chdir=infra apply"));
+});
+
+test("check が確かめられなかった（1）ときは、--force でも止める", () => {
+  const r = deploy(["--force"], { STUB_FS_CHECK: "1" });
+  assert.equal(r.status, 1);
+  assert.ok(!has(r, "docker build"));
+  assert.ok(fsCalls(r).includes(`release ${TOKEN}`));
+});
+
+test("apply が失敗したら、sites/active を書かずにロックを外して止める", () => {
+  const r = deploy([], { STUB_APPLY_RC: "1", STUB_ACTIVE: "old" });
+  assert.equal(r.status, 1);
+  assert.ok(!r.log.some((l) => l.startsWith("gcloud storage cp ") && l.endsWith("sites/active")));
+  assert.ok(fsCalls(r).includes(`release ${TOKEN}`));
+});
+
+test("疎通確認が失敗したら、sites/active を書かずにロックを外して止める", () => {
+  const failures = [{ STUB_WEB_READY: "False" }, { STUB_WEB_CREATED: "r3" }, { STUB_WEB_PERCENT: "50" }, { STUB_SELF_CHECK_RC: "1" }] as Record<string, string>[];
+  for (const env of failures) {
+    const r = deploy([], { ...env, STUB_ACTIVE: "old" });
+    assert.equal(r.status, 1, JSON.stringify(env));
+    assert.ok(!r.log.some((l) => l.startsWith("gcloud storage cp ") && l.endsWith("sites/active")), JSON.stringify(env));
+    assert.ok(fsCalls(r).includes(`release ${TOKEN}`), JSON.stringify(env));
+  }
+});
+
+test("plan の確認に yes 以外を答えると、apply せずにロックを外して止める", () => {
+  const r = deploy([], { STUB_ACTIVE: "old" }, "yes\nno\n");
+  assert.equal(r.status, 1);
+  assert.ok(has(r, "terraform -chdir=infra plan"));
+  assert.ok(!has(r, "terraform -chdir=infra apply"));
+  assert.ok(fsCalls(r).includes(`release ${TOKEN}`));
+});
+
+test("途中でロックが外されていれば、apply せずに止め、理由を分けて出す", () => {
+  const cases: [Record<string, string>, RegExp][] = [
+    [{ STUB_LOCK_TOKEN: "someone-else" }, /別の人が取り直しています/],
+    [{ STUB_FS_SHOW: "3" }, /ロックが外されています/],
+    [{ STUB_FS_SHOW: "1" }, /確かめられませんでした/],
+  ];
+  for (const [env, message] of cases) {
+    const r = deploy([], { STUB_ACTIVE: "old", ...env });
+    assert.equal(r.status, 1, JSON.stringify(env));
+    assert.match(r.stderr, message);
+    assert.ok(!has(r, "terraform -chdir=infra apply"), JSON.stringify(env));
+  }
+});
+
+test("apply の後・切り替えの前にロックが外されていれば、sites/active を書かずにロックの解放を試みて止める", () => {
+  const r = deploy([], { STUB_ACTIVE: "old", STUB_GENERATIONS: `old ${TOKEN} stale`, STUB_LOCK_LOST_AT: "2" });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /別の人が取り直しています/);
+  assert.ok(has(r, "terraform -chdir=infra apply"));
+  assert.ok(!r.log.some((l) => l.startsWith("gcloud storage cp ") && l.endsWith("sites/active")));
+  assert.ok(fsCalls(r).includes(`release ${TOKEN}`));
+});
+
+test("切り替えの後にロックが外されていれば、切り替えは済んでいると出し、古い世代の削除だけを飛ばして 0 で終える", () => {
+  const r = deploy([], { STUB_ACTIVE: "old", STUB_GENERATIONS: `old ${TOKEN} stale`, STUB_LOCK_LOST_AT: "3" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /切り替えは済んでいます/);
+  assert.ok(r.log.some((l) => l.startsWith("gcloud storage cp ") && l.endsWith("sites/active")));
+  assert.ok(!has(r, "gcloud storage rm "));
+});
+
+test("sites/active の切り替え（CAS）が失敗したら、古い世代を消さずにロックを外して止める", () => {
+  const r = deploy([], { STUB_ACTIVE: "old", STUB_GENERATIONS: `old ${TOKEN} stale`, STUB_CP_ACTIVE_RC: "1" });
+  assert.equal(r.status, 1);
+  assert.ok(!has(r, "gcloud storage rm "));
+  assert.ok(fsCalls(r).includes(`release ${TOKEN}`));
+});
+
+test("sites/active を 404 以外の理由で読めなければ、設定を置かずに止める", () => {
+  const r = deploy(["--config-only"], { STUB_ACTIVE_ERROR: "1" });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /403/);
+  assert.ok(!has(r, "gcloud storage cp "));
+});
+
+test("--config-only は、組にできる「前」があれば止まり、--force なら続ける", () => {
+  const stopped = deploy(["--config-only"], { STUB_ACTIVE: "old", STUB_FS_CHECK: "4" });
+  assert.equal(stopped.status, 1);
+  assert.ok(!has(stopped, "gcloud storage cp "));
+  const forced = deploy(["--config-only", "--force"], { STUB_ACTIVE: "old", STUB_FS_CHECK: "4", STUB_GENERATIONS: `old ${TOKEN}` });
+  assert.equal(forced.status, 0, forced.stderr);
+  assert.ok(forced.log.some((l) => l.startsWith("gcloud storage cp ") && l.endsWith("sites/active")));
+});
+
+test("古い世代を消せなくても、切り替えは済んでいるので警告を出して 0 で終える", () => {
+  // 残す世代を最後に並べ、途中の削除の失敗も拾うことを確かめる
+  const r = deploy([], { STUB_ACTIVE: "old", STUB_GENERATIONS: `stale old ${TOKEN}`, STUB_RM_RC: "1" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /古い設定の世代を消せませんでした/);
+});
+
+test("docker login の後にビルドが失敗しても、docker logout とロックの解放を行う", () => {
+  const r = deploy([], { STUB_DOCKER_BUILD_RC: "1" });
+  assert.equal(r.status, 1);
+  assert.ok(has(r, "docker logout https://asia-northeast1-docker.pkg.dev"));
+  assert.ok(fsCalls(r).includes(`release ${TOKEN}`));
+});
+
+test("release が失敗したら、--unlock を案内して 0 以外で終わる", () => {
+  const r = deploy([], { STUB_FS_RELEASE: "1", STUB_GENERATIONS: TOKEN });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /--unlock/);
+});
+
+test("設定の差の確認に yes 以外を答えると、設定を置かずにロックを外して止める", () => {
+  const r = deploy(["--config-only"], { STUB_ACTIVE: "old" }, "no\n");
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /-.*"gone"/);
+  assert.ok(!has(r, "gcloud storage cp "));
+  assert.ok(fsCalls(r).includes(`release ${TOKEN}`));
+});
+
+test("--config-only の疎通確認の失敗は、イメージを変えていないと出す", () => {
+  const r = deploy(["--config-only"], { STUB_ACTIVE: "old", STUB_SELF_CHECK_RC: "1" });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /--config-only はイメージを変えていません/);
+  const full = deploy([], { STUB_ACTIVE: "old", STUB_SELF_CHECK_RC: "1" });
+  assert.match(full.stderr, /apply は済んでいて/);
+});
+
+test("--config-only は、イメージと Terraform に触れず、設定の世代と vg-ops の疎通確認と切り替えだけを行う", () => {
+  const r = deploy(["--config-only"], { STUB_ACTIVE: "old", STUB_GENERATIONS: `old ${TOKEN}` });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!has(r, "docker ") && !has(r, "terraform ") && !has(r, "gcloud run services describe"));
+  assert.ok(fsCalls(r).includes("check"));
+  assert.ok(has(r, "gcloud run jobs execute vg-ops"));
+  assert.ok(r.log.some((l) => l.startsWith("gcloud storage cp --if-generation-match=7 ") && l.endsWith("sites/active")));
+});
+
+test("--infra-only は、実行中の run を待ち、今のイメージのダイジェストで apply するだけで、設定とイメージに触れない", () => {
+  const r = deploy(["--infra-only"], { STUB_ACTIVE: "old" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(fsCalls(r), [`acquire ${TOKEN} dev@example.com`, "wait-idle", "show", `release ${TOKEN}`]);
+  assert.ok(!has(r, "docker ") && !has(r, "gcloud storage cp ") && !has(r, "gcloud run jobs execute"));
+  assert.ok(has(r, `terraform -chdir=infra plan -input=false -var capture_digest=sha256:${"3".padStart(64, "0")} -var web_digest=sha256:${"4".padStart(64, "0")}`));
+  assert.match(r.stderr + r.stdout, /-gone/);
+  // 差は今ある撮影ジョブと比べ、sites/active は読まない
+  assert.ok(has(r, "gcloud run jobs list "));
+  assert.ok(!has(r, "gcloud storage cat "));
+});
+
+test("--infra-only は、実行中の run が終わらない（5）か確かめられない（1）なら、ロックを外して止める", () => {
+  for (const rc of ["5", "1"]) {
+    const r = deploy(["--infra-only"], { STUB_FS_WAIT_IDLE: rc });
+    assert.equal(r.status, 1, rc);
+    assert.ok(!has(r, "terraform "), rc);
+    assert.ok(fsCalls(r).includes(`release ${TOKEN}`), rc);
+  }
+});
+
+test("--force は --infra-only・--unlock と一緒に使えず、モードも 1 つだけ", () => {
+  for (const args of [["--infra-only", "--force"], ["--unlock", "--force"], ["--config-only", "--infra-only"], ["--nope"]]) {
+    const r = deploy(args);
+    assert.equal(r.status, 64, args.join(" "));
+    assert.equal(r.log.length, 0);
+  }
+});
+
+test("--unlock は、ロックを出して yes を待ち、読んだ updateTime を前提条件にして消す", () => {
+  const r = deploy(["--unlock"], {}, "yes\n");
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /other@example\.com/);
+  assert.deepEqual(fsCalls(r), ["show", "delete-if 2026-12-06T10:00:01.123Z"]);
+  assert.ok(!has(r, "git "));
+});
+
+test("--unlock は、yes 以外なら消さず、ロックが無ければ何もせずに終わり、読んだ後に変わっていれば止める", () => {
+  const no = deploy(["--unlock"], {}, "no\n");
+  assert.equal(no.status, 1);
+  assert.deepEqual(fsCalls(no), ["show"]);
+
+  const absent = deploy(["--unlock"], { STUB_FS_SHOW: "3" });
+  assert.equal(absent.status, 0);
+  assert.deepEqual(fsCalls(absent), ["show"]);
+
+  const changed = deploy(["--unlock"], { STUB_FS_DELETE_IF: "6" }, "yes\n");
+  assert.equal(changed.status, 1);
+  assert.match(changed.stderr, /変わった/);
+});
+
+test("build-base.sh は、ベースイメージをビルドして push し、Dockerfile の ARG BASE_DIGEST に書く行を出して docker logout する", () => {
+  const r = run("build-base.sh", []);
+  assert.equal(r.status, 0, r.stderr);
+  const order = [
+    "docker login -u oauth2accesstoken --password-stdin https://asia-northeast1-docker.pkg.dev",
+    "docker build --platform linux/amd64 -f packages/capture/Dockerfile.base -t asia-northeast1-docker.pkg.dev/vg-example-123456/vg/vg-capture-base:",
+    "docker push asia-northeast1-docker.pkg.dev/vg-example-123456/vg/vg-capture-base:",
+    "gcloud artifacts docker images describe",
+    "docker logout https://asia-northeast1-docker.pkg.dev",
+  ];
+  const positions = order.map((p) => indexOf(r, p));
+  assert.ok(positions.every((p) => p >= 0));
+  assert.deepEqual(positions, [...positions].sort((a, b) => a - b));
+  assert.match(r.stdout, /^ARG BASE_DIGEST=sha256:[0-9a-f]{64}$/m);
+  assert.match(r.log.find((l) => l.startsWith("docker push"))!, /vg-capture-base:\d{8}-\d{6}-c0ffee$/);
+});
+
+test("build-base.sh は、main の最新でなければビルドせずに止め、ビルドが失敗しても docker logout する", () => {
+  const dirty = run("build-base.sh", [], { env: { STUB_DIRTY: " M packages/capture/Dockerfile.base\n" } });
+  assert.equal(dirty.status, 1);
+  assert.ok(!has(dirty, "docker build"));
+  const failed = run("build-base.sh", [], { env: { STUB_DOCKER_BUILD_RC: "1" } });
+  assert.equal(failed.status, 1);
+  assert.ok(has(failed, "docker logout https://asia-northeast1-docker.pkg.dev"));
+});
