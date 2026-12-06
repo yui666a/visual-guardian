@@ -165,10 +165,12 @@ gcloud workflows execute vg-run --location=asia-northeast1 --project=vg-example-
 ```sh
 T=$(gcloud auth print-access-token --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com)
 D='https://firestore.googleapis.com/v1/projects/vg-example-123456/databases/(default)/documents'
-curl -s -H "Authorization: Bearer $T" "$D/locks"                               # 残っている文書を出す
-curl -s -X DELETE -H "Authorization: Bearer $T" "$D/locks/<サイト id>_<環境>"   # 残っていれば消す
+curl -s -H "Authorization: Bearer $T" "$D/locks"
+curl -s -X DELETE -H "Authorization: Bearer $T" "$D/locks/<サイト id>_<環境>"
 unset T
 ```
+
+1 つ目の curl で残っている文書を出し、残っていれば 2 つ目で消します。
 
 ### 段 E: ベースイメージと最初のデプロイ
 
@@ -243,7 +245,7 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
 | デプロイのロックが外されています・別の人が取り直しています | 誰かが `--unlock` しました。`sites/active` は前の世代のままです（通常のデプロイで apply の後なら、Job と service はもう新しいイメージです）。ロックの持ち主に確かめてから、`scripts/deploy.sh` を流し直します |
 | 切り替えは済んでいます。ロックが自分のものと確かめられないので、古い世代の削除だけを飛ばしました | デプロイは終わっています（終了コードは 0）。残った世代は次のデプロイが消します |
 | `sites/active` の書き込みで `412`（Precondition Failed）などのエラー | 切り替えの直前に別の書き込みがありました。`sites/active` は前の世代のままです（通常のデプロイなら apply は済んでいて、Job と service はもう新しいイメージです。`--config-only` はイメージも Terraform も変えていません）。ほかのデプロイが動いていないことを確かめてから、同じモードで流し直します |
-| 環境変数 `TF_...` があります | シェルに Terraform の環境変数が残っています。`unset` してから実行し直します |
+| 環境変数 `TF_...` があります | シェルに Terraform の環境変数が残っています。`unset` してから実行し直します。`TF_CLI_CONFIG_FILE` の中身（provider の mirror など）が要るなら、`~/.terraformrc` に移します |
 | `Error acquiring the state lock`（Terraform） | apply の途中で端末が落ちると、Terraform の state のロックが残ります。表示された Lock ID を、ほかのデプロイ担当が動かしていないことを確かめてから、`GOOGLE_IMPERSONATE_SERVICE_ACCOUNT=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com terraform -chdir=infra force-unlock <Lock ID>` で外します（デプロイのロックとは別のものです） |
 | 古い設定の世代を消せませんでした | デプロイは終わっています。残った世代は次のデプロイが消します |
 
