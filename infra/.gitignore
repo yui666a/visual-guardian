@@ -1,0 +1,10 @@
+terraform.tfvars
+*.auto.tfvars
+terraform.tfvars.json
+*.auto.tfvars.json
+.terraform/
+*.tfstate
+*.tfstate.*
+.terraform.tfstate.lock.info
+tfplan
+# *_override.tf は入れない。残った override が deploy.sh の手順 1（未追跡のファイル）で止まるようにするため
