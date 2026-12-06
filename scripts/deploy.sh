@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+# 本システムのデプロイ（docs/implementation-plan.md 10.2、docs/runbook.md）。デプロイ担当が手元で実行する。
+#   scripts/deploy.sh                 イメージのビルド、設定の新しい世代、terraform apply、設定の切り替え
+#   scripts/deploy.sh --config-only   設定の新しい世代と切り替えだけ
+#   scripts/deploy.sh --infra-only    今のイメージのまま terraform apply だけ（実行中の run が終わるまで最大 60 分待つ）
+#   scripts/deploy.sh --unlock        外れ損ねたデプロイのロックを、持ち主と取得時刻を確かめてから外す
+#   --force                           実行中の run や組にできる「前」があっても、一覧を出して続ける（通常と --config-only だけ）
+set -euo pipefail
+
+die() {
+  echo "deploy.sh: $*" >&2
+  exit 1
+}
+usage() {
+  echo "使い方: scripts/deploy.sh [--config-only | --infra-only | --unlock] [--force]" >&2
+  exit 64
+}
+
+mode=full
+force=0
+for arg in "$@"; do
+  case $arg in
+    --config-only | --infra-only | --unlock)
+      [[ $mode == full ]] || usage
+      mode=${arg#--}
+      ;;
+    --force) force=1 ;;
+    *) usage ;;
+  esac
+done
+if ((force)) && [[ $mode == infra-only || $mode == unlock ]]; then usage; fi
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+
+# infra/main.tf の local.region と同じ値
+region=asia-northeast1
+registry_host=$region-docker.pkg.dev
+
+[[ -f infra/terraform.tfvars ]] || die "infra/terraform.tfvars がありません（docs/runbook.md の 1 章）"
+project=$(sed -nE 's/^[[:space:]]*project_id[[:space:]]*=[[:space:]]*"([a-z][a-z0-9-]{4,28}[a-z0-9])"[[:space:]]*$/\1/p' infra/terraform.tfvars | head -1)
+[[ -n $project ]] || die "infra/terraform.tfvars の project_id を読めません"
+config_bucket=gs://$project-config
+registry=$registry_host/$project/vg
+
+# 借りる前に読むのは、ロックの持ち主を vg-tf-admin ではなく本人にするため
+holder=$(gcloud config get account 2>/dev/null)
+[[ -n $holder ]] || die "gcloud auth login を済ませてください"
+
+# コマンドごとにフラグを付けると、付け忘れた 1 つが本人の権限や gcloud の既定のプロジェクトで動くので、環境変数で全てに渡す
+export CLOUDSDK_CORE_PROJECT=$project
+export CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT=vg-tf-admin@$project.iam.gserviceaccount.com
+export GOOGLE_IMPERSONATE_SERVICE_ACCOUNT=$CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT
+
+fs() { node "$root/scripts/deploy-firestore.ts" "$project" "$@"; }
+
+# 待ち続けないのは、席を外した間もロックを持ち続け、毎日の見守り（3:00）まで撮影を断り続けるため
+confirm() {
+  local answer=
+  echo "$1 よければ 30 分以内に yes と入力してください:" >&2
+  read -r -t 1800 answer || echo "（入力が無いので打ち切りました）" >&2
+  [[ $answer == yes ]]
+}
+
+if [[ $mode == unlock ]]; then
+  set +e
+  shown=$(fs show)
+  rc=$?
+  set -e
+  case $rc in
+    0) ;;
+    3)
+      echo "$shown"
+      exit 0
+      ;;
+    *) die "ロックを読めませんでした" ;;
+  esac
+  echo "$shown" | sed '$d'
+  update_time=$(echo "$shown" | tail -1)
+  confirm "このロックを外します。持ち主のデプロイが動いていないことを確かめましたか。" || die "外しませんでした"
+  set +e
+  fs delete-if "$update_time"
+  rc=$?
+  set -e
+  case $rc in
+    0) echo "ロックを外しました。" ;;
+    6) die "ロックが読んだ後に変わったので、外しませんでした" ;;
+    *) die "ロックを外せませんでした" ;;
+  esac
+  exit 0
+fi
+
+# --- 1. 作業ツリーが main の最新と一致するか ---
+git fetch -q origin main
+[[ $(git rev-parse HEAD) == "$(git rev-parse origin/main)" ]] || die "HEAD が origin/main と一致しません。main の最新を取ってから実行してください"
+[[ -z $(git status --porcelain) ]] || die "未コミットか未追跡のファイルがあります（infra/*_override.tf を含む）"
+# git status に頼らないのは、端末のグローバルの ignore が override や tfvars を隠すことがあるため
+extra=()
+for f in infra/*.auto.tfvars infra/*.auto.tfvars.json infra/terraform.tfvars.json infra/override.tf infra/*_override.tf infra/override.tf.json infra/*_override.tf.json; do
+  [[ ! -e $f ]] || extra+=("$f")
+done
+((${#extra[@]} == 0)) || die "${extra[*]} があります。Terraform だけが読むので、消してから実行してください"
+# ロックを取る前に確かめるのは、ビルドや 60 分の待ちの後に設定の誤りで止まらないため
+pnpm vg config check
+
+tmp=$(mktemp -d)
+token=
+docker_logged_in=0
+finish() {
+  local rc=$?
+  # 解放の途中の 2 回目の Ctrl-C で、ロックを残したまま案内も出さずに終わらないため
+  trap '' INT TERM
+  if ((docker_logged_in)); then docker logout "https://$registry_host" >/dev/null 2>&1 || true; fi
+  if [[ -n $token ]] && ! fs release "$token"; then
+    echo "deploy.sh: ロックが残りました。scripts/deploy.sh --unlock で外してください" >&2
+    ((rc != 0)) || rc=1
+  fi
+  rm -rf "$tmp"
+  exit "$rc"
+}
+trap finish EXIT
+trap 'exit 130' INT TERM
+
+# --- 2. デプロイのロックと、実行中の run・組にできる「前」の確認 ---
+token=$(uuidgen | tr '[:upper:]' '[:lower:]')
+set +e
+fs acquire "$token" "$holder"
+rc=$?
+set -e
+case $rc in
+  0) ;;
+  2) die "別のデプロイがロックを持っています。自分のデプロイが外し損ねたロックなら scripts/deploy.sh --unlock で外してください" ;;
+  *) die "ロックを取れませんでした" ;;
+esac
+
+# 途中で --unlock されて別の人が取り直していれば、相手の apply や切り替えを上書きしないよう止める
+still_mine() {
+  local shown rc=0
+  shown=$(fs show) || rc=$?
+  case $rc in
+    0) grep -qF "token: $token" <<<"$shown" || die "デプロイのロックが外され、別の人が取り直しています。止めました" ;;
+    3) die "デプロイのロックが外されています（--unlock）。止めました" ;;
+    *) die "デプロイのロックを確かめられませんでした。止めました" ;;
+  esac
+}
+
+if [[ $mode == infra-only ]]; then
+  set +e
+  fs wait-idle
+  rc=$?
+  set -e
+  case $rc in
+    0) ;;
+    5) die "60 分待っても実行中の run が終わらないので止めました" ;;
+    *) die "実行中の run を確かめられませんでした" ;;
+  esac
+else
+  set +e
+  fs check
+  rc=$?
+  set -e
+  case $rc in
+    0) ;;
+    4)
+      ((force)) || die "止めました。撮った人に確かめてから、続けるなら --force を付けて実行してください"
+      echo "--force なので続けます。" >&2
+      ;;
+    *) die "実行中の run と「前」を確かめられませんでした（--force でも続けません）" ;;
+  esac
+fi
+
+# 今の世代の名前を active_name に、generation を active_generation に読む。$1 があれば、その世代の sites.json を書く（無ければ空）
+read_active() {
+  local err=$tmp/active.err
+  if ! active_generation=$(gcloud storage objects describe "$config_bucket/sites/active" --format='value(generation)' 2>"$err"); then
+    grep -qiE 'not ?found|404|matched no objects' "$err" || {
+      cat "$err" >&2
+      die "sites/active を読めません"
+    }
+    active_generation=0
+    active_name=
+    [[ -z ${1:-} ]] || : >"$1"
+    return
+  fi
+  [[ $active_generation =~ ^[0-9]+$ ]] || die "sites/active の generation を読めません: $active_generation"
+  active_name=$(gcloud storage cat "$config_bucket/sites/active")
+  [[ -z ${1:-} ]] || gcloud storage cat "$config_bucket/sites/$active_name.json" >"$1"
+}
+
+build_config() {
+  pnpm vg config build --out "$tmp/sites.json"
+  read_active "$tmp/current.json"
+}
+
+json_or_empty() { if [[ -s $1 ]]; then jq -S . "$1"; else echo '{}'; fi; }
+
+# --- 3. イメージ ---
+if [[ $mode == full ]]; then
+  docker_logged_in=1
+  gcloud auth print-access-token | docker login -u oauth2accesstoken --password-stdin "https://$registry_host"
+  digest_of() { gcloud artifacts docker images describe "$1" --format='value(image_summary.digest)'; }
+  docker build --platform linux/amd64 -f packages/capture/Dockerfile --build-arg "BASE_REPO=$registry" -t "$registry/vg-capture:$token" .
+  docker push "$registry/vg-capture:$token"
+  docker build --platform linux/amd64 -f packages/web/Dockerfile -t "$registry/vg-web:$token" .
+  docker push "$registry/vg-web:$token"
+  capture_digest=$(digest_of "$registry/vg-capture:$token")
+  web_digest=$(digest_of "$registry/vg-web:$token")
+fi
+
+# --- 4. 設定の新しい世代（まだ使わない） ---
+if [[ $mode != infra-only ]]; then
+  build_config
+  diff -u --label "今の設定（sites/active）" --label "手元の設定" <(json_or_empty "$tmp/current.json") <(jq -S . "$tmp/sites.json") || true
+  confirm "上の差で設定を置きます。知らない削除や変更があれば止めてください。" || die "設定を置かずに止めました"
+  gcloud storage cp --if-generation-match=0 "$tmp/sites.json" "$config_bucket/sites/$token.json"
+fi
+
+# --- 5. terraform apply ---
+if [[ $mode != config-only ]]; then
+  if [[ $mode == infra-only ]]; then
+    build_config
+    diff -u --label "撮影ジョブのあるサイト（sites/active）" --label "手元の config/sites" \
+      <(json_or_empty "$tmp/current.json" | jq -r '.sites[]?.id' | sort) <(jq -r '.sites[].id' "$tmp/sites.json" | sort) || true
+    image_of() { jq -r '[.. | .image? // empty | strings] | first // empty'; }
+    capture_digest=$(gcloud run jobs describe vg-ops --region "$region" --format=json | image_of)
+    web_digest=$(gcloud run services describe vg-web --region "$region" --format=json | image_of)
+    capture_digest=${capture_digest##*@}
+    web_digest=${web_digest##*@}
+  fi
+  [[ $capture_digest =~ ^sha256:[0-9a-f]{64}$ && $web_digest =~ ^sha256:[0-9a-f]{64}$ ]] || die "イメージのダイジェストを読めません（capture: $capture_digest、web: $web_digest）"
+  terraform -chdir=infra init -input=false -backend-config="bucket=$project-tfstate"
+  terraform -chdir=infra plan -input=false -var "capture_digest=$capture_digest" -var "web_digest=$web_digest" -out="$tmp/tfplan"
+  confirm "上の plan を apply します。" || die "apply せずに止めました"
+  still_mine
+  terraform -chdir=infra apply -input=false "$tmp/tfplan"
+fi
+
+[[ $mode != infra-only ]] || exit 0
+
+# --- 6. 疎通確認と、設定の世代の切り替え ---
+if [[ $mode == full ]]; then
+  gcloud run services describe vg-web --region "$region" --format=json | jq -e '
+    (.status.conditions[] | select(.type == "Ready") | .status == "True")
+    and .status.latestReadyRevisionName == .status.latestCreatedRevisionName
+    and ([.status.traffic[] | select(.latestRevision == true) | .percent] | add) == 100' >/dev/null ||
+    die "vg-web の最新のリビジョンが Ready でないか、トラフィックの 100% を受けていません。sites/active は前の世代のままです"
+fi
+# 待ちを Job の task timeout（3 時間）に任せないのは、そのあいだロックを持ち続けるため
+gcloud run jobs execute vg-ops --region "$region" --args=--self-check --task-timeout=600s --wait ||
+  die "vg-ops の --self-check が失敗しました。sites/active は前の世代のままです"
+
+still_mine
+read_active
+previous=$active_name
+printf '%s' "$token" >"$tmp/active"
+gcloud storage cp --if-generation-match="$active_generation" "$tmp/active" "$config_bucket/sites/active"
+echo "sites/active を $token に切り替えました（直前の世代: ${previous:-無し}）。" >&2
+
+# --- 7. 古い世代の削除（新しい世代と直前の世代を残す） ---
+# 失敗しても 0 で終えるのは、切り替えは済んでいて、やり直すと新しい世代をもう 1 つ作るだけになるため。残った世代は次のデプロイが消す
+if ! gcloud storage ls "$config_bucket/sites/*.json" | (
+  failed=0
+  while read -r object; do
+    name=${object##*/}
+    name=${name%.json}
+    [[ $name == "$token" || $name == "$previous" ]] || gcloud storage rm "$object" || failed=1
+  done
+  exit "$failed"
+); then
+  echo "deploy.sh: 古い設定の世代を消せませんでした。デプロイは終わっています" >&2
+fi
