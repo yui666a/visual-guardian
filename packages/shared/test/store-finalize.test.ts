@@ -333,3 +333,18 @@ emulatorTest("取り込みが失敗を書いたシャードは、status が vers
   assert.ok(outcome.kind === "finalized");
   assert.deepEqual(outcome.shardFailed, ["s1_prod", "s2_prod"]);
 });
+
+emulatorTest("取り込みが失敗を書いたシャードは、prereject でも run を拒否せず、版が変わったシャードとしても知らせない", async (db) => {
+  const runId = "ui-biz-release-after-ng";
+  await seedRun(db, runId, { kind: "release-after", env: "stg", siteIds: ["biz"], shards: ["biz_stg"], ingestShards: ["biz_stg"], configSnapshot: { biz: { dataClass: "confidential" } } });
+  await db.doc(`runs/${runId}/shards/biz_stg`).set({ status: "prereject", ingest: "failed", error: "bad_version" });
+  const outcome = await finalizeRun(testDeps(db), runId, "exec-run");
+  assert.ok(outcome.kind === "finalized");
+  assert.deepEqual(outcome.shardFailed, ["biz_stg"]);
+
+  await seedFinalizable(db);
+  await putShard(db, "s1_prod", { status: "version_changed", ingest: "failed" });
+  const second = await finalizeRun(testDeps(db, { now: () => NOW }), R, "exec-run");
+  assert.ok(second.kind === "finalized");
+  assert.deepEqual(second.versionChanged, []);
+});

@@ -487,7 +487,8 @@ export async function readBaselineUrls(deps: Pick<Deps, "db" | "warn">, siteId: 
     .where(FieldPath.documentId(), "<", `${shardId(siteId, env)}\``)
     .get();
   // retired を != で絞らないのは、欄の無い文書（普段の基準画像）を返さなくなるため
-  // 一覧は撮る URL の並べ方にしか使わないので、形の崩れた 1 件で全サイトの prepare を止めず、警告して飛ばす
+  // 一覧は撮る URL の並べ方にしか使わないので、形の崩れた 1 件で全サイトの prepare を止めず、警告して飛ばす。
+  // 飛ばした URL は後ろに回り、maxPages を超えるサイトでは撮られなくなりうる（見つからなくなったページにもならない）。気付くのは baseline_unreadable の警告になる
   const urls = snap.docs.flatMap((d) => {
     const parsed = baselineUrlDocSchema.safeParse(d.data());
     if (!parsed.success) deps.warn("baseline_unreadable", { baselineKey: d.id });
@@ -913,7 +914,9 @@ export async function finalizeRun(deps: Pick<Deps, "db" | "now">, runId: string,
       for (const l of own) tx.delete(l.ref);
 
       const [only] = current.shards;
-      const pre = current.kind.startsWith("release-") && current.shards.length === 1 && only !== undefined ? prerejectSchema.safeParse(now[only]) : undefined;
+      // 取り込みが検証で落とした出力の prereject は信じず、取り込みの失敗として集計する
+      const onlyShard = only === undefined ? undefined : now[only];
+      const pre = current.kind.startsWith("release-") && current.shards.length === 1 && onlyShard?.ingest !== "failed" ? prerejectSchema.safeParse(onlyShard) : undefined;
       if (pre?.success === true) {
         tx.update(runRef(deps.db, runId), { state: "rejected", rejectReason: pre.data.error, completedAt: FieldValue.serverTimestamp() });
         return { kind: "rejected", rejectReason: pre.data.error };
@@ -930,8 +933,8 @@ export async function finalizeRun(deps: Pick<Deps, "db" | "now">, runId: string,
         kind: "finalized",
         summary,
         shardFailed: failedShardIds,
-        lockCheckFailed: current.shards.filter((id) => now[id]?.status === "lock_check_failed"),
-        versionChanged: current.shards.filter((id) => now[id]?.status === "version_changed"),
+        lockCheckFailed: current.shards.filter((id) => now[id]?.status === "lock_check_failed" && now[id]?.ingest !== "failed"),
+        versionChanged: current.shards.filter((id) => now[id]?.status === "version_changed" && now[id]?.ingest !== "failed"),
       };
     });
     if (committed !== "changed") return committed;
@@ -1039,7 +1042,8 @@ const isCompleted = (r: Pick<RunDoc, "state">): boolean => r.state === "finalize
 const dailyRunSummarySchema = z.object({ siteIds: z.array(z.string()), state: runStateSchema, startedAt: timestampSchema });
 type DailyRun = Readonly<{ id: string } & z.output<typeof dailyRunSummarySchema>>;
 
-// 読めない文書を数えないのは、揃っていない側（アラートが鳴る側）に倒すため。1 件の不備で確認全体を止めない
+// 1 件の不備で確認全体を止めないよう、読めない文書は数えずに警告する。今日の揃いの確認では揃っていない側（アラートが鳴る側）に倒れるが、
+// 3 日続きの確認では、その日の記録が無いものとして続いたとみなさない側（鳴らない側）に倒れる。気付くのは run_unreadable の警告になる
 async function dailyRunsSince(deps: Pick<Deps, "db" | "warn">, from: Date): Promise<readonly DailyRun[]> {
   const snap = await deps.db.collection("runs").where("kind", "==", "daily").where("startedAt", ">=", Timestamp.fromDate(from)).get();
   return snap.docs.flatMap((d) => {
