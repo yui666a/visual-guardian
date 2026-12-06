@@ -10,14 +10,15 @@ variable "create_project" {
   description = "false なら、組織管理者が作ったプロジェクトを data で参照する"
   type        = bool
   default     = true
+  nullable    = false
 }
 
 variable "billing_account" {
   type    = string
   default = null
   validation {
-    condition     = !var.create_project || var.billing_account != null
-    error_message = "create_project = true のときは billing_account を指定してください。"
+    condition     = !var.create_project || can(regex("^[0-9A-F]{6}-[0-9A-F]{6}-[0-9A-F]{6}$", var.billing_account))
+    error_message = "create_project = true のときは billing_account を XXXXXX-XXXXXX-XXXXXX の形で指定してください。"
   }
 }
 
@@ -94,6 +95,8 @@ variable "deployers" {
 }
 
 variable "iap_enabled" {
-  type    = bool
-  default = true
+  type = bool
+  # null を渡せるようにしないのは、tfvars の null が既定の true ではなく未設定として provider に渡り、IAP が外れうるため
+  nullable = false
+  default  = true
 }

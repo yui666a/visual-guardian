@@ -13,8 +13,8 @@ resource "google_service_account" "cap" {
   lifecycle {
     # 手で apply する最初の構築（docs/runbook.md の段 C）は vg config check を通らないので、ここでも確かめる。ハイフンを許すと vg-<id>- の接頭辞が別のサイトのシークレットにも一致する
     precondition {
-      condition     = can(regex("^[a-z0-9]{1,20}$", each.key))
-      error_message = "サイト id は英小文字と数字の 20 文字までにしてください: ${each.key}"
+      condition     = can(regex("^[a-z0-9]{1,20}$", each.key)) && each.key != "all"
+      error_message = "サイト id は英小文字と数字の 20 文字までにし、予約語の all は使わないでください: ${each.key}"
     }
   }
 }
