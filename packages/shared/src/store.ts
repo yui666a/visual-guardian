@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { FieldPath, FieldValue, Timestamp, type DocumentSnapshot, type Firestore, type Transaction } from "@google-cloud/firestore";
+import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import { captureInputBytes, FIXED_TIME, type CaptureInput } from "./capture-input.ts";
 import { ALL_SITES, canonicalJson, configHash, envSchema, siteSchema, type Env, type SiteConfig, type SitesBundle } from "./config.ts";
 import {
   baselineUrlChunkId, captureConfigPath, captureManifestPath, captureOutDir, DEPLOY_LOCK_PATH, lockId, shardId,
-  type FailReason, type PrepareOutcome, type RejectReason, type Run, type RunKind, type RunState, type RunSummary, type Shard, type ShardLock, type ShardStatus,
+  type FailReason, type PrepareOutcome, type RejectReason, type ResultCounts, type ResultDoc, type ResultStatus, type Run, type RunKind, type RunState, type RunSummary,
+  type Shard, type ShardLock, type ShardStatus,
 } from "./models.ts";
 
 // ---- 外部 API の差し替え口 ----
@@ -720,5 +723,225 @@ async function writeCaptureInput(deps: Deps, runId: string, execId: string, site
   await deps.db.runTransaction(async (tx) => {
     const current = parseDoc(runDocSchema, await tx.get(runRef(deps.db, runId)));
     if (current?.state === "active") tx.update(runRef(deps.db, runId), new FieldPath("configGenerations", siteId), created.generation);
+  });
+}
+
+// ---- 取り込みのフェンシング ----
+
+export type IngestFence = Readonly<{ runId: string; execId: string; ingestExecution: string; shard: string }>;
+
+const INGEST_WAIT_POLL_MS = 5_000;
+const INGEST_WAIT_ATTEMPTS = 24;
+const ingestExecutionOnlySchema = z.object({ ingestExecution: z.string().optional() });
+
+export type IngestWaitError = Readonly<{ kind: "other_execution"; recorded: string } | { kind: "timeout" }>;
+
+export async function waitIngestExecution(deps: Pick<Deps, "db" | "sleep">, runId: string, myExecution: string): Result.ResultAsync<void, IngestWaitError> {
+  const mine = shortExecutionName(myExecution);
+  for (let i = 0; i <= INGEST_WAIT_ATTEMPTS; i++) {
+    if (i > 0) await deps.sleep(INGEST_WAIT_POLL_MS);
+    const recorded = parseDoc(ingestExecutionOnlySchema, await runRef(deps.db, runId).get())?.ingestExecution;
+    if (recorded === undefined) continue;
+    return shortExecutionName(recorded) === mine ? Result.succeed(undefined) : Result.fail({ kind: "other_execution", recorded });
+  }
+  return Result.fail({ kind: "timeout" });
+}
+
+async function fenceHolds(db: Firestore, tx: Transaction, fence: IngestFence): Promise<boolean> {
+  const run = parseDoc(runDocSchema, await tx.get(runRef(db, fence.runId)));
+  const lock = parseDoc(lockDocSchema, await tx.get(lockRefById(db, fence.shard)));
+  return (
+    run?.state === "active" &&
+    run.workflowExecution === fence.execId &&
+    run.ingestExecution !== undefined &&
+    shortExecutionName(run.ingestExecution) === shortExecutionName(fence.ingestExecution) &&
+    lock?.runId === fence.runId &&
+    lock.workflowExecution === fence.execId
+  );
+}
+
+export type FencedWriteError = Readonly<{ kind: "discarded" } | { kind: "conflict" }>;
+export type FenceDiscarded = Readonly<{ kind: "discarded" }>;
+// status と ingest を必須にするのは、途中で落ちたシャードが成功に見えないよう、2 つを同じ書き込みで書くため
+export type IngestedShard = Shard & Readonly<{ status: ShardStatus; ingest: "ok" | "failed" }>;
+
+export async function fencedCreateResult(deps: Pick<Deps, "db">, fence: IngestFence, resultId: string, doc: ResultDoc): Result.ResultAsync<void, FencedWriteError> {
+  const ref = runRef(deps.db, fence.runId).collection("results").doc(resultId);
+  return deps.db.runTransaction(async (tx): Result.ResultAsync<void, FencedWriteError> => {
+    if (!(await fenceHolds(deps.db, tx, fence))) return Result.fail({ kind: "discarded" });
+    const existing = await tx.get(ref);
+    if (!existing.exists) {
+      tx.create(ref, doc);
+      return Result.succeed(undefined);
+    }
+    return isDeepStrictEqual(existing.data(), doc) ? Result.succeed(undefined) : Result.fail({ kind: "conflict" });
+  });
+}
+
+export async function fencedWriteShard(deps: Pick<Deps, "db">, fence: IngestFence, data: IngestedShard): Result.ResultAsync<void, FenceDiscarded> {
+  return deps.db.runTransaction(async (tx): Result.ResultAsync<void, FenceDiscarded> => {
+    if (!(await fenceHolds(deps.db, tx, fence))) return Result.fail({ kind: "discarded" });
+    tx.set(shardRef(deps.db, fence.runId, fence.shard), data);
+    return Result.succeed(undefined);
+  });
+}
+
+// ---- finalize ----
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const RETENTION_DAYS = { public: 90, confidential: 30 } as const satisfies Record<SiteConfig["dataClass"], number>;
+const FINALIZE_ATTEMPTS = 3;
+
+// results の可変の配列の要素の型は contract が決めるので、集計に使う欄だけを読む
+const resultCountSchema = z.object({
+  siteId: z.string(),
+  env: envSchema,
+  status: z.enum(["captured", "unchanged", "changed", "new", "missing", "unconfirmed"] as const satisfies readonly ResultStatus[]),
+  healthIssues: z.array(z.unknown()),
+  carriedFrom: z.string().optional(),
+});
+type ResultCount = Readonly<{ id: string; siteId: string; env: Env; status: ResultStatus; healthIssues: readonly unknown[]; carriedFrom?: string }>;
+type ResultCountFits = Fits<ResultCount, Readonly<{ id: string } & z.output<typeof resultCountSchema>>>;
+const dataClassOnlySchema = z.object({ dataClass: z.enum(["public", "confidential"]) });
+
+export type ShardSnapshot = Readonly<Record<string, ShardDoc | undefined>>;
+
+const countable = (s: ShardDoc | undefined): boolean => s?.status === "ok" && s.ingest === "ok";
+const NOT_SHARD_FAILURES: ReadonlySet<ShardStatus | undefined> = new Set(["busy", "lock_check_failed", "sitemap_failed", "version_changed"]);
+
+export type RunSummaryDoc = Omit<RunSummary, "imagesExpireAt" | "notifiedAt" | "notifyAttempts" | "notifyFailed"> & Readonly<{ imagesExpireAt: Readonly<Record<string, Timestamp>> }>;
+
+export function summarize(run: RunDoc, shards: ShardSnapshot, results: readonly ResultCount[], now: Date): RunSummaryDoc {
+  const zero: Record<keyof ResultCounts, number> = { captured: 0, unchanged: 0, changed: 0, new: 0, missing: 0, unconfirmed: 0, carried: 0, attention: 0 };
+  const perSite: Record<string, Record<keyof ResultCounts, number>> = Object.fromEntries(run.siteIds.map((id) => [id, { ...zero }]));
+  const visual: string[] = [];
+  const health: string[] = [];
+  const unconfirmed: string[] = [];
+  for (const r of results) {
+    const counts = perSite[r.siteId] ?? { ...zero };
+    perSite[r.siteId] = counts;
+    counts[r.status]++;
+    if (r.carriedFrom !== undefined) counts.carried++;
+    if (r.healthIssues.length > 0) {
+      counts.attention++;
+      health.push(r.id);
+    }
+    if (r.status === "changed" || r.status === "new" || r.status === "missing") visual.push(r.id);
+    if (r.status === "unconfirmed") unconfirmed.push(r.id);
+  }
+  const ingestShards = new Set(run.ingestShards ?? []);
+  const failedShards = run.shards.filter((id) => {
+    const s = shards[id];
+    return s === undefined || s.status !== "ok" || (ingestShards.has(id) && s.ingest !== "ok");
+  });
+  const sum = (pick: (s: ShardDoc) => number | undefined) => Object.values(shards).reduce((n, s) => n + (s === undefined ? 0 : (pick(s) ?? 0)), 0);
+  return {
+    perSite,
+    offOriginUrlCount: sum((s) => s.offOriginUrlCount),
+    skippedUrlCount: sum((s) => s.skippedUrlCount),
+    needsDecision: { visual, health, unconfirmed },
+    imagesExpireAt: Object.fromEntries(
+      run.siteIds.map((id) => {
+        const days = RETENTION_DAYS[dataClassOnlySchema.parse(run.configSnapshot[id]).dataClass];
+        return [id, Timestamp.fromMillis(now.getTime() + (days - 1) * DAY_MS)];
+      }),
+    ),
+    failedShards,
+  };
+}
+
+export type FinalizeOutcome = Readonly<
+  | { kind: "finalized"; summary: RunSummaryDoc; shardFailed: readonly string[]; lockCheckFailed: readonly string[]; versionChanged: readonly string[] }
+  | { kind: "rejected"; rejectReason: "version_mismatch" | "bad_version" }
+  | { kind: "discarded"; state: RunState | undefined }
+>;
+
+const prerejectShard = z.object({ status: z.literal("prereject"), error: z.enum(["version_mismatch", "bad_version"]) });
+
+async function readShards(db: Firestore, runId: string, ids: readonly string[], tx?: Transaction): Promise<ShardSnapshot> {
+  const read = (id: string) => (tx === undefined ? shardRef(db, runId, id).get() : tx.get(shardRef(db, runId, id)));
+  return Object.fromEntries(await Promise.all(ids.map(async (id) => [id, parseDoc(shardDocSchema, await read(id))] as const)));
+}
+
+/**
+ * beforeCommit はテストで、集計の後・トランザクションの前に取り込みの書き込みを差し込むための口。
+ * トランザクションの中に置かないのは、読み取りのロックで外からの書き込みと互いに待ち合うため
+ */
+export async function finalizeRun(deps: Pick<Deps, "db" | "now">, runId: string, execId: string, beforeCommit?: (attempt: number) => Promise<void>): Promise<FinalizeOutcome> {
+  for (let attempt = 0; attempt < FINALIZE_ATTEMPTS; attempt++) {
+    const run = parseDoc(runDocSchema, await runRef(deps.db, runId).get());
+    if (run?.state !== "active" || run.workflowExecution !== execId) return { kind: "discarded", state: run?.state };
+    const shards = await readShards(deps.db, runId, run.shards);
+    const resultSnaps = await runRef(deps.db, runId).collection("results").get();
+    const results = resultSnaps.docs
+      .map((d) => ({ id: d.id, ...resultCountSchema.parse(d.data()) }))
+      .filter((r) => countable(shards[shardId(r.siteId, r.env)]));
+    const summary = summarize(run, shards, results, deps.now());
+    await beforeCommit?.(attempt);
+
+    const committed = await deps.db.runTransaction(async (tx): Promise<FinalizeOutcome | "changed"> => {
+      const current = parseDoc(runDocSchema, await tx.get(runRef(deps.db, runId)));
+      if (current?.state !== "active" || current.workflowExecution !== execId) return { kind: "discarded", state: current?.state };
+      const locks = await Promise.all(current.shards.map(async (id) => ({ ref: lockRefById(deps.db, id), lock: parseDoc(lockDocSchema, await tx.get(lockRefById(deps.db, id))) })));
+      const own = locks.filter((l) => l.lock?.runId === runId);
+      if (own.some((l) => l.lock?.workflowExecution !== execId)) return { kind: "discarded", state: current.state };
+      const now = await readShards(deps.db, runId, current.shards, tx);
+      // status と ingest だけでなく、読む欄の全体を比べるのは、合計に使う件数も集計の後に書き換わりうるため
+      if (!isDeepStrictEqual(shards, now)) return "changed";
+      for (const l of own) tx.delete(l.ref);
+
+      const [only] = current.shards;
+      const pre = current.kind.startsWith("release-") && current.shards.length === 1 && only !== undefined ? prerejectShard.safeParse(now[only]) : undefined;
+      if (pre?.success === true) {
+        tx.update(runRef(deps.db, runId), { state: "rejected", rejectReason: pre.data.error, completedAt: FieldValue.serverTimestamp() });
+        return { kind: "rejected", rejectReason: pre.data.error };
+      }
+      tx.create(deps.db.collection("runSummaries").doc(runId), summary);
+      const stgVersionBefore = current.kind === "release-before" && only !== undefined ? now[only]?.stgVersionBefore : undefined;
+      tx.update(runRef(deps.db, runId), { state: "finalized", completedAt: FieldValue.serverTimestamp(), ...(stgVersionBefore === undefined ? {} : { stgVersionBefore }) });
+      const failedShardIds = current.shards.filter((id) => {
+        const s = now[id];
+        return s === undefined || (!NOT_SHARD_FAILURES.has(s.status) && !countable(s));
+      });
+      return {
+        kind: "finalized",
+        summary,
+        shardFailed: failedShardIds,
+        lockCheckFailed: current.shards.filter((id) => now[id]?.status === "lock_check_failed"),
+        versionChanged: current.shards.filter((id) => now[id]?.status === "version_changed"),
+      };
+    });
+    if (committed !== "changed") return committed;
+  }
+  throw new Error(`runs/${runId} の集計のあいだに、取り込みの書き込みが続きました`);
+}
+
+export async function markNotified(deps: Pick<Deps, "db">, runId: string): Promise<boolean> {
+  return deps.db.runTransaction(async (tx) => {
+    const run = parseDoc(runDocSchema, await tx.get(runRef(deps.db, runId)));
+    if (run?.state !== "finalized") return false;
+    tx.update(runRef(deps.db, runId), { state: "notified" });
+    tx.update(deps.db.collection("runSummaries").doc(runId), { notifiedAt: FieldValue.serverTimestamp() });
+    return true;
+  });
+}
+
+const NOTIFY_MAX_ATTEMPTS = 3;
+
+// 通知済みの run に数えないのは、重なった送り直しの片方が成功した後に、もう片方の失敗で notifyFailed が付かないようにするため
+export async function recordNotifyFailure(
+  deps: Pick<Deps, "db">,
+  runId: string,
+): Promise<Readonly<{ kind: "recorded"; attempts: number; notifyFailed: boolean } | { kind: "not_finalized" }>> {
+  return deps.db.runTransaction(async (tx) => {
+    const ref = deps.db.collection("runSummaries").doc(runId);
+    const run = parseDoc(runDocSchema, await tx.get(runRef(deps.db, runId)));
+    if (run?.state !== "finalized") return { kind: "not_finalized" };
+    const summary = parseDoc(runSummaryNotifyDocSchema, await tx.get(ref));
+    if (summary === undefined) throw new Error(`runSummaries/${runId} がありません`);
+    const attempts = (summary.notifyAttempts ?? 0) + 1;
+    const notifyFailed = attempts >= NOTIFY_MAX_ATTEMPTS;
+    tx.update(ref, { notifyAttempts: attempts, ...(notifyFailed ? { notifyFailed: true } : {}) });
+    return { kind: "recorded", attempts, notifyFailed };
   });
 }

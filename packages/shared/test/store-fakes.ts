@@ -91,7 +91,7 @@ export function testDeps(db: Firestore, over: Partial<Omit<Deps, "db">> = {}): D
   };
 }
 
-type RunSeed = Omit<RunDoc, "startedAt" | "completedAt"> & Readonly<{ startedAt: Timestamp }>;
+export type RunSeed = Omit<RunDoc, "startedAt" | "completedAt"> & Readonly<{ startedAt: Timestamp }>;
 
 export const runSeed = (over: Partial<RunSeed> = {}): RunSeed => ({
   kind: "daily",
