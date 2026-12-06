@@ -284,12 +284,13 @@ run_capture:
                       fields:
                         ingestExecution:
                           stringValue: ${ingestExecution}
+                # 取り込みの task が実行名の記録を待つのは 2 分までなので、やり直しの待ちの合計（30 秒）をそれより十分短くする
                 retry:
                   predicate: ${is_retryable_get}
                   max_retries: 5
                   backoff:
                     initial_delay: 2
-                    max_delay: 30
+                    max_delay: 8
                     multiplier: 2
             - waitIngest:
                 call: wait
@@ -349,17 +350,25 @@ run_capture:
         next: finalize
     # Cloud Run Jobs の taskCount は 1 以上なので、撮るシャードが無ければ取り込みを起動しない
     - noShards:
-        call: googleapis.firestore.v1.projects.databases.documents.patch
-        args:
-          name: ${runName}
-          updateMask:
-            fieldPaths: [ingestShards]
-          currentDocument:
-            exists: true
-          body:
-            fields:
-              ingestShards:
-                arrayValue: {}
+        try:
+          call: googleapis.firestore.v1.projects.databases.documents.patch
+          args:
+            name: ${runName}
+            updateMask:
+              fieldPaths: [ingestShards]
+            currentDocument:
+              exists: true
+            body:
+              fields:
+                ingestShards:
+                  arrayValue: {}
+        retry:
+          predicate: ${is_retryable_get}
+          max_retries: 5
+          backoff:
+            initial_delay: 2
+            max_delay: 30
+            multiplier: 2
     - finalize:
         call: run_ops
         args:
@@ -516,102 +525,137 @@ record_execution:
           - lockName: ${docs + "locks/" + shardId}
           - runName: ${docs + "runs/" + runId}
           - siteField: {}
+          - tx: null
           - siteField[siteId]:
               stringValue: ${executionName}
     - transaction:
         try:
           steps:
-            - begin:
-                call: googleapis.firestore.v1.projects.databases.documents.beginTransaction
-                args:
-                  database: ${database}
-                  body:
-                    options:
-                      readWrite: {}
-                result: tx
-            - readLock:
-                call: get_in_transaction
-                args:
-                  name: ${lockName}
-                  fields: [runId, workflowExecution]
-                  transaction: ${tx.transaction}
-                result: lock
-            - readRun:
-                call: get_in_transaction
-                args:
-                  name: ${runName}
-                  fields: [state]
-                  transaction: ${tx.transaction}
-                result: run
-            - owner:
-                switch:
-                  - condition: ${map.get(lock, ["fields", "runId", "stringValue"]) == runId and map.get(lock, ["fields", "workflowExecution", "stringValue"]) == execId and map.get(run, ["fields", "state", "stringValue"]) == "active"}
-                    next: commit
-            - rollback:
+            - attempt:
                 try:
-                  call: googleapis.firestore.v1.projects.databases.documents.rollback
-                  args:
-                    database: ${database}
-                    body:
-                      transaction: ${tx.transaction}
-                except:
-                  as: re
                   steps:
-                    - rollbackFailed:
-                        call: sys.log
+                    - resetTransaction:
+                        assign:
+                          - tx: null
+                    - begin:
+                        call: googleapis.firestore.v1.projects.databases.documents.beginTransaction
                         args:
-                          json:
-                            event: rollback_failed
-                            runId: ${runId}
-                            error: ${re}
-                          severity: WARNING
-            - lost:
-                raise:
-                  code: lock_lost
-                  message: '${"ロックか run が自分のものではなくなりました: " + shardId}'
-            - commit:
-                call: googleapis.firestore.v1.projects.databases.documents.commit
-                args:
-                  database: ${database}
-                  body:
-                    transaction: ${tx.transaction}
-                    writes:
-                      - update:
+                          database: ${database}
+                          body:
+                            options:
+                              readWrite: {}
+                        result: tx
+                    - readLock:
+                        call: get_in_transaction
+                        args:
                           name: ${lockName}
-                          fields:
-                            jobExecution:
-                              stringValue: ${executionName}
-                        updateMask:
-                          fieldPaths: [jobExecution]
-                        currentDocument:
-                          exists: true
-                      - update:
+                          fields: [runId, workflowExecution]
+                          transaction: ${tx.transaction}
+                        result: lock
+                    - readRun:
+                        call: get_in_transaction
+                        args:
                           name: ${runName}
-                          fields:
-                            jobExecutions:
-                              mapValue:
-                                fields: ${siteField}
-                        updateMask:
-                          fieldPaths: ['${"jobExecutions.`" + siteId + "`"}']
-                        currentDocument:
-                          exists: true
-        # 同時に動く枝が同じ run を読んで書くので、ぶつかった（409）ときだけやり直す。lock_lost はやり直さない
+                          fields: [state]
+                          transaction: ${tx.transaction}
+                        result: run
+                    - owner:
+                        switch:
+                          - condition: ${map.get(lock, ["fields", "runId", "stringValue"]) == runId and map.get(lock, ["fields", "workflowExecution", "stringValue"]) == execId and map.get(run, ["fields", "state", "stringValue"]) == "active"}
+                            next: commit
+                    - rollback:
+                        try:
+                          call: googleapis.firestore.v1.projects.databases.documents.rollback
+                          args:
+                            database: ${database}
+                            body:
+                              transaction: ${tx.transaction}
+                        except:
+                          as: re
+                          steps:
+                            - rollbackFailed:
+                                call: sys.log
+                                args:
+                                  json:
+                                    event: rollback_failed
+                                    runId: ${runId}
+                                    error: ${re}
+                                  severity: WARNING
+                    - lost:
+                        raise:
+                          code: lock_lost
+                          message: '${"ロックか run が自分のものではなくなりました: " + shardId}'
+                    - commit:
+                        call: googleapis.firestore.v1.projects.databases.documents.commit
+                        args:
+                          database: ${database}
+                          body:
+                            transaction: ${tx.transaction}
+                            writes:
+                              - update:
+                                  name: ${lockName}
+                                  fields:
+                                    jobExecution:
+                                      stringValue: ${executionName}
+                                updateMask:
+                                  fieldPaths: [jobExecution]
+                                currentDocument:
+                                  exists: true
+                              - update:
+                                  name: ${runName}
+                                  fields:
+                                    jobExecutions:
+                                      mapValue:
+                                        fields: ${siteField}
+                                updateMask:
+                                  fieldPaths: ['${"jobExecutions.`" + siteId + "`"}']
+                                currentDocument:
+                                  exists: true
+                # 失敗したトランザクションを放っておかないのは、読んだロックと run の文書を、期限が切れるまで他の枝と vg-ops に待たせないため
+                except:
+                  as: te
+                  steps:
+                    - abandoned:
+                        switch:
+                          - condition: ${tx == null or get_type(map.get(te, "code")) == "string"}
+                            raise: ${te}
+                    - rollbackAfterError:
+                        try:
+                          call: googleapis.firestore.v1.projects.databases.documents.rollback
+                          args:
+                            database: ${database}
+                            body:
+                              transaction: ${tx.transaction}
+                        except:
+                          as: re
+                          steps:
+                            - rollbackAfterErrorFailed:
+                                call: sys.log
+                                args:
+                                  json:
+                                    event: rollback_failed
+                                    runId: ${runId}
+                                    error: ${re}
+                                  severity: WARNING
+                    - rethrowTransaction:
+                        raise: ${te}
+        # begin から読み直して同じ値を書くのでやり直しても害が無く、1 回の 500 系で動いている撮影ジョブを取り消さないため。lock_lost（自分のものではなくなった）はやり直さない
         retry:
-          predicate: ${is_aborted}
+          predicate: ${is_retryable_transaction}
           max_retries: 5
           backoff:
             initial_delay: 1
             max_delay: 16
             multiplier: 2
 
-is_aborted:
+is_retryable_transaction:
   params: [e]
   steps:
     - check:
         switch:
           - condition: ${get_type(map.get(e, "code")) != "integer"}
             return: false
-          - condition: ${map.get(e, "code") == 409}
+          - condition: ${map.get(e, "code") in [409, 429, 500, 502, 503, 504]}
             return: true
     - other:
         return: false
@@ -1091,7 +1135,7 @@ is_retryable_get:
     - other:
         return: false
 
-# 取り消した Execution に completionTime が入るかは公式に記載が無いので、conditions の Completed も見る。取り消しの途中（executionReason が CANCELLING）は、completionTime や Completed の終わりの状態が先に見えても終わったとみなさない（vg-ops の executionDone と同じ判定。https://docs.cloud.google.com/run/docs/reference/rest/v2/Condition ）
+# 取り消した Execution に completionTime が入るかは公式に記載が無いので、conditions の Completed も見る。取り消しの途中（executionReason が CANCELLING）は、completionTime や Completed の終わりの状態が先に見えても終わったとみなさない（https://docs.cloud.google.com/run/docs/reference/rest/v2/Condition ）
 is_done:
   params: [execution]
   steps:

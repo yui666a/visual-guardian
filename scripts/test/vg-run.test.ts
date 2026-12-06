@@ -308,8 +308,8 @@ test("Job の起動は args と taskCount だけを上書きし、環境変数�
 });
 
 test("ポーリングは、撮影 4 時間・取り込み 2 時間・vg-ops 3 時間 10 分・取り消しの確認 10 分で切れる", () => {
-  const got = callArgs("wait").map((a) => `${a.intervalSeconds}x${a.maxPolls}`).sort();
-  assert.deepEqual(got, ["10x1140", "10x60", "30x240", "30x480"]);
+  const got = calls("wait").map(({ sub, body }) => `${sub}:${asObj(body.args).intervalSeconds}x${asObj(body.args).maxPolls}`).sort();
+  assert.deepEqual(got, ["capture_site:30x480", "run_capture:30x240", "run_ops:10x1140", "stop:10x60"]);
 });
 
 test("executions.get は 500 を含めてやり直す", () => {
@@ -407,4 +407,70 @@ test("外側の except は unlock を呼んでから状態を返し、ERROR の�
   assert.ok(handler.includes('\\"unlock\\", \\"--run=\\" + req.runId'), "unlock を呼ぶ");
   assert.ok(handler.includes('"severity":"ERROR"'), "ERROR のログ");
   assert.ok(handler.includes('"return":'), "状態を返す");
+});
+
+const conditionsOf = (sub: string, step: string): Obj[] =>
+  asList(bodies(sub).find((b) => b.step === step)?.body.switch).map(asObj);
+
+test("起動を拒まれたとみなすのは 408・429 を除く 4xx だけで、枝の except はそれ以外の cleanup の失敗を外に出す", () => {
+  assert.deepEqual(
+    conditionsOf("capture_site", "launchStatus").map((c) => [c.condition, c.raise]),
+    [
+      ['${get_type(map.get(e, "code")) != "integer"}', "${e}"],
+      ['${map.get(e, "code") >= 400 and map.get(e, "code") < 500 and not(map.get(e, "code") in [408, 429])}', { code: "launch_rejected", message: '${"撮影ジョブの起動を拒まれました: " + job}', cause: "${e}" }],
+    ],
+  );
+  assert.deepEqual(
+    conditionsOf("capture_site", "launched").map((c) => [c.condition, c.raise]),
+    [
+      ['${get_type(map.get(e, "code")) != "string"}', "${ce}"],
+      ['${map.get(e, "code") != "launch_rejected"}', "${ce}"],
+    ],
+  );
+});
+
+test("実行名は、ロックの runId・workflowExecution が自分のもので run が active のときだけ書き、409 と 500 系だけをやり直す", () => {
+  assert.deepEqual(conditionsOf("record_execution", "owner").map((c) => [c.condition, c.next]), [
+    ['${map.get(lock, ["fields", "runId", "stringValue"]) == runId and map.get(lock, ["fields", "workflowExecution", "stringValue"]) == execId and map.get(run, ["fields", "state", "stringValue"]) == "active"}', "commit"],
+  ]);
+  const transaction = bodies("record_execution").find(({ step }) => step === "transaction");
+  assert.equal(asObj(transaction?.body.retry).predicate, "${is_retryable_transaction}");
+  assert.ok(exprsOf("is_retryable_transaction").includes('map.get(e, "code") in [409, 429, 500, 502, 503, 504]'));
+  assert.ok(!exprsOf("is_retryable_transaction").some((e) => e.includes("lock_lost")), "lock_lost はやり直さない");
+});
+
+test("既にある run は撮らずに返し、撮るのは自分のロックのシャードだけ", () => {
+  assert.ok(conditionsOf("run_capture", "runCheck").some((c) => c.condition === '${map.get(run, ["fields", "workflowExecution", "stringValue"]) != execId}' && asObj(c.return).outcome === "existing"));
+  assert.deepEqual(conditionsOf("run_capture", "ownLock").map((c) => c.condition), [
+    '${map.get(lock, ["fields", "runId", "stringValue"]) == req.runId and map.get(lock, ["fields", "workflowExecution", "stringValue"]) == execId}',
+  ]);
+});
+
+test("Firestore の patch は、どれも 500 系を含めてやり直す", () => {
+  const patches = all.filter(({ body }) => tryCalls(body).includes("googleapis.firestore.v1.projects.databases.documents.patch"));
+  assert.equal(patches.length, calls("googleapis.firestore.v1.projects.databases.documents.patch").length);
+  for (const { step, body } of patches) assert.equal(asObj(body.retry).predicate, "${is_retryable_get}", String(step));
+});
+
+test("取り込みの except は、実行名があるときだけ止めてから finalize に進み、通常の経路は 0 件の書き込みを飛ばす", () => {
+  const running = conditionsOf("run_capture", "ingestRunning");
+  assert.deepEqual(running.map((c) => c.condition), ["${ingestExecution != null}"]);
+  assert.ok(JSON.stringify(running[0]?.steps).includes('"call":"stop"'));
+  assert.equal(bodies("run_capture").find(({ step }) => step === "dedupe")?.body.next, "finalize");
+});
+
+test("unlock は、runId と assumeNotFoundEnded の組ごとに決まった args で起動する", () => {
+  const firstStep = (c: Obj): Obj => asObj(Object.values(asObj(asList(c.steps)[0]))[0]);
+  const got = conditionsOf("main", "unlock").map((c) => [c.condition, asObj(firstStep(c).args).argv]);
+  assert.deepEqual(got, [
+    ["${req.runId != null and req.assumeNotFoundEnded}", '${["unlock", "--run=" + req.runId, "--exec=" + execId, "--assume-not-found-ended"]}'],
+    ["${req.runId != null}", '${["unlock", "--run=" + req.runId, "--exec=" + execId]}'],
+    ["${req.assumeNotFoundEnded}", '${["unlock", "--sites=" + req.sites, "--env=" + req.env, "--exec=" + execId, "--assume-not-found-ended"]}'],
+    ["${true}", '${["unlock", "--sites=" + req.sites, "--env=" + req.env, "--exec=" + execId]}'],
+  ]);
+});
+
+test("Terraform は vg-daily だけを daily_paused で動かし、vg-check-daily は止めたままにする", () => {
+  const main = readFileSync(join(import.meta.dirname, "../../infra/main.tf"), "utf8");
+  assert.match(main, /^\s*paused = each\.key == "vg-daily" \? var\.daily_paused : true$/m);
 });
