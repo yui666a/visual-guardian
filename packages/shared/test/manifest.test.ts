@@ -66,6 +66,16 @@ test("4 つの status の正しい manifest は、取り込みで受け付けら
   assertAccepted({ status: "prereject", runId: expect.runId, shardId: expect.shardId, imageDigest: expect.imageDigest, error: "version_mismatch", observedVersion: "not-a-sha" }, releaseAfter);
 });
 
+test("取り込みは、型の合わない入力を、例外を投げずに失敗として返す", () => {
+  for (const raw of [null, "{}", 1, [], { status: "ok" }, { ...ok(), urls: "https://www.example.com/" }, { ...ok(), pages: [null] }]) assert.ok(Result.isFailure(parseManifest(raw, expect)));
+});
+
+test("取り込みは、sitemap_failed と prereject に urls・pages があれば拒否する", () => {
+  const common = { runId: expect.runId, shardId: expect.shardId, imageDigest: expect.imageDigest };
+  assertRejected({ status: "sitemap_failed", ...common, error: "fetch_failed", urls: [] }, /Unrecognized key.*urls/);
+  assertRejected({ status: "prereject", ...common, error: "bad_version", pages: [] }, /Unrecognized key.*pages/, releaseBefore);
+});
+
 test("取り込みは、要素の型（止めた通信・読み込めなかったリソース・注意ありの原因・ignore の候補）を持つページを受け付ける", () => {
   const healthIssues: HealthIssue[] = [
     { cause: "http_status", method: "GET", url: `${BASE}/api/list`, resourceType: "fetch", status: 500 },
@@ -144,6 +154,23 @@ test("スキーマは、一覧が 50 件を超えるもの・64 KiB を超える
   assertAccepted(ok({ pages: [page("/", { blockedRequests: { items: exact, total: 32 } }), page("/a")] }));
 });
 
+test("スキーマは、一覧の URL のうち listUrl の形（http(s)・ws(s) でクエリ・フラグメント・利用者名が無い、scheme だけ、空）でないものを拒否する", () => {
+  const blockedUrl = (u: string) => ok({ pages: [page("/", { blockedRequests: { items: [{ reason: "write", method: "POST", url: u }], total: 1 } }), page("/a")] });
+  for (const u of ["javascript:alert(1)", `${BASE}/x?token=secret`, `${BASE}/x#frag`, "https://u:p@www.example.com/x", `${BASE}/\u202ex`, "data:image/png;base64,AAAA", "not a url"]) {
+    assertRejected(blockedUrl(u), /blockedRequests\.items\.0\.url: listUrl の形ではない URL/);
+  }
+  for (const u of [`${BASE}/x`, "wss://www.example.com/socket", "data:", "blob:", ""]) assertAccepted(blockedUrl(u));
+});
+
+test("listUrl の出力は、どんな入力でも、取り込みのスキーマが一覧の URL として受け付ける形になる", () => {
+  const blockedUrl = (u: string) => ok({ pages: [page("/", { blockedRequests: { items: [{ reason: "write", method: "POST", url: u }], total: 1 } }), page("/a")] });
+  const inputs = [
+    "https://u:p@cdn.example.com/a.png?token=secret#x", "data:image/png;base64,AAAA", "not a url", `${BASE}/会?q=1`, `${BASE}/${"x".repeat(3_000)}`,
+    `https://${"a".repeat(2_100)}.example/x`, `https://${"bücher".repeat(400)}.example/x`, "wss://www.example.com/s#f", "javascript:alert(1)",
+  ];
+  for (const u of inputs) assertAccepted(blockedUrl(listUrl(u)));
+});
+
 test("スキーマは、長さの上限を超える文字列と、ペアになっていないサロゲートを含む文字列を拒否する", () => {
   assertRejected(ok({ pages: [page("/", { error: "e".repeat(201) }), page("/a")] }), /pages\.0\.error/);
   assertRejected(ok({ pages: [page("/", { console: { items: ["c".repeat(501)], total: 1 } }), page("/a")] }), /console\.items\.0: Too big/);
@@ -192,6 +219,7 @@ test("取り込みは、runId・shardId・imageDigest が実行の記録と違�
 
 test("取り込みは、baseUrl と origin が違う URL と、設定に無いロール・画面幅のページを拒否する", () => {
   assertRejected(ok({ urls: [`${BASE}/`, `${BASE}/a`, "https://other.example.com/b"] }), /urls\.2: baseUrl と origin が違います/);
+  assertRejected(ok({ urls: [`${BASE}/`, "https://other.example.com/a", `${BASE}/b`], pages: [page("/"), { ...page("/a"), url: "https://other.example.com/a" }] }), /pages\.1\.url: baseUrl と origin が違います/);
   assertRejected(ok({ pages: [page("/"), page("/a", { role: "admin" })] }), /pages\.1\.role: 設定に無いロール/);
   assertRejected(ok({ pages: [page("/"), page("/a", { viewport: "mobile" })] }), /pages\.1\.viewport: 設定に無い画面幅/);
 });
@@ -231,7 +259,8 @@ test("取り込みは、stgVersionBefore を release-before でだけ、40 桁�
   assertRejected(ok(), /stgVersionBefore: release-before では必須です/, releaseBefore);
   assertRejected(ok({ stgVersionBefore: "ABC" }), /stgVersionBefore: 40 桁の 16 進ではありません/, releaseBefore);
   assertRejected(ok({ stgVersionBefore: SHA }), /stgVersionBefore: release-before でだけ持てます/);
-  assertAccepted({ status: "prereject", runId: expect.runId, shardId: expect.shardId, imageDigest: expect.imageDigest, error: "bad_version", stgVersionBefore: SHA }, releaseBefore);
+  assertRejected({ ...ok(), status: "version_changed", pages: [page("/")] }, /stgVersionBefore: release-before では必須です/, releaseBefore);
+  assertRejected({ status: "prereject", runId: expect.runId, shardId: expect.shardId, imageDigest: expect.imageDigest, error: "bad_version", stgVersionBefore: SHA }, /Unrecognized key.*stgVersionBefore/, releaseBefore);
 });
 
 test("取り込みの issues は、先頭 20 件・1 件 200 文字までに切られる", () => {
@@ -268,7 +297,10 @@ test("listUrl は、クエリ・フラグメント・利用者名・パスワー
   assert.equal(listUrl(`${prefix}${pad}y%E4`), `${prefix}${pad}y`);
   assert.equal(listUrl(`${prefix}${pad}%25`), `${prefix}${pad}`);
   assert.equal(listUrl(`${prefix}${pad.slice(1)}%E4%BC`), `${prefix}${pad.slice(1)}`);
-  assert.equal(listUrl("not a url?token=secret#x"), "not a url");
+  assert.equal(listUrl("not a url?token=secret#x"), "");
+  assert.equal(listUrl("data:image/png;base64,AAAA"), "data:");
+  assert.equal(listUrl("blob:https://www.example.com/0f8e"), "blob:");
+  assert.equal(listUrl("wss://www.example.com/socket?t=1"), "wss://www.example.com/socket");
   assert.equal(listUrl(`${prefix}${pad}yz`).length, 2_048);
 });
 

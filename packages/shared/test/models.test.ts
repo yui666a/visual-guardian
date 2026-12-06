@@ -69,6 +69,8 @@ test("isCanonicalUrl は、正規化しても変わらない URL だけを真に
   assert.equal(isCanonicalUrl("https://a.example/a?"), false);
   assert.equal(isCanonicalUrl("https://a.example/a#x"), false);
   assert.equal(isCanonicalUrl("https://a.example/a%zz"), false);
+  assert.equal(isCanonicalUrl(" https://a.example/a"), false);
+  assert.equal(isCanonicalUrl("https://a.example/a\n"), false);
 });
 
 test("pageKey は、書き方の違う同じ URL で一致する", () => {

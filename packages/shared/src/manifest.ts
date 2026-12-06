@@ -38,19 +38,31 @@ export const truncateText = (s: string, max: number): string => {
   return s.slice(0, splitsPair ? max - 1 : max).toWellFormed();
 };
 
+const LIST_URL_PROTOCOLS: readonly string[] = ["http:", "https:", "ws:", "wss:"];
+const SCHEME_ONLY = /^[a-z][a-z0-9+.-]*:$/;
+const PRINTABLE_ASCII = /^[\x21-\x7e]*$/;
+
+const isListUrl = (s: string): boolean => {
+  if (s === "" || SCHEME_ONLY.test(s)) return true;
+  const u = URL.parse(s);
+  return u !== null && PRINTABLE_ASCII.test(s) && !/[?#]/.test(s) && LIST_URL_PROTOCOLS.includes(u.protocol) && u.username === "" && u.password === "";
+};
+
+// http(s)・ws(s) 以外の URL の本体（data: の中身、blob: の内側）を残さないのは、画面がリンクにしてよい形だけを results に入れるため
 export const listUrl = (href: string): string => {
   const u = URL.parse(href);
-  if (u) {
-    u.search = "";
-    u.hash = "";
-    u.username = "";
-    u.password = "";
-  }
-  const full = u?.href ?? href.split(/[?#]/)[0];
+  if (!u) return "";
+  if (!LIST_URL_PROTOCOLS.includes(u.protocol)) return u.protocol;
+  u.search = "";
+  u.hash = "";
+  u.username = "";
+  u.password = "";
+  const full = u.href;
   const cut = truncateText(full, URL_MAX_BYTES);
   if (cut.length === full.length) return cut;
   const pct = cut.lastIndexOf("%");
-  return pct >= cut.length - 2 ? cut.slice(0, pct) : cut;
+  const cleanCut = pct >= cut.length - 2 ? cut.slice(0, pct) : cut;
+  return isListUrl(cleanCut) ? cleanCut : u.protocol;
 };
 
 export const listItemBytes = (item: unknown): number => Buffer.byteLength(JSON.stringify(item));
@@ -74,7 +86,7 @@ export function capList<T>(items: readonly T[], maxBytes: number = LIST_MAX_BYTE
 const text = (max: number) => z.string().max(max).refine((s) => s.isWellFormed(), "ペアになっていないサロゲートがあります");
 const count = z.number().int().nonnegative();
 const method = text(TEXT_MAX.method);
-const url = text(URL_MAX_BYTES);
+const url = z.string().max(URL_MAX_BYTES).refine(isListUrl, "listUrl の形ではない URL");
 const resourceType = text(TEXT_MAX.resourceType);
 
 const blockedRequestSchema = z.strictObject({ reason: z.enum(["write", "tracker", "websocket"]), method, url });
@@ -104,7 +116,8 @@ const capped = <T extends z.ZodType>(item: T) =>
 const captureUnconfirmedReasonSchema = z.enum(UNCONFIRMED_REASONS).exclude(["no_before"]);
 export type CaptureUnconfirmedReason = z.output<typeof captureUnconfirmedReasonSchema>;
 
-const LIST_KEYS = ["healthIssues", "blockedRequests", "failedResources", "console", "ignoreCandidates"] as const;
+/** ページの一覧の名前。撮影ジョブは、この順に manifest の一覧の予算（MANIFEST_LISTS_MAX_BYTES）を使う */
+export const LIST_KEYS = ["healthIssues", "blockedRequests", "failedResources", "console", "ignoreCandidates"] as const;
 
 // URL の長さを文字数で確かめれば足りるのは、正規化した値が ASCII だけからなり、文字数と UTF-8 のバイト数が等しいため
 const canonicalUrlSchema = z.string().max(URL_MAX_BYTES).refine(isCanonicalUrl, "正規化されていない URL");
@@ -179,7 +192,6 @@ export const manifestSchema = z.discriminatedUnion("status", [
     status: z.literal("prereject"),
     ...common,
     error: z.enum(["version_mismatch", "bad_version"]),
-    stgVersionBefore: version.optional(),
     observedVersion: version.optional(),
   }),
 ]);
@@ -204,6 +216,7 @@ export type ManifestExpect = Readonly<{
   shardId: string;
   imageDigest: string;
   baseUrl: string;
+  /** 設定のロール id。ログインの無いサイトは [ANON_ROLE] */
   roles: readonly string[];
   viewports: readonly Viewport[];
   kind: RunKind;
@@ -214,12 +227,6 @@ const checkExpect = (m: Manifest, e: ManifestExpect, ctx: z.RefinementCtx): void
   const issue = (path: (string | number)[], message: string) => ctx.addIssue({ code: "custom", path, message });
   for (const k of ["runId", "shardId", "imageDigest"] as const) if (m[k] !== e[k]) issue([k], "実行の記録と違います");
   const isRelease = e.kind === "release-before" || e.kind === "release-after";
-  const checkStgVersionBefore = (v: string | undefined, required: boolean) => {
-    if (v === undefined) {
-      if (required) issue(["stgVersionBefore"], "release-before では必須です");
-    } else if (e.kind !== "release-before") issue(["stgVersionBefore"], "release-before でだけ持てます");
-    else if (!RELEASE_SHA.test(v)) issue(["stgVersionBefore"], "40 桁の 16 進ではありません");
-  };
   switch (m.status) {
     case "sitemap_failed":
       return;
@@ -227,12 +234,14 @@ const checkExpect = (m: Manifest, e: ManifestExpect, ctx: z.RefinementCtx): void
       if (!isRelease || e.shardCount !== 1) issue(["status"], "prereject は、シャードが 1 つのリリース前チェックでだけ受け付けます");
       else if (m.error !== (e.kind === "release-before" ? "bad_version" : "version_mismatch")) issue(["error"], `${e.kind} では起きない理由です`);
       if (m.observedVersion !== undefined && m.error !== "version_mismatch") issue(["observedVersion"], "version_mismatch でだけ持てます");
-      checkStgVersionBefore(m.stgVersionBefore, false);
       return;
     case "ok":
     case "version_changed": {
       if (m.status === "version_changed" && !isRelease) issue(["status"], "version_changed はリリース前チェックでだけ受け付けます");
-      checkStgVersionBefore(m.stgVersionBefore, e.kind === "release-before");
+      if (m.stgVersionBefore === undefined) {
+        if (e.kind === "release-before") issue(["stgVersionBefore"], "release-before では必須です");
+      } else if (e.kind !== "release-before") issue(["stgVersionBefore"], "release-before でだけ持てます");
+      else if (!RELEASE_SHA.test(m.stgVersionBefore)) issue(["stgVersionBefore"], "40 桁の 16 進ではありません");
       const origin = new URL(e.baseUrl).origin;
       m.urls.forEach((u, i) => { if (originOf(u) !== origin) issue(["urls", i], "baseUrl と origin が違います"); });
       const shots = new Map<string, number>();
