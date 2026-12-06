@@ -156,11 +156,10 @@ async function fetchSitemap(url: string, fetcher: Fetcher): Result.ResultAsync<s
 }
 
 /**
- * v1 の撮影の集め方（spec §5.2-1、contract-3）。ページの URL は contract の正規化を通し（2,048 バイトを超えるものと正規化できないものは
- * 数えずに除く）、<loc> はサイトマップの URL ではなく baseUrl を基準に解決し、5,000 件の上限は exclude と origin で絞った後に数える。
- * 子サイトマップの URL は取得に使うだけなので、ページの正規化は当てない。読めない子サイトマップは、読み飛ばさずにサイトマップの失敗にする
- * （そこに載ったページが全て「見つからなくなった」ように見えるのを防ぐため。spec §5.2-1）。基準画像がある URL とは pageKey と同じ
- * パスとクエリで突き合わせる（contract 2.2。baseUrl の origin を書き換えても、基準画像があるページを先に取るため）。
+ * v1 の撮影の集め方（spec §5.2-1）。PoC と違う所を 1 つずつ名前で持つ。
+ * 子サイトマップの URL にページの正規化を当てないのは、取得に使うだけで、ページの同一性に関わらないため。読めない子サイトマップを
+ * 読み飛ばさないのは、そこに載ったページが全て「見つからなくなった」ように見え、一括承認で基準画像を消しうるため。基準画像がある URL を
+ * origin を含めずパスとクエリで突き合わせるのは、pageKey と同じ単位にして、baseUrl の origin を書き換えても先に取るため。
  */
 export type CollectMode = Readonly<{
   normalize: (raw: string, base: string, siteBase: string) => string | null;
@@ -245,7 +244,7 @@ export async function collectUrls(
         for (const loc of parsed.locs) {
           const child = sitemapUrl(loc, url);
           if (child === null) {
-            if (mode.failOnBadSitemapUrl) return Result.fail({ kind: "not_sitemap", url: loc });
+            if (mode.failOnBadSitemapUrl) return Result.fail({ kind: "not_sitemap", url });
             continue;
           }
           if (new URL(child).origin !== origin) offOriginCount++;

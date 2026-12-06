@@ -10,7 +10,8 @@ import { FIXED_TIME } from "../src/browser.ts";
 import { pageKey } from "@vg/shared/models";
 import { LIST_KEYS, listItemBytes, parseManifest, type Manifest } from "@vg/shared/manifest";
 import { runCaptureJob, taskDeadline, TASK_MARGIN_MS, TASK_TIMEOUT_MS, type CaptureJobArgs } from "../src/shoot.ts";
-import { localSink } from "../src/sink.ts";
+import { localSink, type Sink } from "../src/sink.ts";
+import { launch } from "../src/browser.ts";
 import { startFixture } from "./fixture/server.ts";
 
 const html = (r: ServerResponse, body: string, status = 200) => {
@@ -62,12 +63,12 @@ const config = (o: Overrides = {}) => Buffer.from(JSON.stringify({
   ...o.config,
 }));
 
-async function run(o: Overrides = {}, extra: Partial<CaptureJobArgs> = {}) {
+async function run(o: Overrides = {}, extra: Partial<CaptureJobArgs> = {}, wrapSink: (s: Sink) => Sink = (s) => s) {
   const dir = await mkdtemp(join(tmpdir(), "vg-job-"));
   const events: { event: string; fields?: Readonly<Record<string, unknown>> }[] = [];
   const result = await runCaptureJob({
     runId: "daily-20260101-1", siteId: "t", execution: EXEC, imageDigest: DIGEST, config: config(o),
-    openSink: (outDir) => localSink(join(dir, outDir)), deadline: Date.now() + 10 * 60_000,
+    openSink: (outDir) => wrapSink(localSink(join(dir, outDir))), deadline: Date.now() + 10 * 60_000,
     log: (event, fields) => events.push({ event, fields }), ...extra,
   });
   const out = join(dir, "t/out/runs/daily-20260101-1", EXEC, "t_prod");
@@ -227,4 +228,27 @@ test("task の締め切りは、task が始まった時刻から timeout の 10 
   assert.equal(TASK_TIMEOUT_MS, 3 * 60 * 60_000, "infra/run.tf の vg-cap-* の timeout（10800s）と同じ");
   assert.equal(taskDeadline(1_000_000_000, 5_000), 1_000_000_000 - 5_000 + TASK_TIMEOUT_MS - TASK_MARGIN_MS);
   assert.equal(TASK_MARGIN_MS, 10 * 60_000);
+});
+
+test("撮影中にブラウザが落ちたら、manifest.json を書かずに例外にする", async () => {
+  await assert.rejects(run({ site: { pages: { include: ["/stuck", "/a"] } } }, {
+    limits: { settleMs: 60_000 },
+    launchBrowser: async () => {
+      const b = await launch();
+      setTimeout(() => { void b.close(); }, 2_000);
+      return b;
+    },
+  }), /ブラウザが落ちました/);
+});
+
+test("画像を 1 枚書けなかったページは、画像の無い page_error にして、残りのページを撮り続ける", async () => {
+  const failing = (inner: Sink): Sink => ({
+    put: (name, data, type) => (name.startsWith(pageKey(fx.baseUrl + "a")) ? Promise.reject(new Error("503 backend")) : inner.put(name, data, type)),
+  });
+  const { manifest, files } = await run({ site: { pages: { include: ["/a", "/b"] } } }, {}, failing);
+  assert.deepEqual(files, [`${pageKey(fx.baseUrl + "b")}_anon_desktop.png`, "manifest.json", "requests.ndjson"]);
+  const [a, b] = okPages(manifest);
+  assert.equal(a.unconfirmedReason, "page_error");
+  assert.match(a.error ?? "", /画像を書けませんでした: 503 backend/);
+  assert.equal(b.unconfirmedReason, undefined);
 });

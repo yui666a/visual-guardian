@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { Result } from "@praha/byethrow";
@@ -6,8 +7,8 @@ import { decodePng } from "@vg/shared/diff";
 import { captureConfigPath } from "@vg/shared/models";
 import type { Browser } from "playwright";
 import { launch } from "./browser.ts";
-import { runCaptureJob, taskDeadline, type JobLog } from "./shoot.ts";
-import { gcsSink, localSink, readGcsConfig, readLocalConfig, type Sink } from "./sink.ts";
+import { ID, runCaptureJob, taskDeadline, type JobLog } from "./shoot.ts";
+import { gcsSink, localSink, readGcsConfig, type Sink } from "./sink.ts";
 
 const MODES = new Set(["prepare", "capture", "ingest", "finalize", "check-daily", "unlock", "cleanup"]);
 const USAGE = `使い方: node packages/capture/src/main.ts <${[...MODES].join("|")}> [引数...]
@@ -59,7 +60,7 @@ async function capture([runId, execId, generation]: string[]): Promise<void> {
     return;
   }
   // パスの組み立てに使うので、/ や .. を含む値で入力フォルダの外を読まない
-  if (!/^[A-Za-z0-9-]{1,100}$/.test(runId)) {
+  if (!ID.test(runId)) {
     console.error(`runId が不正です: ${runId}`);
     process.exitCode = 2;
     return;
@@ -70,10 +71,11 @@ async function capture([runId, execId, generation]: string[]): Promise<void> {
     let config: Buffer;
     let openSink: (outDir: string) => Sink;
     if (dir) {
-      config = await readLocalConfig(join(dir, captureConfigPath(siteId, runId)));
+      config = await readFile(join(dir, captureConfigPath(siteId, runId)));
       openSink = (outDir) => localSink(join(dir, outDir));
     } else {
-      const storage = new Storage();
+      // 1 回の要求と再試行の合計に上限を付け、詰まった書き込みで task の締め切りの余裕（10 分）を使い切らないようにする
+      const storage = new Storage({ timeout: 60_000, retryOptions: { maxRetries: 3, totalTimeout: 240 } });
       const bucket = storage.bucket(`${await storage.storageTransport.authClient.getProjectId()}-capture`);
       config = await readGcsConfig(bucket, captureConfigPath(siteId, runId), generation);
       openSink = (outDir) => gcsSink(bucket, outDir);

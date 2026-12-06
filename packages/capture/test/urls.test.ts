@@ -199,6 +199,12 @@ test("v1 の収集は、壊れた % と UTF-8 で 2,048 バイトを超える UR
   assert.equal(r.value.offOriginCount, 0);
 });
 
+test("v1 の収集は、%xx に符号化すると 2,048 バイトを超える非 ASCII の URL も、数えずに除く", async () => {
+  const r = await v1({ sitemap: "/s.xml" }, { [BASE + "s.xml"]: new Response(urlset("/ok", "/" + "あ".repeat(300))) });
+  assert.ok(Result.isSuccess(r));
+  assert.deepEqual(r.value.all, [BASE + "ok"]);
+});
+
 test("v1 の収集は、子サイトマップとページの相対の <loc> を、サイトマップの URL ではなく baseUrl を基準に解決する", async () => {
   const r = await v1({ sitemap: "/maps/index.xml" }, {
     [BASE + "maps/index.xml"]: new Response(index("child-a.xml", "/maps/child-b.xml")),

@@ -10,7 +10,7 @@ import { captureImagePath, captureOutDir, pageKey, shardId } from "@vg/shared/mo
 import type { Browser } from "playwright";
 import { parseCaptureInput, type CaptureInput } from "./contract-draft.ts";
 import {
-  capList, encodeManifest, LIST_KEYS, listUrl, MANIFEST_LISTS_MAX_BYTES, pageHasImage, TEXT_MAX, truncateText,
+  capList, encodeManifest, LIST_KEYS, LIST_MAX_ITEMS, listUrl, MANIFEST_LISTS_MAX_BYTES, pageHasImage, TEXT_MAX, truncateText,
   type CaptureUnconfirmedReason, type FailedResource, type HealthIssue, type IgnoreCandidate, type Manifest, type ManifestPage,
 } from "@vg/shared/manifest";
 import type { Sink } from "./sink.ts";
@@ -31,15 +31,17 @@ const IMAGE_WAIT_MS = 10_000;
 const SCROLL_PAUSE_MS = 300;
 const SCROLL_STEP_MAX_MS = 3_000;
 const MAX_RETRIES = 2;
-const LIST_LIMIT = 50;
 const MAX_IGNORE_CANDIDATES = 50;
-const SELECTOR_MAX_CHARS = 1_024;
 
-/** ページの JS に止められうる処理の、Node 側の期限。テストで短くする。 */
-export type ShootLimits = Readonly<{ settleMs: number; measureMs: number; candidatesMs: number }>;
+/** ページの JS に止められうる処理の、Node 側の期限。テストで短くする。settleMs を渡さなければ、ページの高さの上限から決める（settleLimitMs）。 */
+export type ShootLimits = Readonly<{ settleMs?: number; measureMs: number; candidatesMs: number }>;
 /** ignoreCandidates は、安定しないページで ignore の候補を探すか。PoC は候補を使わないので、既定では探さない。 */
 export type ShootOptions = Partial<ShootLimits> & Readonly<{ ignoreCandidates?: boolean }>;
-const DEFAULT_LIMITS: ShootLimits = { settleMs: 5 * 60_000, measureMs: 10_000, candidatesMs: 10_000 };
+const DEFAULT_LIMITS: ShootLimits = { measureMs: 10_000, candidatesMs: 10_000 };
+
+/** settle の中の待ちの合計の上限（画面の高さずつ送る段の数 × 1 段の待ちの上限 + 画像の待ち）に、1 分の余裕を足した値。 */
+export const settleLimitMs = (maxHeight: number, viewportHeight: number): number =>
+  Math.ceil(maxHeight / Math.max(200, viewportHeight)) * (SCROLL_PAUSE_MS + SCROLL_STEP_MAX_MS) + IMAGE_WAIT_MS + 60_000;
 
 /** 結果に使う最後の 1 回の通信の記録。切る前の全件で、URL もそのまま。 */
 export type NetRecord = Readonly<{ failed: readonly FailedResource[]; blocked: readonly Blocked[] }>;
@@ -53,7 +55,7 @@ type ShotRecord = Readonly<{
   finalUrl?: string;
   error?: string;
   shots: number;
-  /** error が Playwright の TimeoutError（ページの読み込みか、settle・測定の期限）によるものか。 */
+  /** error が Playwright の TimeoutError（ページを操作する処理の時間切れ。読み込み・撮影と、settle・測定・時計の巻き戻しの期限）によるものか。 */
   timedOut?: boolean;
   blocked: Capped<Blocked>;
   failedResources: Capped<string>;
@@ -72,7 +74,7 @@ export type Shot = ShotRecord & (
 export type UnconfirmedReason = Extract<Shot, { kind: "unconfirmed" }>["reason"];
 
 function cap<T>(items: T[]): Capped<T> {
-  return { total: items.length, items: items.slice(0, LIST_LIMIT) };
+  return { total: items.length, items: items.slice(0, LIST_MAX_ITEMS) };
 }
 
 /** 再試行してよい、そのページだけの失敗（poc.md 3.2-7 の「ページの失敗」と 5xx）。 */
@@ -195,7 +197,7 @@ async function captureOnce(page: Page, site: ShootSite, viewport: Viewport, url:
 
   const maxH = site.threshold.maxHeightPx[viewport];
   const vw = VIEWPORTS[viewport].width;
-  await settle(page, maxH, limits.settleMs);
+  await settle(page, maxH, limits.settleMs ?? settleLimitMs(maxH, VIEWPORTS[viewport].height));
   const before = await measure(page, removeCss, limits.measureMs);
   const clipW = Math.min(before.w, MAX_WIDTH_FACTOR * vw);
   const clipH = Math.min(maxH, Math.floor(MAX_PIXELS / clipW));
@@ -251,6 +253,8 @@ async function shootWithRetries(
   let lastFailure: PageFailure | undefined;
   let lastRecords: Records = { blocked: cap([]), failedResources: cap([]), consoleErrors: cap([]), net: { failed: [], blocked: [] } };
   attempts: for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    // 開く前に失敗した試行に、前の URL の撮影で止めた通信を付けない
+    log.blocked.length = 0;
     const failed: FailedResource[] = [];
     const consoleErrors: string[] = [];
     const records = (): Records => ({
@@ -282,7 +286,7 @@ async function shootWithRetries(
       page.on("request", (r) => startedAt.set(r, navigation));
       page.on("requestfailed", (r) => {
         // 本文の遷移が通信の失敗で終わっても、エラーページに切り替わり、前の文書の通信は打ち切られる
-        if (isMainNavigation(r, page)) navigation++;
+        if (isMainNavigation(r, page) && !responded.has(r)) navigation++;
         const errorText = r.failure()?.errorText ?? "failed";
         const counted = countsAsFailed({
           errorText, resourceType: r.resourceType(), abortedByUs: log.aborted.has(r), responded: responded.has(r),
@@ -301,7 +305,7 @@ async function shootWithRetries(
         // 999 を超える値は HTTP のステータスとして読めないので記録しない（「注意あり」に入れるのは 599 まで。healthIssues）
         if (status >= 400 && status <= 999) failed.push({ cause: "http_status", method: r.request().method(), url: r.url(), resourceType: r.request().resourceType(), status });
       });
-      page.on("console", (m) => { if (m.type() === "error") consoleErrors.push(m.text().slice(0, 500)); });
+      page.on("console", (m) => { if (m.type() === "error") consoleErrors.push(truncateText(m.text(), TEXT_MAX.console)); });
       let prev: Capture | undefined;
       for (let n = 1; n <= MAX_SHOTS; n++) {
         // 記録するのは、結果に使う最後の 1 回を開いてから撮り終えるまでの通信だけ（開き直しで前の読み込みが打ち切られた分を数えない）
@@ -328,7 +332,7 @@ async function shootWithRetries(
             const rec = records();
             return {
               ...base, kind: "unconfirmed", reason: "unstable", finalUrl: page.url(), image: got.png,
-              unstableDiff: encodePng(drawRegions(got.image, d.regions)), shots: n, ...rec,
+              unstableDiff: encodePng(drawRegions(got.image, d.regions)), shots: n, httpStatus: got.httpStatus, ...rec,
               ...(limits.ignoreCandidates ? { ignoreCandidates: await findIgnoreCandidates(page, removeCss.value, d.regions, limits.candidatesMs) } : {}),
             };
           }
@@ -351,11 +355,13 @@ async function shootWithRetries(
  */
 // 作ったセレクタの形（#id か tag.class:nth-of-type(n) を " > " でつないだもの、5 段まで）だけを受け付ける。ページの JS が evaluate の結果を
 // 差し替えて、html・body・* のような全体に当たる値を候補に出し、人が ignore に採ると以後の改ざんが写らなくなるため
-// 識別子は、CSS.escape がそのまま出す文字（英数字・_・-・U+0080 以上）と、逃がした列（\ と 16 進 1〜6 桁と空白 1 つ、または \ と 1 文字）だけ
-const SELECTOR_IDENT = String.raw`(?:\\[0-9a-fA-F]{1,6} ?|\\[^0-9a-fA-F\n]|[A-Za-z0-9_\u0080-\uFFFF-])+`;
+// 識別子は、CSS.escape がそのまま出す文字（英数字・_・-・U+0080 以上）と、逃がした列（\ と 16 進 1〜6 桁と空白 1 つ、または \ と 1 文字）だけ。
+// 16 進の後の空白を省けるようにしないのは、CSS.escape が必ず付けるのに加え、省けると 16 進と英数字の読み分けが何通りにもなり、
+// ページの JS が細工した長い文字列で照合が指数的に遅くなり（ReDoS）、期限ごと Node が止まるため
+const SELECTOR_IDENT = String.raw`(?:\\[0-9a-fA-F]{1,6} |\\[^0-9a-fA-F\n\r\f]|[A-Za-z0-9_\u0080-\uFFFF-])+`;
 const SELECTOR_PART = String.raw`(?:#${SELECTOR_IDENT}|(?![hH][tT][mM][lL]\b|[bB][oO][dD][yY]\b)[A-Za-z][A-Za-z0-9-]*(?:\.${SELECTOR_IDENT})*(?::nth-of-type\([1-9][0-9]*\))?)`;
 const SELECTOR_SHAPE = new RegExp(String.raw`^${SELECTOR_PART}(?: > ${SELECTOR_PART}){0,4}$`, "s");
-export const isCandidateSelector = (s: string): boolean => s.length <= SELECTOR_MAX_CHARS && SELECTOR_SHAPE.test(s);
+export const isCandidateSelector = (s: string): boolean => s.length <= TEXT_MAX.selector && SELECTOR_SHAPE.test(s);
 
 async function findIgnoreCandidates(page: Page, removeCss: string, regions: readonly Region[], limitMs: number): Promise<IgnoreCandidate[]> {
   const targets = regions.filter((r) => !r.band).slice(0, MAX_IGNORE_CANDIDATES);
@@ -437,7 +443,7 @@ export function healthIssues(net: NetRecord, site: Pick<ShootSite, "baseUrl" | "
     if (!URL.canParse(f.url)) return false;
     const u = new URL(f.url);
     return (site.expectedErrors ?? []).some((x) =>
-      (x.origin ?? baseOrigin) === u.origin && (x.method === undefined || x.method === f.method) && x.path === u.pathname && x.status === f.status);
+      (x.origin ?? baseOrigin) === u.origin && (x.method === undefined || x.method === f.method) && new URL(x.path, u.origin).pathname === u.pathname && x.status === f.status);
   };
   const issues: HealthIssue[] = [];
   for (const f of net.failed) {
@@ -525,7 +531,7 @@ export type CaptureRefusal = Readonly<{
   message: string;
 }>;
 
-const ID = /^[A-Za-z0-9-]{1,100}$/;
+export const ID = /^[A-Za-z0-9-]{1,100}$/;
 
 function checkInput(a: CaptureJobArgs, input: CaptureInput): CaptureRefusal | undefined {
   const refuse = (kind: CaptureRefusal["kind"], message: string): CaptureRefusal => ({ kind, message });
@@ -580,7 +586,7 @@ const cleanIssue = (i: HealthIssue): HealthIssue =>
 
 type PageLists = { [K in (typeof LIST_KEYS)[number]]: readonly ManifestPage[K]["items"][number][] } & { consoleTotal: number };
 
-/** 一覧を LIST_KEYS の順に、残りの予算（manifest の全ページの合計）から切る（contract 3.4）。 */
+/** 一覧を LIST_KEYS の順に、残りの予算（manifest の全ページの合計）から切る（spec §5.2-6）。 */
 function capPage(lists: PageLists, budget: { remaining: number }): Pick<ManifestPage, (typeof LIST_KEYS)[number]> {
   const out: Partial<Pick<ManifestPage, (typeof LIST_KEYS)[number]>> = {};
   for (const key of LIST_KEYS) {
@@ -613,8 +619,7 @@ function requestLog(maxBytes: number, log: JobLog) {
   return {
     add(entry: RequestLogEntry) {
       if (truncated) return;
-      // URL を 2,048 文字で切り、1 行の大きさに上限を付ける（止めた件数は manifest の total に残るので、一覧が上限で途切れても数は失わない）
-      const line = `${JSON.stringify({ ...entry, url: listUrl(entry.url) })}\n`;
+      const line = `${JSON.stringify(entry)}\n`;
       const size = Buffer.byteLength(line);
       if (bytes + size > maxBytes) {
         truncated = true;
@@ -637,7 +642,7 @@ const untilDeadline = (deadline: number) => {
 
 /**
  * 撮影ジョブの 1 つの task（1 シャード）。撮らずに終えるときは失敗を返し、何も書かない。撮ったときは画像・requests.ndjson・manifest.json の順に書く。
- * ブラウザが落ちたときと、manifest が契約に合わないときは例外を投げる（manifest を書かないので、そのシャードは「撮影ジョブの失敗」になる）。
+ * ブラウザが落ちたとき、manifest が契約に合わないとき、requests.ndjson・manifest.json を書けないときは例外を投げる（manifest を書かないので、そのシャードは「撮影ジョブの失敗」になる）。
  */
 export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manifest["status"], CaptureRefusal> {
   const parsed = parseCaptureInput(a.config);
@@ -697,13 +702,22 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
         break;
       }
       for (const shot of done) {
-        const reason = unconfirmedReason(shot);
-        if (shot.error !== undefined && (reason === "timeout" || reason === "page_error")) a.log("page_failed", { url: listUrl(url), viewport: shot.viewport, reason, error: shot.error });
-        if (pageHasImage(reason) && "image" in shot) await sink.put(captureImagePath("", { pageKey: pageKey(url), role: ANON_ROLE, viewport: shot.viewport }), shot.image, "image/png");
+        let reason = unconfirmedReason(shot);
+        let error = shot.error;
+        if (pageHasImage(reason) && "image" in shot) {
+          // 1 枚の書き込みの失敗でシャード全体を「撮影ジョブの失敗」にせず、そのページだけを画像の無い page_error にする
+          const put = await sink.put(captureImagePath("", { pageKey: pageKey(url), role: ANON_ROLE, viewport: shot.viewport }), shot.image, "image/png")
+            .then(() => undefined, (e: unknown) => (e instanceof Error ? e.message : String(e)).split("\n")[0]);
+          if (put !== undefined) {
+            reason = "page_error";
+            error = `画像を書けませんでした: ${put}`;
+          }
+        }
+        if (error !== undefined && (reason === "timeout" || reason === "page_error")) a.log("page_failed", { url: listUrl(url), viewport: shot.viewport, reason, error });
         addPage(url, shot.viewport, {
           ...(shot.httpStatus !== undefined && shot.httpStatus >= 100 && shot.httpStatus <= 999 ? { httpStatus: shot.httpStatus } : {}),
           ...(reason ? { unconfirmedReason: reason } : {}),
-          ...(shot.error !== undefined ? { error: truncateText(shot.error, TEXT_MAX.pageError) } : {}),
+          ...(error !== undefined ? { error: truncateText(error, TEXT_MAX.pageError) } : {}),
         }, pageLists(shot, site));
       }
     }

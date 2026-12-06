@@ -92,3 +92,8 @@ test("requestfailed を読み込めなかったに数えるか", async (t) => {
   ];
   for (const [name, diff, want] of cases) await t.test(name, () => assert.equal(countsAsFailed({ ...base, ...diff }), want));
 });
+
+test("expectedErrors に日本語のパスを書いても、要求の %xx の形にそろえて比べて除く", () => {
+  const s = { baseUrl: BASE, expectedErrors: [{ path: "/お知らせ", status: 404 }] };
+  assert.deepEqual(healthIssues({ failed: [http(`${BASE}%E3%81%8A%E7%9F%A5%E3%82%89%E3%81%9B`, "fetch", 404)], blocked: [] }, s), []);
+});

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { SaveOptions } from "@google-cloud/storage";
 
@@ -48,8 +48,6 @@ export function gcsSink(bucket: GcsBucket, prefix: string): Sink {
     },
   };
 }
-
-export const readLocalConfig = (path: string): Promise<Buffer> => readFile(path);
 
 /** prepare が記録した世代の config.json だけを読む（spec §4.1。実行の途中で書き換えられた世代を読まないため）。 */
 export async function readGcsConfig(bucket: GcsBucket, path: string, generation: string): Promise<Buffer> {

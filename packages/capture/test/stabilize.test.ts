@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { after, before, test } from "node:test";
 import type { Browser } from "playwright";
 import { launch, newContext } from "../src/browser.ts";
-import { isCandidateSelector, shootPage, type ShootOptions } from "../src/shoot.ts";
+import { isCandidateSelector, settleLimitMs, shootPage, type ShootOptions } from "../src/shoot.ts";
 import { startFixture } from "./fixture/server.ts";
 import { testSite } from "./site.ts";
 
@@ -77,8 +77,20 @@ test("ignore の候補を探すのは、頼まれたときだけ（PoC は探さ
 });
 
 test("候補に受け付けるのは、作ったセレクタの形だけで、全体に当たる値や形の違う値は捨てる", () => {
-  const ok = ["#top", "main > section > div.slide.current", "div:nth-of-type(2)", "#a\\:b > span.x\\.y", "a > b > c > d > e", "#\\31 ", "div.\\32 col", "foreignObject", "div.見出し"];
+  const ok = ["#\\31  > span", "#top", "main > section > div.slide.current", "div:nth-of-type(2)", "#a\\:b > span.x\\.y", "a > b > c > d > e", "#\\31 ", "div.\\32 col", "foreignObject", "div.見出し"];
   for (const s of ok) assert.ok(isCandidateSelector(s), s);
-  const ng = ["", "*", "html", "body", "HTML", "body > div", "div, html", "#a,html", "div.x,body", "#a~*", "#a+b", "#a[x]", "div *", "a > b > c > d > e > f", "[data-x]", "div:not(.a)", "#a\"b", "x".repeat(1_025)];
+  const ng = ["", "*", "html", "body", "HTML", "body > div", "div, html", "#a,html", "div.x,body", "#a~*", "#a+b", "#a[x]", "div *", "a > b > c > d > e > f", "[data-x]", "div:not(.a)", "#a\"b", "#a\\\rb", "#\\31", "x".repeat(1_025)];
   for (const s of ng) assert.ok(!isCandidateSelector(s), s);
+});
+
+test("ページの JS が細工した長い文字列を候補に出しても、形の確かめはすぐに終わる", () => {
+  const t0 = performance.now();
+  for (const n of [10, 50, 140]) assert.equal(isCandidateSelector("#" + "\\111111".repeat(n) + "!"), false);
+  assert.ok(performance.now() - t0 < 100, `${performance.now() - t0}ms`);
+});
+
+test("settle の期限は、高さの上限まで画面の高さずつ送ったときの待ちの合計に余裕を足した値で、高い上限でも正常なページを切らない", () => {
+  // スマホ幅（高さ 844）で、スキーマが許す最大の高さ（40MP / 390）まで送る
+  const worst = Math.ceil(102_564 / 844) * 3_300 + 10_000;
+  assert.ok(settleLimitMs(102_564, 844) > worst);
 });
