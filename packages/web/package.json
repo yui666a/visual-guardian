@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@vg/shared": "workspace:*"
+    "@vg/shared": "workspace:*",
+    "zod": "4.6.7"
   }
 }

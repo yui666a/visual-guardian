@@ -50,11 +50,12 @@ function isMainDocument(request: PwRequest): boolean {
   }
 }
 
+// 名前を挙げて外さないのは、VG_ の環境変数に Mattermost の webhook やトークン（投稿の認証情報）が増えても、ブラウザのプロセスに渡さないため
+export const browserEnv = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv => Object.fromEntries(Object.entries(env).filter(([name]) => !name.startsWith("VG_")));
+
 export function launch(): Promise<Browser> {
   // 撮るサイトの JS は信頼しない入力なので、レンダラーを OS のサンドボックスに閉じ込める（Playwright の既定は false）
-  // webhook の URL（投稿の認証情報）をブラウザのプロセスに渡さない
-  const { VG_MATTERMOST_WEBHOOK: _webhook, ...env } = process.env;
-  return chromium.launch({ chromiumSandbox: true, env });
+  return chromium.launch({ chromiumSandbox: true, env: browserEnv(process.env) });
 }
 
 /** 画面幅ごとのコンテキストを作り、書き込みの通信と解析タグを止める（poc.md 3.2-2・3）。 */
