@@ -7,25 +7,6 @@ settings:
 importers:
 
   .:
-    dependencies:
-      '@praha/byethrow':
-        specifier: 0.13.0
-        version: 0.13.0(typescript@5.9.3)
-      pixelmatch:
-        specifier: 8.0.0
-        version: 8.0.0
-      playwright:
-        specifier: 1.64.1
-        version: 1.64.1
-      pngjs:
-        specifier: 7.0.0
-        version: 7.0.0
-      yaml:
-        specifier: 2.9.1
-        version: 2.9.1
-      zod:
-        specifier: 4.6.7
-        version: 4.6.7
     devDependencies:
       '@types/node':
         specifier: 24.19.2
@@ -36,6 +17,45 @@ importers:
       typescript:
         specifier: 5.9.3
         version: 5.9.3
+
+  packages/capture:
+    dependencies:
+      '@praha/byethrow':
+        specifier: 0.13.0
+        version: 0.13.0(typescript@5.9.3)
+      '@vg/shared':
+        specifier: workspace:*
+        version: link:../shared
+      playwright:
+        specifier: 1.64.1
+        version: 1.64.1
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+
+  packages/shared:
+    dependencies:
+      '@praha/byethrow':
+        specifier: 0.13.0
+        version: 0.13.0(typescript@5.9.3)
+      pixelmatch:
+        specifier: 8.0.0
+        version: 8.0.0
+      pngjs:
+        specifier: 7.0.0
+        version: 7.0.0
+      yaml:
+        specifier: 2.9.1
+        version: 2.9.1
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+
+  packages/web:
+    dependencies:
+      '@vg/shared':
+        specifier: workspace:*
+        version: link:../shared
 
 packages:
 

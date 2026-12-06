@@ -150,7 +150,7 @@ data/<siteId>/
 ### 3.7 コマンドと導入
 
 ```
-pnpm exec playwright install chromium   # 初回だけ
+pnpm --filter @vg/capture exec playwright install chromium   # 初回だけ
 pnpm vg run --site corphp               # 撮って比べ、report.html を作り、通知する
 pnpm vg adopt --site corphp --run 20261103-090000
 pnpm check:config                       # config/sites の *.yaml を全て検証する

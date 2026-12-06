@@ -6,7 +6,7 @@ Web サイトを撮って前回と比べ、見た目が崩れていないかを�
 
 ```sh
 pnpm install
-pnpm exec playwright install chromium   # 初回だけ
+pnpm --filter @vg/capture exec playwright install chromium   # 初回だけ
 ```
 
 Node 24.12 以上（TypeScript を型ストリップで直接動かします）と、`package.json` の `packageManager` の版の pnpm が要ります。npm は使いません。公開から 1 週間経っていない版の依存は、`pnpm-workspace.yaml` の `minimumReleaseAge` で入れません。
@@ -66,7 +66,7 @@ pnpm test
 pnpm typecheck
 ```
 
-比較の処理の時間とメモリは `node scripts/bench-diff.ts full taller` で測れます（比較だけを測ります）。
+比較の処理の時間とメモリは `node packages/shared/scripts/bench-diff.ts full taller` で測れます（比較だけを測ります）。
 
 ## ライセンス
 

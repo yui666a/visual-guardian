@@ -1,0 +1,19 @@
+{
+  "name": "@vg/shared",
+  "license": "AGPL-3.0-only",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./config": "./src/config.ts",
+    "./diff": "./src/diff.ts",
+    "./assert-never": "./src/assert-never.ts",
+    "./missing-file": "./src/missing-file.ts"
+  },
+  "dependencies": {
+    "@praha/byethrow": "0.13.0",
+    "pixelmatch": "8.0.0",
+    "pngjs": "7.0.0",
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
+  }
+}

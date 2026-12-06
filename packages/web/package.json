@@ -1,0 +1,9 @@
+{
+  "name": "@vg/web",
+  "license": "AGPL-3.0-only",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@vg/shared": "workspace:*"
+  }
+}

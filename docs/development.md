@@ -9,41 +9,51 @@ visual-guardian のコードを書く人とレビューする人に向けて、�
 - パッケージ管理は pnpm で、版は `package.json` の `packageManager` に固定している。npm と npx は使わない。
 - 公開から 1 週間（10080 分）経っていない版は、`pnpm-workspace.yaml` の `minimumReleaseAge` で、推移的な依存まで入らない。
   公開直後に乗っ取られた版を入れる事故を、依存の全体で止めるためである。
-- 依存は `pnpm add -E <名前>@<版>` で、版を固定して足す。
+- 依存は、使うパッケージに `pnpm --filter @vg/<パッケージ> add -E <名前>@<版>` で、版を固定して足す。ルートの package.json には、型検査の道具（typescript と型定義）だけを置く。
 - GitHub Actions の外部の action は commit SHA で参照し、版をコメントに残す。
 
 ```sh
 pnpm install
-pnpm exec playwright install chromium   # 初回だけ
+pnpm --filter @vg/capture exec playwright install chromium   # 初回だけ
 pnpm typecheck
 pnpm test                               # 全体で 1 分ほど。撮影のテストが Chromium を動かす
-node --test test/diff.test.ts           # 1 ファイルだけ
+node --test packages/shared/test/diff.test.ts   # 1 ファイルだけ
 ```
 
 ## コードの配置
 
-`src/` は処理の段階ごとに 1 ファイルにしている。
+pnpm workspace で、3 つのパッケージに分けている。
+パッケージをまたぐ import は `@vg/shared/<名前>`（`packages/shared/package.json` の `exports`）で、パッケージの中の import は相対パスで `.ts` まで書く。
+tsconfig の `paths` は使わない。Node が解釈しないためである。
+
+- `packages/shared`：撮影ジョブ・取り込み・画面で共通に使うもの
+- `packages/capture`：ブラウザを動かす撮影。`src/poc/` は POC のコマンド（`pnpm vg`・`pnpm check:config`）だけが使うもの
+- `packages/web`：画面
+
+各パッケージの中は、処理の段階ごとに 1 ファイルにしている。
 入出力の欄には、呼び出す先で行うものも含める。
 
 | ファイル | 役割 | 入出力 |
 |---|---|---|
-| `config.ts` | サイト設定のスキーマと読み込み | ファイルを読む |
-| `urls.ts` | サイトマップの取得と解析、撮る URL の選び方 | 通信する |
-| `browser.ts` | ブラウザの起動と、書き込みの通信を止める設定 | ブラウザ |
-| `shoot.ts` | 1 ページずつ開いて安定するまで撮る | ブラウザ |
-| `diff.ts` | 2 枚の画像の比較と、変化の領域の算出 | 無し |
-| `judge.ts` | ページの結果、見つからなくなったページ、採用で行うことの判定 | 無し |
-| `result.ts` | ページの結果と run の結果の型、結果の並び | 無し |
-| `run-id.ts` | `runId`（日本時間の `YYYYMMDD-HHmmss`）の型、組み立て、文字列の検査 | 無し |
-| `baseline-key.ts` | 基準画像の鍵の型と組み立て | 無し |
-| `missing-file.ts` | ファイルかフォルダが無い（ENOENT）例外かどうかの判定 | 無し |
-| `assert-never.ts` | 判別共用体の枝を全て扱ったことを確かめる関数 | 無し |
-| `run.ts` | 撮る、比べる、結果を書くまでの流れ | ファイルを読み書きする、ブラウザ、通信する |
-| `store.ts` | `data/` の置き場所、基準画像、採用（adopt） | ファイルを読み書きする |
-| `report.ts` | 結果の画面（`report.html`）の組み立て | 無し |
-| `notify.ts` | 通知の文と終了コード、Mattermost への投稿 | 通信する、標準出力 |
-| `cli.ts` | コマンドの入口 | ファイルを読み書きする、ブラウザ、通信する、標準出力 |
-| `check-config.ts` | サイト設定を検証するコマンドの入口 | ファイルを読む、標準出力 |
+| `shared/src/config.ts` | サイト設定のスキーマと読み込み | ファイルを読む |
+| `shared/src/diff.ts` | 2 枚の画像の比較と、変化の領域の算出 | 無し |
+| `shared/src/missing-file.ts` | ファイルかフォルダが無い（ENOENT）例外かどうかの判定 | 無し |
+| `shared/src/assert-never.ts` | 判別共用体の枝を全て扱ったことを確かめる関数 | 無し |
+| `capture/src/urls.ts` | サイトマップの取得と解析、撮る URL の選び方 | 通信する |
+| `capture/src/browser.ts` | ブラウザの起動と、書き込みの通信を止める設定 | ブラウザ |
+| `capture/src/shoot.ts` | 1 ページずつ開いて安定するまで撮る | ブラウザ |
+| `capture/src/poc/judge.ts` | ページの結果、見つからなくなったページ、採用で行うことの判定 | 無し |
+| `capture/src/poc/result.ts` | ページの結果と run の結果の型、結果の並び | 無し |
+| `capture/src/poc/run-id.ts` | `runId`（日本時間の `YYYYMMDD-HHmmss`）の型、組み立て、文字列の検査 | 無し |
+| `capture/src/poc/baseline-key.ts` | 基準画像の鍵の型と組み立て | 無し |
+| `capture/src/poc/run.ts` | 撮る、比べる、結果を書くまでの流れ | ファイルを読み書きする、ブラウザ、通信する |
+| `capture/src/poc/store.ts` | `data/` の置き場所、基準画像、採用（adopt） | ファイルを読み書きする |
+| `capture/src/poc/report.ts` | 結果の画面（`report.html`）の組み立て | 無し |
+| `capture/src/poc/notify.ts` | 通知の文と終了コード、Mattermost への投稿 | 通信する、標準出力 |
+| `capture/src/poc/cli.ts` | コマンドの入口 | ファイルを読み書きする、ブラウザ、通信する、標準出力 |
+| `capture/src/poc/check-config.ts` | サイト設定を検証するコマンドの入口 | ファイルを読む、標準出力 |
+
+テストは各パッケージの `test/` に置く（`capture/test/poc/` は `src/poc/` のテスト）。
 
 サイト設定は `config/sites/`、撮った画像と結果は `data/` に置く。
 どちらも顧客の名前や URL を含むので、git の管理から外している（`config/sites/example.yaml` だけを管理する）。
@@ -64,7 +74,7 @@ kamae-ts は、関数型のドメインモデリングの原則を Claude Code �
 - **予想される失敗は Result 型で返す**：サイトマップを取得できなかった、設定が規則に合わない、のように、利用者に伝えて扱いを決める失敗は Result 型で返す。
   Result 型には [byethrow](https://github.com/praha-inc/byethrow) を使う。
   Result をただのオブジェクトと関数で扱うので、kamae の「クラスを避ける」とそろうためである。
-  `package.json` にまだ無ければ、Result を返す変更で足す。
+  使うパッケージの `package.json` にまだ無ければ、Result を返す変更で足す。
   1 ページの撮影は、ページの失敗（タイムアウトを含む）と 5xx なら 2 回まで再試行する。
   `docs/poc.md` 3.2-7 で「それでも失敗したら、5xx は `http_error`、それ以外は `error` にして次のページへ進む」と決めているので、その失敗は例外にせずページの結果にする。
   ファイルが壊れている、のような予想していない失敗は例外のまま投げ、`cli.ts` の入口で受ける。
