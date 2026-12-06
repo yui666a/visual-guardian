@@ -39,9 +39,10 @@ test("設定の置き場所を読めなければ終了コード 1", async (t) =>
   assert.equal(r.status, 1);
 });
 
-test("*.yaml が 1 つも無ければ（.yml は数えない）終了コード 1", async (t) => {
-  const r = await checkConfig(t, { "corp1.yml": valid });
+test("*.yaml が 1 つも無ければ終了コード 1（.yml・.YAML は数えず、拡張子の誤りとして NG にする）", async (t) => {
+  const r = await checkConfig(t, { "corp1.yml": valid, "corp2.YAML": valid });
   assert.match(r.stderr, /config\/sites にサイト設定（\*\.yaml）がありません/);
+  for (const f of ["corp1.yml", "corp2.YAML"]) assert.match(r.stderr, new RegExp(`^NG {3}config/sites/${f.replace(".", "\\.")}\\n拡張子は \\.yaml にしてください$`, "m"), f);
   assert.equal(r.status, 1);
 });
 
@@ -105,7 +106,7 @@ test("check と build は、--sites と --users で読む場所を変えられ�
 });
 
 test("build は example.yaml を除いたサイトを id の順に、既定値を補って、対応表をメールの順に書く", async (t) => {
-  const files = { "example.yaml": JSON.stringify({ ...site, id: "example" }), "corp2.yaml": JSON.stringify({ ...site, id: "corp2" }), "corp1.yaml": valid };
+  const files = { "example.yaml": JSON.stringify({ ...site, id: "example" } as const satisfies SiteInput), "corp2.yaml": JSON.stringify({ ...site, id: "corp2" } as const satisfies SiteInput), "corp1.yaml": valid };
   const { cwd, status, stdout } = await vgConfig(t, ["build", "--out", "sites.json"], { files, users: `users:\n  b@example.com: ${ID_B}\n  a@example.com: ${ID_A}\n` });
   assert.equal(status, 0);
   assert.match(stdout, /^sites\.json に 2 サイトを書きました$/m);
@@ -121,7 +122,8 @@ test("build は example.yaml を除いたサイトを id の順に、既定値�
 test("build は、対応表が無い・example.yaml のほかにサイトが無い・検証が通らないときは書かずに終了コード 1", async (t) => {
   const cases: [string, Setup, RegExp][] = [
     ["対応表が無い", { files: { "corp1.yaml": valid } }, /対応表のファイルがありません/],
-    ["example だけ", { files: { "example.yaml": JSON.stringify({ ...site, id: "example" }) }, users: "users: {}\n" }, /example\.yaml のほかにサイト設定がありません/],
+    ["example だけ", { files: { "example.yaml": JSON.stringify({ ...site, id: "example" } as const satisfies SiteInput) }, users: "users: {}\n" }, /example\.yaml のほかにサイト設定がありません/],
+    [".yml のサイトがある", { files: { "corp1.yaml": valid, "corp2.yml": valid }, users: "users: {}\n" }, /検証が通らない設定があります/],
     ["検証が通らない", { files: { "corp1.yaml": valid, "corp00.yaml": invalid }, users: "users: {}\n" }, /検証が通らない設定があります/],
     ["対応表が壊れている", { files: { "corp1.yaml": valid }, users: "users: [" }, /検証が通らない設定があります/],
     ["置き場所が無い", { users: "users: {}\n" }, /検証が通らない設定があります/],
@@ -153,4 +155,20 @@ test("config に余分な引数があれば（--sites を書き忘れたなど�
   const r = await vgConfig(t, ["check", "other"], { files: { "corp1.yaml": valid } });
   assert.match(r.stderr, /^使い方:/);
   assert.equal(r.status, 2);
+});
+
+test("対応表がリンク切れのときは、無いものとして扱わずに NG", async (t) => {
+  const { cwd } = await vgConfig(t, ["check"], { files: { "corp1.yaml": valid } });
+  await symlink("/nonexistent-vg/users.yaml", join(cwd, "config/mattermost-users.yaml"));
+  const r = spawnSync(process.execPath, [script, "config", "check"], { cwd, encoding: "utf8" });
+  assert.match(r.stderr, /^NG {3}config\/mattermost-users\.yaml\n.*ENOENT/m);
+  assert.equal(r.status, 1);
+});
+
+test("サイト設定の置き場所がフォルダでないときは、読めない理由を出して終了コード 1", async (t) => {
+  const { cwd } = await vgConfig(t, ["check"], { files: { "corp1.yaml": valid } });
+  await writeFile(join(cwd, "not-dir"), "x");
+  const r = spawnSync(process.execPath, [script, "config", "check", "--sites", "not-dir"], { cwd, encoding: "utf8" });
+  assert.match(r.stderr, /^NG {3}not-dir を読めません: .*ENOTDIR/m);
+  assert.equal(r.status, 1);
 });

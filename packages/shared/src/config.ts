@@ -1,4 +1,4 @@
-import { readFile, readdir } from "node:fs/promises";
+import { lstat, readFile, readdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { Result } from "@praha/byethrow";
 import { parse } from "yaml";
@@ -38,9 +38,11 @@ const headerNameSchema = z.string().regex(/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/);
 const isOriginString = (v: string): boolean => URL.canParse(v) && new URL(v).origin === v;
 const httpsOriginSchema = z.string().refine((v) => isOriginString(v) && v.startsWith("https://"), "https の origin を書いてください（末尾の / なし、host は小文字、IDN は punycode）");
 
-// 「/ で始まる」で判定しないのは、scheme を省いた //host/ が別の origin を指すため
-function sameOrigin(v: string, baseUrl: string): boolean {
-  return URL.canParse(baseUrl) && URL.canParse(v, baseUrl) && new URL(v, baseUrl).origin === new URL(baseUrl).origin;
+// 「/ で始まる」で判定しないのは、scheme を省いた //host/ が別の origin を指すため。
+// baseUrl が読めないときに違うとしないのは、baseUrl の誤りに加えて、正しく書いた項目にも誤りを出さないため
+function differsFrom(v: string, baseUrl: string): boolean {
+  if (!URL.canParse(baseUrl)) return false;
+  return !(URL.canParse(v, baseUrl) && new URL(v, baseUrl).origin === new URL(baseUrl).origin);
 }
 
 function isOriginOnly(s: string): boolean {
@@ -149,8 +151,8 @@ const siteSchema = z
       if (!e) continue;
       const releaseEnv = s.kind === "app" && env === "stg";
       if (e.versionHeader !== undefined && !releaseEnv) issue(["environments", env, "versionHeader"], "versionHeader は kind: app の stg にだけ書けます");
-      if (s.pages.sitemap !== undefined && !sameOrigin(s.pages.sitemap, e.baseUrl)) issue(["pages", "sitemap"], `sitemap は ${env} の baseUrl と同じ origin にしてください`);
-      if (e.versionUrl !== undefined && !sameOrigin(e.versionUrl, e.baseUrl)) issue(["environments", env, "versionUrl"], "versionUrl は baseUrl と同じ origin にしてください");
+      if (s.pages.sitemap !== undefined && differsFrom(s.pages.sitemap, e.baseUrl)) issue(["pages", "sitemap"], `sitemap は ${env} の baseUrl と同じ origin にしてください`);
+      if (e.versionUrl !== undefined && differsFrom(e.versionUrl, e.baseUrl)) issue(["environments", env, "versionUrl"], "versionUrl は baseUrl と同じ origin にしてください");
       if (e.basicAuthSecret !== undefined && !isSecretFor(e.basicAuthSecret, s.id, env)) issue(["environments", env, "basicAuthSecret"], `シークレット名は vg-${s.id}-${env}- で始めてください`);
       const origins = new Set(URL.canParse(e.baseUrl) ? [new URL(e.baseUrl).origin] : []);
       e.apiOrigins.forEach((a, i) => {
@@ -162,7 +164,7 @@ const siteSchema = z
         if (a.versionHeader !== undefined && !releaseEnv) issue(["environments", env, "apiOrigins", i, "versionHeader"], "versionHeader は kind: app の stg にだけ書けます");
       });
       e.expectedErrors.forEach((x, i) => {
-        if (x.origin !== undefined && !(isOriginString(x.origin) && origins.has(x.origin))) {
+        if (x.origin !== undefined && URL.canParse(e.baseUrl) && !(isOriginString(x.origin) && origins.has(x.origin))) {
           issue(["environments", env, "expectedErrors", i, "origin"], "origin は baseUrl の origin か apiOrigins のどれかを書いてください");
         }
       });
@@ -170,7 +172,7 @@ const siteSchema = z
         if (!isSecretFor(secretName(r.secret, env), s.id, env)) issue(["roles", i, "secret"], `${env} のシークレット名が vg-${s.id}-${env}- で始まりません（環境は {env} と書けます）`);
         for (const key of ["url", "postUrl"] as const) {
           const v = r.login[key];
-          if (v !== undefined && !sameOrigin(v, e.baseUrl)) issue(["roles", i, "login", key], `${env} の baseUrl と同じ origin にしてください`);
+          if (v !== undefined && differsFrom(v, e.baseUrl)) issue(["roles", i, "login", key], `${env} の baseUrl と同じ origin にしてください`);
         }
       });
     }
@@ -257,9 +259,6 @@ export async function loadSiteById(dir: string, id: string): Result.ResultAsync<
   }
 }
 
-export async function listSiteFiles(dir: string): Promise<string[]> {
-  return (await readdir(dir)).filter((f) => f.endsWith(".yaml")).map((f) => join(dir, f));
-}
 
 export const MATTERMOST_USERS_PATH = "config/mattermost-users.yaml";
 export const EXAMPLE_SITE_FILE = "example.yaml";
@@ -272,18 +271,24 @@ export type MattermostUsers = Readonly<Record<string, string>>;
 
 export type SiteFileCheck = Readonly<{ kind: "ok"; file: string; site: SiteConfig } | { kind: "ng"; file: string; text: string }>;
 export type UsersCheck = Readonly<{ kind: "ok"; users: MattermostUsers } | { kind: "missing" } | { kind: "ng"; text: string }>;
-export type ConfigCheck = Readonly<{
-  /** 置き場所を読めなければ undefined。 */
-  sites: readonly SiteFileCheck[] | undefined;
-  users: UsersCheck;
-}>;
+export type SitesCheck = Readonly<{ kind: "unreadable"; text: string } | { kind: "listed"; files: readonly SiteFileCheck[] }>;
+export type ConfigCheck = Readonly<{ sites: SitesCheck; users: UsersCheck }>;
 
 const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 export async function checkConfig(sitesDir: string, usersPath: string): Promise<ConfigCheck> {
-  const files = await listSiteFiles(sitesDir).catch(() => undefined);
-  const sites = files && (await Promise.all(files.map(checkSiteFile)));
-  return { sites, users: await checkUsers(usersPath) };
+  return { sites: await checkSites(sitesDir), users: await checkUsers(usersPath) };
+}
+
+async function checkSites(dir: string): Promise<SitesCheck> {
+  const names = await readdir(dir).catch((e: unknown) => errorText(e));
+  if (typeof names === "string") return { kind: "unreadable", text: names };
+  // .yaml 以外の拡張子の YAML を数えずに済ませないのは、build でそのサイトが黙って本番の世代から消えるため
+  const misnamed = names
+    .filter((f) => /\.ya?ml$/i.test(f) && !f.endsWith(".yaml"))
+    .map((f) => ({ kind: "ng", file: join(dir, f), text: "拡張子は .yaml にしてください" }) as const);
+  const files = await Promise.all(names.filter((f) => f.endsWith(".yaml")).map((f) => checkSiteFile(join(dir, f))));
+  return { kind: "listed", files: [...misnamed, ...files] };
 }
 
 async function checkSiteFile(file: string): Promise<SiteFileCheck> {
@@ -301,19 +306,20 @@ async function checkUsers(path: string): Promise<UsersCheck> {
   try {
     text = await readFile(path, "utf8");
   } catch (e) {
-    if (isMissingFile(e)) return { kind: "missing" };
-    return { kind: "ng", text: errorText(e) };
+    // リンク切れを「無い」としないのは、build の「users: {} のファイルを置く」の案内で、リンクを置き換えさせないため
+    const exists = await lstat(path).then(() => true, () => false);
+    return isMissingFile(e) && !exists ? { kind: "missing" } : { kind: "ng", text: errorText(e) };
   }
   const parsed = Result.pipe(parseYaml(text), Result.andThen((v) => {
     const r = mattermostUsersSchema.safeParse(v);
-    return r.success ? Result.succeed(r.data.users) : Result.fail({ kind: "broken_yaml" as const, message: JSON.stringify(r.error.issues, null, 2) });
+    return r.success ? Result.succeed(r.data.users) : Result.fail({ kind: "invalid_users" as const, message: JSON.stringify(r.error.issues, null, 2) });
   }));
   return Result.isSuccess(parsed) ? { kind: "ok", users: parsed.value } : { kind: "ng", text: parsed.error.message };
 }
 
 // 対応表が無いことは問わない。CI の端末には対応表が無いため
 export const checkPassed = (c: ConfigCheck): boolean =>
-  c.sites !== undefined && c.sites.length > 0 && c.sites.every((s) => s.kind === "ok") && c.users.kind !== "ng";
+  c.sites.kind === "listed" && c.sites.files.length > 0 && c.sites.files.every((s) => s.kind === "ok") && c.users.kind !== "ng";
 
 export type SitesBundle = Readonly<{ sites: readonly SiteConfig[]; mattermostUsers: MattermostUsers }>;
 
@@ -336,7 +342,7 @@ export function bundleErrorText(e: BundleError): string {
 export function buildBundle(c: ConfigCheck): Result.Result<SitesBundle, BundleError> {
   if (!checkPassed(c)) return Result.fail({ kind: "check_failed" });
   if (c.users.kind !== "ok") return Result.fail({ kind: "users_missing" });
-  const sites = (c.sites ?? []).flatMap((s) => (s.kind === "ok" && basename(s.file) !== EXAMPLE_SITE_FILE ? [s.site] : []));
+  const sites = (c.sites.kind === "listed" ? c.sites.files : []).flatMap((s) => (s.kind === "ok" && basename(s.file) !== EXAMPLE_SITE_FILE ? [s.site] : []));
   if (sites.length === 0) return Result.fail({ kind: "no_sites" });
   const byKey = <T>(entries: [string, T][]) => entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   return Result.succeed({

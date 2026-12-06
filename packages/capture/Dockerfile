@@ -24,6 +24,10 @@ COPY packages/capture/src packages/capture/src
 FROM ${BASE_REPO}/vg-capture-base@${BASE_DIGEST}
 WORKDIR /app
 COPY --from=deps /app /app
+# ベースイメージのブラウザがこの Playwright の版で起動することを、撮影と同じ headless の起動でビルドの時点で確かめる。
+# 版がずれると、気づけるのがデプロイの疎通確認（Terraform の apply の後）になるため。
+# ビルドの中は root なので sandbox を付けない（sandbox 付きの起動は、実行時の --self-check で確かめる）
+RUN cd packages/capture && node --input-type=module -e "import { chromium } from 'playwright'; const b = await chromium.launch(); await b.close();"
 # 撮るサイトの JS は信頼しない入力なので、root で動かさず、Chromium の sandbox を使う（https://playwright.dev/docs/docker ）
 USER pwuser
 CMD ["node", "packages/capture/src/main.ts"]

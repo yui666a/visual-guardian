@@ -8,9 +8,14 @@ if (!(seconds <= 3600)) {
   console.error(`--sleep は 0〜3600 の整数で指定してください: ${arg}`);
   process.exit(2);
 }
-if (process.env.PORT) {
+const port = process.env.PORT;
+if (port !== undefined && port !== "" && !(/^\d+$/.test(port) && Number(port) <= 65535)) {
+  console.error(`PORT は 0〜65535 の整数で指定してください: ${port}`);
+  process.exit(2);
+}
+if (port) {
   const server = createServer((_req, res) => res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }).end("ok"));
-  server.listen(Number(process.env.PORT), () => console.log(`listening on ${server.address().port}`));
+  server.listen(Number(port), () => console.log(`listening on ${server.address().port}`));
   process.once("SIGTERM", () => server.close());
 } else {
   setTimeout(() => console.log("ok"), seconds * 1000);

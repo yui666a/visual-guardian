@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import type { Env, SiteConfig, Viewport } from "./config.ts";
 import type { Region } from "./diff.ts";
 
-// ID を素の string にし、文書を状態ごとの判別共用体に分けていないのは、Firestore を読む境界のスキーマを作る P2 で、実際の読み書きに合わせて決めるため
+// ID を素の string にし、文書を状態ごとの判別共用体に分けていないのは、Firestore を読む境界のスキーマを作る P2 で、実際の読み書きに合わせて決めるため。
+// 可変の配列（healthIssues・blockedRequests・ignoreCandidates・console・failedResources）の要素を string にしているのも仮で、P2 で manifest の型と一緒に決める
 
 // @google-cloud/firestore の Timestamp を import しないのは、P1 ではまだ Firestore を使わず依存を足さないため。読み書きする P2 で置き換える
 export type Timestamp = Readonly<{ toMillis(): number }>;
@@ -190,7 +191,8 @@ export type ShardLock = Readonly<{ runId: string; workflowExecution: string; job
 export type DataClass = SiteConfig["dataClass"];
 export type ArtifactImage = "shot" | "base" | "diff";
 
-// 組み立ての関数が値を検査しないのは、入る値（サイト id・ロール id・runId・実行名）が、設定のスキーマと vg-run の入力検証を通ったものだけであるため
+// 組み立ての関数が値を検査しないのは、入る値（サイト id・ロール id・runId・実行名）が、設定のスキーマと vg-run の入力検証を通ったものだけであるため。
+// deploymentId の uiKey は vg-run を通らないので、呼び出す側（vg-web）が ^ui-[0-9a-f-]{36}$ で確かめてから渡す
 
 export const pageKey = (url: string): string => {
   const u = new URL(url);
@@ -208,7 +210,8 @@ export const deploymentId = (siteId: string, uiKey: string): string => `${siteId
 export const DEPLOY_LOCK_PATH = "systemLocks/deploy";
 
 export const captureConfigPath = (siteId: string, runId: string): string => `${siteId}/in/runs/${runId}/config.json`;
-export const captureOutDir = (siteId: string, runId: string, jobExecution: string, shardId: string): string => `${siteId}/out/runs/${runId}/${jobExecution}/${shardId}/`;
+// shardId を引数で受けないのは、別のサイトのシャードを自サイトの managed folder の下に組み立てられないようにするため
+export const captureOutDir = (siteId: string, runId: string, jobExecution: string, env: Env): string => `${siteId}/out/runs/${runId}/${jobExecution}/${shardId(siteId, env)}/`;
 export const captureManifestPath = (outDir: string): string => `${outDir}manifest.json`;
 export const captureRequestsPath = (outDir: string): string => `${outDir}requests.ndjson`;
 export const captureImagePath = (outDir: string, p: Pick<PageRef, "pageKey" | "role" | "viewport">): string => `${outDir}${p.pageKey}_${p.role}_${p.viewport}.png`;

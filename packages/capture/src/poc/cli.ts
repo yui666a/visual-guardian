@@ -19,6 +19,8 @@ const USAGE = `使い方:
 
 const { positionals, values } = parseArgs({ allowPositionals: true, options: { site: { type: "string" }, run: { type: "string" }, sites: { type: "string" }, users: { type: "string" }, out: { type: "string" } } });
 const [command, subcommand] = positionals;
+// run と adopt で config のオプションを黙って無視しないのは、--sites で別の置き場所を読んだつもりでも config/sites を撮るため
+const configOptionGiven = values.sites !== undefined || values.users !== undefined || values.out !== undefined;
 
 // run のフォルダを作る前に止まったときは、途中で止まった run が無いので、やり直しの案内を出さない
 let runStarted = false;
@@ -34,7 +36,7 @@ try {
 }
 
 async function main(): Promise<void> {
-  if (command === "run" && values.site) {
+  if (command === "run" && values.site && !configOptionGiven) {
     const loaded = await loadSiteById(SITES_DIR, values.site);
     if (Result.isFailure(loaded)) return stop(siteErrorText(loaded.error));
     const shootable = pocSite(loaded.value);
@@ -46,7 +48,7 @@ async function main(): Promise<void> {
     const posted = await notify(buildMessage(result), notifyEnv.value);
     console.log(`結果の画面: ${join(runDir(site.id, result.runId), "report.html")}`);
     process.exitCode = exitCode(result, posted);
-  } else if (command === "adopt" && values.site && values.run) {
+  } else if (command === "adopt" && values.site && values.run && !configOptionGiven) {
     const loaded = await loadSiteById(SITES_DIR, values.site);
     if (Result.isFailure(loaded)) return stop(siteErrorText(loaded.error));
     const site = loaded.value;
@@ -73,9 +75,10 @@ async function checkConfigAndPrint(whenUsersMissing: string): Promise<ConfigChec
   const sitesDir = values.sites ?? SITES_DIR;
   const usersPath = values.users ?? MATTERMOST_USERS_PATH;
   const c = await checkConfig(sitesDir, usersPath);
-  if (c.sites === undefined) console.error(`NG   ${sitesDir} を読めません`);
-  else if (c.sites.length === 0) console.error(`NG   ${sitesDir} にサイト設定（*.yaml）がありません`);
-  for (const s of c.sites ?? []) {
+  if (c.sites.kind === "unreadable") console.error(`NG   ${sitesDir} を読めません: ${c.sites.text}`);
+  const files = c.sites.kind === "listed" ? c.sites.files : [];
+  if (c.sites.kind === "listed" && !files.some((s) => s.file.endsWith(".yaml"))) console.error(`NG   ${sitesDir} にサイト設定（*.yaml）がありません`);
+  for (const s of files) {
     if (s.kind === "ok") console.log(`ok   ${s.file}`);
     else console.error(`NG   ${s.file}\n${s.text}`);
   }

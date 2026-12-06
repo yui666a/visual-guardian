@@ -34,7 +34,7 @@ POC は手元の端末で手動で動かす。毎日の自動実行は試さな�
 
 ### 3.1 サイト設定
 
-> 設定の書式は v1 の書式（`docs/spec.md` §4.1）に移した。POC は `environments.prod` の `baseUrl` を撮り、v1 だけの項目（`roles` など）は使わない。移し方は README にある。この節の例は、POC を作ったときの書式の記録である。
+> 設定の書式は v1 の書式（`docs/spec.md` §4.1）に移した。POC は `environments.prod` の `baseUrl` を撮る。`kind` はサイトマップの扱いを変える（`wordpress` は既定で `/wp-sitemap.xml` を読み、`app` は `include` だけを撮る）。使わない項目は README に挙げている。移し方は README にある。この節の例は、POC を作ったときの書式の記録である。
 
 `config/sites/<id>.yaml`（`example.yaml` 以外は git の管理外）に書き、zod の strict スキーマで検証する。次の例の値が既定値である（`id`・`name`・`baseUrl` と、`sitemap` か `include` の少なくとも一方は必須）。
 

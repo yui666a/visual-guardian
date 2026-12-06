@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  artifactImagePath, artifactRequestsPath, captureConfigPath, captureOutDir,
+  artifactImagePath, artifactRequestsPath, baselineKey, baselineObjectPath, captureConfigPath, captureOutDir, DEPLOY_LOCK_PATH, resultId,
   CONFIG_ACTIVE_PATH, configGenerationPath, pageKey, type PageRef,
 } from "../src/models.ts";
 
@@ -23,7 +23,7 @@ const page = { siteId: "corphp", env: "prod", role: "anon", viewport: "desktop",
 // infra の managed folder（{siteId}/in/・{siteId}/out/）と、vg-cap-<siteId> への付与が、この形を前提にしている
 test("capture バケットは、入力を {siteId}/in/ に、撮影ジョブの出力を {siteId}/out/ の実行名とシャードの下に置く", () => {
   assert.equal(captureConfigPath("corphp", "daily-20261207-1"), "corphp/in/runs/daily-20261207-1/config.json");
-  const out = captureOutDir("corphp", "daily-20261207-1", "vg-cap-corphp-abc12", "corphp_prod");
+  const out = captureOutDir("corphp", "daily-20261207-1", "vg-cap-corphp-abc12", "prod");
   assert.equal(out, "corphp/out/runs/daily-20261207-1/vg-cap-corphp-abc12/corphp_prod/");
 });
 
@@ -43,4 +43,16 @@ test("artifacts バケットは、dataClass を先頭に置く", () => {
 test("config バケットは、世代を sites/{世代}.json に、今の世代を sites/active に置く", () => {
   assert.equal(configGenerationPath("0f8e"), "sites/0f8e.json");
   assert.equal(CONFIG_ACTIVE_PATH, "sites/active");
+});
+
+// baselines と承認は消えないので、この形が変わると、全ての基準画像が「新しいページ」と「見つからなくなったページ」に分かれる
+test("resultId と baselineKey は {siteId}_{env}_{role}_{viewport}_{pageKey}、基準画像は {siteId}/{env}/{role}/{viewport}/{pageKey}/v{版}.png", () => {
+  assert.equal(resultId(page), "corphp_prod_anon_desktop_0123456789abcdef");
+  assert.equal(baselineKey(page), resultId(page));
+  assert.equal(baselineObjectPath(page, 3), "corphp/prod/anon/desktop/0123456789abcdef/v3.png");
+});
+
+// scripts/deploy.sh がこの文書でデプロイのロックを取り、prepare が読む
+test("デプロイのロックは systemLocks/deploy", () => {
+  assert.equal(DEPLOY_LOCK_PATH, "systemLocks/deploy");
 });

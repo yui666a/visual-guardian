@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { Result } from "@praha/byethrow";
 import type { Browser, BrowserContext } from "playwright";
 import { launch, newContext, type NetLog, type ShootSite } from "../src/browser.ts";
 import { shootPage, type Shot } from "../src/shoot.ts";

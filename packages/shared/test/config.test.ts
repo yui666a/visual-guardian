@@ -38,26 +38,28 @@ const failsWith = async (loaded: Result.ResultAsync<SiteConfig, LoadSiteByIdErro
   assert.match(siteErrorText(r.error), text, label);
 };
 
-test("§4.1 の例の設定が通る", () => {
-  accepts({
-    id: "biz", name: "業務システム", kind: "app", dataClass: "confidential",
-    environments: {
-      stg: {
-        baseUrl: STG, basicAuthSecret: "vg-biz-stg-basic", versionUrl: "/version.txt", versionHeader: "X-App-Version",
-        apiOrigins: [{ origin: "https://api.stg.biz.example.co.jp", versionHeader: "X-Api-Version" }],
-        expectedErrors: [{ origin: "https://api.stg.biz.example.co.jp", method: "GET", path: "/api/notifications", status: 404 }],
-      },
-      prod: { baseUrl: "https://biz.example.co.jp" },
+const specExample = {
+  id: "biz", name: "業務システム", kind: "app", dataClass: "confidential",
+  environments: {
+    stg: {
+      baseUrl: STG, basicAuthSecret: "vg-biz-stg-basic", versionUrl: "/version.txt", versionHeader: "X-App-Version",
+      apiOrigins: [{ origin: "https://api.stg.biz.example.co.jp", versionHeader: "X-Api-Version" }],
+      expectedErrors: [{ origin: "https://api.stg.biz.example.co.jp", method: "GET", path: "/api/notifications", status: 404 }],
     },
-    pages: { include: ["/dashboard", "/customers", "/orders"], maxPages: 100 },
-    viewports: ["desktop", "mobile"],
-    ignore: [{ selector: ".last-login-at" }, { selector: ".news-list", mode: "remove" }],
-    allowPost: [{ path: "/graphql", graphql: { operations: ["SearchCustomers", "ListOrders"] } }, { path: "/api/search", form: { field: "action", values: ["search"] } }],
-    block: { hosts: ["stats.example.co.jp"], paths: ["/wp-json/analytics/"] },
-    keepAllImages: false, notify: true, fixedClock: true,
-    roles: [{ id: "admin", label: "管理者", secret: "vg-biz-{env}-admin", login: { url: "/login", postUrl: "/session", username: "#email", password: "#password", submit: "button[type=submit]", success: "nav .user-menu" } }],
-    threshold: { minRegionPx: 400, maxHeightPx: { desktop: 27000, mobile: 60000, tablet: 48000 } },
-  });
+    prod: { baseUrl: "https://biz.example.co.jp" },
+  },
+  pages: { include: ["/dashboard", "/customers", "/orders"], maxPages: 100 },
+  viewports: ["desktop", "mobile"],
+  ignore: [{ selector: ".last-login-at" }, { selector: ".news-list", mode: "remove" }],
+  allowPost: [{ path: "/graphql", graphql: { operations: ["SearchCustomers", "ListOrders"] } }, { path: "/api/search", form: { field: "action", values: ["search"] } }],
+  block: { hosts: ["stats.example.co.jp"], paths: ["/wp-json/analytics/"] },
+  keepAllImages: false, notify: true, fixedClock: true,
+  roles: [{ id: "admin", label: "管理者", secret: "vg-biz-{env}-admin", login: { url: "/login", postUrl: "/session", username: "#email", password: "#password", submit: "button[type=submit]", success: "nav .user-menu" } }],
+  threshold: { minRegionPx: 400, maxHeightPx: { desktop: 27000, mobile: 60000, tablet: 48000 } },
+} as const satisfies SiteInput;
+
+test("§4.1 の例の設定が通る", () => {
+  accepts(specExample);
 });
 
 test("省略した項目に既定値を補い、wordpress のサイトマップの既定は /wp-sitemap.xml", () => {
@@ -77,7 +79,8 @@ test("省略した項目に既定値を補い、wordpress のサイトマップ�
 });
 
 test("既定値を補った後の設定をもう一度通すと、同じ値になる", () => {
-  for (const input of [minimal, app, withRole({})] as const) assert.deepEqual(parsed(parsed(input)), parsed(input));
+  const rich = { ...minimal, threshold: { maxHeightPx: 20000 }, environments: { prod: { baseUrl: BASE, apiOrigins: ["https://api.example.co.jp", { origin: "https://api2.example.co.jp" }] } } } as const satisfies SiteInput;
+  for (const input of [minimal, app, withRole({}), specExample, rich] as const) assert.deepEqual(parsed(parsed(input)), parsed(input));
 });
 
 test("name は空にできない", () => {
@@ -110,6 +113,17 @@ test("id は英小文字と数字だけで 20 文字まで、予約語の all �
   rejectsAt({ ...minimal, id: "a".repeat(21) }, "id");
   rejectsAt({ ...minimal, id: "all" }, "id");
   assert.equal(parsed({ ...minimal, id: "a".repeat(20) }).id, "a".repeat(20));
+});
+
+test("baseUrl が URL として読めなくても例外を投げず、正しく書いた項目には origin の誤りを出さない", () => {
+  const input = {
+    ...app, environments: { stg: { baseUrl: "not a url", versionUrl: "/version.txt", expectedErrors: [{ origin: "https://api.example.co.jp", path: "/a", status: 404 }] } },
+    roles: [role],
+  } as const satisfies SiteInput;
+  const r = parseSite(input);
+  assert.ok(Result.isFailure(r));
+  assert.deepEqual(r.error.issues.map((i) => i.path.join(".")), ["environments.stg.baseUrl"]);
+  rejectsAt(withStg({ versionUrl: "http://[" }), "environments.stg.versionUrl");
 });
 
 test("baseUrl は http(s) の origin だけ", () => {
@@ -158,7 +172,8 @@ test("versionHeader は kind: app の stg にだけ書ける（apiOrigins の ve
 
 test("apiOrigins は https の origin の文字列（末尾の / や大文字の host、既定のポートを書かない）", () => {
   accepts(withProd({ apiOrigins: ["https://api.example.co.jp", "https://api.example.co.jp:8443"] }));
-  for (const o of ["http://api.example.co.jp", "https://api.example.co.jp/", "https://API.example.co.jp", "https://api.example.co.jp:443", "https://api.example.co.jp/v1", "api"]) {
+  accepts(withProd({ apiOrigins: ["https://[::1]", "https://xn--wgv71a.jp"] }));
+  for (const o of ["http://api.example.co.jp", "https://api.example.co.jp/", "https://API.example.co.jp", "https://api.example.co.jp:443", "https://api.example.co.jp/v1", "api", "https://[0:0::1]", "https://日本.jp"]) {
     rejectsAt(withProd({ apiOrigins: [o] }), "environments.prod.apiOrigins.0");
   }
 });
@@ -166,6 +181,7 @@ test("apiOrigins は https の origin の文字列（末尾の / や大文字の
 test("expectedErrors は baseUrl か apiOrigins の origin の、HTTP メソッドとパスと 400〜599 のステータス", () => {
   const api = "https://api.example.co.jp";
   accepts(withProd({ apiOrigins: [api], expectedErrors: [{ path: "/a", status: 400 }, { origin: BASE, method: "GET", path: "/b", status: 599 }, { origin: api, path: "/c", status: 404 }] }));
+  accepts(withProd({ apiOrigins: [{ origin: api }], expectedErrors: [{ origin: api, path: "/c", status: 404 }] }));
   const at = (x: unknown) => rejectsAt({ ...minimal, environments: { prod: { baseUrl: BASE, expectedErrors: [x] } } }, "environments.prod.expectedErrors.0" + (typeof x === "object" && x && "origin" in x ? ".origin" : ""));
   at({ origin: api, path: "/a", status: 404 });
   at({ origin: `${BASE}/`, path: "/a", status: 404 });
@@ -288,6 +304,7 @@ test("画面幅 × maxHeightPx は MAX_PIXELS まで（viewports に無い画面
   rejectsAt({ ...minimal, threshold: { maxHeightPx: { desktop: 0 } } }, "threshold.maxHeightPx");
   rejectsAt({ ...minimal, threshold: { maxHeightPx: { desktop: 1.5 } } }, "threshold.maxHeightPx");
   rejectsAt({ ...minimal, threshold: { maxHeightPx: 0 } }, "threshold.maxHeightPx");
+  rejectsAt({ ...minimal, threshold: { maxHeightPx: 1.5 } }, "threshold.maxHeightPx");
 });
 
 test("設定ファイルが無いときは、置き場所を確かめるよう案内する", async () => {
@@ -356,7 +373,7 @@ const siteOf = (id: string) => parsed({ ...minimal, id, name: id });
 
 test("サイトは読んだ順ではなく id の順に、対応表はメールの順に並べる", () => {
   const check = {
-    sites: [{ kind: "ok", file: "s/b.yaml", site: siteOf("b") }, { kind: "ok", file: "s/a.yaml", site: siteOf("a") }],
+    sites: { kind: "listed", files: [{ kind: "ok", file: "s/b.yaml", site: siteOf("b") }, { kind: "ok", file: "s/a.yaml", site: siteOf("a") }] },
     users: { kind: "ok", users: { "z@example.com": "z".repeat(26), "a@example.com": "a".repeat(26) } },
   } as const satisfies ConfigCheck;
   const b = Result.unwrap(buildBundle(check));

@@ -19,7 +19,7 @@ Node 24.12 以上（TypeScript を型ストリップで直接動かします）�
 pnpm check:config
 ```
 
-POC が撮るのは `environments.prod`（本番）だけです。基準画像をサイトごとに 1 組しか持たず、環境で分けていないためです。`prod` の無いサイトは、撮る前に止まります。v1 の項目のうち、`roles`（ログイン）、`basicAuthSecret`、`versionUrl`・`versionHeader`、`apiOrigins`・`expectedErrors`、`allowPost`、`keepAllImages`、`notify` は、POC では使いません。`roles` を書いたサイトも、ログインせずに撮ります。
+POC が撮るのは `environments.prod`（本番）だけです。基準画像をサイトごとに 1 組しか持たず、環境で分けていないためです。`prod` の無いサイトは、撮る前に止まります。v1 の項目のうち、`roles`（ログイン）、`basicAuthSecret`、`versionUrl`・`versionHeader`、`apiOrigins`・`expectedErrors`、`allowPost`、`keepAllImages`、`notify`、`dataClass` は、POC では使いません（`confidential` のサイトの画像も `data/` に残ります）。`roles` を書いたサイトも、ログインせずに撮ります。
 
 `example.yaml` はサンプルです。`pnpm check:config` では検証しますが、本番の設定（下の `config build` の出力）には入れません。そのため `example` はサイト id に使えません。
 

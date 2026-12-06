@@ -16,6 +16,12 @@ test("PORT が無ければ（Cloud Run Jobs）、引数にかかわらず ok を
   }
 });
 
+test("PORT が空なら、待ち受けずに Job として ok を出して 0 で終わる", () => {
+  const r = spawnSync(process.execPath, [stub], { encoding: "utf8", env: { ...envWithoutPort, PORT: "" }, timeout: 10_000 });
+  assert.equal(r.stdout, "ok\n");
+  assert.equal(r.status, 0);
+});
+
 test("--sleep=<秒> があれば、その秒数だけ待ってから ok を出す", () => {
   const started = Date.now();
   const r = job("capture", "--sleep=1");
@@ -29,6 +35,14 @@ test("--sleep の値が 0〜3600 の整数でなければ、理由を出して 2
     const r = job(`--sleep=${v}`);
     assert.match(r.stderr, /^--sleep は 0〜3600 の整数で指定してください/, v);
     assert.equal(r.status, 2, v);
+  }
+});
+
+test("PORT が 0〜65535 の整数でなければ、理由を出して 2 で終わる", () => {
+  for (const port of ["abc", "70000", "-1"]) {
+    const r = spawnSync(process.execPath, [stub], { encoding: "utf8", env: { ...envWithoutPort, PORT: port }, timeout: 10_000 });
+    assert.match(r.stderr, /^PORT は 0〜65535 の整数で指定してください/, port);
+    assert.equal(r.status, 2, port);
   }
 });
 

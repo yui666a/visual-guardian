@@ -148,6 +148,14 @@ test("本番（environments.prod）の無いサイトは、data/ を作らずに
   assert.equal(r.status, 1);
 });
 
+test("run と adopt に config のオプション（--sites・--users・--out）を付けると、使い方を出して終了コード 2", async (t) => {
+  for (const args of [["run", "--site", "fx", "--sites", "other"], ["run", "--site", "fx", "--users", "u.yaml"], ["adopt", "--site", "fx", "--run", RUN, "--out", "x.json"]]) {
+    const r = start(await workDir(t), args);
+    assert.match(r.stderr, /^使い方:/, args.join(" "));
+    assert.equal(r.status, 2, args.join(" "));
+  }
+});
+
 test("コマンドや引数が足りなければ、使い方を出して終了コード 2", async (t) => {
   const r = start(await workDir(t), ["adopt", "--site", "fx"]);
   assert.match(r.stderr, /^使い方:/);
