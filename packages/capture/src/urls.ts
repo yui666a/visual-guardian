@@ -2,8 +2,8 @@ import { matchesGlob } from "node:path";
 import { Result } from "@praha/byethrow";
 import { assertNever } from "@vg/shared/assert-never";
 import type { ShootSite } from "./browser.ts";
-import { canonicalUrl } from "./contract-draft.ts";
-import { MAX_URLS as V1_MAX_URLS } from "./contract-draft-manifest.ts";
+import { canonicalUrl } from "@vg/shared/models";
+import { MAX_URLS as V1_MAX_URLS } from "@vg/shared/manifest";
 
 export const USER_AGENT_TAG = "visual-guardian";
 const MAX_SITEMAPS = 50;

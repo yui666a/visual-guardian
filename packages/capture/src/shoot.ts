@@ -6,13 +6,13 @@ import { assertNever } from "@vg/shared/assert-never";
 import { FIXED_TIME, launch, newContext, type Blocked, type NetLog, type RequestLogEntry, type ShootSite } from "./browser.ts";
 import { ANON_ROLE, MAX_PIXELS, MAX_SHOTS, MAX_WIDTH_FACTOR, VIEWPORTS, type Viewport } from "@vg/shared/config";
 import { compare, decodePng, drawRegions, encodePng, type Image, type Region } from "@vg/shared/diff";
-import { captureImagePath, captureOutDir, shardId } from "@vg/shared/models";
+import { captureImagePath, captureOutDir, pageKey, shardId } from "@vg/shared/models";
 import type { Browser } from "playwright";
-import { pageKey, parseCaptureInput, type CaptureInput } from "./contract-draft.ts";
+import { parseCaptureInput, type CaptureInput } from "./contract-draft.ts";
 import {
   capList, encodeManifest, LIST_KEYS, LIST_MAX_BYTES, listUrl, MANIFEST_LISTS_MAX_BYTES, pageHasImage, TEXT_MAX, truncateText,
   type CaptureUnconfirmedReason, type FailedResource, type HealthIssue, type IgnoreCandidate, type Manifest, type ManifestPage,
-} from "./contract-draft-manifest.ts";
+} from "@vg/shared/manifest";
 import type { Sink } from "./sink.ts";
 import { collectUrls, V1_COLLECT, type Fetcher } from "./urls.ts";
 

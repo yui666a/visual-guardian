@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Blocked } from "../src/browser.ts";
-import type { FailedResource } from "../src/contract-draft-manifest.ts";
+import type { FailedResource } from "@vg/shared/manifest";
 import { countsAsFailed, healthIssues } from "../src/shoot.ts";
 
 const BASE = "https://www.example.com/";
