@@ -184,6 +184,17 @@ test("release は、削除の一時的な失敗を 2 秒おきに 3 回までや
   assert.equal(fake.calls.filter((c) => c.url.endsWith(":commit")).length, 3);
 });
 
+test("release は、読み取りの一時的な失敗もやり直す", async () => {
+  const fake = fakeFirestore({ "systemLocks/deploy": { token: "u1" } });
+  let failures = 1;
+  const flaky = (async (input: string | URL | Request, init?: RequestInit) =>
+    (init?.method ?? "GET") === "GET" && failures-- > 0
+      ? new Response(JSON.stringify({ error: { status: "UNAVAILABLE" } }), { status: 503 })
+      : fake.fetch(input, init)) as typeof fetch;
+  assert.equal(await release(deps(fake, { fetch: flaky }).d, "u1"), EXIT.ok);
+  assert.equal(fake.store.has("systemLocks/deploy"), false);
+});
+
 test("release は、2 回目のやり直しで消せれば 0 を返す", async () => {
   let failures = 1;
   const fake = fakeFirestore({ "systemLocks/deploy": { token: "u1" } }, {

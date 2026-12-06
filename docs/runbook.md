@@ -59,7 +59,7 @@ terraform -chdir=infra apply -var capture_digest=$Z -var web_digest=$Z \
 
 `capture_digest`・`web_digest` は対象のリソースが使わないので、0 を並べた値を渡します。
 
-組織管理者がプロジェクトを作った場合（`create_project = false`）は、`-target=google_project.vg` を外します。このときは projectCreator と billing.user の代わりに、組織管理者が段 A・B を行う人にそのプロジェクトの `roles/owner` を一時的に付けます。段 D では、組織管理者と段 A・B を行った人の `roles/owner` を外し、確認のコマンドはデプロイ担当が行います（`vg-tf-admin` を借りられるのはデプロイ担当だけのため）。
+組織管理者がプロジェクトを作った場合（`create_project = false`）は、`-target=google_project.vg` を外します。このときは projectCreator と billing.user の代わりに、組織管理者が段 A・B を行う人にそのプロジェクトの `roles/owner` を一時的に付けます。段 D では、組織管理者と段 A・B を行った人の `roles/owner` を、それぞれ 1 行目のコマンドで外し（`--member` を替えて 2 回）、確認のコマンドはデプロイ担当が行います（`vg-tf-admin` を借りられるのはデプロイ担当だけのため）。
 
 ### 段 B: 手作業
 
@@ -110,7 +110,8 @@ unset GOOGLE_IMPERSONATE_SERVICE_ACCOUNT
 プロジェクトを作った人には、`roles/owner` が自動で付きます。運用チームに基本ロールを付けないので（計画 4.1）、外します。
 
 ```sh
-gcloud projects remove-iam-policy-binding vg-example-123456 --member=user:<作った人> --role=roles/owner
+gcloud projects remove-iam-policy-binding vg-example-123456 --member=user:<作った人> --role=roles/owner \
+  --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
 gcloud projects get-iam-policy vg-example-123456 --flatten='bindings[].members' \
   --filter='bindings.role=roles/owner' --format='value(bindings.members)' \
   --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
@@ -157,7 +158,17 @@ gcloud workflows execute vg-run --location=asia-northeast1 --project=vg-example-
 
 `execute` は実行を作ってすぐ戻るので、待っている 600 秒のあいだに、撮影ジョブの実行の引数、取り消し、Workflows の実行の `ACTIVE` を確かめます。
 
-確かめ終えたら、Firestore の `locks` コレクションに文書が残っていないことを確かめます。スタブは、撮影ジョブを取り消したり待ちの途中で失敗したりすると、自分の書いたロックを消さずに終わります。残っていれば、コンソールから消します（残ったままだと、P2 の撮影がそのサイトで動きません）。
+`vg-run` の実行が `ACTIVE` でなくなったら（`gcloud workflows executions list vg-run --location=asia-northeast1 --project=vg-example-123456` で確かめる）、Firestore の `locks` コレクションに文書が残っていないことを確かめます。スタブは、Workflows の実行を取り消したとき、撮影ジョブの状態を読めずに失敗したとき、4 時間の上限に達したときに、自分の書いたロックを消さずに終わります。残ったままだと、P2 の撮影がそのサイトで動きません。
+
+人のアカウントは Firestore に書けないので、デプロイ担当が `vg-tf-admin` を借りて確かめ、消します。
+
+```sh
+T=$(gcloud auth print-access-token --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com)
+D='https://firestore.googleapis.com/v1/projects/vg-example-123456/databases/(default)/documents'
+curl -s -H "Authorization: Bearer $T" "$D/locks"                               # 残っている文書を出す
+curl -s -X DELETE -H "Authorization: Bearer $T" "$D/locks/<サイト id>_<環境>"   # 残っていれば消す
+unset T
+```
 
 ### 段 E: ベースイメージと最初のデプロイ
 
@@ -229,8 +240,9 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
 | `--config-only` で、今のイメージの `vg-ops` が `--self-check` に失敗した | イメージは変えていません。今動いている版そのものが壊れているので、直した版をマージして `scripts/deploy.sh` を実行します |
 | vg-web が Ready でない、`vg-ops --self-check` が失敗した（通常のデプロイ） | apply は済んでいて、Job と service はもう新しいイメージで動いています（`sites/active` だけが前の世代のままです）。次の毎日の見守り（3:00）までに、main でその変更を revert するか直した版をマージして、`scripts/deploy.sh` を実行し直します（`--infra-only` は今のイメージ、つまり失敗した版のまま apply するので、戻すのには使えません） |
 | ロックが残りました | 下の「ロックを外す」 |
-| デプロイのロックが外されています・別の人が取り直しています | 誰かが `--unlock` しました。apply の後に止まったときは、Job と service はもう新しいイメージで、`sites/active` は前の世代のままです。ロックの持ち主に確かめてから、`scripts/deploy.sh` を流し直します |
-| `sites/active` の書き込みで `412`（Precondition Failed）などのエラー | 切り替えの直前に別の書き込みがありました。apply は済んでいて、`sites/active` は前の世代のままです。ほかのデプロイが動いていないことを確かめてから、`scripts/deploy.sh` を流し直します |
+| デプロイのロックが外されています・別の人が取り直しています | 誰かが `--unlock` しました。`sites/active` は前の世代のままです（通常のデプロイで apply の後なら、Job と service はもう新しいイメージです）。ロックの持ち主に確かめてから、`scripts/deploy.sh` を流し直します |
+| 切り替えは済んでいます。ロックが自分のものと確かめられないので、古い世代の削除だけを飛ばしました | デプロイは終わっています（終了コードは 0）。残った世代は次のデプロイが消します |
+| `sites/active` の書き込みで `412`（Precondition Failed）などのエラー | 切り替えの直前に別の書き込みがありました。`sites/active` は前の世代のままです（通常のデプロイなら apply は済んでいて、Job と service はもう新しいイメージです。`--config-only` はイメージも Terraform も変えていません）。ほかのデプロイが動いていないことを確かめてから、同じモードで流し直します |
 | 環境変数 `TF_...` があります | シェルに Terraform の環境変数が残っています。`unset` してから実行し直します |
 | `Error acquiring the state lock`（Terraform） | apply の途中で端末が落ちると、Terraform の state のロックが残ります。表示された Lock ID を、ほかのデプロイ担当が動かしていないことを確かめてから、`GOOGLE_IMPERSONATE_SERVICE_ACCOUNT=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com terraform -chdir=infra force-unlock <Lock ID>` で外します（デプロイのロックとは別のものです） |
 | 古い設定の世代を消せませんでした | デプロイは終わっています。残った世代は次のデプロイが消します |

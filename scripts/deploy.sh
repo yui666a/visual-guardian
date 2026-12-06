@@ -101,7 +101,7 @@ for f in infra/*.auto.tfvars infra/*.auto.tfvars.json infra/terraform.tfvars.jso
 done
 ((${#extra[@]} == 0)) || die "${extra[*]} があります。Terraform だけが読むので、消してから実行してください"
 # 同じ理由で、シェルに残った Terraform の環境変数（別の workspace・state・変数・引数を読ませる）も止める
-tf_env=$(env | sed -nE 's/^(TF_VAR_[^=]*|TF_CLI_ARGS[^=]*|TF_WORKSPACE|TF_DATA_DIR)=.*/\1/p' | tr '\n' ' ')
+tf_env=$(env | sed -nE 's/^(TF_VAR_[^=]*|TF_CLI_ARGS[^=]*|TF_WORKSPACE|TF_DATA_DIR|TF_CLI_CONFIG_FILE)=.*/\1/p' | tr '\n' ' ')
 [[ -z $tf_env ]] || die "環境変数 ${tf_env}があります。Terraform だけが読むので、unset してから実行してください"
 tmp=$(mktemp -d)
 token=
@@ -121,7 +121,8 @@ finish() {
 trap finish EXIT
 trap 'exit 130' INT TERM
 # 端末を閉じたとき（SIGHUP）もロックを外すため
-trap 'exit 129' HUP
+# 閉じた端末への書き込みで解放の gcloud が失敗しないよう、標準入出力を外してから終わる
+trap 'exec </dev/null >/dev/null 2>&1; exit 129' HUP
 
 # ロックを取る前に作るのは、ビルドや 60 分の待ちの後に設定の誤りで止まらないため。check ではなく build にするのは、
 # check が通す対応表の欠けやサイトが 0 件の状態も、build なら弾くため
@@ -266,10 +267,11 @@ gcloud storage cp --if-generation-match="$active_generation" "$tmp/active" "$con
 echo "sites/active を $token に切り替えました（直前の世代: ${previous:-無し}）。" >&2
 
 # --- 7. 古い世代の削除（新しい世代と直前の世代を残す） ---
-# --unlock の後に別の人が取り直していれば、その人がいま置いた世代を消さないよう止める
-still_mine
-# 失敗しても 0 で終えるのは、切り替えは済んでいて、やり直すと新しい世代をもう 1 つ作るだけになるため。残った世代は次のデプロイが消す
-if ! gcloud storage ls "$config_bucket/sites/*.json" | (
+# ここから先は失敗しても 0 で終える。切り替えは済んでいて、やり直すと新しい世代をもう 1 つ作るだけになるため。残った世代は次のデプロイが消す
+# --unlock の後に別の人が取り直していれば、その人がいま置いた世代を消さないよう、削除だけを飛ばす
+if ! shown=$(fs show) || ! grep -qF "token: $token" <<<"$shown"; then
+  echo "deploy.sh: 切り替えは済んでいます。ロックが自分のものと確かめられないので、古い世代の削除だけを飛ばしました" >&2
+elif ! gcloud storage ls "$config_bucket/sites/*.json" | (
   failed=0
   while read -r object; do
     name=${object##*/}

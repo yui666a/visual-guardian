@@ -33,6 +33,7 @@ export CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT=vg-tf-admin@$project.iam.gservi
 
 trap 'docker logout "https://$registry_host" >/dev/null 2>&1 || true' EXIT
 trap 'exit 130' INT TERM
+trap 'exit 129' HUP
 
 tag=$registry/vg-capture-base:$(date -u +%Y%m%d-%H%M%S)-$commit
 gcloud auth print-access-token | docker login -u oauth2accesstoken --password-stdin "https://$registry_host"

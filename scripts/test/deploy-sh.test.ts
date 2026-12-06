@@ -127,7 +127,7 @@ test("tfvars が無いか、project_id が読めなければ、理由を出し�
 });
 
 test("Terraform だけが読む環境変数がシェルに残っていれば、ロックを取らずに止める", () => {
-  for (const name of ["TF_VAR_iap_enabled", "TF_CLI_ARGS_plan", "TF_WORKSPACE", "TF_DATA_DIR"]) {
+  for (const name of ["TF_VAR_iap_enabled", "TF_CLI_ARGS_plan", "TF_WORKSPACE", "TF_DATA_DIR", "TF_CLI_CONFIG_FILE"]) {
     const r = deploy([], { [name]: "x" });
     assert.equal(r.status, 1, name);
     assert.ok(r.stderr.includes(name), name);
@@ -220,9 +220,10 @@ test("途中でロックが外されていれば、apply せずに止め、理�
   }
 });
 
-test("切り替えの後にロックが外されていれば、古い世代を消さずに止める", () => {
+test("切り替えの後にロックが外されていれば、切り替えは済んでいると出し、古い世代の削除だけを飛ばして 0 で終える", () => {
   const r = deploy([], { STUB_ACTIVE: "old", STUB_GENERATIONS: `old ${TOKEN} stale`, STUB_LOCK_LOST_AT: "3" });
-  assert.equal(r.status, 1);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /切り替えは済んでいます/);
   assert.ok(r.log.some((l) => l.startsWith("gcloud storage cp ") && l.endsWith("sites/active")));
   assert.ok(!has(r, "gcloud storage rm "));
 });
@@ -302,6 +303,9 @@ test("--infra-only は、実行中の run を待ち、今のイメージのダ�
   assert.ok(!has(r, "docker ") && !has(r, "gcloud storage cp ") && !has(r, "gcloud run jobs execute"));
   assert.ok(has(r, `terraform -chdir=infra plan -input=false -var capture_digest=sha256:${"3".padStart(64, "0")} -var web_digest=sha256:${"4".padStart(64, "0")}`));
   assert.match(r.stderr + r.stdout, /-gone/);
+  // 差は今ある撮影ジョブと比べ、sites/active は読まない
+  assert.ok(has(r, "gcloud run jobs list "));
+  assert.ok(!has(r, "gcloud storage cat "));
 });
 
 test("--infra-only は、実行中の run が終わらない（5）か確かめられない（1）なら、ロックを外して止める", () => {

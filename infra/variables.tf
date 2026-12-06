@@ -17,7 +17,7 @@ variable "billing_account" {
   type    = string
   default = null
   validation {
-    condition     = !var.create_project || can(regex("^[0-9A-F]{6}-[0-9A-F]{6}-[0-9A-F]{6}$", var.billing_account))
+    condition     = !var.create_project || can(regex("^[0-9A-Z]{6}-[0-9A-Z]{6}-[0-9A-Z]{6}$", var.billing_account))
     error_message = "create_project = true のときは billing_account を XXXXXX-XXXXXX-XXXXXX の形で指定してください。"
   }
 }

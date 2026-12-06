@@ -137,9 +137,9 @@ export const acquire = async (deps: Deps, token: string, holder: string): Promis
 export const release = async (deps: Deps, token: string): Promise<number> => {
   const fs = client(deps);
   for (let attempt = 1; ; attempt++) {
-    const held = await fs.get(LOCK);
-    if (!held || decodeFields(held.fields).token !== token) return EXIT.ok;
     try {
+      const held = await fs.get(LOCK);
+      if (!held || decodeFields(held.fields).token !== token) return EXIT.ok;
       await fs.commit({ delete: `${fs.root}/${LOCK}`, currentDocument: { updateTime: held.updateTime } });
       return EXIT.ok;
     } catch (e) {
