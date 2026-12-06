@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 
-// yaml をルートの依存に足さないのは、依存を足すレーンが決まっているため。依存として持つ packages/shared から解決する
+// yaml をルートの依存に足さないのは、ルートの package.json は開発の道具だけを持ち、yaml は packages/shared の依存にあるため
 const { parse } = createRequire(join(import.meta.dirname, "../../packages/shared/package.json"))("yaml") as {
   parse(src: string): unknown;
 };
@@ -222,7 +222,7 @@ const KEYS: Record<string, { allowed: string[]; required: string[] }> = {
   unlock: { allowed: ["kind", "runId", "siteIds", "env", "assumeNotFoundEnded"], required: ["kind"] },
 };
 
-test("種類ごとに受け付けるキーと必須のキーが、仕様の表と一致する", () => {
+test("種類ごとに受け付けるキーと必須のキーが、計画 2.1-1 の入力の決まりと一致する", () => {
   const assigned = Object.assign({}, ...bodies("validate_input").flatMap(({ step, body }) => (step === "keySets" ? asList(body.assign) : []))) as Obj;
   const sorted = (m: unknown): Record<string, string[]> =>
     Object.fromEntries(Object.entries(asObj(m)).map(([k, v]) => [k, asList(v).map(String).sort()]));
@@ -256,7 +256,7 @@ const ARGV = [
   `["cleanup", "--run=" + runId, "--sites=" + siteId, "--exec=" + execId, "--steps=cancel"]`,
 ];
 
-test("Job に渡す args は、ほかのレーンとの契約（仕様 5 章）の並びだけ", () => {
+test("Job に渡す args は、計画 2.1 の各手順の args の並びだけ（prepare はいつも 10 個、無い値は _）", () => {
   const got = new Set([...callArgs("launch"), ...callArgs("run_ops")].map((a) => expr(String(a.argv))).filter((e) => e !== "argv"));
   assert.deepEqual([...got].sort(), [...ARGV].sort());
 });
@@ -358,7 +358,7 @@ test("Firestore の読み取りは、いつも mask.fieldPaths で絞る", () =>
 
 const WRITES = ["ingestShards", "ingestExecution", "jobExecution", '${"jobExecutions.`" + siteId + "`"}'];
 
-test("Firestore に書くのは仕様 5 章の 4 つのフィールドだけで、どの書き込みも updateMask と exists を付ける", () => {
+test("Firestore に書くのは、ロックの jobExecution と run の jobExecutions・ingestShards・ingestExecution（計画 4.1 の vg-launcher の範囲）だけで、どの書き込みも updateMask と exists を付ける", () => {
   const writes = [
     ...callArgs("googleapis.firestore.v1.projects.databases.documents.patch"),
     ...callArgs("googleapis.firestore.v1.projects.databases.documents.commit").flatMap((a) => asList(asObj(a.body).writes).map(asObj)),
@@ -410,7 +410,10 @@ test("撮影の種類の例外は外側の except が unlock を呼んでから�
   const handler = JSON.stringify(capture.body.except);
   assert.ok(handler.includes('\\"unlock\\", \\"--run=\\" + req.runId'), "unlock を呼ぶ");
   assert.ok(handler.includes('"severity":"ERROR"'), "ERROR のログ");
-  assert.ok(handler.includes('"return":'), "状態を返す");
+  const errorDone = bodies("main").find(({ step }) => step === "errorDone");
+  assert.equal(asObj(errorDone?.body.return).outcome, "error", "outcome: error を返す");
+  const stateRead = bodies("main").find(({ step }) => step === "stateAfterError");
+  assert.ok(stateRead && "except" in stateRead.body, "状態を読めなくても実行を失敗にしない");
 });
 
 const conditionsOf = (sub: string, step: string): Obj[] =>
@@ -525,11 +528,7 @@ test("vg-ops が成功で終わらなければ ops_failed として例外にす�
   assert.deepEqual(conditionsOf("run_ops", "result").map((c) => [c.condition, asObj(c.raise).code]), [["${not(ok)}", "ops_failed"]]);
 });
 
-test("実行を成功のまま返す失敗（後始末・取り消しの失敗）と workflow_error は、ERROR のログに出す", () => {
-  const logs = calls("sys.log").map(({ body }) => asObj(body.args));
-  for (const event of ["workflow_error", "cleanup_failed", "ingest_cancel_failed", "stop_failed"]) {
-    const found = logs.filter((a) => asObj(a.json).event === event);
-    assert.ok(found.length > 0, event);
-    for (const a of found) assert.equal(a.severity, "ERROR", event);
-  }
+test("ERROR のログに出すのは、workflow_error と、後始末・取り消しの失敗（cleanup_failed・ingest_cancel_failed・stop_failed）だけ", () => {
+  const errors = calls("sys.log").map(({ body }) => asObj(body.args)).filter((a) => a.severity === "ERROR");
+  assert.deepEqual([...new Set(errors.map((a) => asObj(a.json).event))].sort(), ["cleanup_failed", "ingest_cancel_failed", "stop_failed", "workflow_error"]);
 });
