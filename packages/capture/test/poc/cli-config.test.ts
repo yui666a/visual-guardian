@@ -91,7 +91,7 @@ test("対応表はメールと Mattermost の利用者 ID（英小文字と数�
   }
 });
 
-test("--sites と --users で読む場所を変えられる", async (t) => {
+test("check と build は、--sites と --users で読む場所を変えられる", async (t) => {
   const { cwd } = await vgConfig(t, ["check"], { files: { "corp1.yaml": valid } });
   await mkdir(join(cwd, "other"));
   await writeFile(join(cwd, "other/corp2.yaml"), JSON.stringify({ ...site, id: "corp2" } as const satisfies SiteInput));
@@ -99,6 +99,9 @@ test("--sites と --users で読む場所を変えられる", async (t) => {
   const r = spawnSync(process.execPath, [script, "config", "check", "--sites", "other", "--users", "users.yaml"], { cwd, encoding: "utf8" });
   assert.equal(r.stdout, "ok   other/corp2.yaml\nok   users.yaml\n");
   assert.equal(r.status, 0);
+  const b = spawnSync(process.execPath, [script, "config", "build", "--out", "sites.json", "--sites", "other", "--users", "users.yaml"], { cwd, encoding: "utf8" });
+  assert.equal(b.status, 0, b.stderr);
+  assert.deepEqual(JSON.parse(await readFile(join(cwd, "sites.json"), "utf8")).sites.map((x: { id: string }) => x.id), ["corp2"]);
 });
 
 test("build は example.yaml を除いたサイトを id の順に、既定値を補って、対応表をメールの順に書く", async (t) => {

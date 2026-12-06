@@ -13,7 +13,7 @@ Node 24.12 以上（TypeScript を型ストリップで直接動かします）�
 
 ## サイトを登録する
 
-`config/sites/<id>.yaml` を作ります。項目と既定値は `docs/spec.md` の §4.1（v1 の書式）にあります（比較のしきい値の既定値は `docs/implementation-plan.md` の P1）。ファイル名と `id` はそろえます。顧客の名前と URL が入るので、`config/sites/` は `example.yaml` 以外を git の管理から外しています。
+`config/sites/<id>.yaml` を作ります。項目と既定値は `docs/spec.md` の §4.1（v1 の書式）にあります（比較のしきい値の既定値は `docs/implementation-plan.md` の P1）。§4.1 に既定値の無い項目は、省くと `pages.maxPages` が 100、`viewports` が `[desktop, mobile]`、`include`・`exclude`・`ignore`・`allowPost`・`roles`・`block`・`apiOrigins`・`expectedErrors` が空、`keepAllImages` が false になります。ファイル名と `id` はそろえます。顧客の名前と URL が入るので、`config/sites/` は `example.yaml` 以外を git の管理から外しています。
 
 ```sh
 pnpm check:config

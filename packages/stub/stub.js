@@ -9,7 +9,8 @@ if (!(seconds <= 3600)) {
   process.exit(2);
 }
 if (process.env.PORT) {
-  const server = createServer((_req, res) => res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }).end("ok")).listen(Number(process.env.PORT));
+  const server = createServer((_req, res) => res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }).end("ok"));
+  server.listen(Number(process.env.PORT), () => console.log(`listening on ${server.address().port}`));
   process.once("SIGTERM", () => server.close());
 } else {
   setTimeout(() => console.log("ok"), seconds * 1000);

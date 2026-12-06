@@ -33,12 +33,14 @@ test("--sleep の値が 0〜3600 の整数でなければ、理由を出して 2
 });
 
 test("PORT があれば（Cloud Run の service）待ち受けて 200 を返し、SIGTERM で終わる", async () => {
-  const child = spawn(process.execPath, [stub], { env: { ...process.env, PORT: "18089" } });
+  const child = spawn(process.execPath, [stub], { env: { ...process.env, PORT: "0" } });
   try {
-    let res: Response | undefined;
-    for (let i = 0; i < 50 && !res; i++) res = await fetch("http://127.0.0.1:18089/x").catch(() => new Promise<undefined>((r) => setTimeout(r, 100)));
-    assert.equal(res?.status, 200);
-    assert.equal(await res?.text(), "ok");
+    const [line] = await once(child.stdout, "data");
+    const port = /listening on (\d+)/.exec(String(line))?.[1];
+    assert.ok(port, String(line));
+    const res: Response = await fetch(`http://127.0.0.1:${port}/x`);
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), "ok");
   } finally {
     child.kill("SIGTERM");
   }

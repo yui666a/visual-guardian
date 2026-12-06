@@ -22,7 +22,7 @@ node --test packages/shared/test/diff.test.ts   # 1 ファイルだけ
 
 ## コードの配置
 
-pnpm workspace で、3 つのパッケージに分けている。
+pnpm workspace で、3 つのパッケージに分けている（`packages/stub` はスタブのイメージだけで使うもので、パッケージではない）。
 パッケージをまたぐ import は `@vg/shared/<名前>`（`packages/shared/package.json` の `exports`）で、パッケージの中の import は相対パスで `.ts` まで書く。
 tsconfig の `paths` は使わない。Node が解釈しないためである。
 
@@ -61,6 +61,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 
 サイト設定は `config/sites/`、撮った画像と結果は `data/` に置く。
 どちらも顧客の名前や URL を含むので、git の管理から外している（`config/sites/example.yaml` だけを管理する）。
+社員のメールを含む Mattermost の対応表（`config/mattermost-users.yaml`）と、`vg config build` の出力をルートに置いたとき（`sites.json`）も外している。
 
 ## 設計の規範
 

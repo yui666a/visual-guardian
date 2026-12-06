@@ -1,5 +1,5 @@
 // 40MP の 2 枚の比較にかかる時間とメモリを測る（poc.md Q5）。
-// 使い方: node scripts/bench-diff.ts [full|sparse] [same|taller]（taller は「後」を 1px 高くし、切り出しの複製を含めて測る）
+// 使い方: node packages/shared/scripts/bench-diff.ts [full|sparse] [same|taller]（taller は「後」を 1px 高くし、切り出しの複製を含めて測る）
 import { compare, type Image } from "../src/diff.ts";
 
 const W = 1440;

@@ -155,7 +155,7 @@ data/<siteId>/
 pnpm --filter @vg/capture exec playwright install chromium   # 初回だけ
 pnpm vg run --site corphp               # 撮って比べ、report.html を作り、通知する
 pnpm vg adopt --site corphp --run 20261103-090000
-pnpm check:config                       # config/sites の *.yaml を全て検証する
+pnpm check:config                       # config/sites の *.yaml と、あれば config/mattermost-users.yaml を検証する（v1 の pnpm vg config check と同じ）
 ```
 
 - Node は 24.12 以上（`engines` に書く。型ストリップと `path.matchesGlob` が stable になった版）。パッケージ管理は pnpm で、`pnpm-workspace.yaml` の `minimumReleaseAge` で公開から 1 週間経っていない版を入れない。
