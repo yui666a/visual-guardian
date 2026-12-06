@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { Timestamp, type Firestore } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { parseCaptureInput } from "../src/capture-input.ts";
-import { parseSite, type SiteConfig, type SiteInput, type SitesBundle } from "../src/config.ts";
+import { canonicalJson, parseSite, type SiteConfig, type SiteInput, type SitesBundle } from "../src/config.ts";
 import {
   acquireShardLock, chunkUrls, idempotencyKeyOf, prepareRun, readBaselineUrls, resolveTargets, runDocSchema,
   type Deps, type PrepareRequest, type WorkflowExecutionState,
@@ -359,4 +360,41 @@ emulatorTest("prepare は、ロックを取るために終わりの状態にし�
   const result = await prepareRun(testDeps(db, liveOwner({ kind: "state", state: "FAILED" })), daily({ siteId: "s1", runId: "ops-s1-y" }), bundle, DIGEST);
   assert.deepEqual(result.releasedOwners, [{ runId: "owner", outcome: { kind: "done", state: "failed", transitioned: true } }]);
   assert.equal((await lockOf(db, "s1_prod"))?.["runId"], "ops-s1-y");
+});
+
+emulatorTest("同じ execId の別の prepare が先にロックを取っていれば、こちらの後始末が失敗しても run を拒否せず、そのロックで config.json を作る", async (db) => {
+  const rel = { kind: "release-before", runId: "ui-biz-release-before-z", siteId: "biz", env: "stg", execId: "exec-z", triggeredBy: "a@example.co.jp" } as const satisfies PrepareRequest;
+  await seedRun(db, "owner", { kind: "release-before", env: "stg", state: "failed", workflowExecution: "exec-owner", siteIds: ["biz"], shards: ["biz_stg"] });
+  await seedLock(db, "biz_stg", "owner", "exec-owner");
+  const base = fakeJobs({}).api;
+  // 持ち主の後始末の途中で、同じ execId の別の prepare がロックを取り、こちらの後始末は API の失敗で例外になる
+  const jobs = {
+    ...base,
+    list: async () => {
+      await db.doc("locks/biz_stg").set({ runId: rel.runId, workflowExecution: rel.execId });
+      throw new Error("UNAVAILABLE");
+    },
+  };
+  const capture = fakeCapture();
+  const result = await prepareRun(testDeps(db, { jobs, capture }), rel, bundle, DIGEST);
+  assert.equal(result.state, "active");
+  assert.equal((await lockOf(db, "biz_stg"))?.["runId"], rel.runId);
+  assert.ok(capture.objects.has(`biz/in/runs/${rel.runId}/config.json`));
+});
+
+emulatorTest("記録した基準画像の URL の一覧は、文書 ID の辞書順ではなく n の順で読み戻し、件数かハッシュが合わなければ例外にする", async (db) => {
+  const runId = "ops-s1-chunks";
+  const urls = Array.from({ length: 12 }, (_, i) => `https://s1.example.co.jp/${String(i).padStart(2, "0")}`);
+  const hash = createHash("sha256").update(canonicalJson(urls)).digest("hex");
+  await db.doc("prepareOutcomes/exec-c").set({ runId, outcome: "created", createdAt: Timestamp.now() });
+  await seedRun(db, runId, { workflowExecution: "exec-c", configSnapshot: { s1: S1 }, baselineUrlCount: { s1: 12 }, baselineUrlHash: { s1: hash } });
+  for (const [n, url] of urls.entries()) await db.doc(`runs/${runId}/baselineUrlChunks/s1_${n}`).set({ siteId: "s1", n, urls: [url] });
+  const capture = fakeCapture();
+  await prepareRun(testDeps(db, { capture }), daily({ siteId: "s1", runId, execId: "exec-c" }), bundle, DIGEST);
+  const input = parseCaptureInput(capture.objects.get(`s1/in/runs/${runId}/config.json`)?.bytes ?? Buffer.from(""));
+  assert.ok(Result.isSuccess(input));
+  assert.deepEqual(input.value.baselineUrls, urls);
+
+  await db.doc(`runs/${runId}`).update({ baselineUrlCount: { s1: 11 } });
+  await assert.rejects(prepareRun(testDeps(db, { capture: fakeCapture() }), daily({ siteId: "s1", runId, execId: "exec-c" }), bundle, DIGEST), /件数とハッシュに合いません/);
 });

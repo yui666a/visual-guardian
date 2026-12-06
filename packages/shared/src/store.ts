@@ -1,11 +1,10 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { FieldPath, FieldValue, Timestamp, type DocumentSnapshot, type Firestore, type Transaction } from "@google-cloud/firestore";
-import type { Bucket } from "@google-cloud/storage";
 import { Result } from "@praha/byethrow";
 import type { GoogleAuth } from "google-auth-library";
 import { z } from "zod";
-import { captureInputBytes, FIXED_TIME, type CaptureInput } from "./capture-input.ts";
+import { captureInputBytes, FIXED_TIME, runKindSchema, type CaptureInput } from "./capture-input.ts";
 import { ALL_SITES, canonicalJson, configHash, envSchema, siteSchema, type Env, type SiteConfig, type SitesBundle } from "./config.ts";
 import {
   baselineUrlChunkId, captureConfigPath, captureManifestPath, captureOutDir, DEPLOY_LOCK_PATH, lockId, shardId,
@@ -113,7 +112,6 @@ type Fits<Model, Read extends Model> = Read;
 type Covers<Schema, Model extends Schema> = Model;
 
 const timestampSchema = z.instanceof(Timestamp);
-const runKindSchema = z.enum(["daily", "release-before", "release-after", "update-before", "update-after"] as const satisfies readonly RunKind[]);
 const runStateSchema = z.enum(["active", "finalized", "notified", "failed", "rejected"] as const satisfies readonly RunState[]);
 const rejectReasonSchema = z.enum([
   "running", "lock_check_failed", "deploying", "version_mismatch", "no_valid_before", "key_conflict", "no_version_url", "bad_version", "unknown_target",
@@ -132,7 +130,7 @@ type EnumsCovered = [
   Covers<z.output<typeof prepareOutcomeKindSchema>, PrepareOutcome["outcome"]>,
 ];
 
-// acceptShrink は models.ts に無く contract に追加を頼んでいる欄。models.ts を変えないのは、地図で models.ts が contract の範囲のため
+// acceptShrink は models.ts の Run にまだ無い欄で、交差型で補う。models.ts を変えないのは、地図で models.ts が contract の範囲のため
 export const runDocSchema = z.object({
   kind: runKindSchema,
   env: envSchema,
@@ -317,8 +315,11 @@ async function cancelDuplicates(deps: Deps, runId: string, run: RunDoc, sites: r
   for (const { job, recorded } of recordedJobs) {
     for (const e of await listExecutions(deps, job)) {
       const name = shortExecutionName(e.name);
-      // 正常に進んでいる run なので、引数が読めない実行を作成の時刻で絞って取り消すことはしない
-      if (name !== recorded && hasRunArg(e, runId) === true && !executionDone(e) && !others.has(name)) targets.push({ job, execution: name });
+      if (name === recorded || executionDone(e) || others.has(name)) continue;
+      const ofThisRun = hasRunArg(e, runId);
+      // 正常に進んでいる run なので、引数が読めない実行を作成の時刻で絞って取り消すことはしない。代わりに、重複を見逃しうることを知らせる
+      if (ofThisRun === undefined) deps.warn("job_args_unreadable", { job, execution: name });
+      if (ofThisRun === true) targets.push({ job, execution: name });
     }
   }
   await cancelAndWait(deps, targets);
@@ -345,16 +346,20 @@ export type CleanupOutcome = Readonly<
   | { kind: "done"; state: RunState; transitioned: boolean }
 >;
 
-const prereject = z.object({ status: z.literal("prereject"), error: z.enum(["version_mismatch", "bad_version"]) });
+const prerejectSchema = z.object({ status: z.literal("prereject"), error: z.enum(["version_mismatch", "bad_version"]) });
 
 async function prerejectReason(deps: Deps, runId: string, run: RunDoc): Promise<"version_mismatch" | "bad_version" | undefined> {
   const [siteId] = run.siteIds;
   const execution = siteId === undefined ? undefined : run.jobExecutions?.[siteId];
   if (!run.kind.startsWith("release-") || run.shards.length !== 1 || siteId === undefined || execution === undefined) return undefined;
   const path = captureManifestPath(captureOutDir(siteId, runId, shortExecutionName(execution), run.env));
-  const read = await deps.capture.read(path, MANIFEST_MAX_BYTES);
-  if (read.kind !== "found") return undefined;
-  const parsed = prereject.safeParse(parseJsonOrUndefined(read.bytes));
+  // 読めないときを例外にしないのは、GCS の一時的な失敗で後始末全体が止まり、run とロックが残り続けないため（拒否ではなく失敗にする）
+  const read = await deps.capture.read(path, MANIFEST_MAX_BYTES).catch((e: unknown) => {
+    deps.warn("manifest_unreadable", { path, error: messageOf(e) });
+    return undefined;
+  });
+  if (read?.kind !== "found") return undefined;
+  const parsed = prerejectSchema.safeParse(parseJsonOrUndefined(read.bytes));
   return parsed.success ? parsed.data.error : undefined;
 }
 
@@ -477,7 +482,7 @@ export function idempotencyKeyOf(runId: string, siteId: string | undefined): str
   return runId;
 }
 
-// models.ts の Baseline に url が無いので（contract に追加を頼んでいる）、ここで読む欄だけを持つ
+// models.ts の Baseline にまだ url が無いので、ここで読む欄だけを持つ
 const baselineUrlDocSchema = z.object({ url: z.string(), retired: z.boolean().optional() });
 
 export async function readBaselineUrls(db: Firestore, siteId: string, env: Env): Promise<readonly string[]> {
@@ -532,7 +537,7 @@ export type ReleasedOwner = Readonly<{ runId: string; outcome: CleanupOutcome }>
 type LockAttempt = LockResult | Readonly<{ kind: "held"; owner: string }>;
 
 export async function acquireShardLock(deps: Deps, runId: string, execId: string, shard: string): Promise<LockOutcome> {
-  const lock = deps.db.collection("locks").doc(shard);
+  const lock = lockRefById(deps.db, shard);
   const released: ReleasedOwner[] = [];
   for (let attempt = 0; ; attempt++) {
     const tried = await deps.db.runTransaction(async (tx): Promise<LockAttempt> => {
@@ -675,7 +680,7 @@ async function lockAndWriteInputs(deps: Deps, req: PrepareRequest): Promise<read
 async function recordUnlockedShard(db: Firestore, runId: string, shard: string, status: "busy" | "lock_check_failed"): Promise<void> {
   await db.runTransaction(async (tx) => {
     const run = parseDoc(runDocSchema, await tx.get(runRef(db, runId)));
-    const lock = parseDoc(lockDocSchema, await tx.get(db.collection("locks").doc(shard)));
+    const lock = parseDoc(lockDocSchema, await tx.get(lockRefById(db, shard)));
     const recorded = await tx.get(shardRef(db, runId, shard));
     if (run?.state !== "active" || lock?.runId === runId || recorded.exists) return;
     tx.create(shardRef(db, runId, shard), { status });
@@ -685,9 +690,9 @@ async function recordUnlockedShard(db: Firestore, runId: string, shard: string, 
 async function rejectForLock(db: Firestore, runId: string, shard: string, rejectReason: "running" | "lock_check_failed"): Promise<void> {
   await db.runTransaction(async (tx) => {
     const run = parseDoc(runDocSchema, await tx.get(runRef(db, runId)));
-    const lock = parseDoc(lockDocSchema, await tx.get(db.collection("locks").doc(shard)));
-    if (run?.state !== "active") return;
-    if (lock?.runId === runId) tx.delete(db.collection("locks").doc(shard));
+    const lock = parseDoc(lockDocSchema, await tx.get(lockRefById(db, shard)));
+    // 自分のロックがあるのは、同じ execId の別の prepare が取ったとき。消すと、Workflows がそのロックを見て起動した撮影がロック無しで動く
+    if (run?.state !== "active" || lock?.runId === runId) return;
     tx.update(runRef(db, runId), { state: "rejected", rejectReason, completedAt: FieldValue.serverTimestamp() });
   });
 }
@@ -858,11 +863,17 @@ export type FinalizeOutcome = Readonly<
   | { kind: "discarded"; state: RunState | undefined }
 >;
 
-const prerejectShard = z.object({ status: z.literal("prereject"), error: z.enum(["version_mismatch", "bad_version"]) });
 
 async function readShards(db: Firestore, runId: string, ids: readonly string[], tx?: Transaction): Promise<ShardSnapshot> {
   const read = (id: string) => (tx === undefined ? shardRef(db, runId, id).get() : tx.get(shardRef(db, runId, id)));
   return Object.fromEntries(await Promise.all(ids.map(async (id) => [id, parseDoc(shardDocSchema, await read(id))] as const)));
+}
+
+// 集計しないシャードの results を読まないのは、形の崩れた文書 1 件で finalize 全体が失敗しないため
+async function readCountableResults(db: Firestore, runId: string, run: RunDoc, shards: ShardSnapshot): Promise<readonly ResultCount[]> {
+  const sites = run.siteIds.filter((siteId) => countable(shards[shardId(siteId, run.env)]));
+  const perSite = await Promise.all(sites.map((siteId) => runRef(db, runId).collection("results").where("siteId", "==", siteId).get()));
+  return perSite.flatMap((snap) => snap.docs.filter((d) => d.get("env") === run.env).map((d) => ({ id: d.id, ...resultCountSchema.parse(d.data()) })));
 }
 
 /**
@@ -874,10 +885,7 @@ export async function finalizeRun(deps: Pick<Deps, "db" | "now">, runId: string,
     const run = parseDoc(runDocSchema, await runRef(deps.db, runId).get());
     if (run?.state !== "active" || run.workflowExecution !== execId) return { kind: "discarded", state: run?.state };
     const shards = await readShards(deps.db, runId, run.shards);
-    const resultSnaps = await runRef(deps.db, runId).collection("results").get();
-    const results = resultSnaps.docs
-      .map((d) => ({ id: d.id, ...resultCountSchema.parse(d.data()) }))
-      .filter((r) => countable(shards[shardId(r.siteId, r.env)]));
+    const results = await readCountableResults(deps.db, runId, run, shards);
     const summary = summarize(run, shards, results, deps.now());
     await beforeCommit?.(attempt);
 
@@ -893,7 +901,7 @@ export async function finalizeRun(deps: Pick<Deps, "db" | "now">, runId: string,
       for (const l of own) tx.delete(l.ref);
 
       const [only] = current.shards;
-      const pre = current.kind.startsWith("release-") && current.shards.length === 1 && only !== undefined ? prerejectShard.safeParse(now[only]) : undefined;
+      const pre = current.kind.startsWith("release-") && current.shards.length === 1 && only !== undefined ? prerejectSchema.safeParse(now[only]) : undefined;
       if (pre?.success === true) {
         tx.update(runRef(deps.db, runId), { state: "rejected", rejectReason: pre.data.error, completedAt: FieldValue.serverTimestamp() });
         return { kind: "rejected", rejectReason: pre.data.error };
@@ -1125,30 +1133,46 @@ const HTTP_PRECONDITION_FAILED = 412;
 const HTTP_NOT_FOUND = 404;
 const gcsErrorCode = (e: unknown): number | undefined => z.object({ code: z.number() }).safeParse(e).data?.code;
 
-export function captureBucketApi(bucket: Bucket): CaptureBucket {
+type GcsMetadata = Readonly<{ generation?: string | number | null; size?: string | number | null; contentEncoding?: string | null }>;
+export type GcsFileLike = Readonly<{
+  metadata: GcsMetadata;
+  save(data: Buffer, options: { resumable: boolean; contentType: string; preconditionOpts: { ifGenerationMatch: number } }): Promise<unknown>;
+  getMetadata(): Promise<readonly [GcsMetadata, ...unknown[]]>;
+  download(options: { decompress: boolean }): Promise<readonly [Buffer, ...unknown[]]>;
+}>;
+export type GcsBucketLike = Readonly<{ file(name: string, options?: { generation?: string | number }): GcsFileLike }>;
+
+const generationOf = (m: GcsMetadata, path: string): string => {
+  const g = m.generation;
+  // 世代が取れないまま進むと、撮影ジョブに読めない世代を渡して全シャードが失敗するので、ここで止める
+  if (g === undefined || g === null || g === "") throw new Error(`${path} の generation が取れません`);
+  return String(g);
+};
+
+export function captureBucketApi(bucket: GcsBucketLike): CaptureBucket {
   return {
     createOnce: async (path, bytes) => {
       const file = bucket.file(path);
       try {
         await file.save(bytes, { resumable: false, contentType: "application/json", preconditionOpts: { ifGenerationMatch: 0 } });
-        const generation = file.metadata.generation;
-        // 世代が取れないまま進むと、撮影ジョブに読めない世代を渡して全シャードが失敗するので、ここで止める
-        if (generation === undefined || generation === null || generation === "") throw new Error(`${path} を作った後の generation が取れません`);
-        return { kind: "created", generation: String(generation) };
+        return { kind: "created", generation: generationOf(file.metadata, path) };
       } catch (e) {
         if (gcsErrorCode(e) !== HTTP_PRECONDITION_FAILED) throw e;
         const [metadata] = await file.getMetadata();
-        const [existing] = await bucket.file(path, { generation: metadata.generation }).download();
-        return { kind: "exists", generation: String(metadata.generation), bytes: existing };
+        const generation = generationOf(metadata, path);
+        const [existing] = await bucket.file(path, { generation }).download({ decompress: false });
+        return { kind: "exists", generation, bytes: existing };
       }
     },
     read: async (path, maxBytes) => {
-      const file = bucket.file(path);
       try {
-        const [metadata] = await file.getMetadata();
-        if (Number(metadata.size) > maxBytes) return { kind: "too_large" };
-        const [bytes] = await bucket.file(path, { generation: metadata.generation }).download();
-        return { kind: "found", bytes };
+        const [metadata] = await bucket.file(path).getMetadata();
+        const size = Number(metadata.size);
+        // 撮影ジョブは gzip の Content-Encoding を付けて置ける。展開して読むと、小さく置いた中身でメモリが尽きるまで膨らむので、印の付いたものは読まない
+        const encoded = metadata.contentEncoding !== undefined && metadata.contentEncoding !== null && metadata.contentEncoding !== "" && metadata.contentEncoding !== "identity";
+        if (encoded || !Number.isFinite(size) || size > maxBytes) return { kind: "too_large" };
+        const [bytes] = await bucket.file(path, { generation: generationOf(metadata, path) }).download({ decompress: false });
+        return bytes.length > maxBytes ? { kind: "too_large" } : { kind: "found", bytes };
       } catch (e) {
         if (gcsErrorCode(e) === HTTP_NOT_FOUND) return { kind: "not_found" };
         throw e;

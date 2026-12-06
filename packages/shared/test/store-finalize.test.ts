@@ -296,3 +296,12 @@ emulatorTest("シャードが 2 つの release-* では、prereject のシャー
   assert.ok(outcome.kind === "finalized");
   assert.deepEqual(outcome.summary.failedShards, ["biz_stg"]);
 });
+
+emulatorTest("集計しないシャードの形の崩れた result があっても、finalize は落ちない", async (db) => {
+  await seedFinalizable(db);
+  await putShard(db, "s2_prod", { status: "ok", ingest: "failed" });
+  await db.doc(`runs/${R}/results/s2_broken`).set({ siteId: "s2", env: "prod", status: "???" });
+  const outcome = await finalizeRun(testDeps(db, { now: () => NOW }), R, "exec-run");
+  assert.ok(outcome.kind === "finalized");
+  assert.deepEqual(outcome.summary.needsDecision.visual, ["s1_a"]);
+});

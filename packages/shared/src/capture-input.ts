@@ -5,7 +5,7 @@ import type { RunKind } from "./models.ts";
 
 export const FIXED_TIME = "2026-01-01T12:00:00+09:00";
 
-const runKindSchema = z.enum(["daily", "release-before", "release-after", "update-before", "update-after"] as const satisfies readonly RunKind[]);
+export const runKindSchema = z.enum(["daily", "release-before", "release-after", "update-before", "update-after"] as const satisfies readonly RunKind[]);
 // satisfies は要素が RunKind に入ることしか確かめないので、RunKind に種類が増えたときの漏れはこの向きの制約で捕まえる
 type Covers<Schema, T extends Schema> = T;
 type CoveredRunKind = Covers<z.infer<typeof runKindSchema>, RunKind>;

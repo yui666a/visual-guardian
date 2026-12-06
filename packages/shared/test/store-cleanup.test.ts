@@ -255,3 +255,22 @@ test("取り消しが失敗しても、読み直して終わっているか取�
   await cancelJobExecution(deps, "job", "cancelling");
   await assert.rejects(cancelJobExecution(deps, "job", "live"), /FAILED_PRECONDITION/);
 });
+
+emulatorTest("manifest の読み取りが例外になっても後始末は止まらず、拒否ではなく failed にして警告を出す", async (db) => {
+  const runId = "ui-s1-release-after-z";
+  await seedRun(db, runId, { kind: "release-after", env: "stg", shards: ["s1_stg"], jobExecutions: { s1: "vg-cap-s1-a" } });
+  await seedLock(db, "s1_stg", runId);
+  const deps = testDeps(db, { capture: { ...fakeCapture(), read: () => Promise.reject(new Error("503")) } });
+  assert.deepEqual(await cleanupRun(deps, { runId, execId: "exec-run", steps: "all" }), { kind: "done", state: "failed", transitioned: true });
+  assert.ok(deps.warnings.includes("manifest_unreadable"));
+  assert.equal(await lockExists(db, "s1_stg"), false);
+});
+
+emulatorTest("dedupe は、引数が読めない実行を取り消さず、重複を見逃しうることを警告する", async (db) => {
+  await seedRun(db, R, { jobExecutions: { s1: "vg-cap-s1-a" } });
+  const jobs = fakeJobs({ "vg-cap-s1": [running("vg-cap-s1-a", [R]), running("vg-cap-s1-noargs")] });
+  const deps = testDeps(db, { jobs: jobs.api });
+  await cleanupRun(deps, { runId: R, execId: "exec-run", steps: "dedupe" });
+  assert.deepEqual(jobs.cancelled, []);
+  assert.ok(deps.warnings.includes("job_args_unreadable"));
+});
