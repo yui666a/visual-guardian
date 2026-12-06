@@ -100,3 +100,11 @@ variable "iap_enabled" {
   nullable = false
   default  = true
 }
+
+variable "daily_paused" {
+  description = "false で Scheduler の vg-daily（毎日の見守り）を動かす。最初の撮影で基準画像を作ってから外す（計画 P2）"
+  type        = bool
+  # null を渡せるようにしないのは、tfvars の null が既定の true ではなく未設定として provider に渡り、vg-daily が動きうるため
+  nullable = false
+  default  = true
+}
