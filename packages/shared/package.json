@@ -8,10 +8,15 @@
     "./models": "./src/models.ts",
     "./diff": "./src/diff.ts",
     "./assert-never": "./src/assert-never.ts",
-    "./missing-file": "./src/missing-file.ts"
+    "./missing-file": "./src/missing-file.ts",
+    "./capture-input": "./src/capture-input.ts"
   },
   "dependencies": {
+    "@google-cloud/firestore": "9.4.1",
+    "@google-cloud/storage": "9.0.0",
+    "@google-cloud/workflows": "6.2.0",
     "@praha/byethrow": "0.13.0",
+    "google-auth-library": "11.3.4",
     "pixelmatch": "8.0.0",
     "pngjs": "7.0.0",
     "yaml": "2.9.1",

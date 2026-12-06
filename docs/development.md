@@ -42,6 +42,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `shared/src/diff.ts` | 2 枚の画像の比較と、変化の領域の算出 | 無し |
 | `shared/src/missing-file.ts` | ファイルかフォルダが無い（ENOENT）例外かどうかの判定 | 無し |
 | `shared/src/assert-never.ts` | 判別共用体の枝を全て扱ったことを確かめる関数 | 無し |
+| `shared/src/capture-input.ts` | 撮影ジョブへの入力（`config.json`）のスキーマとバイト列 | 無し |
 | `capture/src/main.ts` | v1 の Job の入口（モードの振り分けと `--self-check`）。モードの中身は P2 で作る | ブラウザ、標準出力 |
 | `capture/src/urls.ts` | サイトマップの取得と解析、撮る URL の選び方 | 通信する |
 | `capture/src/browser.ts` | ブラウザの起動と、書き込みの通信を止める設定。撮影の引数の型（`ShootSite`） | ブラウザ |
