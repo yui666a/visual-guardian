@@ -9,7 +9,8 @@
     "./diff": "./src/diff.ts",
     "./assert-never": "./src/assert-never.ts",
     "./missing-file": "./src/missing-file.ts",
-    "./capture-input": "./src/capture-input.ts"
+    "./capture-input": "./src/capture-input.ts",
+    "./store": "./src/store.ts"
   },
   "dependencies": {
     "@google-cloud/firestore": "9.4.1",
