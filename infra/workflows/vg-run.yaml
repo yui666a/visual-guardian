@@ -80,9 +80,194 @@ main:
           state: ${after.state}
           locks: ${after.locks}
     - capture:
+        try:
+          call: run_capture
+          args:
+            req: ${req}
+            execId: ${execId}
+            jobs: ${jobs}
+            docs: ${docs}
+          result: result
+        # 例外の経路で run の状態を読んで分けないのは、分け方（run が無い・集計済み・それ以外）を unlock が持つため（計画 2.1-6）
+        except:
+          as: e
+          steps:
+            - workflowError:
+                call: sys.log
+                args:
+                  json:
+                    event: workflow_error
+                    runId: ${req.runId}
+                    error: ${e}
+                  severity: ERROR
+            - unlockAfterError:
+                call: run_ops
+                args:
+                  jobs: ${jobs}
+                  argv: ${["unlock", "--run=" + req.runId, "--exec=" + execId]}
+            - stateUnread:
+                assign:
+                  - after: null
+            - stateAfterError:
+                try:
+                  call: get_doc
+                  args:
+                    name: ${docs + "runs/" + req.runId}
+                    fields: [state, rejectReason]
+                  result: after
+                except:
+                  as: re
+                  steps:
+                    - stateReadFailed:
+                        call: sys.log
+                        args:
+                          json:
+                            event: state_read_failed
+                            runId: ${req.runId}
+                            error: ${re}
+                          severity: WARNING
+            - errorDone:
+                return:
+                  runId: ${req.runId}
+                  outcome: error
+                  state: ${map.get(after, ["fields", "state", "stringValue"])}
+                  rejectReason: ${map.get(after, ["fields", "rejectReason", "stringValue"])}
+                  error: ${map.get(e, "message")}
+    - captureDone:
+        return: ${result}
+
+run_capture:
+  params: [req, execId, jobs, docs]
+  steps:
+    - init:
+        assign:
+          - runName: ${docs + "runs/" + req.runId}
+          - acceptShrink: ${if(req.acceptShrink, "true", "false")}
+          - captureShards: []
+          - shardValues: []
+          - ingestExecution: null
+    - prepare:
+        call: run_ops
+        args:
+          jobs: ${jobs}
+          argv: ${["prepare", req.kind, req.runId, default(req.siteId, "_"), req.env, execId, req.triggeredBy, default(req.releaseId, "_"), default(req.beforeRunId, "_"), acceptShrink]}
+    - readOutcome:
+        call: get_doc
+        args:
+          name: ${docs + "prepareOutcomes/" + execId}
+          fields: [outcome, rejectReason]
+        result: outcome
+    - outcomeCheck:
+        switch:
+          - condition: ${outcome == null}
+            raise:
+              code: no_prepare_outcome
+              message: '${"prepare が終わったのに prepareOutcomes/" + execId + " がありません"}'
+          - condition: ${map.get(outcome, ["fields", "outcome", "stringValue"]) == "rejected"}
+            return:
+              runId: ${req.runId}
+              outcome: rejected
+              state: null
+              rejectReason: ${map.get(outcome, ["fields", "rejectReason", "stringValue"])}
+    - readRun:
+        call: get_doc
+        args:
+          name: ${runName}
+          fields: [state, rejectReason, workflowExecution, shards, configGenerations]
+        result: run
+    - runCheck:
+        switch:
+          - condition: ${run == null}
+            raise:
+              code: no_run
+              message: '${"prepare が終わったのに runs/" + req.runId + " がありません"}'
+          # 既にあった run は、それを作った実行が撮るので、ここでは状態を返すだけにする（計画 2.1-3）
+          - condition: ${map.get(run, ["fields", "workflowExecution", "stringValue"]) != execId}
+            return:
+              runId: ${req.runId}
+              outcome: existing
+              state: ${map.get(run, ["fields", "state", "stringValue"])}
+              rejectReason: ${map.get(run, ["fields", "rejectReason", "stringValue"])}
+          - condition: ${map.get(run, ["fields", "state", "stringValue"]) != "active"}
+            return:
+              runId: ${req.runId}
+              outcome: created
+              state: ${map.get(run, ["fields", "state", "stringValue"])}
+              rejectReason: ${map.get(run, ["fields", "rejectReason", "stringValue"])}
+    # shards の status から推し量らないのは、prepare が取ったロックが撮ってよい根拠そのものだから
+    - selectShards:
+        for:
+          value: v
+          in: ${default(map.get(run, ["fields", "shards", "arrayValue", "values"]), [])}
+          steps:
+            - readShardLock:
+                call: get_doc
+                args:
+                  name: ${docs + "locks/" + v.stringValue}
+                  fields: [runId, workflowExecution]
+                result: lock
+            - ownLock:
+                switch:
+                  - condition: ${map.get(lock, ["fields", "runId", "stringValue"]) == req.runId and map.get(lock, ["fields", "workflowExecution", "stringValue"]) == execId}
+                    steps:
+                      - addShard:
+                          assign:
+                            - captureShards: ${list.concat(captureShards, v.stringValue)}
+                            - shardValues: ${list.concat(shardValues, v)}
+    - anyShards:
+        switch:
+          - condition: ${len(captureShards) == 0}
+            next: noShards
+    - capture:
         raise:
           code: not_implemented
-          message: 撮影の種類はまだ実装していません
+          message: 撮るシャードがあるときの撮影はまだ実装していません
+    # Cloud Run Jobs の taskCount は 1 以上なので、撮るシャードが無ければ取り込みを起動しない
+    - noShards:
+        call: googleapis.firestore.v1.projects.databases.documents.patch
+        args:
+          name: ${runName}
+          updateMask:
+            fieldPaths: [ingestShards]
+          currentDocument:
+            exists: true
+          body:
+            fields:
+              ingestShards:
+                arrayValue: {}
+    - finalize:
+        call: run_ops
+        args:
+          jobs: ${jobs}
+          argv: ${["finalize", req.runId, execId]}
+    - finalUnread:
+        assign:
+          - final: null
+    # 集計の後に状態を読めないだけなら、run とロックは片付いているので、例外の経路（unlock とアラート）に回さない
+    - readFinal:
+        try:
+          call: get_doc
+          args:
+            name: ${runName}
+            fields: [state, rejectReason]
+          result: final
+        except:
+          as: e
+          steps:
+            - finalReadFailed:
+                call: sys.log
+                args:
+                  json:
+                    event: state_read_failed
+                    runId: ${req.runId}
+                    error: ${e}
+                  severity: WARNING
+    - done:
+        return:
+          runId: ${req.runId}
+          outcome: created
+          state: ${map.get(final, ["fields", "state", "stringValue"])}
+          rejectReason: ${map.get(final, ["fields", "rejectReason", "stringValue"])}
 
 # 書式だけを確かめる。サイトが設定にあるか、env がそのサイトの environments にあるか、kind: app かは prepare が確かめる（計画 2.1-2）
 validate_input:

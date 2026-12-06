@@ -294,7 +294,7 @@ test("run_ops は、待ちが例外になったら vg-ops の実行を止めて�
   assert.deepEqual(handler.map(([, b]) => tryCalls(asObj(b))[0] === "stop" || asObj(b).raise), [true, "${e}"]);
 });
 
-test("acceptShrink は true か false の文字列で渡す", { todo: "ステップ 3a" }, () => {
+test("acceptShrink は true か false の文字列で渡す", () => {
   assert.ok(exprsOf("run_capture").includes(`if(req.acceptShrink, "true", "false")`));
 });
 
@@ -369,7 +369,7 @@ test("枝の except は、408・429 以外の 4xx の起動の失敗（launch_re
   assert.ok(/"raise":"\$\{\w+\}"/.test(handler), "cleanup の失敗を外に出す raise がある");
 });
 
-test("撮るシャードが 0 件なら capture・ingest・dedupe を飛ばして finalize に進む", { todo: "ステップ 3a" }, () => {
+test("撮るシャードが 0 件なら capture・ingest・dedupe を飛ばして finalize に進む", () => {
   const conditions = bodies("run_capture").flatMap(({ body }) => asList(body.switch).map(asObj));
   assert.ok(conditions.some((c) => c.condition === "${len(captureShards) == 0}" && c.next === "noShards"));
   const steps = asList(asObj(workflow.run_capture).steps).map((s) => Object.entries(asObj(s))[0]!);
@@ -382,7 +382,7 @@ test("撮るシャードが 0 件なら capture・ingest・dedupe を飛ばし�
   assert.ok(JSON.stringify(noShards).includes(`\\"finalize\\"`) || JSON.stringify(after).includes(`\\"finalize\\"`), "finalize へ進む");
 });
 
-test("外側の except は unlock を呼んでから状態を返し、ERROR のログを出す", { todo: "ステップ 3a" }, () => {
+test("外側の except は unlock を呼んでから状態を返し、ERROR のログを出す", () => {
   const capture = tryOf("main", "run_capture");
   assert.ok(capture, "run_capture を try で囲む");
   const handler = JSON.stringify(capture.body.except);
