@@ -1,11 +1,20 @@
+import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Result } from "@praha/byethrow";
 import { errors, type BrowserContext, type Page, type Request as PwRequest } from "playwright";
 import { assertNever } from "@vg/shared/assert-never";
-import { FIXED_TIME, type Blocked, type NetLog, type ShootSite } from "./browser.ts";
+import { FIXED_TIME, launch, newContext, type Blocked, type NetLog, type RequestLogEntry, type ShootSite } from "./browser.ts";
 import { MAX_PIXELS, MAX_SHOTS, MAX_WIDTH_FACTOR, VIEWPORTS, type Viewport } from "@vg/shared/config";
 import { compare, decodePng, drawRegions, encodePng, type Image, type Region } from "@vg/shared/diff";
-import type { FailedResource, HealthIssue, IgnoreCandidate } from "./contract-draft.ts";
+import { captureImagePath, captureOutDir, shardId } from "@vg/shared/models";
+import type { Browser } from "playwright";
+import { pageKey, parseCaptureInput, type CaptureInput } from "./contract-draft.ts";
+import {
+  capList, encodeManifest, LIST_KEYS, LIST_MAX_BYTES, listUrl, MANIFEST_LISTS_MAX_BYTES, pageHasImage, TEXT_MAX, truncateText,
+  type CaptureUnconfirmedReason, type FailedResource, type HealthIssue, type IgnoreCandidate, type Manifest, type ManifestPage,
+} from "./contract-draft-manifest.ts";
+import type { Sink } from "./sink.ts";
+import { collectUrls, V1_COLLECT, type Fetcher } from "./urls.ts";
 
 export const tryDecode = (png: Buffer) => {
   try {
@@ -287,8 +296,8 @@ async function shootWithRetries(
           if (status < 300 || status >= 400) navigation++;
           return;
         }
-        // 599 を超える独自のステータス（999 など）は 4xx/5xx ではないので記録しない
-        if (status >= 400 && status <= 599) failed.push({ cause: "http_status", method: r.request().method(), url: r.url(), resourceType: r.request().resourceType(), status });
+        // 999 を超える値は HTTP のステータスとして読めないので記録しない（「注意あり」に入れるのは 599 まで。healthIssues）
+        if (status >= 400 && status <= 999) failed.push({ cause: "http_status", method: r.request().method(), url: r.url(), resourceType: r.request().resourceType(), status });
       });
       page.on("console", (m) => { if (m.type() === "error") consoleErrors.push(m.text().slice(0, 500)); });
       let prev: Capture | undefined;
@@ -420,16 +429,17 @@ export function healthIssues(net: NetRecord, site: Pick<ShootSite, "baseUrl" | "
     return (site.expectedErrors ?? []).some((x) =>
       (x.origin ?? baseOrigin) === u.origin && (x.method === undefined || x.method === f.method) && x.path === u.pathname && x.status === f.status);
   };
-  const issues: HealthIssue[] = net.blocked.flatMap((b): HealthIssue[] =>
-    b.kind === "tracker" ? [] : [{ cause: "blocked", reason: b.kind, method: b.method, url: b.url }]);
+  const issues: HealthIssue[] = [];
   for (const f of net.failed) {
     const api = isApiCall(f.resourceType) && apiOrigins.has(originOf(f.url) ?? "");
     if (f.cause === "request_failed") {
       if (api || f.resourceType === "image" || f.resourceType === "stylesheet") issues.push(f);
-    } else if ((api || ["image", "stylesheet", "script"].includes(f.resourceType)) && !expected(f)) {
+    } else if (f.status <= 599 && (api || ["image", "stylesheet", "script"].includes(f.resourceType)) && !expected(f)) {
       issues.push(f);
     }
   }
+  // 止めた書き込みを後ろに置くのは、一覧を 50 件で切ったときに、件数の多くなりがちな止めた通信で API の失敗を押し出さないため
+  for (const b of net.blocked) if (b.kind !== "tracker") issues.push({ cause: "blocked", reason: b.kind, method: b.method, url: b.url });
   return issues;
 }
 
@@ -468,4 +478,232 @@ export async function shootAll(
     }));
     for (const { shot, png } of shots) await onShot(shot, png);
   }
+}
+
+// ---- v1 の撮影ジョブ（計画 2.1-4。入力は config.json、出力は自分の実行名のフォルダ。Firestore には触れない）
+
+export const TASK_TIMEOUT_MS = 3 * 60 * 60_000;
+export const TASK_MARGIN_MS = 10 * 60_000;
+const REQUEST_LOG_MAX_BYTES = 5 * 1024 * 1024;
+const ROLE = "anon";
+
+export type JobLog = (event: string, fields?: Readonly<Record<string, unknown>>) => void;
+
+export type CaptureJobArgs = Readonly<{
+  runId: string;
+  siteId: string;
+  execution: string;
+  imageDigest: string | undefined;
+  config: Uint8Array;
+  /** 出力フォルダ（captureOutDir）を受けて、そこに書く Sink を返す。 */
+  openSink: (outDir: string) => Sink;
+  /** この時刻（epoch ms）を過ぎたら、撮っていない URL を timeout にして閉じる。 */
+  deadline: number;
+  log: JobLog;
+  fetcher?: Fetcher;
+  launchBrowser?: () => Promise<Browser>;
+  limits?: Partial<ShootLimits>;
+  requestLogMaxBytes?: number;
+  listsMaxBytes?: number;
+}>;
+
+/** 撮らずに終える理由。manifest を書かないので、そのシャードは「撮影ジョブの失敗」になる。 */
+export type CaptureRefusal = Readonly<{
+  kind: "invalid_config" | "run_mismatch" | "site_mismatch" | "digest_mismatch" | "fixed_time_mismatch" | "unknown_env" | "unsupported";
+  message: string;
+}>;
+
+const ID = /^[A-Za-z0-9-]{1,100}$/;
+
+function checkInput(a: CaptureJobArgs, input: CaptureInput): CaptureRefusal | undefined {
+  const refuse = (kind: CaptureRefusal["kind"], message: string): CaptureRefusal => ({ kind, message });
+  // パスの組み立てに使うので、/ や .. を含む値を通さない
+  if (!ID.test(a.runId) || !ID.test(a.execution)) return refuse("run_mismatch", "runId か実行名が不正です");
+  if (input.runId !== a.runId) return refuse("run_mismatch", "config.json の runId が引数と違います");
+  if (input.site.id !== a.siteId) return refuse("site_mismatch", "config.json のサイトがこのジョブのサイトと違います");
+  if (a.imageDigest === undefined || input.imageDigest !== a.imageDigest) return refuse("digest_mismatch", "VG_IMAGE_DIGEST が config.json の imageDigest と違います");
+  if (Date.parse(input.fixedTime) !== Date.parse(FIXED_TIME)) return refuse("fixed_time_mismatch", "config.json の fixedTime が撮影の固定の日時と違います");
+  const env = input.site.environments[input.env];
+  if (!env) return refuse("unknown_env", `サイトに ${input.env} の環境がありません`);
+  // 黙って撮ると、全ページが 401 やログイン画面で写り、基準画像を汚すため（P5・P6 で作る）
+  if (input.site.roles.length > 0) return refuse("unsupported", "ログインのあるサイトはまだ撮れません");
+  if (env.basicAuthSecret !== undefined) return refuse("unsupported", "Basic 認証のある環境はまだ撮れません");
+  // 版の確認をせずに撮ると、撮影中に STG の版が入れ替わっても気づけない（計画 2.1-4 は種類を問わず確かめるとしている）
+  if (env.versionHeader !== undefined || env.apiOrigins.some((o) => typeof o !== "string" && o.versionHeader !== undefined)) {
+    return refuse("unsupported", "versionHeader のある環境はまだ撮れません");
+  }
+  if (input.kind === "release-before" || input.kind === "release-after") return refuse("unsupported", "リリース前チェックはまだ撮れません");
+  return undefined;
+}
+
+function unconfirmedReason(shot: Shot): CaptureUnconfirmedReason | undefined {
+  if (shot.kind === "ok") return undefined;
+  switch (shot.reason) {
+    case "unstable":
+    case "too_tall":
+    case "too_large":
+    case "off_origin":
+      return shot.reason;
+    case "http_error": {
+      const status = shot.httpStatus ?? 0;
+      // 600 以上の独自のステータスは 4xx・5xx ではないので、開けなかったページとして扱う
+      return status === 403 ? "denied" : status >= 400 && status <= 499 ? "http_4xx" : status >= 500 && status <= 599 ? "http_5xx" : "page_error";
+    }
+    case "error":
+      return shot.timedOut ? "timeout" : "page_error";
+    default:
+      return assertNever(shot);
+  }
+}
+
+const cleanFailed = (f: FailedResource): FailedResource => ({
+  ...f,
+  method: truncateText(f.method, TEXT_MAX.method),
+  url: listUrl(f.url),
+  resourceType: truncateText(f.resourceType, TEXT_MAX.resourceType),
+  ...(f.cause === "request_failed" ? { errorText: truncateText(f.errorText, TEXT_MAX.errorText) } : {}),
+});
+const cleanIssue = (i: HealthIssue): HealthIssue =>
+  i.cause === "blocked" ? { ...i, method: truncateText(i.method, TEXT_MAX.method), url: listUrl(i.url) } : cleanFailed(i);
+
+type PageLists = { [K in (typeof LIST_KEYS)[number]]: readonly ManifestPage[K]["items"][number][] } & { consoleTotal: number };
+
+/** 一覧を LIST_KEYS の順に、残りの予算（manifest の全ページの合計）から切る（contract 3.4）。 */
+function capPage(lists: PageLists, budget: { remaining: number }): Pick<ManifestPage, (typeof LIST_KEYS)[number]> {
+  const out: Partial<Pick<ManifestPage, (typeof LIST_KEYS)[number]>> = {};
+  for (const key of LIST_KEYS) {
+    const { capped, bytes } = capList<unknown>(lists[key], Math.min(LIST_MAX_BYTES, budget.remaining));
+    budget.remaining -= bytes;
+    (out as Record<string, unknown>)[key] = key === "console" ? { ...capped, total: Math.max(capped.total, lists.consoleTotal) } : capped;
+  }
+  return out as Pick<ManifestPage, (typeof LIST_KEYS)[number]>;
+}
+
+const EMPTY_LISTS: PageLists = { healthIssues: [], blockedRequests: [], failedResources: [], console: [], ignoreCandidates: [], consoleTotal: 0 };
+
+function pageLists(shot: Shot, site: ShootSite): PageLists {
+  const net = shot.net ?? { failed: [], blocked: [] };
+  return {
+    healthIssues: healthIssues(net, site).map(cleanIssue),
+    blockedRequests: net.blocked.map((b) => ({ reason: b.kind, method: truncateText(b.method, TEXT_MAX.method), url: listUrl(b.url) })),
+    failedResources: net.failed.map(cleanFailed),
+    console: shot.consoleErrors.items.map((c) => truncateText(c, TEXT_MAX.console)),
+    consoleTotal: shot.consoleErrors.total,
+    ignoreCandidates: (shot.ignoreCandidates ?? []).map((c) => ({ selector: truncateText(c.selector, TEXT_MAX.selector), region: c.region })),
+  };
+}
+
+/** 通信の一覧（requests.ndjson）を、上限のバイト数まで溜める。超えた行からは書かない（spec §6・計画 3.2）。 */
+function requestLog(maxBytes: number, log: JobLog) {
+  const lines: string[] = [];
+  let bytes = 0;
+  let truncated = false;
+  return {
+    add(entry: RequestLogEntry) {
+      if (truncated) return;
+      const line = `${JSON.stringify(entry)}\n`;
+      const size = Buffer.byteLength(line);
+      if (bytes + size > maxBytes) {
+        truncated = true;
+        log("request_log_truncated", { maxBytes });
+        return;
+      }
+      lines.push(line);
+      bytes += size;
+    },
+    text: () => lines.join(""),
+  };
+}
+
+type Deadline = Readonly<{ kind: "deadline" }>;
+const untilDeadline = (deadline: number) => {
+  let timer: NodeJS.Timeout | undefined;
+  const promise = new Promise<Deadline>((resolve) => { timer = setTimeout(() => resolve({ kind: "deadline" }), Math.max(0, deadline - Date.now())); });
+  return { promise, cancel: () => clearTimeout(timer) };
+};
+
+/**
+ * 撮影ジョブの 1 つの task（1 シャード）。撮らずに終えるときは失敗を返し、何も書かない。撮ったときは画像・requests.ndjson・manifest.json の順に書く。
+ * ブラウザが落ちたときと、manifest が契約に合わないときは例外を投げる（manifest を書かないので、そのシャードは「撮影ジョブの失敗」になる）。
+ */
+export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manifest["status"], CaptureRefusal> {
+  const parsed = parseCaptureInput(a.config);
+  if (Result.isFailure(parsed)) return Result.fail({ kind: "invalid_config", message: parsed.error.message });
+  const input = parsed.value;
+  const refusal = checkInput(a, input);
+  if (refusal) return Result.fail(refusal);
+
+  const { environments, ...rest } = input.site;
+  const env = environments[input.env]!;
+  const site: ShootSite = { ...rest, baseUrl: env.baseUrl, apiOrigins: env.apiOrigins, expectedErrors: env.expectedErrors };
+  const sink = a.openSink(captureOutDir(a.siteId, a.runId, a.execution, input.env));
+  const head = { runId: input.runId, shardId: shardId(a.siteId, input.env), imageDigest: input.imageDigest };
+  const writeManifest = async (m: Manifest) => {
+    const encoded = encodeManifest(m);
+    if (Result.isFailure(encoded)) throw new Error(`manifest.json が契約に合いません: ${encoded.error.issues.join(" / ")}`);
+    await sink.put("manifest.json", encoded.value, "application/json");
+  };
+
+  const collected = await collectUrls(site, new Set(input.baselineUrls), a.fetcher, V1_COLLECT);
+  if (Result.isFailure(collected)) {
+    const f = collected.error;
+    a.log("sitemap_failed", { kind: f.kind, url: listUrl(f.url), ...(f.kind === "http_status" ? { status: f.status } : {}) });
+    await writeManifest(f.kind === "too_many_urls"
+      ? { ...head, status: "sitemap_failed", error: "too_many_urls", urlCount: f.count }
+      : { ...head, status: "sitemap_failed", error: "fetch_failed" });
+    return Result.succeed("sitemap_failed");
+  }
+  const urls = collected.value;
+
+  const requests = requestLog(a.requestLogMaxBytes ?? REQUEST_LOG_MAX_BYTES, a.log);
+  const budget = { remaining: a.listsMaxBytes ?? MANIFEST_LISTS_MAX_BYTES };
+  const pages: ManifestPage[] = [];
+  const addPage = (url: string, viewport: Viewport, fields: Partial<ManifestPage>, lists: PageLists) =>
+    pages.push({ url, role: ROLE, viewport, ...fields, ...capPage(lists, budget) });
+  const timeoutFrom = (index: number) => {
+    for (const url of urls.selected.slice(index)) for (const viewport of site.viewports) addPage(url, viewport, { unconfirmedReason: "timeout" }, EMPTY_LISTS);
+  };
+
+  let started = 0;
+  let finished = 0;
+  const browser = await (a.launchBrowser ?? launch)();
+  try {
+    const contexts = new Map<Viewport, { context: BrowserContext; log: NetLog }>();
+    for (const v of site.viewports) contexts.set(v, await newContext(browser, site, v, { onRequest: requests.add }));
+    started = performance.now();
+    for (const [i, url] of urls.selected.entries()) {
+      if (i > 0) await sleep(1000);
+      const limit = untilDeadline(a.deadline);
+      const work = Promise.all(site.viewports.map((v) => shootPage(contexts.get(v)!.context, contexts.get(v)!.log, site, v, url, undefined, a.limits)));
+      // 締め切りに負けた撮影は待たずにブラウザを閉じるので、その後に投げる例外は捨てる
+      work.catch(() => {});
+      const done = await Promise.race([work, limit.promise]).finally(limit.cancel);
+      if ("kind" in done) {
+        a.log("task_deadline", { remaining: urls.selected.length - i });
+        timeoutFrom(i);
+        break;
+      }
+      for (const shot of done) {
+        const reason = unconfirmedReason(shot);
+        if (shot.error !== undefined && (reason === "timeout" || reason === "page_error")) a.log("page_failed", { url: listUrl(url), viewport: shot.viewport, reason, error: shot.error });
+        if (pageHasImage(reason) && "image" in shot) await sink.put(captureImagePath("", { pageKey: pageKey(url), role: ROLE, viewport: shot.viewport }), shot.image, "image/png");
+        addPage(url, shot.viewport, {
+          ...(shot.httpStatus !== undefined && shot.httpStatus >= 100 && shot.httpStatus <= 999 ? { httpStatus: shot.httpStatus } : {}),
+          ...(reason ? { unconfirmedReason: reason } : {}),
+          ...(shot.error !== undefined ? { error: truncateText(shot.error, TEXT_MAX.pageError) } : {}),
+        }, pageLists(shot, site));
+      }
+    }
+    finished = performance.now();
+  } finally {
+    await browser.close().catch(() => {});
+  }
+  const shootSeconds = (finished - started) / 1000;
+
+  await sink.put("requests.ndjson", requests.text(), "application/x-ndjson");
+  await writeManifest({
+    ...head, status: "ok", urls: urls.all, urlCount: urls.all.length, offOriginUrlCount: urls.offOriginCount,
+    skippedUrlCount: urls.skippedCount, shootSeconds, pages,
+  });
+  return Result.succeed("ok");
 }

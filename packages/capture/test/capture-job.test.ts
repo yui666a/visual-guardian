@@ -1,0 +1,215 @@
+import assert from "node:assert/strict";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, test } from "node:test";
+import { Result } from "@praha/byethrow";
+import type { SiteInput } from "@vg/shared/config";
+import { FIXED_TIME } from "../src/browser.ts";
+import { pageKey } from "../src/contract-draft.ts";
+import { parseManifest, type Manifest } from "../src/contract-draft-manifest.ts";
+import { runCaptureJob, type CaptureJobArgs } from "../src/shoot.ts";
+import { localSink } from "../src/sink.ts";
+import { startFixture } from "./fixture/server.ts";
+
+const html = (r: ServerResponse, body: string, status = 200) => {
+  r.writeHead(status, { "content-type": "text/html; charset=utf-8" });
+  r.end(`<!doctype html><html><body style="margin:0">${body}</body></html>`);
+};
+const PAGES = {
+  "/a": (_q: IncomingMessage, r: ServerResponse) => html(r, `<h1>a</h1>`),
+  // 1 回目だけ 503 を返し、再試行で撮れる
+  "/flaky": (_q: IncomingMessage, r: ServerResponse, n: number) => (n === 1 ? html(r, "混雑", 503) : html(r, `<h1>flaky</h1>`)),
+  "/always-500": (_q: IncomingMessage, r: ServerResponse) => html(r, "エラー", 500),
+  "/away": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(302, { location: fx.baseUrl.replace("localhost", "127.0.0.1") }); r.end(); },
+  "/b": (_q: IncomingMessage, r: ServerResponse) => html(r, `<h1>b</h1>`),
+  "/a~": (_q: IncomingMessage, r: ServerResponse) => html(r, `<h1>a~</h1>`),
+  "/missing": (_q: IncomingMessage, r: ServerResponse) => html(r, "なし", 404),
+  "/forbidden": (_q: IncomingMessage, r: ServerResponse) => html(r, "禁止", 403),
+  // 測った寸法を壊す（時間切れ以外のページの例外）
+  "/broken": (_q: IncomingMessage, r: ServerResponse) => html(r, `<h1>broken</h1><script>Math.max = () => NaN</script>`),
+  // スクロールと待ちを返らなくする（時間切れ）
+  "/stuck": (_q: IncomingMessage, r: ServerResponse) => html(r, `<div style="height:3000px"></div><script>window.setTimeout = () => 0</script>`),
+  // 注意ありの原因と、止めた書き込みとコンソールエラーを、クエリ付きの URL で出す
+  "/noisy": (_q: IncomingMessage, r: ServerResponse) => html(r, `<h1>noisy</h1><script>
+    fetch("/api500?token=secret-q");
+    for (let i = 0; i < 60; i++) fetch("/write?token=secret-q&i=" + i, { method: "POST", body: "secret-body" }).catch(() => {});
+    for (let i = 0; i < 60; i++) console.error("err " + i + " " + "x".repeat(400));
+  </script>`),
+  "/api500": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(500); r.end(); },
+  "/sitemap.xml": (_q: IncomingMessage, r: ServerResponse) => {
+    r.writeHead(200, { "content-type": "application/xml" });
+    r.end(`<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${["/a", "/b", "/a%7E", "/missing"].map((l) => `<url><loc>${l}</loc></url>`).join("")}</urlset>`);
+  },
+  "/big-sitemap.xml": (_q: IncomingMessage, r: ServerResponse) => {
+    r.writeHead(200, { "content-type": "application/xml" });
+    r.end(`<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${Array.from({ length: 5_003 }, (_, i) => `<url><loc>/p${i}</loc></url>`).join("")}</urlset>`);
+  },
+};
+
+let fx: Awaited<ReturnType<typeof startFixture>>;
+before(async () => { fx = await startFixture(PAGES); });
+after(async () => { await fx?.close(); });
+
+const DIGEST = "sha256:0123";
+const EXEC = "vg-cap-t-abc12";
+type Overrides = { site?: Partial<SiteInput>; env?: Record<string, unknown>; config?: Record<string, unknown> };
+const config = (o: Overrides = {}) => Buffer.from(JSON.stringify({
+  runId: "daily-20260101-1", kind: "daily", env: "prod", imageDigest: DIGEST, fixedTime: FIXED_TIME, baselineUrls: [],
+  site: { id: "t", name: "t", kind: "app", dataClass: "public", environments: { prod: { baseUrl: fx.baseUrl, ...o.env } }, pages: { include: ["/a"] }, viewports: ["desktop"], ...o.site },
+  ...o.config,
+}));
+
+async function run(o: Overrides = {}, extra: Partial<CaptureJobArgs> = {}) {
+  const dir = await mkdtemp(join(tmpdir(), "vg-job-"));
+  const events: { event: string; fields?: Readonly<Record<string, unknown>> }[] = [];
+  const result = await runCaptureJob({
+    runId: "daily-20260101-1", siteId: "t", execution: EXEC, imageDigest: DIGEST, config: config(o),
+    openSink: (outDir) => localSink(join(dir, outDir)), deadline: Date.now() + 10 * 60_000,
+    log: (event, fields) => events.push({ event, fields }), ...extra,
+  });
+  const out = join(dir, "t/out/runs/daily-20260101-1", EXEC, "t_prod");
+  const files = await readdir(out).catch(() => [] as string[]);
+  const manifest = files.includes("manifest.json") ? JSON.parse(await readFile(join(out, "manifest.json"), "utf8")) as Manifest : undefined;
+  // 取り込み（ingest）と同じ検査に通す。撮影ジョブの出力が取り込みで拒否されないことを、全てのテストで確かめる
+  if (manifest) {
+    const s = JSON.parse(config(o).toString()).site;
+    const checked = parseManifest(manifest, {
+      runId: "daily-20260101-1", shardId: "t_prod", imageDigest: DIGEST, baseUrl: fx.baseUrl, roles: ["anon"],
+      viewports: s.viewports ?? ["desktop", "mobile"], kind: "daily", shardCount: 1, maxPages: s.pages?.maxPages ?? 100,
+    });
+    assert.ok(Result.isSuccess(checked), JSON.stringify(Result.isFailure(checked) && checked.error.issues));
+  }
+  const requests = files.includes("requests.ndjson") ? (await readFile(join(out, "requests.ndjson"), "utf8")).split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>) : [];
+  await rm(dir, { recursive: true, force: true });
+  return { result, files: files.sort(), manifest, requests, events, out };
+}
+const okPages = (m: Manifest | undefined) => {
+  assert.ok(m && (m.status === "ok"), JSON.stringify(m));
+  return m.pages;
+};
+
+test("撮ったページの画像を 1 枚ずつ、requests.ndjson、manifest.json を自分の実行名のシャードのフォルダに書く", async () => {
+  const t0 = Date.now();
+  const { result, files, manifest, requests } = await run({ site: { pages: { sitemap: "/sitemap.xml" }, kind: "wordpress", viewports: ["desktop", "mobile"] } });
+  assert.deepEqual(result, Result.succeed("ok"));
+  const a = fx.baseUrl + "a";
+  assert.ok(manifest?.status === "ok");
+  assert.deepEqual([...manifest.urls].sort(), [a, fx.baseUrl + "a~", fx.baseUrl + "b", fx.baseUrl + "missing"].sort());
+  assert.equal(manifest.urlCount, 4);
+  assert.equal(manifest.skippedUrlCount, 0);
+  assert.ok(manifest.shootSeconds > 0 && manifest.shootSeconds < (Date.now() - t0) / 1000, "撮影の間だけを数える");
+  const images = ["a", "a~", "b"].flatMap((p) => ["desktop", "mobile"].map((v) => `${pageKey(fx.baseUrl + p)}_anon_${v}.png`));
+  assert.deepEqual(files, [...images, "manifest.json", "requests.ndjson"].sort(), "404 のページは画像を出さず、安定化の途中の画像も出さない");
+  const missing = manifest.pages.filter((p) => p.url === fx.baseUrl + "missing");
+  assert.deepEqual(missing.map((p) => [p.viewport, p.unconfirmedReason, p.httpStatus]), [["desktop", "http_4xx", 404], ["mobile", "http_4xx", 404]]);
+  assert.ok(requests.some((r) => r.method === "GET" && r.url === a && r.decision === "allowed"));
+});
+
+test("撮る対象の URL × 画面幅を全て書き、maxPages で省いた件数を数える", async () => {
+  const { manifest } = await run({ site: { pages: { sitemap: "/sitemap.xml", maxPages: 2 }, kind: "wordpress", viewports: ["desktop", "mobile"] } });
+  assert.ok(manifest?.status === "ok");
+  assert.equal(manifest.skippedUrlCount, 2);
+  for (const v of ["desktop", "mobile"]) assert.equal(manifest.pages.filter((p) => p.viewport === v).length, manifest.urlCount - manifest.skippedUrlCount, v);
+});
+
+test("403 は denied、時間切れは timeout、それ以外の例外は page_error で、どれも画像を出さず例外の 1 行目を残す", async () => {
+  const { manifest, files, events } = await run({ site: { pages: { include: ["/forbidden", "/stuck", "/broken"] } } }, { limits: { settleMs: 500 } });
+  const pages = okPages(manifest);
+  const by = Object.fromEntries(pages.map((p) => [new URL(p.url).pathname, p]));
+  assert.equal(by["/forbidden"].unconfirmedReason, "denied");
+  assert.equal(by["/stuck"].unconfirmedReason, "timeout");
+  assert.match(by["/stuck"].error ?? "", /500ms/);
+  assert.equal(by["/broken"].unconfirmedReason, "page_error");
+  assert.ok(by["/broken"].error);
+  assert.deepEqual(files, ["manifest.json", "requests.ndjson"]);
+  assert.deepEqual(events.filter((e) => e.event === "page_failed").map((e) => e.fields?.reason).sort(), ["page_error", "timeout"]);
+});
+
+test("撮影中に task の締め切りが来たら、撮影中と残りの URL を全ての画面幅で timeout にして、manifest.json を書く", async () => {
+  const t0 = Date.now();
+  const { manifest, events } = await run({ site: { pages: { include: ["/a", "/stuck", "/b"] }, viewports: ["desktop", "mobile"] } }, { deadline: Date.now() + 8_000, limits: { settleMs: 60_000 } });
+  assert.ok(Date.now() - t0 < 40_000);
+  const pages = okPages(manifest);
+  assert.deepEqual(pages.map((p) => [new URL(p.url).pathname, p.viewport, p.unconfirmedReason]), [
+    ["/a", "desktop", undefined], ["/a", "mobile", undefined],
+    ["/stuck", "desktop", "timeout"], ["/stuck", "mobile", "timeout"], ["/b", "desktop", "timeout"], ["/b", "mobile", "timeout"],
+  ]);
+  assert.ok(events.some((e) => e.event === "task_deadline"));
+});
+
+test("再試行で撮れたページは画像を 1 枚だけ書き、5xx が続くページは http_5xx、別の origin へ移るページは off_origin にする", async () => {
+  const { files, manifest } = await run({ site: { pages: { include: ["/flaky", "/always-500", "/away"] } } });
+  const by = Object.fromEntries(okPages(manifest).map((p) => [new URL(p.url).pathname, p]));
+  assert.equal(by["/flaky"].unconfirmedReason, undefined);
+  assert.equal(by["/always-500"].unconfirmedReason, "http_5xx");
+  assert.equal(by["/always-500"].httpStatus, 500);
+  assert.equal(by["/away"].unconfirmedReason, "off_origin");
+  assert.deepEqual(files, [`${pageKey(fx.baseUrl + "flaky")}_anon_desktop.png`, "manifest.json", "requests.ndjson"]);
+});
+
+test("一覧は止めた書き込みと注意ありの原因をクエリ無しの URL で入れ、合計の予算を使い切ると後のページは件数だけ残す", async () => {
+  const { manifest, requests } = await run({ site: { pages: { include: ["/noisy", "/b", "/noisy?x=1"] } } }, { listsMaxBytes: 20_000 });
+  const [first, , third] = okPages(manifest);
+  assert.deepEqual(first.healthIssues.items[0], { cause: "http_status", method: "GET", url: fx.baseUrl + "api500", resourceType: "fetch", status: 500 }, "API の失敗を止めた書き込みより先に置く");
+  assert.equal(first.blockedRequests.total, 60);
+  assert.ok(first.blockedRequests.items.length > 0 && first.blockedRequests.items.every((b) => b.url === fx.baseUrl + "write"));
+  assert.ok(first.healthIssues.total >= 61, "止めた書き込みも原因になる");
+  assert.equal(third.healthIssues.items.length, 0, "予算を使い切った");
+  assert.ok(third.healthIssues.total >= 61, "件数は残る");
+  assert.ok(third.console.total >= 60);
+  const text = JSON.stringify({ manifest, requests });
+  assert.ok(!text.includes("secret-q") && !text.includes("secret-body"));
+});
+
+test("通信の一覧は上限のバイト数を超えた行から書かず、そのことをログに出す", async () => {
+  const { requests, events } = await run({ site: { pages: { include: ["/noisy"] } } }, { requestLogMaxBytes: 2_000 });
+  assert.ok(requests.length > 0);
+  assert.ok(JSON.stringify(requests).length < 2_000);
+  assert.ok(events.some((e) => e.event === "request_log_truncated"));
+});
+
+test("サイトマップを取得できなければ、撮らずに sitemap_failed の manifest.json だけを書く", async () => {
+  const { result, files, manifest } = await run({ site: { kind: "wordpress", pages: { sitemap: "/nothing.xml" } } });
+  assert.deepEqual(result, Result.succeed("sitemap_failed"));
+  assert.deepEqual(files, ["manifest.json"]);
+  assert.deepEqual(manifest, { runId: "daily-20260101-1", shardId: "t_prod", imageDigest: DIGEST, status: "sitemap_failed", error: "fetch_failed" });
+});
+
+test("集めた URL が 5,000 件を超えたら、撮らずに too_many_urls と件数を書く", async () => {
+  const { manifest } = await run({ site: { kind: "wordpress", pages: { sitemap: "/big-sitemap.xml" } } });
+  assert.deepEqual(manifest, { runId: "daily-20260101-1", shardId: "t_prod", imageDigest: DIGEST, status: "sitemap_failed", error: "too_many_urls", urlCount: 5_003 });
+});
+
+// versionHeader は kind: app の stg にだけ書ける（設定のスキーマ）
+const stg = (env: Record<string, unknown>): Overrides => ({
+  config: { env: "stg", kind: "update-before", site: { id: "t", name: "t", kind: "app", dataClass: "public", environments: { stg: { baseUrl: fx.baseUrl, versionUrl: "/v", ...env } }, pages: { include: ["/a"] }, viewports: ["desktop"] } },
+});
+
+test("撮らずに終える条件では、何も書かずに理由を返す", async (t) => {
+  const cases: [string, Overrides, Partial<CaptureJobArgs>, string][] = [
+    ["VG_IMAGE_DIGEST が違う", {}, { imageDigest: "sha256:other" }, "digest_mismatch"],
+    ["VG_IMAGE_DIGEST が無い", {}, { imageDigest: undefined }, "digest_mismatch"],
+    ["fixedTime が違う", { config: { fixedTime: "2026-01-02T12:00:00+09:00" } }, {}, "fixed_time_mismatch"],
+    ["runId が引数と違う", { config: { runId: "daily-20260101-2" } }, {}, "run_mismatch"],
+    ["実行名にパスの区切り", {}, { execution: "../x" }, "run_mismatch"],
+    ["別のサイトの config.json", { site: { id: "other" } }, {}, "site_mismatch"],
+    ["ログインのあるサイト", { site: { roles: [{ id: "admin", label: "a", secret: "vg-t-{env}-admin", login: { url: "/login", username: "#u", password: "#p", submit: "button", success: "nav" } }] } }, {}, "unsupported"],
+    ["Basic 認証のある環境", { env: { basicAuthSecret: "vg-t-prod-basic" } }, {}, "unsupported"],
+    ["リリース前チェックの「前」", { config: { kind: "release-before" } }, {}, "unsupported"],
+    ["リリース前チェックの「後」", { config: { kind: "release-after" } }, {}, "unsupported"],
+    ["versionHeader のある環境", stg({ versionHeader: "X-V" }), {}, "unsupported"],
+    ["apiOrigins に versionHeader のある環境", stg({ apiOrigins: [{ origin: "https://api.example.com", versionHeader: "X-V" }] }), {}, "unsupported"],
+    ["config.json の環境がサイトに無い", { config: { env: "stg" } }, {}, "unknown_env"],
+    ["読めない config.json", { config: { site: { id: "t" } } }, {}, "invalid_config"],
+  ];
+  for (const [name, o, extra, kind] of cases) {
+    await t.test(name, async () => {
+      const { result, files } = await run(o, extra);
+      assert.ok(Result.isFailure(result));
+      assert.equal(result.error.kind, kind);
+      assert.deepEqual(files, []);
+    });
+  }
+});

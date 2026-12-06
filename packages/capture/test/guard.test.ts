@@ -204,7 +204,10 @@ test("apiOrigins に書いた別の origin の fetch の 500 は注意ありの�
   assert.deepEqual(healthIssues(shot.net, site()), []);
 });
 
-test("4xx/5xx として記録するのは 599 までで、600 や 999 のような独自のステータスは記録しない", async () => {
+test("400〜999 のステータスを読み込めなかったに記録し、注意ありの原因にするのは 599 までにする", async () => {
   const shot = await shoot("/odd-status.html", site());
-  assert.deepEqual(shot.net?.failed.map((f) => [new URL(f.url).pathname, f.cause === "http_status" && f.status]), [["/e599", 599]]);
+  assert.ok(shot.net);
+  const failed = shot.net.failed.map((f) => `${new URL(f.url).pathname} ${f.cause === "http_status" && f.status}`).sort();
+  assert.deepEqual(failed, ["/e599 599", "/e600 600", "/odd.png 999"]);
+  assert.deepEqual(healthIssues(shot.net, site()).map((i) => new URL(i.url).pathname), ["/e599"]);
 });

@@ -157,7 +157,7 @@ export async function newContext(
   await context.routeWebSocket(/.*/, (ws) => {
     const kind = isTracker(ws.url(), site.block) ? "tracker" : "websocket";
     log.blocked.push({ url: ws.url(), method: "WEBSOCKET", kind });
-    void ws.close();
+    ws.close().catch(() => {});
     opts.onRequest?.({ method: "WEBSOCKET", url: stripUrl(ws.url()), decision: "blocked", reason: kind });
   });
   // Worker の中は初期化スクリプトも routeWebSocket も届かない。Playwright 1.64.1 の Chromium で、SharedWorker の fetch の POST と

@@ -2,7 +2,8 @@ import { matchesGlob } from "node:path";
 import { Result } from "@praha/byethrow";
 import { assertNever } from "@vg/shared/assert-never";
 import type { ShootSite } from "./browser.ts";
-import { canonicalUrl, MAX_URLS as V1_MAX_URLS, URL_MAX_BYTES } from "./contract-draft.ts";
+import { canonicalUrl } from "./contract-draft.ts";
+import { MAX_URLS as V1_MAX_URLS } from "./contract-draft-manifest.ts";
 
 export const USER_AGENT_TAG = "visual-guardian";
 const MAX_SITEMAPS = 50;
@@ -181,7 +182,7 @@ export const POC_COLLECT: CollectMode = {
 export const V1_COLLECT: CollectMode = {
   normalize: (raw, _base, siteBase) => {
     const href = canonicalUrl(raw, siteBase);
-    return Result.isSuccess(href) && Buffer.byteLength(href.value) <= URL_MAX_BYTES ? href.value : null;
+    return Result.isSuccess(href) ? href.value : null;
   },
   sitemapUrl: (raw, _base, siteBase) => normalizeUrl(raw, siteBase),
   failOnBadSitemapUrl: true,
