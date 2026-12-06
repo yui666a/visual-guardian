@@ -4,7 +4,9 @@ import type { Firestore } from "@google-cloud/firestore";
 import type { RunKind, RunState } from "../src/models.ts";
 import { cancelJobExecution, cleanupRun, jobExecutionDone, runDocSchema, unlockSites, type CleanupOutcome, type JobsApi, type WorkflowExecutionState } from "../src/store.ts";
 import { emulatorTest } from "./emulator.ts";
-import { fakeCapture, fakeJobs, fakeWorkflows, running, seedLock, seedRun, testDeps } from "./store-fakes.ts";
+import { fakeCapture, fakeJobs, fakeWorkflows, running, seedLock, seedRun, testDeps, type RunSeed } from "./store-fakes.ts";
+import { Result } from "@praha/byethrow";
+import { parseSite } from "../src/config.ts";
 
 const R = "daily-20260101-1";
 
@@ -139,32 +141,50 @@ emulatorTest("撮影ジョブを取り消すあいだに run が集計済みに�
 });
 
 const manifestAt = (runId: string, execution = "vg-cap-s1-a") => `s1/out/runs/${runId}/${execution}/s1_stg/manifest.json`;
+const appSite = (() => {
+  const parsed = parseSite({ id: "s1", name: "s1", kind: "app", dataClass: "confidential", environments: { stg: { baseUrl: "https://stg.s1.example.co.jp", versionUrl: "/version.txt" } }, pages: { include: ["/"] } });
+  assert.ok(Result.isSuccess(parsed));
+  return parsed.value;
+})();
+const prereject = (runId: string, error: string, over: Record<string, unknown> = {}) =>
+  JSON.stringify({ status: "prereject", runId, shardId: "s1_stg", imageDigest: "sha256:0", error, ...over });
+const releaseRun = (kind: RunKind, over: Partial<RunSeed> = {}) =>
+  ({ kind, env: "stg", shards: ["s1_stg"], jobExecutions: { s1: "vg-cap-s1-a" }, configSnapshot: { s1: appSite }, ...over }) satisfies Partial<RunSeed>;
 
-emulatorTest("シャードが 1 つの release-* で、記録した実行名のフォルダの manifest が版の確認による拒否なら、run を rejected にする", async (db) => {
+emulatorTest("シャードが 1 つの release-* で、記録した実行名のフォルダの manifest が取り込みと同じ検証を通る版の確認による拒否なら、run を rejected にする", async (db) => {
   const runId = "ui-s1-release-after-x";
-  await seedRun(db, runId, { kind: "release-after", env: "stg", shards: ["s1_stg"], jobExecutions: { s1: "vg-cap-s1-a" } });
+  await seedRun(db, runId, releaseRun("release-after"));
   await seedLock(db, "s1_stg", runId);
-  const capture = fakeCapture({ [manifestAt(runId)]: JSON.stringify({ status: "prereject", error: "version_mismatch", observedVersion: "x" }) });
+  const capture = fakeCapture({ [manifestAt(runId)]: prereject(runId, "version_mismatch", { observedVersion: "x" }) });
   assert.deepEqual(await cleanupRun(testDeps(db, { capture }), { runId, execId: "exec-run", steps: "all" }), { kind: "done", state: "rejected", transitioned: true });
   const run = await readRun(db, runId);
   assert.equal(run.rejectReason, "version_mismatch");
   assert.ok(run.completedAt !== undefined);
   assert.equal(await lockExists(db, "s1_stg"), false);
+
+  const before = "ui-s1-release-before-x";
+  await seedRun(db, before, releaseRun("release-before"));
+  const captureBefore = fakeCapture({ [manifestAt(before)]: prereject(before, "bad_version") });
+  assert.equal((await cleanupRun(testDeps(db, { capture: captureBefore }), { runId: before, execId: "exec-run", steps: "all" })).kind, "done");
+  assert.equal((await readRun(db, before)).rejectReason, "bad_version");
 });
 
-emulatorTest("prereject の manifest でも、未知の理由・毎日の見守り・シャードが 2 つ・別の実行名のフォルダ・大きすぎる・壊れた manifest なら failed にする", async (db) => {
-  const prerejectBad = JSON.stringify({ status: "prereject", error: "bad_version" });
+emulatorTest("prereject の manifest でも、種類に合わない理由・runId やイメージダイジェストの食い違い・毎日の見守り・シャードが 2 つ・別の実行名のフォルダ・大きすぎる・壊れた manifest・設定の無い run なら failed にする", async (db) => {
   const cases = [
-    { runId: "ui-s1-release-before-a", kind: "release-before", shards: ["s1_stg"], text: JSON.stringify({ status: "prereject", error: "rm -rf" }), at: "vg-cap-s1-a" },
-    { runId: "ops-s1-b", kind: "daily", shards: ["s1_stg"], text: prerejectBad, at: "vg-cap-s1-a" },
-    { runId: "ui-s1-release-after-c", kind: "release-after", shards: ["s1_stg", "s2_stg"], text: prerejectBad, at: "vg-cap-s1-a" },
-    { runId: "ui-s1-release-after-d", kind: "release-after", shards: ["s1_stg"], text: prerejectBad, at: "vg-cap-s1-old" },
-    { runId: "ui-s1-release-after-e", kind: "release-after", shards: ["s1_stg"], text: prerejectBad.padEnd(20 * 1024 * 1024 + 1), at: "vg-cap-s1-a" },
-    { runId: "ui-s1-release-after-f", kind: "release-after", shards: ["s1_stg"], text: "{", at: "vg-cap-s1-a" },
-  ] as const satisfies readonly { runId: string; kind: RunKind; shards: readonly string[]; text: string; at: string }[];
+    { runId: "ui-s1-release-before-a", run: releaseRun("release-before"), text: (r: string) => prereject(r, "version_mismatch"), at: "vg-cap-s1-a" },
+    { runId: "ui-s1-release-after-g", run: releaseRun("release-after"), text: (r: string) => prereject(r, "rm -rf"), at: "vg-cap-s1-a" },
+    { runId: "ui-s1-release-after-h", run: releaseRun("release-after"), text: () => prereject("ui-s1-release-after-other", "version_mismatch"), at: "vg-cap-s1-a" },
+    { runId: "ui-s1-release-after-i", run: releaseRun("release-after"), text: (r: string) => prereject(r, "version_mismatch", { imageDigest: "sha256:other" }), at: "vg-cap-s1-a" },
+    { runId: "ops-s1-b", run: releaseRun("daily"), text: (r: string) => prereject(r, "bad_version"), at: "vg-cap-s1-a" },
+    { runId: "ui-s1-release-after-c", run: releaseRun("release-after", { shards: ["s1_stg", "s2_stg"] }), text: (r: string) => prereject(r, "version_mismatch"), at: "vg-cap-s1-a" },
+    { runId: "ui-s1-release-after-d", run: releaseRun("release-after"), text: (r: string) => prereject(r, "version_mismatch"), at: "vg-cap-s1-old" },
+    { runId: "ui-s1-release-after-e", run: releaseRun("release-after"), text: (r: string) => prereject(r, "version_mismatch").padEnd(20 * 1024 * 1024 + 1), at: "vg-cap-s1-a" },
+    { runId: "ui-s1-release-after-f", run: releaseRun("release-after"), text: () => "{", at: "vg-cap-s1-a" },
+    { runId: "ui-s1-release-after-j", run: releaseRun("release-after", { configSnapshot: {} }), text: (r: string) => prereject(r, "version_mismatch"), at: "vg-cap-s1-a" },
+  ] as const;
   for (const c of cases) {
-    await seedRun(db, c.runId, { kind: c.kind, env: "stg", shards: [...c.shards], jobExecutions: { s1: "vg-cap-s1-a" } });
-    const capture = fakeCapture({ [manifestAt(c.runId, c.at)]: c.text });
+    await seedRun(db, c.runId, c.run);
+    const capture = fakeCapture({ [manifestAt(c.runId, c.at)]: c.text(c.runId) });
     assert.deepEqual(await cleanupRun(testDeps(db, { capture }), { runId: c.runId, execId: "exec-run", steps: "all" }), { kind: "done", state: "failed", transitioned: true }, c.runId);
   }
 });
@@ -287,7 +307,7 @@ emulatorTest("all の後始末で撮影ジョブの取り消しが失敗すれ�
 
 emulatorTest("Workflows が完全なリソース名で記録した撮影ジョブの実行名でも、その実行名のフォルダの manifest を読む", async (db) => {
   const runId = "ui-s1-release-after-full";
-  await seedRun(db, runId, { kind: "release-after", env: "stg", shards: ["s1_stg"], jobExecutions: { s1: "projects/p/locations/l/jobs/vg-cap-s1/executions/vg-cap-s1-a" } });
-  const capture = fakeCapture({ [manifestAt(runId)]: JSON.stringify({ status: "prereject", error: "bad_version" }) });
+  await seedRun(db, runId, releaseRun("release-after", { jobExecutions: { s1: "projects/p/locations/l/jobs/vg-cap-s1/executions/vg-cap-s1-a" } }));
+  const capture = fakeCapture({ [manifestAt(runId)]: prereject(runId, "version_mismatch") });
   assert.deepEqual(await cleanupRun(testDeps(db, { capture }), { runId, execId: "exec-run", steps: "all" }), { kind: "done", state: "rejected", transitioned: true });
 });

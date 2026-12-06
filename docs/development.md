@@ -39,7 +39,8 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | ファイル | 役割 | 入出力 |
 |---|---|---|
 | `shared/src/config.ts` | サイト設定と Mattermost の対応表のスキーマ、読み込み、本番の設定（`sites.json`）の組み立て | ファイルを読む |
-| `shared/src/models.ts` | Firestore の文書の型、文書 ID と GCS のパスの組み立て（v1。計画 3 章） | 無し |
+| `shared/src/models.ts` | Firestore の文書の型、URL の正規化と `pageKey`、文書 ID と GCS のパスの組み立て（v1。計画 3 章） | 無し |
+| `shared/src/manifest.ts` | 撮影の出力（`manifest.json`）のスキーマと上限、一覧の切り方、書く前と取り込むときの検証（計画 2.1-4・2.1-5） | 無し |
 | `shared/src/diff.ts` | 2 枚の画像の比較と、変化の領域の算出 | 無し |
 | `shared/src/missing-file.ts` | ファイルかフォルダが無い（ENOENT）例外かどうかの判定 | 無し |
 | `shared/src/assert-never.ts` | 判別共用体の枝を全て扱ったことを確かめる関数 | 無し |

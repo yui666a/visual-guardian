@@ -6,6 +6,7 @@
   "exports": {
     "./config": "./src/config.ts",
     "./models": "./src/models.ts",
+    "./manifest": "./src/manifest.ts",
     "./diff": "./src/diff.ts",
     "./assert-never": "./src/assert-never.ts",
     "./missing-file": "./src/missing-file.ts",

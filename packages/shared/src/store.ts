@@ -4,10 +4,11 @@ import { FieldPath, FieldValue, Timestamp, type DocumentSnapshot, type Firestore
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import { captureInputBytes, FIXED_TIME, runKindSchema, type CaptureInput } from "./capture-input.ts";
-import { ALL_SITES, canonicalJson, configHash, envSchema, siteSchema, type Env, type SiteConfig, type SitesBundle } from "./config.ts";
+import { ALL_SITES, ANON_ROLE, canonicalJson, configHash, envSchema, siteSchema, type Env, type SiteConfig, type SitesBundle } from "./config.ts";
+import { MANIFEST_MAX_BYTES, parseManifest, type ManifestExpect } from "./manifest.ts";
 import {
   baselineUrlChunkId, captureConfigPath, captureManifestPath, captureOutDir, DEPLOY_LOCK_PATH, lockId, shardId,
-  type FailReason, type PrepareOutcome, type RejectReason, type ResultCounts, type ResultDoc, type ResultStatus, type Run, type RunKind, type RunState, type RunSummary,
+  type Baseline, type BaselineUrlChunk, type FailReason, type PrepareOutcome, type RejectReason, type ResultCounts, type ResultDoc, type ResultStatus, type Run, type RunKind, type RunState, type RunSummary,
   type Shard, type ShardLock, type ShardStatus,
 } from "./models.ts";
 
@@ -132,7 +133,6 @@ type EnumsCovered = [
   Covers<z.output<typeof prepareOutcomeKindSchema>, PrepareOutcome["outcome"]>,
 ];
 
-// acceptShrink は models.ts の Run にまだ無い欄なので、交差型で補う
 export const runDocSchema = z.object({
   kind: runKindSchema,
   env: envSchema,
@@ -161,7 +161,7 @@ export const runDocSchema = z.object({
   acceptShrink: z.boolean().optional(),
 });
 export type RunDoc = z.output<typeof runDocSchema>;
-type RunFits = Fits<Run & { acceptShrink?: boolean }, RunDoc>;
+type RunFits = Fits<Run, RunDoc>;
 
 export const lockDocSchema = z.object({ runId: z.string(), workflowExecution: z.string(), jobExecution: z.string().optional() });
 export type LockDoc = z.output<typeof lockDocSchema>;
@@ -212,7 +212,6 @@ export const captureJobName = (siteId: string): string => `vg-cap-${siteId}`;
 export const INGEST_JOB_NAME = "vg-ingest";
 const CANCEL_POLL_MS = 5_000;
 const CANCEL_POLL_ATTEMPTS = 60;
-const MANIFEST_MAX_BYTES = 20 * 1024 * 1024;
 
 const runRef = (db: Firestore, runId: string) => db.collection("runs").doc(runId);
 const lockRefById = (db: Firestore, shard: string) => db.collection("locks").doc(shard);
@@ -343,7 +342,26 @@ export type CleanupOutcome = Readonly<
   | { kind: "done"; state: RunState; transitioned: boolean }
 >;
 
-const prerejectSchema = z.object({ status: z.literal("prereject"), error: z.enum(["version_mismatch", "bad_version"]) });
+// shards の記録の prereject（取り込みが manifest を検証してから書いたもの）を読む形
+const prerejectShardSchema = z.object({ status: z.literal("prereject"), error: z.enum(["version_mismatch", "bad_version"]) });
+
+// 取り込みと同じ検証（runId・シャード・イメージダイジェスト・種類と理由の組み合わせ）を通った manifest の prereject だけを拒否の理由にする
+function manifestExpect(runId: string, run: RunDoc, siteId: string): ManifestExpect | undefined {
+  const site = siteSchema.safeParse(run.configSnapshot[siteId]);
+  const env = site.success ? site.data.environments[run.env] : undefined;
+  if (!site.success || env === undefined) return undefined;
+  return {
+    runId,
+    shardId: shardId(siteId, run.env),
+    imageDigest: run.imageDigest,
+    baseUrl: env.baseUrl,
+    roles: site.data.roles.length === 0 ? [ANON_ROLE] : site.data.roles.map((r) => r.id),
+    viewports: site.data.viewports,
+    kind: run.kind,
+    shardCount: run.shards.length,
+    maxPages: site.data.pages.maxPages,
+  };
+}
 
 async function prerejectReason(deps: Deps, runId: string, run: RunDoc): Promise<"version_mismatch" | "bad_version" | undefined> {
   const [siteId] = run.siteIds;
@@ -355,9 +373,10 @@ async function prerejectReason(deps: Deps, runId: string, run: RunDoc): Promise<
     deps.warn("manifest_unreadable", { path, error: messageOf(e) });
     return undefined;
   });
-  if (read?.kind !== "found") return undefined;
-  const parsed = prerejectSchema.safeParse(parseJsonOrUndefined(read.bytes));
-  return parsed.success ? parsed.data.error : undefined;
+  const expect = manifestExpect(runId, run, siteId);
+  if (read?.kind !== "found" || expect === undefined) return undefined;
+  const parsed = parseManifest(parseJsonOrUndefined(read.bytes), expect);
+  return Result.isSuccess(parsed) && parsed.value.status === "prereject" ? parsed.value.error : undefined;
 }
 
 const parseJsonOrUndefined = (bytes: Buffer): unknown => {
@@ -475,8 +494,8 @@ export function idempotencyKeyOf(runId: string, siteId: string | undefined): str
   return runId;
 }
 
-// models.ts の Baseline にまだ url が無いので、ここで読む欄だけを持つ
 const baselineUrlDocSchema = z.object({ url: z.string(), retired: z.boolean().optional() });
+type BaselineUrlFits = Fits<Pick<Baseline, "url" | "retired">, z.output<typeof baselineUrlDocSchema>>;
 
 export async function readBaselineUrls(deps: Pick<Deps, "db" | "warn">, siteId: string, env: Env): Promise<readonly string[]> {
   const db = deps.db;
@@ -698,6 +717,7 @@ async function rejectForLock(db: Firestore, runId: string, shard: string, reject
 }
 
 const chunkDocSchema = z.object({ siteId: z.string(), n: z.number().int().min(0), urls: z.array(z.string()) });
+type ChunkFits = Fits<BaselineUrlChunk, z.output<typeof chunkDocSchema>>;
 
 async function readStoredBaselineUrls(db: Firestore, runId: string, siteId: string, run: RunDoc): Promise<readonly string[]> {
   const snap = await runRef(db, runId).collection("baselineUrlChunks").where("siteId", "==", siteId).get();
@@ -916,7 +936,7 @@ export async function finalizeRun(deps: Pick<Deps, "db" | "now">, runId: string,
       const [only] = current.shards;
       // 取り込みが検証で落とした出力の prereject は信じず、取り込みの失敗として集計する
       const onlyShard = only === undefined ? undefined : now[only];
-      const pre = current.kind.startsWith("release-") && current.shards.length === 1 && onlyShard?.ingest !== "failed" ? prerejectSchema.safeParse(onlyShard) : undefined;
+      const pre = current.kind.startsWith("release-") && current.shards.length === 1 && onlyShard?.ingest !== "failed" ? prerejectShardSchema.safeParse(onlyShard) : undefined;
       if (pre?.success === true) {
         tx.update(runRef(deps.db, runId), { state: "rejected", rejectReason: pre.data.error, completedAt: FieldValue.serverTimestamp() });
         return { kind: "rejected", rejectReason: pre.data.error };
