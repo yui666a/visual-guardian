@@ -1,0 +1,117 @@
+locals {
+  capture_image = "${local.registry}/vg-capture@${var.capture_digest}"
+  web_image     = "${local.registry}/vg-web@${var.web_digest}"
+
+  # イメージは ENTRYPOINT を持たず CMD だけなので、command を書かないと、起動時の args の上書きが CMD ごと置き換わる
+  capture_command = ["node", "packages/capture/src/main.ts"]
+
+  common_env = {
+    VG_IMAGE_DIGEST          = var.capture_digest
+    TZ                       = "Asia/Tokyo"
+    VG_MATTERMOST_URL        = var.mattermost_url
+    VG_MATTERMOST_CHANNEL_ID = var.mattermost_channel_id
+  }
+
+  jobs = merge(
+    {
+      "vg-ops" = { sa = google_service_account.ops.email, parallelism = 1, tasks = 1, timeout = "10800s", token = true }
+      # Cloud Run は parallelism が task_count を超える定義を受け付けない。起動のたびに ingestShards の件数で上書きするので、定義の値は使わない
+      "vg-ingest" = { sa = google_service_account.ops.email, parallelism = 5, tasks = 5, timeout = "5400s", token = false }
+    },
+    { for s in local.site_ids : "vg-cap-${s}" => { sa = google_service_account.cap[s].email, parallelism = 1, tasks = 1, timeout = "10800s", token = false } },
+  )
+}
+
+resource "google_cloud_run_v2_job" "jobs" {
+  for_each = local.jobs
+  name     = each.key
+  location = local.region
+  # vg-cap-<siteId> はサイトを外すと消すので守らない。vg-ops と vg-ingest は消す理由が無い
+  deletion_protection = startswith(each.key, "vg-cap-") ? false : true
+
+  template {
+    parallelism = each.value.parallelism
+    task_count  = each.value.tasks
+
+    template {
+      service_account       = each.value.sa
+      timeout               = each.value.timeout
+      max_retries           = 0
+      execution_environment = "EXECUTION_ENVIRONMENT_GEN2"
+
+      containers {
+        image   = local.capture_image
+        command = local.capture_command
+
+        resources {
+          limits = { cpu = "1", memory = "2Gi" }
+        }
+
+        dynamic "env" {
+          for_each = local.common_env
+          content {
+            name  = env.key
+            value = env.value
+          }
+        }
+
+        # 値を環境変数に直接書かないのは、Job の定義と監査ログにトークンを残さないため
+        dynamic "env" {
+          for_each = each.value.token ? [1] : []
+          content {
+            name = "VG_MATTERMOST_TOKEN"
+            value_source {
+              secret_key_ref {
+                secret  = "mattermost-bot-token"
+                version = var.mattermost_token_version
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  # Cloud Run は作成のときに参照するシークレットへの権限を確かめる。付与は名前で指すので、依存を書かないと並行して作られる
+  depends_on = [google_secret_manager_secret_iam_member.token_ops, google_project_service.apis]
+}
+
+resource "google_cloud_run_v2_service" "web" {
+  name     = "vg-web"
+  location = local.region
+  ingress  = "INGRESS_TRAFFIC_ALL"
+  # ロードバランサーを置かずに IAP を直接つなぐ
+  iap_enabled = var.iap_enabled
+
+  template {
+    service_account = google_service_account.web.email
+
+    scaling {
+      min_instance_count = 0
+    }
+
+    containers {
+      image = local.web_image
+
+      dynamic "env" {
+        for_each = { for k, v in local.common_env : k => v if k != "VG_IMAGE_DIGEST" }
+        content {
+          name  = env.key
+          value = env.value
+        }
+      }
+
+      env {
+        name = "VG_MATTERMOST_TOKEN"
+        value_source {
+          secret_key_ref {
+            secret  = "mattermost-bot-token"
+            version = var.mattermost_token_version
+          }
+        }
+      }
+    }
+  }
+
+  depends_on = [google_secret_manager_secret_iam_member.token_web, google_project_service.apis]
+}

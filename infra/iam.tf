@@ -1,0 +1,221 @@
+resource "google_service_account" "ops" {
+  account_id   = "vg-ops"
+  display_name = "vg-ops（準備・取り込み・集計・後始末）"
+  depends_on   = [google_project_service.apis]
+}
+
+resource "google_service_account" "cap" {
+  for_each     = local.site_ids
+  account_id   = "vg-cap-${each.key}"
+  display_name = "vg-cap-${each.key}（${each.key} の撮影）"
+  depends_on   = [google_project_service.apis]
+
+  lifecycle {
+    # --infra-only は vg config check を通らないので、ここでも確かめる。ハイフンを許すと vg-<id>- の接頭辞が別のサイトのシークレットにも一致する
+    precondition {
+      condition     = can(regex("^[a-z0-9]{1,20}$", each.key))
+      error_message = "サイト id は英小文字と数字の 20 文字までにしてください: ${each.key}"
+    }
+  }
+}
+
+resource "google_service_account" "launcher" {
+  account_id   = "vg-launcher"
+  display_name = "vg-launcher（Workflows vg-run）"
+  depends_on   = [google_project_service.apis]
+}
+
+resource "google_service_account" "scheduler" {
+  account_id   = "vg-scheduler"
+  display_name = "vg-scheduler（Scheduler からの起動）"
+  depends_on   = [google_project_service.apis]
+}
+
+resource "google_service_account" "web" {
+  account_id   = "vg-web"
+  display_name = "vg-web（画面）"
+  depends_on   = [google_project_service.apis]
+}
+
+resource "google_service_account" "tf_admin" {
+  account_id   = "vg-tf-admin"
+  display_name = "vg-tf-admin（terraform apply と scripts/deploy.sh）"
+  depends_on   = [google_project_service.apis]
+}
+
+# --- カスタムロール ---
+
+resource "google_project_iam_custom_role" "exec_canceller" {
+  role_id     = "vgExecCanceller"
+  title       = "vg: 撮影ジョブの実行の取り消し"
+  permissions = ["run.executions.get", "run.executions.list", "run.executions.cancel"]
+  depends_on  = [google_project_service.apis]
+}
+
+resource "google_project_iam_custom_role" "job_watcher" {
+  role_id     = "vgJobWatcher"
+  title       = "vg: 撮影ジョブの実行の状態の確認"
+  permissions = ["run.executions.get", "run.operations.get"]
+  depends_on  = [google_project_service.apis]
+}
+
+# 値を読む secretmanager.versions.access は含めない（運用チームはシークレットを作れるが読めない）
+resource "google_project_iam_custom_role" "secret_editor" {
+  role_id = "vgSecretEditor"
+  title   = "vg: シークレットの作成と版の追加"
+  permissions = [
+    "secretmanager.secrets.create",
+    "secretmanager.secrets.update",
+    "secretmanager.secrets.get",
+    "secretmanager.secrets.list",
+    "secretmanager.versions.add",
+    "secretmanager.versions.list",
+    "secretmanager.versions.get",
+  ]
+  depends_on = [google_project_service.apis]
+}
+
+# --- プロジェクト単位の付与 ---
+
+locals {
+  project_roles = merge(
+    {
+      "ops/datastore.user"          = { member = google_service_account.ops.member, role = "roles/datastore.user" }
+      "ops/workflows.viewer"        = { member = google_service_account.ops.member, role = "roles/workflows.viewer" }
+      "launcher/jobWatcher"         = { member = google_service_account.launcher.member, role = google_project_iam_custom_role.job_watcher.id }
+      "launcher/datastore.user"     = { member = google_service_account.launcher.member, role = "roles/datastore.user" }
+      "launcher/logging.logWriter"  = { member = google_service_account.launcher.member, role = "roles/logging.logWriter" }
+      "scheduler/workflows.invoker" = { member = google_service_account.scheduler.member, role = "roles/workflows.invoker" }
+      "web/datastore.user"          = { member = google_service_account.web.member, role = "roles/datastore.user" }
+      "web/workflows.invoker"       = { member = google_service_account.web.member, role = "roles/workflows.invoker" }
+      "tf_admin/owner"              = { member = google_service_account.tf_admin.member, role = "roles/owner" }
+      "ops_group/secretEditor"      = { member = var.ops_group, role = google_project_iam_custom_role.secret_editor.id }
+    },
+    # 基本ロール（編集者・オーナー）と run.developer を付けないのは、run.jobs.runWithOverrides で環境変数を差し込み Secret を読めるため
+    { for r in [
+      "roles/run.viewer",
+      "roles/workflows.invoker",
+      "roles/workflows.viewer",
+      "roles/datastore.viewer",
+      "roles/storage.objectViewer",
+      "roles/logging.viewer",
+      "roles/monitoring.editor",
+      "roles/cloudscheduler.viewer",
+    ] : "ops_group/${r}" => { member = var.ops_group, role = r } },
+  )
+}
+
+resource "google_project_iam_member" "project" {
+  for_each = local.project_roles
+  project  = var.project_id
+  member   = each.value.member
+  role     = each.value.role
+}
+
+# シークレットごとに付けないのは、シークレットを Terraform の外で手で作るため
+resource "google_project_iam_member" "cap_secrets" {
+  for_each = {
+    for pair in setproduct(local.site_ids, ["roles/secretmanager.secretAccessor", "roles/secretmanager.viewer"]) :
+    "${pair[0]}/${pair[1]}" => { site = pair[0], role = pair[1] }
+  }
+  project = var.project_id
+  member  = google_service_account.cap[each.value.site].member
+  role    = each.value.role
+  condition {
+    title = "vg-${each.value.site} のシークレットだけ"
+    # 条件の resource.name はプロジェクト番号で書く（プロジェクト ID では一致しない）
+    expression = "resource.name.startsWith(\"projects/${local.project_number}/secrets/vg-${each.value.site}-\")"
+  }
+}
+
+# --- シークレット単位の付与（mattermost-bot-token は runbook の手順で手で作る） ---
+
+resource "google_secret_manager_secret_iam_member" "token_ops" {
+  secret_id = "mattermost-bot-token"
+  member    = google_service_account.ops.member
+  role      = "roles/secretmanager.secretAccessor"
+}
+
+resource "google_secret_manager_secret_iam_member" "token_web" {
+  secret_id = "mattermost-bot-token"
+  member    = google_service_account.web.member
+  role      = "roles/secretmanager.secretAccessor"
+}
+
+# --- バケット単位の付与 ---
+
+locals {
+  bucket_roles = {
+    "ops/capture"   = { bucket = google_storage_bucket.capture.name, member = google_service_account.ops.member, role = "roles/storage.objectAdmin" }
+    "ops/artifacts" = { bucket = google_storage_bucket.artifacts.name, member = google_service_account.ops.member, role = "roles/storage.objectAdmin" }
+    "ops/baselines" = { bucket = google_storage_bucket.baselines.name, member = google_service_account.ops.member, role = "roles/storage.objectAdmin" }
+    "ops/config"    = { bucket = google_storage_bucket.config.name, member = google_service_account.ops.member, role = "roles/storage.objectViewer" }
+    "web/artifacts" = { bucket = google_storage_bucket.artifacts.name, member = google_service_account.web.member, role = "roles/storage.objectViewer" }
+    "web/config"    = { bucket = google_storage_bucket.config.name, member = google_service_account.web.member, role = "roles/storage.objectViewer" }
+    "web/baselines" = { bucket = google_storage_bucket.baselines.name, member = google_service_account.web.member, role = "roles/storage.objectAdmin" }
+  }
+}
+
+resource "google_storage_bucket_iam_member" "buckets" {
+  for_each = local.bucket_roles
+  bucket   = each.value.bucket
+  member   = each.value.member
+  role     = each.value.role
+}
+
+# 撮影ジョブは自サイトのフォルダだけ。in/ に作成を付けないのは、侵害された撮影ジョブが予測できる runId の config.json を先に置けないようにするため。
+# out/ に objectAdmin を付けないのは、上書き（objects.delete）をさせないため
+resource "google_storage_managed_folder_iam_member" "cap_in_viewer" {
+  for_each       = local.site_ids
+  bucket         = google_storage_bucket.capture.name
+  managed_folder = google_storage_managed_folder.capture_in[each.key].name
+  member         = google_service_account.cap[each.key].member
+  role           = "roles/storage.objectViewer"
+}
+
+resource "google_storage_managed_folder_iam_member" "cap_out" {
+  for_each = {
+    for pair in setproduct(local.site_ids, ["roles/storage.objectViewer", "roles/storage.objectCreator"]) :
+    "${pair[0]}/${pair[1]}" => { site = pair[0], role = pair[1] }
+  }
+  bucket         = google_storage_bucket.capture.name
+  managed_folder = google_storage_managed_folder.capture_out[each.value.site].name
+  member         = google_service_account.cap[each.value.site].member
+  role           = each.value.role
+}
+
+# --- Job と service の付与 ---
+
+# ほかの主体に付けないのは、上書き付きの起動で環境変数を差し込めば Secret を読めるため（起動の経路を Workflows の vg-run だけにする）
+resource "google_cloud_run_v2_job_iam_member" "launcher" {
+  for_each = local.jobs
+  name     = google_cloud_run_v2_job.jobs[each.key].name
+  location = local.region
+  member   = google_service_account.launcher.member
+  role     = "roles/run.jobsExecutorWithOverrides"
+}
+
+# vg-ops 自身には付けない（取り消すのは撮影ジョブと取り込みの実行だけ）
+resource "google_cloud_run_v2_job_iam_member" "ops_canceller" {
+  for_each = { for k, v in local.jobs : k => v if k != "vg-ops" }
+  name     = google_cloud_run_v2_job.jobs[each.key].name
+  location = local.region
+  member   = google_service_account.ops.member
+  role     = google_project_iam_custom_role.exec_canceller.id
+}
+
+resource "google_cloud_run_v2_service_iam_member" "web_invoker_iap" {
+  name     = google_cloud_run_v2_service.web.name
+  location = local.region
+  member   = "serviceAccount:service-${local.project_number}@gcp-sa-iap.iam.gserviceaccount.com"
+  role     = "roles/run.invoker"
+}
+
+# --- デプロイ担当 ---
+
+resource "google_service_account_iam_member" "deployers" {
+  for_each           = toset(var.deployers)
+  service_account_id = google_service_account.tf_admin.name
+  member             = each.value
+  role               = "roles/iam.serviceAccountTokenCreator"
+}

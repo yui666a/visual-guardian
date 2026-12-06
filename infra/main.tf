@@ -189,3 +189,41 @@ resource "google_storage_managed_folder" "capture_out" {
   name          = "${each.key}/out/"
   force_destroy = true
 }
+
+resource "google_workflows_workflow" "vg_run" {
+  name            = "vg-run"
+  region          = local.region
+  service_account = google_service_account.launcher.id
+  source_contents = file("${path.module}/workflows/vg-run.yaml")
+  depends_on      = [google_project_service.apis]
+}
+
+locals {
+  schedules = {
+    "vg-daily"       = { schedule = "0 3 * * *", argument = { kind = "daily", env = "prod" } }
+    "vg-check-daily" = { schedule = "0 5,17 * * *", argument = { kind = "check-daily", env = "prod" } }
+  }
+}
+
+resource "google_cloud_scheduler_job" "schedules" {
+  for_each = local.schedules
+  name     = each.key
+  region   = local.region
+  schedule = each.value.schedule
+  # 指定しないと UTC で動く
+  time_zone = "Asia/Tokyo"
+  # スタブの vg-run は kind・env の引数を受け付けないので、本物に置き換えるまで（vg-daily は P2、vg-check-daily は P4）止めておく
+  paused = true
+
+  http_target {
+    http_method = "POST"
+    uri         = "https://workflowexecutions.googleapis.com/v1/${google_workflows_workflow.vg_run.id}/executions"
+    body        = base64encode(jsonencode({ argument = jsonencode(each.value.argument) }))
+    oauth_token {
+      service_account_email = google_service_account.scheduler.email
+      scope                 = "https://www.googleapis.com/auth/cloud-platform"
+    }
+  }
+
+  depends_on = [google_project_service.apis]
+}
