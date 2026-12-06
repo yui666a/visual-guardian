@@ -1,11 +1,12 @@
 import { chromium, devices, type Browser, type BrowserContext, type Request as PwRequest } from "playwright";
-import { VIEWPORTS, type SiteConfig, type Viewport } from "@vg/shared/config";
+import { VIEWPORTS, type EnvironmentConfig, type SiteConfig, type Viewport } from "@vg/shared/config";
 import { matchAllowPost } from "./allow-post.ts";
 import { USER_AGENT_TAG } from "./urls.ts";
 
 export const FIXED_TIME = "2026-01-01T12:00:00+09:00";
 
-export type ShootSite = Omit<SiteConfig, "environments"> & { baseUrl: string };
+// apiOrigins・expectedErrors を省略できるのは、PoC が環境の設定を渡さないため（PoC は「注意あり」を作らない）
+export type ShootSite = Omit<SiteConfig, "environments"> & { baseUrl: string } & Partial<Pick<EnvironmentConfig, "apiOrigins" | "expectedErrors">>;
 
 // UA は画面幅に合う端末のものを使う。サーバー側で UA を見てスマホ向けの HTML を返すサイト（WordPress の wp_is_mobile など）があるため
 const UA_BASE: Record<Viewport, string> = {

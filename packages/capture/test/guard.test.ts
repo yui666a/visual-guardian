@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { after, before, test } from "node:test";
 import type { Browser } from "playwright";
-import { launch, newContext, type RequestLogEntry } from "../src/browser.ts";
+import { launch, newContext, type RequestLogEntry, type ShootSite } from "../src/browser.ts";
+import { healthIssues, shootPage } from "../src/shoot.ts";
 import { startFixture } from "./fixture/server.ts";
 import { testSite, type TestSiteInput } from "./site.ts";
 
@@ -24,7 +25,36 @@ const PAGES = {
   "/session": record,
   "/wp-json/analytics/hit": record,
   "/api": record,
+  // 別の origin から呼ばれたときも、CORS で止まらずに 500 として届くようにする
+  "/api500": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(500, { "access-control-allow-origin": "*" }); r.end(); },
+  "/expected": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(404); r.end(); },
+  // 応答しない。打ち切られるまで開いたままにする
+  "/hang": () => {},
+  "/health.html": (_q: IncomingMessage, r: ServerResponse) => html(r, `<h1>health</h1><script>
+    fetch("/api500"); fetch("/expected");
+    fetch("/wp-json/analytics/hit", { method: "POST", body: "x" }).catch(() => {}); fetch("/wp-json/analytics/hit").catch(() => {});
+  </script>`),
+  // 開くたびに色を変えて開き直させ、そのたびに応答しない fetch を残す
+  "/reopen.html": (_q: IncomingMessage, r: ServerResponse, n: number) => html(r, `<div style="width:300px;height:300px;background:${["#f00", "#00f", "#0a0", "#000"][n % 4]}"></div>
+    <script>fetch("/hang").catch(() => {})</script>`),
+  // 2 回目からは文書の応答を遅らせる。その間も前の文書が短い間隔でポーリングを送り続ける。
+  // ポーリングの応答も遅らせ、遷移のときに必ず読み込み中のものが残るようにする（応答しないままにすると、1 つのホストへの接続の上限を埋めて遷移が進まない）
+  "/poll.html": (_q: IncomingMessage, r: ServerResponse, n: number) => setTimeout(() => html(r, `<div style="width:300px;height:300px;background:${["#f00", "#00f", "#0a0", "#000"][n % 4]}"></div>
+    <script>setInterval(() => fetch("/slow-api").catch(() => {}), 50)</script>`), n === 1 ? 0 : 500),
+  "/slow-api": (_q: IncomingMessage, r: ServerResponse) => setTimeout(() => { r.writeHead(200, { "content-type": "application/json" }); r.end("{}"); }, 300),
+  "/cross.html": (_q: IncomingMessage, r: ServerResponse) => html(r, `<h1>cross</h1><script>fetch(location.href.replace("localhost", "127.0.0.1").replace("/cross.html", "/api500")).catch(() => {})</script>`),
+  "/odd.png": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(999); r.end(); },
+  "/e599": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(599); r.end(); },
+  "/e600": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(600); r.end(); },
+  "/odd-status.html": (_q: IncomingMessage, r: ServerResponse) => html(r, `<img src="/odd.png"><script>fetch("/e599"); fetch("/e600")</script>`),
+  "/self-abort.html": (_q: IncomingMessage, r: ServerResponse) => html(r, `<h1>abort</h1><script>
+    const c = new AbortController(); fetch("/hang", { signal: c.signal }).catch(() => {}); setTimeout(() => c.abort(), 100);
+  </script>`),
 };
+function html(r: ServerResponse, body: string) {
+  r.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+  r.end(`<!doctype html><html><body style="margin:0">${body}</body></html>`);
+}
 
 let fx: Awaited<ReturnType<typeof startFixture>>;
 let browser: Browser;
@@ -129,4 +159,52 @@ await new Promise((r) => setTimeout(r, 300));`;
   assert.ok(entries.some((e) => e.method === "GET" && e.url === `${fx.baseUrl}api` && e.decision === "allowed"));
   assert.ok(entries.some((e) => e.method === "POST" && e.reason === "write"));
   assert.ok(entries.some((e) => e.method === "WEBSOCKET" && e.reason === "websocket"));
+});
+
+async function shoot(path: string, s: ShootSite) {
+  const { context, log } = await newContext(browser, s, "desktop");
+  try {
+    return await shootPage(context, log, s, "desktop", new URL(path, fx.baseUrl).href);
+  } finally {
+    await context.close();
+  }
+}
+
+test("同じ origin の fetch の 500 は、画像が安定していても注意ありの原因になり、expectedErrors に書いた組と block は原因にならない", async () => {
+  const s = { ...site(), expectedErrors: [{ path: "/expected", status: 404 }] };
+  const shot = await shoot("/health.html", s);
+  assert.equal(shot.kind, "ok");
+  assert.ok(shot.net);
+  assert.deepEqual(healthIssues(shot.net, s).map((i) => `${i.cause} ${new URL(i.url).pathname}`), ["http_status /api500"]);
+  assert.ok(!shot.net.failed.some((f) => f.url.includes("/wp-json/")), "block で止めたものは読み込めなかったにも数えない");
+  assert.deepEqual(shot.net.blocked.map((b) => [b.method, b.kind]), [["POST", "tracker"], ["GET", "tracker"]]);
+});
+
+test("開き直しで打ち切られた前の読み込みの fetch は記録せず、アプリが自分で打ち切った fetch は記録する", async () => {
+  const reopened = await shoot("/reopen.html", site());
+  assert.equal(reopened.shots, 4, "開き直している");
+  assert.deepEqual(reopened.net?.failed, []);
+  const aborted = await shoot("/self-abort.html", site());
+  assert.deepEqual(aborted.net?.failed.map((f) => [f.cause, new URL(f.url).pathname, f.resourceType]), [["request_failed", "/hang", "fetch"]]);
+  assert.equal(healthIssues(aborted.net!, site()).length, 1);
+});
+
+test("遷移の応答を待つ間に前の文書が始めたポーリングも、開き直しの打ち切りとして記録しない", async () => {
+  const shot = await shoot("/poll.html", site());
+  assert.equal(shot.shots, 4, "開き直している");
+  assert.deepEqual(shot.net?.failed.filter((f) => f.cause === "request_failed"), []);
+});
+
+test("apiOrigins に書いた別の origin の fetch の 500 は注意ありの原因になり、書かなければならない", async () => {
+  const other = fx.baseUrl.replace("localhost", "127.0.0.1").replace(/\/$/, "");
+  const withApi = { ...site(), apiOrigins: [other] };
+  const shot = await shoot("/cross.html", withApi);
+  assert.ok(shot.net);
+  assert.deepEqual(healthIssues(shot.net, withApi).map((i) => `${i.cause} ${new URL(i.url).origin}`), [`http_status ${other}`]);
+  assert.deepEqual(healthIssues(shot.net, site()), []);
+});
+
+test("4xx/5xx として記録するのは 599 までで、600 や 999 のような独自のステータスは記録しない", async () => {
+  const shot = await shoot("/odd-status.html", site());
+  assert.deepEqual(shot.net?.failed.map((f) => [new URL(f.url).pathname, f.cause === "http_status" && f.status]), [["/e599", 599]]);
 });

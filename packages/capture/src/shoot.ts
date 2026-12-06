@@ -1,10 +1,11 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { Result } from "@praha/byethrow";
-import type { BrowserContext, Page } from "playwright";
+import { errors, type BrowserContext, type Page, type Request as PwRequest } from "playwright";
 import { assertNever } from "@vg/shared/assert-never";
 import { FIXED_TIME, type Blocked, type NetLog, type ShootSite } from "./browser.ts";
 import { MAX_PIXELS, MAX_SHOTS, MAX_WIDTH_FACTOR, VIEWPORTS, type Viewport } from "@vg/shared/config";
-import { compare, decodePng, drawRegions, encodePng, type Image } from "@vg/shared/diff";
+import { compare, decodePng, drawRegions, encodePng, type Image, type Region } from "@vg/shared/diff";
+import type { FailedResource, HealthIssue, IgnoreCandidate } from "./contract-draft.ts";
 
 export const tryDecode = (png: Buffer) => {
   try {
@@ -22,6 +23,15 @@ const SCROLL_PAUSE_MS = 300;
 const SCROLL_STEP_MAX_MS = 3_000;
 const MAX_RETRIES = 2;
 const LIST_LIMIT = 50;
+const MAX_IGNORE_CANDIDATES = 50;
+const SELECTOR_MAX_CHARS = 1_024;
+
+/** ページの JS に止められうる処理の、Node 側の期限。テストで短くする。 */
+export type ShootLimits = Readonly<{ settleMs: number; measureMs: number; candidatesMs: number }>;
+const DEFAULT_LIMITS: ShootLimits = { settleMs: 5 * 60_000, measureMs: 10_000, candidatesMs: 10_000 };
+
+/** 結果に使う最後の 1 回の通信の記録。切る前の全件で、URL もそのまま。 */
+export type NetRecord = Readonly<{ failed: readonly FailedResource[]; blocked: readonly Blocked[] }>;
 
 export type Capped<T> = { total: number; items: T[] };
 
@@ -32,9 +42,13 @@ type ShotRecord = Readonly<{
   finalUrl?: string;
   error?: string;
   shots: number;
+  /** error が Playwright の TimeoutError（ページの読み込みか、settle・測定の期限）によるものか。 */
+  timedOut?: boolean;
   blocked: Capped<Blocked>;
   failedResources: Capped<string>;
   consoleErrors: Capped<string>;
+  net?: NetRecord;
+  ignoreCandidates?: readonly IgnoreCandidate[];
 }>;
 
 /** 1 ページを 1 つの画面幅で撮った結果。image は、撮れた最後の 1 枚（PNG）。unstableDiff は、直前の 1 枚との差の赤枠を描いたもの（PNG）。 */
@@ -51,13 +65,31 @@ function cap<T>(items: T[]): Capped<T> {
 }
 
 /** 再試行してよい、そのページだけの失敗（poc.md 3.2-7 の「ページの失敗」と 5xx）。 */
-type PageFailure = Readonly<{ kind: "server_error"; httpStatus: number }> | Readonly<{ kind: "page_error"; message: string }>;
+type PageFailure = Readonly<{ kind: "server_error"; httpStatus: number }> | Readonly<{ kind: "page_error"; message: string; timedOut: boolean }>;
 
-// Playwright が公開するエラーのクラスは TimeoutError だけで、種類では見分けられない。ページを操作する範囲から出た例外は全てページの失敗にする
+// Playwright が公開するエラーのクラスは TimeoutError だけで、ほかの種類では見分けられない。ページを操作する範囲から出た例外は全てページの失敗にする
 const tryOnPage = <T>(operate: () => Promise<T>): Result.ResultAsync<T, PageFailure> => Result.try({
   try: operate,
-  catch: (e): PageFailure => ({ kind: "page_error", message: e instanceof Error ? e.message.split("\n")[0] : String(e) }),
+  catch: (e): PageFailure => ({ kind: "page_error", message: e instanceof Error ? e.message.split("\n")[0] : String(e), timedOut: e instanceof errors.TimeoutError }),
 });
+
+/** ms を過ぎたら TimeoutError で失敗する。負けた側の失敗は捨てる（ページを閉じた後に返る evaluate の例外を、処理されない拒否にしないため）。 */
+function withTimeout<T>(work: Promise<T>, ms: number, what: string): Promise<T> {
+  work.catch(() => {});
+  let timer: NodeJS.Timeout | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new errors.TimeoutError(`${what}が ${ms}ms で終わりませんでした`)), ms);
+  });
+  return Promise.race([work, expired]).finally(() => clearTimeout(timer));
+}
+
+const isMainNavigation = (r: PwRequest, page: Page): boolean => {
+  try {
+    return r.isNavigationRequest() && r.frame() === page.mainFrame();
+  } catch {
+    return false;
+  }
+};
 
 /**
  * remove の selector から CSS を作る。selector として読めないものは例外にする。サイトの JS が結果を変えられないように、サイトを開く前の page で呼ぶ。
@@ -81,8 +113,8 @@ async function buildRemoveCss(page: Page, selectors: string[]): Promise<string> 
 }
 
 /** remove を当てた状態で、Playwright の全画面の撮影と同じ式でページの大きさを測る。 */
-async function measure(page: Page, removeCss: string): Promise<{ w: number; h: number }> {
-  const size = await page.evaluate((css) => {
+async function measure(page: Page, removeCss: string, limitMs: number): Promise<{ w: number; h: number }> {
+  const size = await withTimeout(page.evaluate((css) => {
     const style = document.createElement("style");
     style.textContent = css;
     document.head.append(style);
@@ -91,15 +123,16 @@ async function measure(page: Page, removeCss: string): Promise<{ w: number; h: n
     const h = Math.max(b?.scrollHeight ?? 0, b?.offsetHeight ?? 0, b?.clientHeight ?? 0, d.clientHeight, d.scrollHeight, d.offsetHeight);
     style.remove();
     return { w, h };
-  }, removeCss);
+  }, removeCss), limitMs, "ページの大きさの測定");
   // 戻り値の型を信じないのは、サイトの JS が Math.max などを書き換えられるため
   if (!Number.isFinite(size.w) || !Number.isFinite(size.h)) throw new Error("ページの大きさを測れませんでした");
   return size;
 }
 
 /** 最下部まで画面の高さずつ送って遅延読み込みを発火させ、先頭に戻してフォントと画像を待つ。 */
-async function settle(page: Page, maxHeight: number): Promise<void> {
-  await page.evaluate(async ([limit, waitMs, pauseMs, stepMaxMs]) => {
+async function settle(page: Page, maxHeight: number, limitMs: number): Promise<void> {
+  // 中の待ちはページの setTimeout を使うので、ページの JS が差し替えると返らない。Node 側の期限で打ち切る
+  await withTimeout(page.evaluate(async ([limit, waitMs, pauseMs, stepMaxMs]) => {
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
     // data-src を持ち仮の data: 画像を出している画像は、complete でも差し替え待ちとみなす
     const swapping = (img: HTMLImageElement) => (img.dataset.src || img.dataset.srcset) && img.currentSrc.startsWith("data:");
@@ -130,7 +163,7 @@ async function settle(page: Page, maxHeight: number): Promise<void> {
       img.addEventListener("error", r, { once: true });
     })));
     await Promise.race([Promise.all([document.fonts.ready, images]), new Promise((r) => setTimeout(r, waitMs))]);
-  }, [maxHeight, IMAGE_WAIT_MS, SCROLL_PAUSE_MS, SCROLL_STEP_MAX_MS] as const);
+  }, [maxHeight, IMAGE_WAIT_MS, SCROLL_PAUSE_MS, SCROLL_STEP_MAX_MS] as const), limitMs, "スクロールと読み込みの待ち");
 }
 
 type Raw = Readonly<{ kind: "captured"; png: Buffer; clip: { w: number; h: number }; after: { w: number; h: number }; httpStatus: number }>;
@@ -139,8 +172,9 @@ type Skipped = Readonly<{ kind: "skipped"; reason: "http_error" | "off_origin"; 
 type Capture = { image: Image; png: Buffer; cut: "none" | "too_tall" | "too_large"; httpStatus: number };
 
 /** ここから出た例外はページの失敗になる。撮った画像の処理は、誤りがあれば run を止めるように、ここに入れない。 */
-async function captureOnce(page: Page, site: ShootSite, viewport: Viewport, url: string, removeCss: string): Result.ResultAsync<Raw | Skipped, PageFailure> {
-  if (site.fixedClock) await page.clock.setSystemTime(FIXED_TIME);
+async function captureOnce(page: Page, site: ShootSite, viewport: Viewport, url: string, removeCss: string, limits: ShootLimits): Result.ResultAsync<Raw | Skipped, PageFailure> {
+  // 前の文書の中で評価されるので、ページの JS に止められうる
+  if (site.fixedClock) await withTimeout(page.clock.setSystemTime(FIXED_TIME), limits.measureMs, "時計の巻き戻し");
   const res = await page.goto(url, { waitUntil: "load", timeout: PAGE_TIMEOUT_MS });
   const status = res?.status() ?? 0;
   const finalUrl = page.url();
@@ -150,8 +184,8 @@ async function captureOnce(page: Page, site: ShootSite, viewport: Viewport, url:
 
   const maxH = site.threshold.maxHeightPx[viewport];
   const vw = VIEWPORTS[viewport].width;
-  await settle(page, maxH);
-  const before = await measure(page, removeCss);
+  await settle(page, maxH, limits.settleMs);
+  const before = await measure(page, removeCss, limits.measureMs);
   const clipW = Math.min(before.w, MAX_WIDTH_FACTOR * vw);
   const clipH = Math.min(maxH, Math.floor(MAX_PIXELS / clipW));
   const png = await page.screenshot({
@@ -163,7 +197,7 @@ async function captureOnce(page: Page, site: ShootSite, viewport: Viewport, url:
     timeout: PAGE_TIMEOUT_MS,
   });
   // screenshot の style は撮り終えると外れるので、当て直して測る
-  const after = await measure(page, removeCss);
+  const after = await measure(page, removeCss, limits.measureMs);
   return Result.succeed({ kind: "captured", png, clip: { w: clipW, h: clipH }, after, httpStatus: status });
 }
 
@@ -176,7 +210,9 @@ function toCapture({ png, clip, after, httpStatus }: Raw, maxH: number): Capture
 }
 
 /** 1 ページを 1 つの画面幅で撮る（poc.md 3.2-4〜7）。log はこのページのあいだだけ使う。ブラウザが落ちたら例外を投げる。 */
-export async function shootPage(context: BrowserContext, log: NetLog, site: ShootSite, viewport: Viewport, url: string, baseline?: Image): Promise<Shot> {
+export async function shootPage(
+  context: BrowserContext, log: NetLog, site: ShootSite, viewport: Viewport, url: string, baseline?: Image, limits: Partial<ShootLimits> = {},
+): Promise<Shot> {
   const browser = context.browser();
   if (!browser) throw new Error("ブラウザの無いコンテキストでは撮れません");
   const gone = () => new Error(`撮影中にブラウザが落ちました（${viewport} ${url}）`);
@@ -186,7 +222,7 @@ export async function shootPage(context: BrowserContext, log: NetLog, site: Shoo
   const onDisconnected = () => disconnected.resolve(undefined);
   browser.once("disconnected", onDisconnected);
   try {
-    const shot = await Promise.race([shootWithRetries(context, log, site, viewport, url, baseline), disconnected.promise]);
+    const shot = await Promise.race([shootWithRetries(context, log, site, viewport, url, baseline, { ...DEFAULT_LIMITS, ...limits }), disconnected.promise]);
     if (!shot || !browser.isConnected()) throw gone();
     return shot;
   } finally {
@@ -194,14 +230,22 @@ export async function shootPage(context: BrowserContext, log: NetLog, site: Shoo
   }
 }
 
-async function shootWithRetries(context: BrowserContext, log: NetLog, site: ShootSite, viewport: Viewport, url: string, baseline: Image | undefined): Promise<Shot> {
+type Records = Pick<Shot, "blocked" | "failedResources" | "consoleErrors" | "net">;
+const failedText = (f: FailedResource) => (f.cause === "http_status" ? `HTTP ${f.status} ${f.url}` : `${f.errorText} ${f.url}`);
+
+async function shootWithRetries(
+  context: BrowserContext, log: NetLog, site: ShootSite, viewport: Viewport, url: string, baseline: Image | undefined, limits: ShootLimits,
+): Promise<Shot> {
   const base: Pick<Shot, "url" | "viewport"> = { url, viewport };
   let lastFailure: PageFailure | undefined;
-  let lastRecords: Pick<Shot, "blocked" | "failedResources" | "consoleErrors"> = { blocked: cap([]), failedResources: cap([]), consoleErrors: cap([]) };
+  let lastRecords: Records = { blocked: cap([]), failedResources: cap([]), consoleErrors: cap([]), net: { failed: [], blocked: [] } };
   attempts: for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-    const failed: string[] = [];
+    const failed: FailedResource[] = [];
     const consoleErrors: string[] = [];
-    const records = () => ({ blocked: cap([...log.blocked]), failedResources: cap(failed), consoleErrors: cap(consoleErrors) });
+    const records = (): Records => ({
+      blocked: cap([...log.blocked]), failedResources: cap(failed.map(failedText)), consoleErrors: cap(consoleErrors),
+      net: { failed: [...failed], blocked: [...log.blocked] },
+    });
     const fail = (f: PageFailure) => {
       lastFailure = f;
       lastRecords = records();
@@ -218,16 +262,33 @@ async function shootWithRetries(context: BrowserContext, log: NetLog, site: Shoo
         fail(removeCss.error);
         continue;
       }
+      // 本文の文書の遷移の応答（3xx を除く。文書が切り替わる直前）ごとに番号を進め、要求が始まったときの番号を覚える。
+      // 遷移の要求の時点で進めないのは、本文を待つ間も前の文書が動いていて、その間に始まったポーリングまで新しい文書の通信に数えるため。
+      // framenavigated で進めないのは、pushState・replaceState の同じ文書の中の遷移でも発火し、アプリ自身の打ち切りを除いてしまうため
+      let navigation = 0;
+      const startedAt = new WeakMap<PwRequest, number>();
+      const responded = new WeakSet<PwRequest>();
+      page.on("request", (r) => startedAt.set(r, navigation));
       page.on("requestfailed", (r) => {
-        if (log.aborted.has(r)) return;
-        // 画像と動画の打ち切りは、ページの JS が差し替えるたびに起きるので数えない
-        if (r.failure()?.errorText === "net::ERR_ABORTED" && ["image", "media"].includes(r.resourceType())) return;
-        failed.push(`${r.failure()?.errorText ?? "failed"} ${r.url()}`);
+        // 本文の遷移が通信の失敗で終わっても、エラーページに切り替わり、前の文書の通信は打ち切られる
+        if (isMainNavigation(r, page)) navigation++;
+        const errorText = r.failure()?.errorText ?? "failed";
+        const counted = countsAsFailed({
+          errorText, resourceType: r.resourceType(), abortedByUs: log.aborted.has(r), responded: responded.has(r),
+          startedBeforeNavigation: (startedAt.get(r) ?? navigation) < navigation,
+        });
+        if (counted) failed.push({ cause: "request_failed", method: r.method(), url: r.url(), resourceType: r.resourceType(), errorText });
       });
       page.on("response", (r) => {
+        responded.add(r.request());
+        const status = r.status();
         // 本文の文書のステータスは captureOnce が見る
-        if (r.request().isNavigationRequest() && r.frame() === page.mainFrame()) return;
-        if (r.status() >= 400) failed.push(`HTTP ${r.status()} ${r.url()}`);
+        if (isMainNavigation(r.request(), page)) {
+          if (status < 300 || status >= 400) navigation++;
+          return;
+        }
+        // 599 を超える独自のステータス（999 など）は 4xx/5xx ではないので記録しない
+        if (status >= 400 && status <= 599) failed.push({ cause: "http_status", method: r.request().method(), url: r.url(), resourceType: r.request().resourceType(), status });
       });
       page.on("console", (m) => { if (m.type() === "error") consoleErrors.push(m.text().slice(0, 500)); });
       let prev: Capture | undefined;
@@ -236,7 +297,7 @@ async function shootWithRetries(context: BrowserContext, log: NetLog, site: Shoo
         log.blocked.length = 0;
         failed.length = 0;
         consoleErrors.length = 0;
-        const visited = Result.pipe(await tryOnPage(() => captureOnce(page, site, viewport, url, removeCss.value)), Result.andThen((inner) => inner));
+        const visited = Result.pipe(await tryOnPage(() => captureOnce(page, site, viewport, url, removeCss.value, limits)), Result.andThen((inner) => inner));
         if (Result.isFailure(visited)) {
           fail(visited.error);
           continue attempts;
@@ -252,9 +313,12 @@ async function shootWithRetries(context: BrowserContext, log: NetLog, site: Shoo
           const d = compare(prev.image, got.image, site.threshold);
           if (!d.changed) return finish(base, got, n, page.url(), records());
           if (n === MAX_SHOTS) {
+            // 候補を探すスクロールで起きる通信を混ぜないため、記録を先に確定させる
+            const rec = records();
             return {
               ...base, kind: "unconfirmed", reason: "unstable", finalUrl: page.url(), image: got.png,
-              unstableDiff: encodePng(drawRegions(got.image, d.regions)), shots: n, ...records(),
+              unstableDiff: encodePng(drawRegions(got.image, d.regions)), shots: n, ...rec,
+              ignoreCandidates: await findIgnoreCandidates(page, removeCss.value, d.regions, limits.candidatesMs),
             };
           }
         }
@@ -270,19 +334,118 @@ async function shootWithRetries(context: BrowserContext, log: NetLog, site: Shoo
   return failedShot(base, lastFailure, lastRecords);
 }
 
-function failedShot(base: Pick<Shot, "url" | "viewport">, f: PageFailure, rec: Pick<Shot, "blocked" | "failedResources" | "consoleErrors">): Shot {
+/**
+ * 差の出た領域の中心にある要素から、ignore に足す候補のセレクタを作る（spec §5.2-5）。帯の領域（大きさの違い）は要素を指さないので除く。
+ * ページの JS が結果を壊せるので、形を確かめ、取れなければ空にする（そのページの結果は変えない）。
+ */
+async function findIgnoreCandidates(page: Page, removeCss: string, regions: readonly Region[], limitMs: number): Promise<IgnoreCandidate[]> {
+  const targets = regions.filter((r) => !r.band).slice(0, MAX_IGNORE_CANDIDATES);
+  if (targets.length === 0) return [];
+  const points = targets.map((r) => [r.x + r.w / 2, r.y + r.h / 2] as const);
+  let found: unknown;
+  try {
+    found = await withTimeout(page.evaluate(([css, list]) => {
+      const style = document.createElement("style");
+      style.textContent = css;
+      document.head.append(style);
+      const selectorOf = (el: Element | null): string | null => {
+        const parts: string[] = [];
+        for (let e = el; e && e !== document.body && e !== document.documentElement && parts.length < 5; e = e.parentElement) {
+          if (e.id) {
+            parts.unshift(`#${CSS.escape(e.id)}`);
+            break;
+          }
+          let part = e.localName + [...e.classList].map((c) => `.${CSS.escape(c)}`).join("");
+          const siblings = e.parentElement ? [...e.parentElement.children].filter((s) => s.localName === e!.localName) : [];
+          if (siblings.length > 1) part += `:nth-of-type(${siblings.indexOf(e) + 1})`;
+          parts.unshift(part);
+        }
+        const selector = parts.join(" > ");
+        // 5 段で打ち切ったセレクタや重複した id は、別の要素にも当たりうる。ignore に書くと想定より多くを隠すので、1 つに決まるものだけを返す
+        try {
+          return parts.length > 0 && document.querySelectorAll(selector).length === 1 ? selector : null;
+        } catch {
+          return null;
+        }
+      };
+      const out = list.map(([x, y]) => {
+        // 固定のヘッダーに覆われにくいように、点を画面の中央に持ってくる
+        window.scrollTo({ left: x - window.innerWidth / 2, top: y - window.innerHeight / 2, behavior: "instant" });
+        return selectorOf(document.elementFromPoint(x - window.scrollX, y - window.scrollY));
+      });
+      style.remove();
+      return out;
+    }, [removeCss, points] as const), limitMs, "ignore の候補の取得");
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(found)) return [];
+  const seen = new Set<string>();
+  const out: IgnoreCandidate[] = [];
+  found.forEach((selector: unknown, i) => {
+    if (typeof selector !== "string" || selector === "" || selector.length > SELECTOR_MAX_CHARS || seen.has(selector) || i >= targets.length) return;
+    seen.add(selector);
+    const { x, y, w, h } = targets[i];
+    out.push({ selector, region: { x, y, w, h } });
+  });
+  return out;
+}
+
+/**
+ * requestfailed を「読み込めなかった」に数えるか（spec §5.4）。自分で止めたものは数えない。ERR_ABORTED は、画像・動画（ページの JS が
+ * 差し替えるたびに起きる）、最後の遷移より前に始まったもの（開き直しで打ち切られた前の文書の通信）、応答を受けた後のものを数えない。
+ * 応答を受けた後を数えないのは、本文の無い応答（Content-Type も無いもの）が、2xx でも応答の後に ERR_ABORTED になり（Chromium で実測）、
+ * 正常な API がそのたびに「注意あり」になるため。4xx/5xx はステータスで記録済み。ヘッダーの後にアプリが本文を打ち切った通信は見逃すが、
+ * サーバーは応答できているので、表示の崩れの原因としては弱いと見る。
+ */
+export function countsAsFailed(e: Readonly<{ errorText: string; resourceType: string; abortedByUs: boolean; responded: boolean; startedBeforeNavigation: boolean }>): boolean {
+  if (e.abortedByUs) return false;
+  if (e.errorText !== "net::ERR_ABORTED") return true;
+  return !(e.resourceType === "image" || e.resourceType === "media" || e.startedBeforeNavigation || e.responded);
+}
+
+const isApiCall = (resourceType: string) => resourceType === "fetch" || resourceType === "xhr";
+
+/**
+ * ページの通信の記録から、「注意あり」の原因を作る（spec §5.4）。止めた書き込みと WebSocket、読み込めなかった画像・CSS、
+ * 画像・CSS・スクリプトの 4xx/5xx、baseUrl と apiOrigins の origin の fetch・XHR の 4xx/5xx と失敗。4xx/5xx は expectedErrors に当たれば除く。
+ */
+export function healthIssues(net: NetRecord, site: Pick<ShootSite, "baseUrl" | "apiOrigins" | "expectedErrors">): HealthIssue[] {
+  const baseOrigin = new URL(site.baseUrl).origin;
+  const apiOrigins = new Set([baseOrigin, ...(site.apiOrigins ?? []).map((a) => (typeof a === "string" ? a : a.origin))]);
+  const originOf = (url: string) => (URL.canParse(url) ? new URL(url).origin : null);
+  const expected = (f: Extract<FailedResource, { cause: "http_status" }>) => {
+    if (!URL.canParse(f.url)) return false;
+    const u = new URL(f.url);
+    return (site.expectedErrors ?? []).some((x) =>
+      (x.origin ?? baseOrigin) === u.origin && (x.method === undefined || x.method === f.method) && x.path === u.pathname && x.status === f.status);
+  };
+  const issues: HealthIssue[] = net.blocked.flatMap((b): HealthIssue[] =>
+    b.kind === "tracker" ? [] : [{ cause: "blocked", reason: b.kind, method: b.method, url: b.url }]);
+  for (const f of net.failed) {
+    const api = isApiCall(f.resourceType) && apiOrigins.has(originOf(f.url) ?? "");
+    if (f.cause === "request_failed") {
+      if (api || f.resourceType === "image" || f.resourceType === "stylesheet") issues.push(f);
+    } else if ((api || ["image", "stylesheet", "script"].includes(f.resourceType)) && !expected(f)) {
+      issues.push(f);
+    }
+  }
+  return issues;
+}
+
+function failedShot(base: Pick<Shot, "url" | "viewport">, f: PageFailure, rec: Records): Shot {
   const failed = { ...base, kind: "unconfirmed", shots: 0, ...rec } as const;
   switch (f.kind) {
     case "server_error":
       return { ...failed, reason: "http_error", httpStatus: f.httpStatus, error: `HTTP ${f.httpStatus}` };
     case "page_error":
-      return { ...failed, reason: "error", error: f.message };
+      return { ...failed, reason: "error", error: f.message, timedOut: f.timedOut };
     default:
       return assertNever(f);
   }
 }
 
-function finish(base: Pick<Shot, "url" | "viewport">, got: Capture, shots: number, finalUrl: string, rec: Pick<Shot, "blocked" | "failedResources" | "consoleErrors">): Shot {
+function finish(base: Pick<Shot, "url" | "viewport">, got: Capture, shots: number, finalUrl: string, rec: Records): Shot {
   const taken = { ...base, httpStatus: got.httpStatus, finalUrl, image: got.png, shots, ...rec };
   return got.cut === "none" ? { ...taken, kind: "ok" } : { ...taken, kind: "unconfirmed", reason: got.cut };
 }
