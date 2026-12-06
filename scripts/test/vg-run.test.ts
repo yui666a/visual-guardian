@@ -1,0 +1,359 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { test } from "node:test";
+
+// yaml をルートの依存に足さないのは、依存を足すレーンが決まっているため。依存として持つ packages/shared から解決する
+const { parse } = createRequire(join(import.meta.dirname, "../../packages/shared/package.json"))("yaml") as {
+  parse(src: string): unknown;
+};
+
+type Obj = Record<string, unknown>;
+const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
+const asObj = (v: unknown): Obj => (isObj(v) ? v : {});
+const asList = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+
+const source = readFileSync(join(import.meta.dirname, "../../infra/workflows/vg-run.yaml"), "utf8");
+const workflow = asObj(parse(source));
+const subworkflows = Object.keys(workflow);
+
+type Body = { sub: string; step: string | null; body: Obj; inLoop: boolean };
+
+function bodies(sub: string): Body[] {
+  const out: Body[] = [];
+  const steps = (list: unknown, inLoop: boolean): void => {
+    for (const s of asList(list)) {
+      const [name, body] = Object.entries(asObj(s))[0] ?? [];
+      if (name === undefined) continue;
+      visit(name, asObj(body), inLoop);
+    }
+  };
+  const visit = (step: string | null, body: Obj, inLoop: boolean): void => {
+    out.push({ sub, step, body, inLoop });
+    steps(body.steps, inLoop);
+    if (isObj(body.try)) {
+      if (body.try.steps) steps(body.try.steps, inLoop);
+      else visit(null, body.try, inLoop);
+    }
+    steps(asObj(body.except).steps, inLoop);
+    steps(asObj(body.for).steps, true);
+    const parallel = asObj(body.parallel);
+    steps(asObj(parallel.for).steps, true);
+    for (const b of asList(parallel.branches)) for (const v of Object.values(asObj(b))) steps(asObj(v).steps, true);
+    for (const c of asList(body.switch)) visit(null, asObj(c), inLoop);
+  };
+  steps(asObj(workflow[sub]).steps, false);
+  return out;
+}
+const all = subworkflows.flatMap(bodies);
+
+const strings = (v: unknown): string[] =>
+  typeof v === "string" ? [v] : Array.isArray(v) ? v.flatMap(strings) : isObj(v) ? Object.values(v).flatMap(strings) : [];
+const expr = (s: string): string | null => (s.startsWith("${") && s.endsWith("}") ? s.slice(2, -1) : null);
+const exprsOf = (sub: string): string[] =>
+  strings(asObj(workflow[sub]).steps).flatMap((s) => expr(s) ?? []).concat(assignKeys(sub).flatMap((k) => k.match(/\[(.*)\]/)?.[1] ?? []));
+const assignKeys = (sub: string): string[] =>
+  bodies(sub).flatMap(({ body }) => asList(body.assign).flatMap((a) => Object.keys(asObj(a))));
+const withoutStrings = (e: string): string => e.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""');
+const callArgsOf = (code: string, fn: string): string[][] => {
+  const out: string[][] = [];
+  for (let i = code.indexOf(`${fn}(`); i >= 0; i = code.indexOf(`${fn}(`, i + 1)) {
+    const args: string[] = [];
+    let depth = 0;
+    let start = i + fn.length + 1;
+    for (let j = start; j < code.length; j++) {
+      const ch = code[j]!;
+      if ("([{".includes(ch)) depth++;
+      else if (depth > 0 && ")]}".includes(ch)) depth--;
+      else if (depth === 0 && (ch === "," || ch === ")")) {
+        args.push(code.slice(start, j).trim());
+        start = j + 1;
+        if (ch === ")") break;
+      }
+    }
+    out.push(args);
+  }
+  return out;
+};
+
+const calls = (name: string): Body[] => all.filter(({ body }) => body.call === name);
+const callArgs = (name: string): Obj[] => calls(name).map(({ body }) => asObj(body.args));
+const tryCalls = (body: Obj): string[] => {
+  const t = asObj(body.try);
+  return t.steps ? asList(t.steps).flatMap((s) => Object.values(asObj(s)).map((b) => String(asObj(b).call))) : [String(t.call)];
+};
+const tryOf = (sub: string, call: string): Body | undefined => bodies(sub).find(({ body }) => tryCalls(body).includes(call));
+
+test("YAML として読め、各 subworkflow が steps を持ち、main の引数は input だけ", () => {
+  assert.ok(subworkflows.includes("main"));
+  for (const sub of subworkflows) assert.ok(Array.isArray(asObj(workflow[sub]).steps), sub);
+  assert.deepEqual(asObj(workflow.main).params, ["input"]);
+});
+
+test("ステップ名は subworkflow の中で重複せず、next の行き先がある", () => {
+  for (const sub of subworkflows) {
+    const names = bodies(sub).flatMap(({ step }) => step ?? []);
+    assert.deepEqual(names.filter((n, i) => names.indexOf(n) !== i), [], sub);
+    for (const { body } of bodies(sub)) {
+      if (typeof body.next !== "string") continue;
+      assert.ok(["end", "break", "continue", ...names].includes(body.next), `${sub}: next ${body.next}`);
+    }
+  }
+});
+
+const CONNECTORS = [
+  "sys.log",
+  "sys.sleep",
+  "googleapis.run.v2.projects.locations.jobs.run",
+  "googleapis.run.v2.projects.locations.jobs.executions.get",
+  "googleapis.run.v2.projects.locations.jobs.executions.cancel",
+  "googleapis.firestore.v1.projects.databases.documents.get",
+  "googleapis.firestore.v1.projects.databases.documents.patch",
+  "googleapis.firestore.v1.projects.databases.documents.beginTransaction",
+  "googleapis.firestore.v1.projects.databases.documents.commit",
+  "googleapis.firestore.v1.projects.databases.documents.rollback",
+];
+const FUNCTIONS = [
+  "default", "get_type", "len", "keys", "not", "if", "string", "int",
+  "map.get", "list.concat", "text.match_regex", "text.split", "text.substring", "text.replace_all", "time.format", "sys.now", "sys.get_env",
+];
+const KEYWORDS = ["and", "or", "not", "in", "true", "false", "null"];
+
+test("call の行き先は、定義した subworkflow か、使うと決めたコネクタと標準ライブラリだけ", { todo: "ステップ 2" }, () => {
+  for (const { sub, body } of all) {
+    if (body.call === undefined) continue;
+    assert.ok([...subworkflows, ...CONNECTORS].includes(String(body.call)), `${sub}: call ${body.call}`);
+  }
+});
+
+test("式で呼ぶ関数は、使うと決めた標準ライブラリだけ", () => {
+  for (const sub of subworkflows) {
+    for (const e of exprsOf(sub)) {
+      for (const [, fn] of withoutStrings(e).matchAll(/(?<![\w.])([A-Za-z_][\w.]*)\s*\(/g)) {
+        if (KEYWORDS.includes(fn!)) continue;
+        assert.ok(FUNCTIONS.includes(fn!), `${sub}: ${fn} in ${e}`);
+      }
+    }
+  }
+});
+
+test("式で読む変数は、その subworkflow の params・assign・result・as・for で定義されている", () => {
+  for (const sub of subworkflows) {
+    const defined = new Set<string>();
+    for (const p of asList(asObj(workflow[sub]).params)) defined.add(typeof p === "string" ? p : Object.keys(asObj(p))[0]!);
+    for (const k of assignKeys(sub)) defined.add(k.match(/^[A-Za-z_]\w*/)![0]);
+    for (const { body } of bodies(sub)) {
+      if (typeof body.result === "string") defined.add(body.result);
+      const as = asObj(body.except).as;
+      if (typeof as === "string") defined.add(as);
+      for (const f of [asObj(body.for), asObj(asObj(body.parallel).for)]) {
+        if (typeof f.value === "string") defined.add(f.value);
+        if (typeof f.index === "string") defined.add(f.index);
+      }
+    }
+    const predicates = bodies(sub).flatMap(({ body }) => expr(String(asObj(body.retry).predicate)) ?? []);
+    for (const e of exprsOf(sub)) {
+      if (predicates.includes(e) && subworkflows.includes(e)) continue;
+      const code = withoutStrings(e);
+      for (const { 0: m, index } of code.matchAll(/(?<![\w.])[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*/g)) {
+        const root = m.split(".")[0]!;
+        if (KEYWORDS.includes(root) || /^\s*\(/.test(code.slice(index + m.length))) continue;
+        assert.ok(defined.has(root), `${sub}: ${root} in ${e}`);
+      }
+    }
+  }
+});
+
+test("式は 400 文字以内、try の直下に for を置かず、loop と parallel の中で return しない", { todo: "ステップ 2" }, () => {
+  for (const s of strings(workflow)) {
+    const e = expr(s);
+    if (e !== null) assert.ok(e.length <= 400, `${e.length} 文字: ${e.slice(0, 60)}`);
+  }
+  for (const { sub, step, body, inLoop } of all) {
+    assert.ok(!(isObj(body.try) && "for" in body.try), `${sub}: ${step} の try の直下に for`);
+    if (inLoop) assert.ok(!("return" in body), `${sub}: ${step ?? "switch"} が loop の中で return`);
+  }
+});
+
+const PATTERNS: Record<string, { ok: string[]; ng: string[] }> = {
+  sitePattern: { ok: ["corphp", "a1", "0abc", "x".repeat(20)], ng: ["", "A", "a_b", "a-b", "x".repeat(21), "abc\n", " abc"] },
+  opsKeyPattern: { ok: ["ops-onboard-biz-1", `ops-${"a".repeat(66)}`], ng: ["ops-", `ops-${"a".repeat(67)}`, "ops-a_b", "ui-x", "ops-a b"] },
+  uiKeyPattern: { ok: ["ui-123e4567-e89b-12d3-a456-426614174000"], ng: ["ui-123E4567-E89B-12D3-A456-426614174000", "ui-123", `ui-${"a".repeat(37)}`, "ops-1"] },
+  releasePattern: { ok: ["0123456789abcdef0123456789abcdef01234567"], ng: ["0123456789ABCDEF0123456789ABCDEF01234567", "abc1234", `${"a".repeat(40)}\n`] },
+  runIdPattern: { ok: ["daily-20261207-1", "ui-corphp-release-before-123e4567-e89b-12d3-a456-426614174000", "a".repeat(100)], ng: ["", "a".repeat(101), "a/b", "a_b", "a b"] },
+  opsTriggeredPattern: { ok: ["ops:someone@example.com"], ng: ["someone@example.com", "ops:someone", "ops:a b@example.com", "ops:a@b@example.com", "ops:a\tb@example.com"] },
+  uiTriggeredPattern: { ok: ["someone@example.com"], ng: ["someone", "a b@example.com", "a@b@example.com", "someone@example.com\n", "a\tb@example.com"] },
+};
+
+test("入力の検証の正規表現は ^…$ で囲まれ、正例を通し負例を拒む（JavaScript と RE2 で意味が変わらない書き方）", { todo: "ステップ 2" }, () => {
+  const assigned = Object.assign({}, ...bodies("validate_input").flatMap(({ step, body }) => (step === "patterns" ? asList(body.assign) : []))) as Obj;
+  assert.deepEqual(Object.keys(assigned).sort(), Object.keys(PATTERNS).sort());
+  for (const [name, { ok, ng }] of Object.entries(PATTERNS)) {
+    const src = String(assigned[name]);
+    assert.match(src, /^\^.*\$$/, name);
+    assert.doesNotMatch(src, /\\[sSdDwWbB]/, `${name}: JavaScript と RE2 で意味が違う文字クラスを使わない`);
+    const re = new RegExp(src);
+    for (const v of ok) assert.ok(re.test(v), `${name} は ${JSON.stringify(v)} を通す`);
+    for (const v of ng) assert.ok(!re.test(v), `${name} は ${JSON.stringify(v)} を拒む`);
+  }
+  for (const a of callArgs("check_pattern")) assert.ok(expr(String(a.pattern))! in PATTERNS, JSON.stringify(a));
+  for (const sub of subworkflows) {
+    for (const e of exprsOf(sub)) {
+      for (const [, re] of callArgsOf(withoutStrings(e), "text.match_regex")) assert.ok(re! in PATTERNS || (sub === "check_pattern" && re === "pattern"), `${sub}: ${e}`);
+    }
+  }
+});
+
+const KEYS: Record<string, { allowed: string[]; required: string[] }> = {
+  daily: { allowed: ["kind", "env"], required: ["kind", "env"] },
+  "daily-ops": { allowed: ["kind", "env", "idempotencyKey", "triggeredBy", "siteId", "acceptShrink"], required: ["kind", "env", "idempotencyKey", "triggeredBy"] },
+  "release-before": { allowed: ["kind", "siteId", "env", "idempotencyKey", "triggeredBy"], required: ["kind", "siteId", "env", "idempotencyKey", "triggeredBy"] },
+  "release-after": {
+    allowed: ["kind", "siteId", "env", "idempotencyKey", "triggeredBy", "releaseId", "beforeRunId"],
+    required: ["kind", "siteId", "env", "idempotencyKey", "triggeredBy", "releaseId", "beforeRunId"],
+  },
+  "update-before": { allowed: ["kind", "siteId", "env", "idempotencyKey", "triggeredBy"], required: ["kind", "siteId", "env", "idempotencyKey", "triggeredBy"] },
+  "update-after": {
+    allowed: ["kind", "siteId", "env", "idempotencyKey", "triggeredBy", "beforeRunId"],
+    required: ["kind", "siteId", "env", "idempotencyKey", "triggeredBy", "beforeRunId"],
+  },
+  "check-daily": { allowed: ["kind", "env"], required: ["kind"] },
+  unlock: { allowed: ["kind", "runId", "siteIds", "env", "assumeNotFoundEnded"], required: ["kind"] },
+};
+
+test("種類ごとに受け付けるキーと必須のキーが、仕様の表と一致する", { todo: "ステップ 2" }, () => {
+  const assigned = Object.assign({}, ...bodies("validate_input").flatMap(({ step, body }) => (step === "keySets" ? asList(body.assign) : []))) as Obj;
+  const sorted = (m: unknown): Record<string, string[]> =>
+    Object.fromEntries(Object.entries(asObj(m)).map(([k, v]) => [k, asList(v).map(String).sort()]));
+  assert.deepEqual(sorted(assigned.allowedKeys), sorted(Object.fromEntries(Object.entries(KEYS).map(([k, v]) => [k, v.allowed]))));
+  assert.deepEqual(sorted(assigned.requiredKeys), sorted(Object.fromEntries(Object.entries(KEYS).map(([k, v]) => [k, v.required]))));
+});
+
+test("runId は、キーの無い daily・ops-・ui- の 3 つの式で組み立てる（3.1 の表）", { todo: "ステップ 2" }, () => {
+  const e = exprsOf("validate_input");
+  for (const want of [
+    `"daily-" + text.replace_all(text.substring(time.format(sys.now(), "Asia/Tokyo"), 0, 10), "-", "") + "-1"`,
+    `"ops-" + default(siteId, "all") + "-" + text.substring(key, 4, len(key))`,
+    `"ui-" + siteId + "-" + kind + "-" + text.substring(key, 3, len(key))`,
+  ]) {
+    assert.ok(e.includes(want), want);
+  }
+});
+
+const ARGV = [
+  `["check-daily", "--exec=" + execId]`,
+  `["unlock", "--run=" + req.runId, "--exec=" + execId]`,
+  `["unlock", "--run=" + req.runId, "--exec=" + execId, "--assume-not-found-ended"]`,
+  `["unlock", "--sites=" + req.sites, "--env=" + req.env, "--exec=" + execId]`,
+  `["unlock", "--sites=" + req.sites, "--env=" + req.env, "--exec=" + execId, "--assume-not-found-ended"]`,
+  `["prepare", req.kind, req.runId, default(req.siteId, "_"), req.env, execId, req.triggeredBy, default(req.releaseId, "_"), default(req.beforeRunId, "_"), acceptShrink]`,
+  `["ingest", req.runId, execId]`,
+  `["cleanup", "--run=" + req.runId, "--exec=" + execId, "--steps=dedupe"]`,
+  `["finalize", req.runId, execId]`,
+  `["capture", runId, execId, generation]`,
+  `["cleanup", "--run=" + runId, "--sites=" + siteId, "--exec=" + execId, "--steps=dedupe"]`,
+  `["cleanup", "--run=" + runId, "--sites=" + siteId, "--exec=" + execId, "--steps=cancel"]`,
+];
+
+test("Job に渡す args は、ほかのレーンとの契約（仕様 5 章）の並びだけ", { todo: "ステップ 3b" }, () => {
+  const got = new Set([...callArgs("launch"), ...callArgs("run_ops")].map((a) => expr(String(a.argv))).filter((e) => e !== "argv"));
+  assert.deepEqual([...got].sort(), [...ARGV].sort());
+});
+
+test("validate_input は、ほかの subworkflow が req から読む全てのキーを返す", { todo: "ステップ 2" }, () => {
+  const returned = bodies("validate_input").find(({ step }) => step === "normalized");
+  const keys = Object.keys(asObj(returned?.body.return));
+  for (const sub of subworkflows) {
+    for (const e of exprsOf(sub)) for (const [, k] of withoutStrings(e).matchAll(/\breq\.(\w+)/g)) assert.ok(keys.includes(k!), `${sub}: req.${k}`);
+  }
+});
+
+test("acceptShrink は true か false の文字列で渡す", { todo: "ステップ 3a" }, () => {
+  assert.ok(exprsOf("run_capture").includes(`if(req.acceptShrink, "true", "false")`));
+});
+
+test("Job の起動は args と taskCount だけを上書きし、環境変数は上書きしない", () => {
+  const runs = callArgs("googleapis.run.v2.projects.locations.jobs.run");
+  assert.equal(runs.length, 1);
+  const overrides = asObj(asObj(runs[0]!.body).overrides);
+  assert.deepEqual(Object.keys(overrides).sort(), ["containerOverrides", "taskCount"]);
+  assert.deepEqual(asList(overrides.containerOverrides).map((c) => Object.keys(asObj(c))), [["args"]]);
+  assert.equal(asObj(runs[0]!.connector_params).skip_polling, true);
+});
+
+test("ポーリングは、撮影 4 時間・取り込み 2 時間・vg-ops 3 時間 10 分・取り消しの確認 10 分で切れる", { todo: "ステップ 3b" }, () => {
+  const got = callArgs("wait").map((a) => `${a.intervalSeconds}x${a.maxPolls}`).sort();
+  assert.deepEqual(got, ["10x1140", "10x60", "30x240", "30x480"]);
+});
+
+test("executions.get は 500 を含めてやり直す", { todo: "ステップ 2" }, () => {
+  const poll = tryOf("wait", "googleapis.run.v2.projects.locations.jobs.executions.get");
+  assert.ok(poll);
+  const retry = asObj(poll.body.retry);
+  assert.equal(retry.predicate, "${is_retryable_get}");
+  assert.equal(retry.max_retries, 5);
+  assert.ok(exprsOf("is_retryable_get").some((e) => e.includes("in [429, 500, 502, 503, 504]")));
+});
+
+test("Firestore の読み取りは、いつも mask.fieldPaths で絞る", { todo: "ステップ 2" }, () => {
+  const gets = callArgs("googleapis.firestore.v1.projects.databases.documents.get");
+  assert.ok(gets.length >= 1);
+  for (const a of gets) assert.ok(asObj(a.mask).fieldPaths !== undefined, JSON.stringify(a));
+  const viaHelper = callArgs("get_doc");
+  assert.ok(viaHelper.length >= 1);
+  for (const a of viaHelper) assert.ok(Array.isArray(a.fields) && a.fields.length > 0, JSON.stringify(a));
+});
+
+const WRITES = ["ingestShards", "ingestExecution", "jobExecution", '${"jobExecutions.`" + siteId + "`"}'];
+
+test("Firestore に書くのは仕様 5 章の 4 つのフィールドだけで、どの書き込みも updateMask と exists を付ける", { todo: "ステップ 3b" }, () => {
+  const writes = [
+    ...callArgs("googleapis.firestore.v1.projects.databases.documents.patch"),
+    ...callArgs("googleapis.firestore.v1.projects.databases.documents.commit").flatMap((a) => asList(asObj(a.body).writes).map(asObj)),
+  ];
+  const fields = new Set<string>();
+  for (const w of writes) {
+    assert.equal(asObj(w.currentDocument).exists, true, JSON.stringify(w));
+    const paths = asObj(w.updateMask).fieldPaths;
+    assert.ok(Array.isArray(paths), JSON.stringify(w));
+    for (const p of paths) fields.add(String(p));
+  }
+  assert.deepEqual([...fields].sort(), [...WRITES].sort());
+});
+
+test("枝の except は、408・429 以外の 4xx の起動の失敗（launch_rejected）だけを記録して進み、それ以外の cleanup の失敗は外に出す", { todo: "ステップ 3b" }, () => {
+  const launchTry = tryOf("capture_site", "launch");
+  assert.ok(launchTry, "launch だけを囲む try がある");
+  assert.deepEqual(tryCalls(launchTry.body), ["launch"]);
+  const inner = strings(launchTry.body.except).join("\n");
+  for (const want of ["launch_rejected", "408", "429"]) assert.ok(inner.includes(want), want);
+  const branch = bodies("capture_site").find(({ body }) => asList(asObj(body.try).steps).some((s) => Object.keys(asObj(s)).includes(launchTry.step!)));
+  assert.ok(branch, "起動・記録・待ちを囲む枝の try がある");
+  const handler = JSON.stringify(branch.body.except);
+  assert.ok(handler.includes('\\"launch_rejected\\"'), "枝の except が launch_rejected で分ける");
+  assert.ok(handler.includes('"event":"cleanup_failed"'), "記録して進む側がある");
+  assert.ok(/"raise":"\$\{\w+\}"/.test(handler), "cleanup の失敗を外に出す raise がある");
+});
+
+test("撮るシャードが 0 件なら capture・ingest・dedupe を飛ばして finalize に進む", { todo: "ステップ 3a" }, () => {
+  const conditions = bodies("run_capture").flatMap(({ body }) => asList(body.switch).map(asObj));
+  assert.ok(conditions.some((c) => c.condition === "${len(captureShards) == 0}" && c.next === "noShards"));
+  const steps = asList(asObj(workflow.run_capture).steps).map((s) => Object.entries(asObj(s))[0]!);
+  const at = steps.findIndex(([name]) => name === "noShards");
+  assert.ok(at >= 0, "noShards がある");
+  const noShards = asObj(steps[at]![1]);
+  const after = typeof noShards.next === "string" ? steps.find(([name]) => name === noShards.next) : steps[at + 1];
+  assert.ok(JSON.stringify(noShards).includes("ingestShards"), "空の ingestShards を書く");
+  assert.ok(!JSON.stringify(noShards).includes("launch"), "capture・ingest を起動しない");
+  assert.ok(JSON.stringify(noShards).includes(`\\"finalize\\"`) || JSON.stringify(after).includes(`\\"finalize\\"`), "finalize へ進む");
+});
+
+test("外側の except は unlock を呼んでから状態を返し、ERROR のログを出す", { todo: "ステップ 3a" }, () => {
+  const capture = tryOf("main", "run_capture");
+  assert.ok(capture, "run_capture を try で囲む");
+  const handler = JSON.stringify(capture.body.except);
+  assert.ok(handler.includes('\\"unlock\\", \\"--run=\\" + req.runId'), "unlock を呼ぶ");
+  assert.ok(handler.includes('"severity":"ERROR"'), "ERROR のログ");
+  assert.ok(handler.includes('"return":'), "状態を返す");
+});
