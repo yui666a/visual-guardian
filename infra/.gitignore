@@ -7,4 +7,6 @@ terraform.tfvars.json
 *.tfstate.*
 .terraform.tfstate.lock.info
 tfplan
+crash.log
+crash.*.log
 # *_override.tf は入れない。残った override が deploy.sh の手順 1（未追跡のファイル）で止まるようにするため
