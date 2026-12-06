@@ -1,8 +1,10 @@
-import { FieldValue, Timestamp, type DocumentSnapshot, type Firestore } from "@google-cloud/firestore";
+import { createHash } from "node:crypto";
+import { FieldPath, FieldValue, Timestamp, type DocumentSnapshot, type Firestore, type Transaction } from "@google-cloud/firestore";
 import { z } from "zod";
-import { envSchema, type Env } from "./config.ts";
+import { captureInputBytes, FIXED_TIME, type CaptureInput } from "./capture-input.ts";
+import { ALL_SITES, canonicalJson, configHash, envSchema, siteSchema, type Env, type SiteConfig, type SitesBundle } from "./config.ts";
 import {
-  captureManifestPath, captureOutDir, lockId,
+  baselineUrlChunkId, captureConfigPath, captureManifestPath, captureOutDir, DEPLOY_LOCK_PATH, lockId, shardId,
   type FailReason, type PrepareOutcome, type RejectReason, type Run, type RunKind, type RunState, type RunSummary, type Shard, type ShardLock, type ShardStatus,
 } from "./models.ts";
 
@@ -431,4 +433,292 @@ async function unlockSite(
     return orphan;
   });
   return deleted ? { kind: "orphan_lock_deleted" } : { kind: "lock_changed" };
+}
+
+// ---- prepare: 対象の決定と、基準画像がある URL ----
+
+export type PrepareRequest = Readonly<{
+  kind: RunKind;
+  runId: string;
+  siteId?: string;
+  env: Env;
+  execId: string;
+  triggeredBy: string;
+  acceptShrink?: boolean;
+}>;
+
+export type Targets = Readonly<{ kind: "ok"; sites: readonly SiteConfig[] } | { kind: "rejected"; reason: "unknown_target" | "no_version_url" }>;
+
+export function resolveTargets(req: Pick<PrepareRequest, "kind" | "siteId" | "env">, sites: readonly SiteConfig[]): Targets {
+  if (req.siteId === undefined) {
+    if (req.kind !== "daily") return { kind: "rejected", reason: "unknown_target" };
+    const withEnv = sites.filter((s) => s.environments[req.env] !== undefined);
+    return withEnv.length === 0 ? { kind: "rejected", reason: "unknown_target" } : { kind: "ok", sites: withEnv };
+  }
+  const site = sites.find((s) => s.id === req.siteId);
+  const env = site?.environments[req.env];
+  if (site === undefined || env === undefined) return { kind: "rejected", reason: "unknown_target" };
+  if (req.kind.startsWith("release-")) {
+    if (site.kind !== "app") return { kind: "rejected", reason: "unknown_target" };
+    if (env.versionUrl === undefined) return { kind: "rejected", reason: "no_version_url" };
+  }
+  return { kind: "ok", sites: [site] };
+}
+
+// 画面と運用チームが見る値で、判定には使わない。runId の形は計画 3.1 の表で決まる
+export function idempotencyKeyOf(runId: string, siteId: string | undefined): string {
+  if (runId.startsWith("ui-")) return `ui-${runId.slice(-36)}`;
+  if (runId.startsWith("ops-")) return `ops-${runId.slice(`ops-${siteId ?? ALL_SITES}-`.length)}`;
+  return runId;
+}
+
+// models.ts の Baseline に url が無いので（contract に追加を頼んでいる）、ここで読む欄だけを持つ
+const baselineUrlDocSchema = z.object({ url: z.string(), retired: z.boolean().optional() });
+
+export async function readBaselineUrls(db: Firestore, siteId: string, env: Env): Promise<readonly string[]> {
+  const prefix = `${shardId(siteId, env)}_`;
+  const snap = await db
+    .collection("baselines")
+    .where(FieldPath.documentId(), ">=", prefix)
+    .where(FieldPath.documentId(), "<", `${shardId(siteId, env)}\``)
+    .get();
+  // retired を != で絞らないのは、欄の無い文書（普段の基準画像）を返さなくなるため
+  const urls = snap.docs.map((d) => baselineUrlDocSchema.parse(d.data())).filter((b) => b.retired !== true).map((b) => b.url);
+  return [...new Set(urls)].sort();
+}
+
+const CHUNK_MAX_BYTES = 900 * 1024;
+// Firestore は文字列を UTF-8 のバイト数 + 1 で数える。配列の要素ごとの重さは公式に無いので、余裕を見て 16 バイトを足す
+const urlWeight = (url: string): number => Buffer.byteLength(url, "utf8") + 16;
+
+export function chunkUrls(urls: readonly string[]): readonly (readonly string[])[] {
+  const chunks: string[][] = [];
+  let size = CHUNK_MAX_BYTES;
+  for (const url of urls) {
+    if (size + urlWeight(url) > CHUNK_MAX_BYTES) {
+      chunks.push([]);
+      size = 0;
+    }
+    chunks.at(-1)?.push(url);
+    size += urlWeight(url);
+  }
+  return chunks;
+}
+
+const urlsHash = (urls: readonly string[]): string => createHash("sha256").update(canonicalJson(urls)).digest("hex");
+
+// ---- ロックの取得 ----
+
+const shardRef = (db: Firestore, runId: string, shard: string) => runRef(db, runId).collection("shards").doc(shard);
+const LOCK_ATTEMPTS = 3;
+
+// 取れなかったことを Result にしないのは、busy・lock_check_failed も呼び出し側がシャードに記録する正規の結果で、失敗ではないため
+export type LockResult = Readonly<
+  | { kind: "acquired" }
+  | { kind: "busy" }
+  | { kind: "lock_check_failed"; reason: string }
+  | { kind: "not_active" }
+  | { kind: "recorded"; status: ShardStatus | undefined }
+>;
+// released は、ロックを取るために後始末した持ち主の run。終わりの状態を書いた側が拒否・失敗の投稿を送るため、呼び出し側に返す
+export type LockOutcome = LockResult & Readonly<{ released: readonly ReleasedOwner[] }>;
+export type ReleasedOwner = Readonly<{ runId: string; outcome: CleanupOutcome }>;
+
+type LockAttempt = LockResult | Readonly<{ kind: "held"; owner: string }>;
+
+export async function acquireShardLock(deps: Deps, runId: string, execId: string, shard: string): Promise<LockOutcome> {
+  const lock = deps.db.collection("locks").doc(shard);
+  const released: ReleasedOwner[] = [];
+  for (let attempt = 0; ; attempt++) {
+    const tried = await deps.db.runTransaction(async (tx): Promise<LockAttempt> => {
+      const own = parseDoc(runDocSchema, await tx.get(runRef(deps.db, runId)));
+      if (own?.state !== "active") return { kind: "not_active" };
+      const recorded = await tx.get(shardRef(deps.db, runId, shard));
+      if (recorded.exists) return { kind: "recorded", status: shardDocSchema.parse(recorded.data()).status };
+      const current = parseDoc(lockDocSchema, await tx.get(lock));
+      if (current?.runId === runId) return { kind: "acquired" };
+      if (current !== undefined && (await tx.get(runRef(deps.db, current.runId))).exists) return { kind: "held", owner: current.runId };
+      tx.set(lock, { runId, workflowExecution: execId });
+      return { kind: "acquired" };
+    });
+    if (tried.kind !== "held") return { ...tried, released };
+    if (attempt >= LOCK_ATTEMPTS) return { kind: "busy", released };
+    const freed = await releaseStaleOwner(deps, tried.owner, execId).catch((e: unknown) => ({ kind: "lock_check_failed", reason: e instanceof Error ? e.message : String(e) }) as const);
+    if (freed.kind !== "released") return { ...freed, released };
+    released.push({ runId: tried.owner, outcome: freed.outcome });
+  }
+}
+
+async function releaseStaleOwner(
+  deps: Deps,
+  owner: string,
+  execId: string,
+): Promise<Readonly<{ kind: "released"; outcome: CleanupOutcome } | { kind: "busy" } | { kind: "lock_check_failed"; reason: string }>> {
+  const run = parseDoc(runDocSchema, await runRef(deps.db, owner).get());
+  if (run === undefined) return { kind: "released", outcome: { kind: "missing" } };
+  let failReason: FailReason = "error";
+  if (run.state === "active") {
+    const liveness = await checkWorkflowLiveness(deps.workflows, run.workflowExecution, run.startedAt.toDate(), deps.now(), false);
+    if (liveness.kind === "live") return { kind: "busy" };
+    if (liveness.kind === "unknown") return { kind: "lock_check_failed", reason: liveness.reason };
+    if (liveness.state === "CANCELLED") failReason = "cancelled";
+  }
+  const outcome = await cleanupRun(deps, { runId: owner, execId, steps: "all", skipLiveness: true, failReason });
+  return { kind: "released", outcome };
+}
+
+// ---- prepare ----
+
+export type PrepareResult = Readonly<{
+  runId: string;
+  outcome: "created" | "existing" | "rejected";
+  rejectReason?: RejectReason;
+  state?: RunState;
+  releasedOwners: readonly ReleasedOwner[];
+}>;
+
+type Decided = Readonly<{ outcome: PrepareOutcome["outcome"]; rejectReason?: RejectReason }>;
+
+export async function prepareRun(
+  deps: Deps,
+  req: PrepareRequest,
+  bundle: Pick<SitesBundle, "sites">,
+  imageDigest: string,
+): Promise<PrepareResult> {
+  if (req.kind === "release-after" || req.kind === "update-after") throw new Error(`${req.kind} の prepare は未対応です（組の条件と一緒に作る）`);
+  const targets = resolveTargets(req, bundle.sites);
+  const urls = new Map<string, readonly string[]>();
+  if (targets.kind === "ok") for (const site of targets.sites) urls.set(site.id, await readBaselineUrls(deps.db, site.id, req.env));
+
+  const decided = await deps.db.runTransaction(async (tx): Promise<Decided> => {
+    const outcomeRef = deps.db.collection("prepareOutcomes").doc(req.execId);
+    const existingOutcome = parseDoc(prepareOutcomeDocSchema, await tx.get(outcomeRef));
+    if (existingOutcome !== undefined) return existingOutcome;
+    const existingRun = parseDoc(runDocSchema, await tx.get(runRef(deps.db, req.runId)));
+    const deployLock = await tx.get(deps.db.doc(DEPLOY_LOCK_PATH));
+    const d: Decided =
+      existingRun !== undefined
+        ? existingRun.kind === req.kind && existingRun.env === req.env ? { outcome: "existing" } : { outcome: "rejected", rejectReason: "key_conflict" }
+        : deployLock.exists ? { outcome: "rejected", rejectReason: "deploying" }
+        : targets.kind === "rejected" ? { outcome: "rejected", rejectReason: targets.reason }
+        : { outcome: "created" };
+    tx.create(outcomeRef, { runId: req.runId, outcome: d.outcome, ...(d.rejectReason === undefined ? {} : { rejectReason: d.rejectReason }), createdAt: FieldValue.serverTimestamp() });
+    if (d.outcome === "created" && targets.kind === "ok") createRun(deps.db, tx, req, targets.sites, urls, imageDigest);
+    return d;
+  });
+
+  const releasedOwners = decided.outcome === "created" ? await lockAndWriteInputs(deps, req) : [];
+  const run = parseDoc(runDocSchema, await runRef(deps.db, req.runId).get());
+  return {
+    runId: req.runId,
+    outcome: decided.outcome,
+    ...(decided.rejectReason === undefined ? {} : { rejectReason: decided.rejectReason }),
+    ...(run === undefined || decided.outcome === "rejected" ? {} : { state: run.state, ...(run.rejectReason === undefined ? {} : { rejectReason: run.rejectReason }) }),
+    releasedOwners,
+  };
+}
+
+function createRun(
+  db: Firestore,
+  tx: Transaction,
+  req: PrepareRequest,
+  sites: readonly SiteConfig[],
+  urls: ReadonlyMap<string, readonly string[]>,
+  imageDigest: string,
+): void {
+  const ref = runRef(db, req.runId);
+  const urlsOf = (siteId: string) => urls.get(siteId) ?? [];
+  tx.create(ref, {
+    kind: req.kind,
+    env: req.env,
+    siteIds: sites.map((s) => s.id),
+    shards: sites.map((s) => shardId(s.id, req.env)),
+    workflowExecution: req.execId,
+    idempotencyKey: idempotencyKeyOf(req.runId, req.siteId),
+    imageDigest,
+    configHashes: Object.fromEntries(sites.map((s) => [s.id, configHash(s)])),
+    configSnapshot: Object.fromEntries(sites.map((s) => [s.id, s])),
+    baselineUrlCount: Object.fromEntries(sites.map((s) => [s.id, urlsOf(s.id).length])),
+    baselineUrlHash: Object.fromEntries(sites.map((s) => [s.id, urlsHash(urlsOf(s.id))])),
+    fixedTime: FIXED_TIME,
+    startedAt: FieldValue.serverTimestamp(),
+    triggeredBy: req.triggeredBy,
+    state: "active",
+    ...(req.acceptShrink === true ? { acceptShrink: true } : {}),
+  });
+  for (const s of sites) {
+    chunkUrls(urlsOf(s.id)).forEach((chunk, n) => tx.create(ref.collection("baselineUrlChunks").doc(baselineUrlChunkId(s.id, n)), { siteId: s.id, n, urls: chunk }));
+  }
+}
+
+async function lockAndWriteInputs(deps: Deps, req: PrepareRequest): Promise<readonly ReleasedOwner[]> {
+  const run = parseDoc(runDocSchema, await runRef(deps.db, req.runId).get());
+  if (run?.state !== "active") return [];
+  const released: ReleasedOwner[] = [];
+  for (const shard of run.shards) {
+    const locked = await acquireShardLock(deps, req.runId, req.execId, shard);
+    released.push(...locked.released);
+    if (locked.kind === "acquired" || locked.kind === "recorded" || locked.kind === "not_active") continue;
+    const status = locked.kind === "busy" ? "busy" : "lock_check_failed";
+    if (run.kind === "daily") await recordUnlockedShard(deps.db, req.runId, shard, status);
+    else await rejectForLock(deps.db, req.runId, shard, status === "busy" ? "running" : "lock_check_failed");
+  }
+  for (const siteId of run.siteIds) await writeCaptureInput(deps, req.runId, req.execId, siteId);
+  return released;
+}
+
+async function recordUnlockedShard(db: Firestore, runId: string, shard: string, status: "busy" | "lock_check_failed"): Promise<void> {
+  await db.runTransaction(async (tx) => {
+    const run = parseDoc(runDocSchema, await tx.get(runRef(db, runId)));
+    const lock = parseDoc(lockDocSchema, await tx.get(db.collection("locks").doc(shard)));
+    const recorded = await tx.get(shardRef(db, runId, shard));
+    if (run?.state !== "active" || lock?.runId === runId || recorded.exists) return;
+    tx.create(shardRef(db, runId, shard), { status });
+  });
+}
+
+async function rejectForLock(db: Firestore, runId: string, shard: string, rejectReason: "running" | "lock_check_failed"): Promise<void> {
+  await db.runTransaction(async (tx) => {
+    const run = parseDoc(runDocSchema, await tx.get(runRef(db, runId)));
+    const lock = parseDoc(lockDocSchema, await tx.get(db.collection("locks").doc(shard)));
+    if (run?.state !== "active") return;
+    if (lock?.runId === runId) tx.delete(db.collection("locks").doc(shard));
+    tx.update(runRef(db, runId), { state: "rejected", rejectReason, completedAt: FieldValue.serverTimestamp() });
+  });
+}
+
+const chunkDocSchema = z.object({ siteId: z.string(), n: z.number().int().min(0), urls: z.array(z.string()) });
+
+async function readStoredBaselineUrls(db: Firestore, runId: string, siteId: string, run: RunDoc): Promise<readonly string[]> {
+  const snap = await runRef(db, runId).collection("baselineUrlChunks").where("siteId", "==", siteId).get();
+  const urls = snap.docs.map((d) => chunkDocSchema.parse(d.data())).sort((a, b) => a.n - b.n).flatMap((c) => c.urls);
+  if (urls.length !== run.baselineUrlCount[siteId] || urlsHash(urls) !== run.baselineUrlHash[siteId]) {
+    throw new Error(`runs/${runId} の基準画像の URL の一覧が、記録した件数とハッシュに合いません（${siteId}）`);
+  }
+  return urls;
+}
+
+async function writeCaptureInput(deps: Deps, runId: string, execId: string, siteId: string): Promise<void> {
+  const run = parseDoc(runDocSchema, await runRef(deps.db, runId).get());
+  if (run?.state !== "active") return;
+  const lock = parseDoc(lockDocSchema, await lockRef(deps.db, siteId, run.env).get());
+  if (lock?.runId !== runId || lock.workflowExecution !== execId) return;
+  const input: CaptureInput = {
+    runId,
+    kind: run.kind,
+    env: run.env,
+    imageDigest: run.imageDigest,
+    fixedTime: run.fixedTime,
+    site: siteSchema.parse(run.configSnapshot[siteId]),
+    baselineUrls: [...(await readStoredBaselineUrls(deps.db, runId, siteId, run))],
+  };
+  const bytes = captureInputBytes(input);
+  const created = await deps.capture.createOnce(captureConfigPath(siteId, runId), bytes);
+  if (created.kind === "exists" && !created.bytes.equals(bytes)) {
+    throw new Error(`${captureConfigPath(siteId, runId)} が既にあり、run から作った中身と違います`);
+  }
+  await deps.db.runTransaction(async (tx) => {
+    const current = parseDoc(runDocSchema, await tx.get(runRef(deps.db, runId)));
+    if (current?.state === "active") tx.update(runRef(deps.db, runId), new FieldPath("configGenerations", siteId), created.generation);
+  });
 }
