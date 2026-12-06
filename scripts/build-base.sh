@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 撮影ジョブのベースイメージを作り直す（docs/implementation-plan.md 10.3、docs/runbook.md）。月 1 回の基盤の更新のときだけ使う。
-# 出力したダイジェストを packages/capture/Dockerfile の FROM に書く PR を出し、マージの後に scripts/deploy.sh でデプロイする。
+# 出力したダイジェストを packages/capture/Dockerfile の ARG BASE_DIGEST に書く PR を出し、マージの後に scripts/deploy.sh でデプロイする。
 # デプロイのロックを取らないのは、イメージを置くだけで、どの Job も参照を変えないため
 set -euo pipefail
 
@@ -22,7 +22,7 @@ project=$(sed -nE 's/^[[:space:]]*project_id[[:space:]]*=[[:space:]]*"([a-z][a-z
 [[ -n $project ]] || die "infra/terraform.tfvars の project_id を読めません"
 registry=$registry_host/$project/vg
 
-# レビューを経ていない Dockerfile.base から作ったイメージを FROM に入れないよう、main の最新だけから作り、タグにコミットを残す
+# レビューを経ていない Dockerfile.base から作ったイメージを撮影ジョブに入れないよう、main の最新だけから作り、タグにコミットを残す
 git fetch -q origin main
 [[ $(git rev-parse HEAD) == "$(git rev-parse origin/main)" ]] || die "HEAD が origin/main と一致しません。main の最新を取ってから実行してください"
 [[ -z $(git status --porcelain) ]] || die "未コミットか未追跡のファイルがあります"
@@ -42,5 +42,5 @@ digest=$(gcloud artifacts docker images describe "$tag" --format='value(image_su
 [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || die "ダイジェストを読めません: $digest"
 
 echo "ベースイメージ: $tag"
-echo "packages/capture/Dockerfile の FROM に書く行:"
-echo "FROM \${BASE_REPO}/vg-capture-base@$digest"
+echo "packages/capture/Dockerfile の ARG BASE_DIGEST の行をこれに替える:"
+echo "ARG BASE_DIGEST=$digest"

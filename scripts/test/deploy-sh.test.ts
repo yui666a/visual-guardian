@@ -293,7 +293,7 @@ test("--unlock は、yes 以外なら消さず、ロックが無ければ何も�
   assert.match(changed.stderr, /変わった/);
 });
 
-test("build-base.sh は、ベースイメージをビルドして push し、FROM に書く行を出して docker logout する", () => {
+test("build-base.sh は、ベースイメージをビルドして push し、Dockerfile の ARG BASE_DIGEST に書く行を出して docker logout する", () => {
   const r = run("build-base.sh", []);
   assert.equal(r.status, 0, r.stderr);
   const order = [
@@ -306,7 +306,7 @@ test("build-base.sh は、ベースイメージをビルドして push し、FRO
   const positions = order.map((p) => indexOf(r, p));
   assert.ok(positions.every((p) => p >= 0));
   assert.deepEqual(positions, [...positions].sort((a, b) => a - b));
-  assert.match(r.stdout, /FROM \$\{BASE_REPO\}\/vg-capture-base@sha256:[0-9a-f]{64}\n/);
+  assert.match(r.stdout, /^ARG BASE_DIGEST=sha256:[0-9a-f]{64}$/m);
   assert.match(r.log.find((l) => l.startsWith("docker push"))!, /vg-capture-base:\d{8}-\d{6}-c0ffee$/);
 });
 

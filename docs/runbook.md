@@ -128,7 +128,7 @@ gcloud workflows execute vg-run --location=asia-northeast1 --project=vg-example-
 
 ### 段 E: ベースイメージと最初のデプロイ
 
-1. `scripts/build-base.sh` でベースイメージを作ります。出力された `FROM` の行を `packages/capture/Dockerfile` に書く PR を出し、レビューを経てマージします。
+1. `scripts/build-base.sh` でベースイメージを作ります。出力された `ARG BASE_DIGEST=...` の行で `packages/capture/Dockerfile` の同じ行を置き換える PR を出し、レビューを経てマージします。
 2. main を取り、4 章の手順で `scripts/deploy.sh` を実行します。
 
 ### 消すとき
@@ -213,7 +213,7 @@ scripts/deploy.sh --unlock
 月 1 回の基盤の更新のときだけ行います。
 
 1. 本番の「更新前を撮る」
-2. `scripts/build-base.sh` を実行し、出力された `FROM` の行を `packages/capture/Dockerfile` に書く PR を出して、マージします
+2. `scripts/build-base.sh` を実行し、出力された `ARG BASE_DIGEST=...` の行で `packages/capture/Dockerfile` の同じ行を置き換える PR を出して、マージします
 3. `scripts/deploy.sh`（自分の `update-before` の一覧で止まるので、一覧が自分の更新前だけであることを確かめて `--force`）
 4. 本番の「更新後を撮って比べる」
 5. 全体のずれを確かめて一括承認します
