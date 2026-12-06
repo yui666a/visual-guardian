@@ -5,6 +5,7 @@ import { loadSiteById, siteErrorText, SITES_DIR } from "@vg/shared/config";
 import { buildMessage, exitCode, notify, notifyEnvErrorText, parseNotifyEnv } from "./notify.ts";
 import { RunId, runIdErrorText } from "./run-id.ts";
 import { runSite } from "./run.ts";
+import { noProdText, pocSite } from "./site.ts";
 import { adopt, adoptErrorText, runDir } from "./store.ts";
 
 const USAGE = `使い方:
@@ -31,7 +32,9 @@ async function main(): Promise<void> {
   if (command === "run" && values.site) {
     const loaded = await loadSiteById(SITES_DIR, values.site);
     if (Result.isFailure(loaded)) return stop(siteErrorText(loaded.error));
-    const site = loaded.value;
+    const shootable = pocSite(loaded.value);
+    if (Result.isFailure(shootable)) return stop(noProdText(shootable.error));
+    const site = shootable.value;
     const notifyEnv = parseNotifyEnv(process.env);
     if (Result.isFailure(notifyEnv)) return stop(notifyEnvErrorText(notifyEnv.error));
     const result = await runSite(site, { onRunDirCreated: () => { runStarted = true; } });

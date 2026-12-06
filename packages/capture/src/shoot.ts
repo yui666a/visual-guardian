@@ -2,8 +2,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { Result } from "@praha/byethrow";
 import type { BrowserContext, Page } from "playwright";
 import { assertNever } from "@vg/shared/assert-never";
-import { FIXED_TIME, type Blocked, type NetLog } from "./browser.ts";
-import { MAX_PIXELS, MAX_SHOTS, MAX_WIDTH_FACTOR, VIEWPORTS, type SiteConfig, type Viewport } from "@vg/shared/config";
+import { FIXED_TIME, type Blocked, type NetLog, type ShootSite } from "./browser.ts";
+import { MAX_PIXELS, MAX_SHOTS, MAX_WIDTH_FACTOR, VIEWPORTS, type Viewport } from "@vg/shared/config";
 import { compare, decodePng, drawRegions, encodePng, type Image } from "@vg/shared/diff";
 
 export const tryDecode = (png: Buffer) => {
@@ -139,7 +139,7 @@ type Skipped = Readonly<{ kind: "skipped"; reason: "http_error" | "off_origin"; 
 type Capture = { image: Image; png: Buffer; cut: "none" | "too_tall" | "too_large"; httpStatus: number };
 
 /** ここから出た例外はページの失敗になる。撮った画像の処理は、誤りがあれば run を止めるように、ここに入れない。 */
-async function captureOnce(page: Page, site: SiteConfig, viewport: Viewport, url: string, removeCss: string): Result.ResultAsync<Raw | Skipped, PageFailure> {
+async function captureOnce(page: Page, site: ShootSite, viewport: Viewport, url: string, removeCss: string): Result.ResultAsync<Raw | Skipped, PageFailure> {
   if (site.fixedClock) await page.clock.setSystemTime(FIXED_TIME);
   const res = await page.goto(url, { waitUntil: "load", timeout: PAGE_TIMEOUT_MS });
   const status = res?.status() ?? 0;
@@ -176,7 +176,7 @@ function toCapture({ png, clip, after, httpStatus }: Raw, maxH: number): Capture
 }
 
 /** 1 ページを 1 つの画面幅で撮る（poc.md 3.2-4〜7）。log はこのページのあいだだけ使う。ブラウザが落ちたら例外を投げる。 */
-export async function shootPage(context: BrowserContext, log: NetLog, site: SiteConfig, viewport: Viewport, url: string, baseline?: Image): Promise<Shot> {
+export async function shootPage(context: BrowserContext, log: NetLog, site: ShootSite, viewport: Viewport, url: string, baseline?: Image): Promise<Shot> {
   const browser = context.browser();
   if (!browser) throw new Error("ブラウザの無いコンテキストでは撮れません");
   const gone = () => new Error(`撮影中にブラウザが落ちました（${viewport} ${url}）`);
@@ -194,7 +194,7 @@ export async function shootPage(context: BrowserContext, log: NetLog, site: Site
   }
 }
 
-async function shootWithRetries(context: BrowserContext, log: NetLog, site: SiteConfig, viewport: Viewport, url: string, baseline: Image | undefined): Promise<Shot> {
+async function shootWithRetries(context: BrowserContext, log: NetLog, site: ShootSite, viewport: Viewport, url: string, baseline: Image | undefined): Promise<Shot> {
   const base: Pick<Shot, "url" | "viewport"> = { url, viewport };
   let lastFailure: PageFailure | undefined;
   let lastRecords: Pick<Shot, "blocked" | "failedResources" | "consoleErrors"> = { blocked: cap([]), failedResources: cap([]), consoleErrors: cap([]) };
@@ -290,7 +290,7 @@ function finish(base: Pick<Shot, "url" | "viewport">, got: Capture, shots: numbe
 /** 1 ページずつ、全ての画面幅を同時に撮る。ページの間は 1 秒待つ。baselineOf は基準画像の PNG を返す（無ければ undefined）。 */
 export async function shootAll(
   contexts: Map<Viewport, { context: BrowserContext; log: NetLog }>,
-  site: SiteConfig,
+  site: ShootSite,
   urls: string[],
   baselineOf: (url: string, viewport: Viewport) => Promise<Buffer | undefined>,
   onShot: (shot: Shot, baselinePng: Buffer | undefined) => Promise<void>,

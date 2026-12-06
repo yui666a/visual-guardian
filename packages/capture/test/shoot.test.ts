@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { Result } from "@praha/byethrow";
 import type { Browser } from "playwright";
 import { launch, newContext } from "../src/browser.ts";
-import { parseSite, type SiteInput, type Viewport } from "@vg/shared/config";
+import type { Viewport } from "@vg/shared/config";
 import { decodePng, type Image } from "@vg/shared/diff";
 import { shootAll, shootPage, type Shot } from "../src/shoot.ts";
 import { slow, startFixture } from "./fixture/server.ts";
+import { testSite, type TestSiteInput } from "./site.ts";
 
 let fx: Awaited<ReturnType<typeof startFixture>>;
 let browser: Browser;
@@ -14,9 +14,9 @@ before(async () => { fx = await startFixture(); browser = await launch(); });
 // before で起動に失敗しても、サーバーを閉じてテストのプロセスを終わらせる
 after(async () => { await browser?.close(); await fx?.close(); });
 
-const site = (extra: Partial<SiteInput> = {}) => Result.unwrap(parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] }, ...extra } as const satisfies SiteInput));
+const site = (extra: Partial<TestSiteInput> = {}) => testSite({ id: "t", name: "t", kind: "app", baseUrl: fx.baseUrl, pages: { include: ["/"] }, ...extra });
 
-async function shoot(path: string, opts: { viewport?: Viewport; extra?: Partial<SiteInput>; baseline?: Image } = {}): Promise<Shot> {
+async function shoot(path: string, opts: { viewport?: Viewport; extra?: Partial<TestSiteInput>; baseline?: Image } = {}): Promise<Shot> {
   const s = site(opts.extra);
   const { context, log } = await newContext(browser, s, opts.viewport ?? "desktop");
   try {
@@ -164,7 +164,7 @@ test("画面より短いページは画面の高さで写る", async () => {
 });
 
 test("maxHeightPx ちょうどは撮れ、1px 超えると too_tall", async () => {
-  const extra = { threshold: { maxHeightPx: { desktop: 3000 } } } as const satisfies Partial<SiteInput>;
+  const extra = { threshold: { maxHeightPx: { desktop: 3000 } } } as const satisfies Partial<TestSiteInput>;
   const ok = await shoot("/height-3000.html", { extra });
   assert.equal(ok.kind, "ok");
   assert.deepEqual(size(ok), [1440, 3000]);

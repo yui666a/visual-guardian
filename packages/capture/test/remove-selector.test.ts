@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { Result } from "@praha/byethrow";
 import type { Browser } from "playwright";
 import { launch, newContext } from "../src/browser.ts";
-import { parseSite, type SiteInput } from "@vg/shared/config";
 import { decodePng } from "@vg/shared/diff";
 import { shootPage, type Shot } from "../src/shoot.ts";
 import { startFixture } from "./fixture/server.ts";
+import { testSite, type TestSiteInput } from "./site.ts";
 
 // 消す対象は赤、残す対象は青。どれも高さ 1000px なので、消えた数がページの高さに出る
 const BODY = `<!doctype html><html><head><meta charset="utf-8"><style>
@@ -30,10 +29,10 @@ const imageOf = (s: Shot) => {
 };
 const reasonOf = (s: Shot) => s.kind === "unconfirmed" ? s.reason : undefined;
 
-const shootWithRemove = (...selectors: string[]) => shootWithIgnore(selectors.map((selector) => ({ selector, mode: "remove" }) as const satisfies NonNullable<SiteInput["ignore"]>[number]));
+const shootWithRemove = (...selectors: string[]) => shootWithIgnore(selectors.map((selector) => ({ selector, mode: "remove" }) as const satisfies NonNullable<TestSiteInput["ignore"]>[number]));
 
-async function shootWithIgnore(ignore: SiteInput["ignore"]): Promise<{ shot: Shot; hits: number }> {
-  const s = Result.unwrap(parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] }, ignore } as const satisfies SiteInput));
+async function shootWithIgnore(ignore: TestSiteInput["ignore"]): Promise<{ shot: Shot; hits: number }> {
+  const s = testSite({ id: "t", name: "t", kind: "app", baseUrl: fx.baseUrl, pages: { include: ["/"] }, ignore });
   const { context, log } = await newContext(browser, s, "desktop");
   const before = fx.hits.length;
   try {

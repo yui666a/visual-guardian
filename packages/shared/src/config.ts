@@ -9,6 +9,13 @@ import { isMissingFile } from "./missing-file.ts";
 export const MAX_WIDTH_FACTOR = 4;
 export const MAX_PIXELS = 40_000_000;
 export const MAX_SHOTS = 4;
+export const MAX_SHOTS_PER_SHARD = 600;
+
+export const ALL_SITES = "all";
+export const ANON_ROLE = "anon";
+
+export const envSchema = z.enum(["stg", "prod"]);
+export type Env = z.infer<typeof envSchema>;
 
 export const viewportSchema = z.enum(["desktop", "mobile", "tablet"]);
 export type Viewport = z.infer<typeof viewportSchema>;
@@ -18,31 +25,106 @@ export const VIEWPORTS = {
   tablet: { width: 820, height: 1180, mobile: true },
 } as const satisfies Record<Viewport, { width: number; height: number; mobile: boolean }>;
 
+const DEFAULT_SITEMAP = "/wp-sitemap.xml";
+const HTTP_METHODS = ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"] as const;
+
 const positiveInt = z.number().int().positive();
+const nonEmpty = z.string().min(1);
+const idSchema = z.string().regex(/^[a-z0-9]+$/).max(20);
+const pathSchema = z.string().startsWith("/");
+const headerNameSchema = z.string().regex(/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/);
+
+// 正規化した形だけを受け付けるのは、実行時に `new URL(req).origin` と文字列の一致で比べるため（末尾の /、大文字の host、既定のポートを書いた値は一致しない）
+const isOriginString = (v: string): boolean => URL.canParse(v) && new URL(v).origin === v;
+const httpsOriginSchema = z.string().refine((v) => isOriginString(v) && v.startsWith("https://"), "https の origin を書いてください（末尾の / なし、host は小文字、IDN は punycode）");
+
+// 「/ で始まる」で判定しないのは、scheme を省いた //host/ が別の origin を指すため
+function sameOrigin(v: string, baseUrl: string): boolean {
+  return URL.canParse(baseUrl) && URL.canParse(v, baseUrl) && new URL(v, baseUrl).origin === new URL(baseUrl).origin;
+}
+
+function isOriginOnly(s: string): boolean {
+  if (!URL.canParse(s)) return false;
+  const u = new URL(s);
+  return (u.protocol === "http:" || u.protocol === "https:") && u.pathname === "/" && !u.search && !u.hash && !u.username && !u.password;
+}
+
+const environmentSchema = z.strictObject({
+  baseUrl: z.string().refine(isOriginOnly, "http(s) の origin（パスは / だけ）を書いてください"),
+  basicAuthSecret: z.string().optional(),
+  versionUrl: nonEmpty.optional(),
+  versionHeader: headerNameSchema.optional(),
+  apiOrigins: z.array(z.union([httpsOriginSchema, z.strictObject({ origin: httpsOriginSchema, versionHeader: headerNameSchema.optional() })])).default([]),
+  expectedErrors: z
+    .array(z.strictObject({ origin: z.string().optional(), method: z.enum(HTTP_METHODS).optional(), path: pathSchema, status: z.number().int().min(400).max(599) }))
+    .default([]),
+});
+export type EnvironmentConfig = z.output<typeof environmentSchema>;
+
+const selectorSchema = nonEmpty;
+const roleSchema = z.strictObject({
+  id: idSchema.refine((id) => id !== ANON_ROLE, `${ANON_ROLE} は予約語なのでロール id に使えません`),
+  label: nonEmpty,
+  secret: nonEmpty,
+  login: z.strictObject({
+    url: nonEmpty,
+    postUrl: nonEmpty.optional(),
+    username: selectorSchema,
+    password: selectorSchema,
+    submit: selectorSchema,
+    success: z.union([selectorSchema, z.strictObject({ desktop: selectorSchema.optional(), mobile: selectorSchema.optional(), tablet: selectorSchema.optional() })]),
+  }),
+});
+
+const maxHeightObjectSchema = z.strictObject({ desktop: positiveInt.default(27000), mobile: positiveInt.default(60000), tablet: positiveInt.default(48000) });
+
+export const secretName = (template: string, env: Env): string => template.replaceAll("{env}", env);
+
+function isSecretFor(name: string, siteId: string, env: Env): boolean {
+  const prefix = `vg-${siteId}-${env}-`;
+  return name.startsWith(prefix) && /^[a-z0-9-]+$/.test(name.slice(prefix.length));
+}
 
 const siteSchema = z
   .strictObject({
-    id: z.string().regex(/^[a-z0-9]+$/).max(20),
-    name: z.string().min(1),
-    baseUrl: z.string().refine(isOriginOnly, "http(s) の origin（パスは / だけ）を書いてください"),
-    pages: z.strictObject({
-      sitemap: z.string().optional(),
-      include: z.array(z.string()).default([]),
-      exclude: z.array(z.string()).default([]),
-      maxPages: positiveInt.default(100),
-    }),
+    id: idSchema.refine((id) => id !== ALL_SITES, `${ALL_SITES} は予約語なのでサイト id に使えません`),
+    name: nonEmpty,
+    kind: z.enum(["wordpress", "app"]),
+    dataClass: z.enum(["public", "confidential"]),
+    environments: z
+      .strictObject({ stg: environmentSchema.optional(), prod: environmentSchema.optional() })
+      .refine((e) => e.stg !== undefined || e.prod !== undefined, "environments に stg か prod を書いてください"),
+    pages: z
+      .strictObject({
+        sitemap: nonEmpty.optional(),
+        include: z.array(z.string()).default([]),
+        exclude: z.array(z.string()).default([]),
+        maxPages: positiveInt.default(100),
+      })
+      .prefault({}),
     viewports: z
       .array(viewportSchema)
       .min(1)
       .refine((v) => new Set(v).size === v.length, "viewports が重複しています")
       .default(["desktop", "mobile"]),
     ignore: z
-      .array(z.strictObject({ selector: z.string().min(1), mode: z.enum(["mask", "remove"]).default("mask") }))
+      .array(z.strictObject({ selector: selectorSchema, mode: z.enum(["mask", "remove"]).default("mask") }))
+      .default([]),
+    allowPost: z
+      .array(
+        z.union([
+          z.strictObject({ path: pathSchema, graphql: z.strictObject({ operations: z.array(nonEmpty).min(1) }) }),
+          z.strictObject({ path: pathSchema, form: z.strictObject({ field: nonEmpty, values: z.array(nonEmpty).min(1) }) }),
+        ]),
+      )
       .default([]),
     block: z
       .strictObject({ hosts: z.array(z.string()).default([]), paths: z.array(z.string()).default([]) })
       .prefault({}),
+    keepAllImages: z.boolean().default(false),
+    notify: z.boolean().default(true),
     fixedClock: z.boolean().default(true),
+    roles: z.array(roleSchema).default([]),
     threshold: z
       .strictObject({
         pixelThreshold: z.number().min(0).max(1).default(0.1),
@@ -50,36 +132,69 @@ const siteSchema = z
         dilatePx: z.number().int().min(0).default(8),
         minRegionPx: positiveInt.default(400),
         maxHeightPx: z
-          .strictObject({ desktop: positiveInt.default(27000), mobile: positiveInt.default(60000), tablet: positiveInt.default(48000) })
+          .union([positiveInt.transform((n) => ({ desktop: n, mobile: n, tablet: n })), maxHeightObjectSchema])
           .prefault({}),
       })
       .prefault({}),
   })
   .superRefine((s, ctx) => {
-    if (!s.pages.sitemap && s.pages.include.length === 0) {
-      ctx.addIssue({ code: "custom", path: ["pages"], message: "sitemap か include のどちらかが必要です" });
+    const issue = (path: (string | number)[], message: string) => ctx.addIssue({ code: "custom", path, message });
+    if (s.kind === "app") {
+      if (s.pages.sitemap !== undefined) issue(["pages", "sitemap"], "kind: app は sitemap を使いません。撮る URL は include に書いてください");
+      if (s.pages.include.length === 0) issue(["pages", "include"], "kind: app は include に撮る URL を書いてください");
+      if (s.environments.stg && s.environments.stg.versionUrl === undefined) issue(["environments", "stg", "versionUrl"], "kind: app の stg には versionUrl が要ります（リリース前チェックで使う）");
     }
-    if (s.pages.maxPages * s.viewports.length > 600) {
-      ctx.addIssue({ code: "custom", path: ["pages", "maxPages"], message: "maxPages × 画面幅の数は 600 以下にしてください" });
+    for (const env of envSchema.options) {
+      const e = s.environments[env];
+      if (!e) continue;
+      const releaseEnv = s.kind === "app" && env === "stg";
+      if (e.versionHeader !== undefined && !releaseEnv) issue(["environments", env, "versionHeader"], "versionHeader は kind: app の stg にだけ書けます");
+      if (s.pages.sitemap !== undefined && !sameOrigin(s.pages.sitemap, e.baseUrl)) issue(["pages", "sitemap"], `sitemap は ${env} の baseUrl と同じ origin にしてください`);
+      if (e.versionUrl !== undefined && !sameOrigin(e.versionUrl, e.baseUrl)) issue(["environments", env, "versionUrl"], "versionUrl は baseUrl と同じ origin にしてください");
+      if (e.basicAuthSecret !== undefined && !isSecretFor(e.basicAuthSecret, s.id, env)) issue(["environments", env, "basicAuthSecret"], `シークレット名は vg-${s.id}-${env}- で始めてください`);
+      const origins = new Set(URL.canParse(e.baseUrl) ? [new URL(e.baseUrl).origin] : []);
+      e.apiOrigins.forEach((a, i) => {
+        if (typeof a === "string") {
+          origins.add(a);
+          return;
+        }
+        origins.add(a.origin);
+        if (a.versionHeader !== undefined && !releaseEnv) issue(["environments", env, "apiOrigins", i, "versionHeader"], "versionHeader は kind: app の stg にだけ書けます");
+      });
+      e.expectedErrors.forEach((x, i) => {
+        if (x.origin !== undefined && !(isOriginString(x.origin) && origins.has(x.origin))) {
+          issue(["environments", env, "expectedErrors", i, "origin"], "origin は baseUrl の origin か apiOrigins のどれかを書いてください");
+        }
+      });
+      s.roles.forEach((r, i) => {
+        if (!isSecretFor(secretName(r.secret, env), s.id, env)) issue(["roles", i, "secret"], `${env} のシークレット名が vg-${s.id}-${env}- で始まりません（環境は {env} と書けます）`);
+        for (const key of ["url", "postUrl"] as const) {
+          const v = r.login[key];
+          if (v !== undefined && !sameOrigin(v, e.baseUrl)) issue(["roles", i, "login", key], `${env} の baseUrl と同じ origin にしてください`);
+        }
+      });
+    }
+    const roleIds = s.roles.map((r) => r.id);
+    if (new Set(roleIds).size !== roleIds.length) issue(["roles"], "ロール id が重複しています");
+    s.roles.forEach((r, i) => {
+      const success = r.login.success;
+      if (typeof success === "string") return;
+      for (const v of s.viewports) if (success[v] === undefined) issue(["roles", i, "login", "success", v], `viewports にある ${v} の success が要ります`);
+    });
+    if (s.keepAllImages && s.dataClass !== "public") issue(["keepAllImages"], "keepAllImages は dataClass: public のサイトだけに使えます");
+    if (s.pages.maxPages * s.viewports.length * Math.max(s.roles.length, 1) > MAX_SHOTS_PER_SHARD) {
+      issue(["pages", "maxPages"], `maxPages × 画面幅の数 × ロールの数は ${MAX_SHOTS_PER_SHARD} 以下にしてください`);
     }
     for (const v of viewportSchema.options) {
       if (VIEWPORTS[v].width * s.threshold.maxHeightPx[v] > MAX_PIXELS) {
-        ctx.addIssue({ code: "custom", path: ["threshold", "maxHeightPx", v], message: `画面幅 × maxHeightPx が ${MAX_PIXELS} を超えます` });
+        issue(["threshold", "maxHeightPx", v], `画面幅 × maxHeightPx が ${MAX_PIXELS} を超えます`);
       }
     }
-  });
+  })
+  .transform((s) => (s.kind === "wordpress" && s.pages.sitemap === undefined ? { ...s, pages: { ...s.pages, sitemap: DEFAULT_SITEMAP } } : s));
 
 export type SiteInput = z.input<typeof siteSchema>;
 export type SiteConfig = z.output<typeof siteSchema>;
-
-function isOriginOnly(s: string): boolean {
-  try {
-    const u = new URL(s);
-    return (u.protocol === "http:" || u.protocol === "https:") && u.pathname === "/" && !u.search && !u.hash && !u.username && !u.password;
-  } catch {
-    return false;
-  }
-}
 
 export type InvalidSite = Readonly<{ kind: "invalid_site"; issues: readonly z.core.$ZodIssue[] }>;
 type BrokenYaml = Readonly<{ kind: "broken_yaml"; message: string }>;

@@ -40,12 +40,13 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `shared/src/missing-file.ts` | ファイルかフォルダが無い（ENOENT）例外かどうかの判定 | 無し |
 | `shared/src/assert-never.ts` | 判別共用体の枝を全て扱ったことを確かめる関数 | 無し |
 | `capture/src/urls.ts` | サイトマップの取得と解析、撮る URL の選び方 | 通信する |
-| `capture/src/browser.ts` | ブラウザの起動と、書き込みの通信を止める設定 | ブラウザ |
+| `capture/src/browser.ts` | ブラウザの起動と、書き込みの通信を止める設定。撮影の引数の型（`ShootSite`） | ブラウザ |
 | `capture/src/shoot.ts` | 1 ページずつ開いて安定するまで撮る | ブラウザ |
 | `capture/src/poc/judge.ts` | ページの結果、見つからなくなったページ、採用で行うことの判定 | 無し |
 | `capture/src/poc/result.ts` | ページの結果と run の結果の型、結果の並び | 無し |
 | `capture/src/poc/run-id.ts` | `runId`（日本時間の `YYYYMMDD-HHmmss`）の型、組み立て、文字列の検査 | 無し |
 | `capture/src/poc/baseline-key.ts` | 基準画像の鍵の型と組み立て | 無し |
+| `capture/src/poc/site.ts` | サイト設定から、POC が撮る本番の設定を取り出す | 無し |
 | `capture/src/poc/run.ts` | 撮る、比べる、結果を書くまでの流れ | ファイルを読み書きする、ブラウザ、通信する |
 | `capture/src/poc/store.ts` | `data/` の置き場所、基準画像、採用（adopt） | ファイルを読み書きする |
 | `capture/src/poc/report.ts` | 結果の画面（`report.html`）の組み立て | 無し |

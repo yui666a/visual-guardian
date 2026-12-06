@@ -50,7 +50,7 @@ async function siteWithRun(t: TestContext, result?: RunResult): Promise<string> 
   const runDir = join(cwd, "data/fx/runs", RUN);
   await mkdir(join(cwd, "config/sites"), { recursive: true });
   // 127.0.0.1:1 にはつながらないので、run はサイトマップの失敗で終わる
-  await writeFile(join(cwd, "config/sites/fx.yaml"), JSON.stringify({ id: "fx", name: "テスト", baseUrl: "http://127.0.0.1:1", pages: { sitemap: "/sitemap.xml" } } as const satisfies SiteInput));
+  await writeFile(join(cwd, "config/sites/fx.yaml"), JSON.stringify({ id: "fx", name: "テスト", kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: "http://127.0.0.1:1" } }, pages: { sitemap: "/sitemap.xml" } } as const satisfies SiteInput));
   await mkdir(runDir, { recursive: true });
   await writeFile(join(runDir, `${key}.png`), "new");
   if (result) await writeFile(join(runDir, "result.json"), JSON.stringify(result));
@@ -112,7 +112,7 @@ test("run がサイトマップの失敗で終わったら、通知の文と結�
 
 test("run のフォルダを作った後に止まったら、もう一度 run するよう案内する", async (t) => {
   const cwd = await siteWithRun(t);
-  await writeFile(join(cwd, "config/sites/fx.yaml"), JSON.stringify({ id: "fx", name: "テスト", baseUrl: "http://127.0.0.1:1", pages: { include: ["/"] } } as const satisfies SiteInput));
+  await writeFile(join(cwd, "config/sites/fx.yaml"), JSON.stringify({ id: "fx", name: "テスト", kind: "app", dataClass: "public", environments: { prod: { baseUrl: "http://127.0.0.1:1" } }, pages: { include: ["/"] } } as const satisfies SiteInput));
   // ブラウザの置き場所を無い所にして、フォルダを作った後の起動で止める
   const r = start(cwd, ["run", "--site", "fx"], { PLAYWRIGHT_BROWSERS_PATH: join(cwd, "no-browsers") });
   assert.match(r.stderr, /^止まりました: .+/);
@@ -135,6 +135,16 @@ test("run のフォルダを作る前に止まったら、途中で止まった 
 test("run するサイトの設定が無ければ、理由だけを出し、やり直しは案内しない", async (t) => {
   const r = start(await workDir(t), ["run", "--site", "fx"]);
   assert.match(r.stderr, /^止まりました: config\/sites\/fx\.yaml がありません。.+\n$/);
+  assert.equal(r.status, 1);
+});
+
+test("本番（environments.prod）の無いサイトは、data/ を作らずに理由を出して止まる", async (t) => {
+  const cwd = await workDir(t);
+  await mkdir(join(cwd, "config/sites"), { recursive: true });
+  await writeFile(join(cwd, "config/sites/fx.yaml"), JSON.stringify({ id: "fx", name: "テスト", kind: "app", dataClass: "public", environments: { stg: { baseUrl: "http://127.0.0.1:1", versionUrl: "/version.txt" } }, pages: { include: ["/"] } } as const satisfies SiteInput));
+  const r = start(cwd, ["run", "--site", "fx"]);
+  assert.equal(r.stderr, "止まりました: fx の設定に environments.prod がありません。POC は本番だけを撮ります\n");
+  assert.deepEqual(await readdir(cwd), ["config"]);
   assert.equal(r.status, 1);
 });
 

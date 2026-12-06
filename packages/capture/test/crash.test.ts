@@ -7,10 +7,10 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Result } from "@praha/byethrow";
 import type { Browser, BrowserContext } from "playwright";
-import { launch, newContext, type NetLog } from "../src/browser.ts";
-import { parseSite, type SiteConfig, type SiteInput } from "@vg/shared/config";
+import { launch, newContext, type NetLog, type ShootSite } from "../src/browser.ts";
 import { shootPage, type Shot } from "../src/shoot.ts";
 import { startFixture } from "./fixture/server.ts";
+import { testSite } from "./site.ts";
 
 // 壊れた実装では撮影が返らなくなるので、テストの全体を止めないように期限を付ける
 const LIMIT = { timeout: 60_000 };
@@ -35,13 +35,13 @@ before(async () => {
 });
 after(async () => { await fx?.close(); });
 
-const site = () => Result.unwrap(parseSite({ id: "t", name: "t", baseUrl: fx.baseUrl, pages: { include: ["/"] } } as const satisfies SiteInput));
+const site = () => testSite({ id: "t", name: "t", kind: "app", baseUrl: fx.baseUrl, pages: { include: ["/"] } });
 const url = (path: string) => new URL(path, fx.baseUrl).href;
 const hitsOf = (path: string) => fx.hits.filter((h) => h.path === path).length;
 const gone = (path: string) => ({ message: `撮影中にブラウザが落ちました（desktop ${url(path)}）` });
 
 /** ブラウザを起動して渡し、終わったら必ず閉じる。crash はブラウザの本体を落とす。 */
-async function withBrowser(run: (env: { browser: Browser; context: BrowserContext; log: NetLog; s: SiteConfig; crash: () => Promise<void> }) => Promise<void>): Promise<void> {
+async function withBrowser(run: (env: { browser: Browser; context: BrowserContext; log: NetLog; s: ShootSite; crash: () => Promise<void> }) => Promise<void>): Promise<void> {
   const browser = await launch();
   try {
     const s = site();
@@ -167,7 +167,7 @@ test("vg run の途中でブラウザが落ちると、終了コード 1 で止�
   // 実装が壊れて run が最後まで進んだときに、本物の通知を送らない
   const { VG_MATTERMOST_WEBHOOK: _webhook, ...env } = process.env;
   await mkdir(join(dir, "config/sites"), { recursive: true });
-  await writeFile(join(dir, "config/sites/crash.yaml"), `id: crash\nname: テスト\nbaseUrl: ${crashSite.baseUrl}\npages: { include: [/a, /b, /c] }\nviewports: [desktop]\n`);
+  await writeFile(join(dir, "config/sites/crash.yaml"), `id: crash\nname: テスト\nkind: app\ndataClass: public\nenvironments: { prod: { baseUrl: ${crashSite.baseUrl} } }\npages: { include: [/a, /b, /c] }\nviewports: [desktop]\n`);
   const vg = (...args: string[]) => spawn(process.execPath, [fileURLToPath(new URL("../src/poc/cli.ts", import.meta.url)), ...args], { cwd: dir, env });
   const child = vg("run", "--site", "crash");
   t.after(() => { child.kill("SIGKILL"); });

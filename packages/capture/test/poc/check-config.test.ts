@@ -8,9 +8,9 @@ import { fileURLToPath } from "node:url";
 import type { SiteInput } from "@vg/shared/config";
 
 const script = fileURLToPath(new URL("../../src/poc/check-config.ts", import.meta.url));
-const site = { id: "corp1", name: "会社 HP", baseUrl: "https://www.example.co.jp", pages: { sitemap: "/wp-sitemap.xml" } } as const satisfies SiteInput;
+const site = { id: "corp1", name: "会社 HP", kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: "https://www.example.co.jp" } }, pages: { sitemap: "/wp-sitemap.xml" } } as const satisfies SiteInput;
 const valid = JSON.stringify(site);
-const invalid = JSON.stringify({ ...site, id: "corp00", baseUrl: "https://www.example.co.jp/sub/" } as const satisfies SiteInput);
+const invalid = JSON.stringify({ ...site, id: "corp00", environments: { prod: { baseUrl: "https://www.example.co.jp/sub/" } } } as const satisfies SiteInput);
 
 async function checkConfig(t: TestContext, files?: Record<string, string>, broken: string[] = []) {
   const cwd = await mkdtemp(join(tmpdir(), "vg-"));

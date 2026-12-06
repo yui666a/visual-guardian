@@ -13,11 +13,40 @@ Node 24.12 以上（TypeScript を型ストリップで直接動かします）�
 
 ## サイトを登録する
 
-`config/sites/<id>.yaml` を作ります。項目と既定値は `docs/poc.md` の 3.1 にあります。ファイル名と `id` はそろえます。顧客の名前と URL が入るので、`config/sites/` は `example.yaml` 以外を git の管理から外しています。
+`config/sites/<id>.yaml` を作ります。項目と既定値は `docs/spec.md` の §4.1（v1 の書式）にあります（比較のしきい値の既定値は `docs/implementation-plan.md` の P1）。ファイル名と `id` はそろえます。顧客の名前と URL が入るので、`config/sites/` は `example.yaml` 以外を git の管理から外しています。
 
 ```sh
 pnpm check:config
 ```
+
+POC が撮るのは `environments.prod`（本番）だけです。基準画像をサイトごとに 1 組しか持たず、環境で分けていないためです。`prod` の無いサイトは、撮る前に止まります。v1 の項目のうち、`roles`（ログイン）、`basicAuthSecret`、`versionUrl`・`versionHeader`、`apiOrigins`・`expectedErrors`、`allowPost`、`keepAllImages`、`notify` は、POC では使いません。`roles` を書いたサイトも、ログインせずに撮ります。
+
+### POC の書式の設定を移す
+
+v1 の書式では、`baseUrl` を環境ごとに書き、`kind` と `dataClass` が必須になりました。POC の書式のままの設定は `pnpm check:config` で弾かれるので、次のように書き換えます。
+
+```yaml
+# 前（POC の書式）
+id: corphp
+name: 会社 HP
+baseUrl: https://www.example.co.jp
+pages:
+  sitemap: /wp-sitemap.xml
+
+# 後（v1 の書式）
+id: corphp
+name: 会社 HP
+kind: wordpress           # WordPress のサイト
+dataClass: public         # 顧客情報が写らない公開のサイト
+environments:
+  prod:
+    baseUrl: https://www.example.co.jp
+pages:
+  sitemap: /wp-sitemap.xml
+```
+
+- `sitemap` を書かずに `include` だけで撮っていたサイトは、`kind: wordpress` にすると既定の `/wp-sitemap.xml` を取りに行くようになり、取れなければ撮りません。そのサイトに WordPress のサイトマップがあるかを確かめます。サイトマップを使わずに `include` だけを撮るなら、`kind: app` にします。
+- ほかの項目（`pages`・`viewports`・`ignore`・`threshold` など）は、そのまま使えます。
 
 `exclude` の glob は Node の `path.matchesGlob` で当てます。macOS では、`*` などを含む部分が大文字と小文字を区別しません（Linux では区別します）。
 

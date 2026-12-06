@@ -8,7 +8,6 @@ import { after, before, test } from "node:test";
 import { Result } from "@praha/byethrow";
 import { chromium } from "playwright";
 import { BaselineKey } from "../../src/poc/baseline-key.ts";
-import { parseSite, type SiteInput } from "@vg/shared/config";
 import { buildMessage, exitCode, isAllClear, notify, notifyEnvErrorText, parseNotifyEnv } from "../../src/poc/notify.ts";
 import { renderReport } from "../../src/poc/report.ts";
 import type { PageRecord, PageResult, RunResult } from "../../src/poc/result.ts";
@@ -16,6 +15,7 @@ import { RunId } from "../../src/poc/run-id.ts";
 import { runSite } from "../../src/poc/run.ts";
 import { adopt, readBaselines, runDir, siteDir } from "../../src/poc/store.ts";
 import { startFixture } from "../fixture/server.ts";
+import { testSite } from "../site.ts";
 
 // 1 つのサイトの状態を書き換えながら、run → adopt → run の一周を確かめる
 const state = { broken: false, pages: ["/a", "/b", "/x", "/y"], yStatus: 200, sitemapStatus: 200 };
@@ -46,7 +46,7 @@ before(async () => {
 });
 after(async () => { await fx.close(); await rm(workDir, { recursive: true, force: true }); });
 
-const site = () => Result.unwrap(parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { sitemap: "/sitemap.xml" }, viewports: ["desktop"] } as const satisfies SiteInput));
+const site = () => testSite({ id: "fx", name: "テスト", kind: "wordpress", baseUrl: fx.baseUrl, pages: { sitemap: "/sitemap.xml" }, viewports: ["desktop"] });
 const pagesOf = (r: RunResult) => {
   assert.ok(r.kind === "completed");
   return r.pages;
@@ -257,13 +257,13 @@ test("webhook が URL でなければ、変数の名前だけを伝え、値（�
 
 test("同じ秒に 2 回起動すると、後の実行はフォルダの作成で失敗する", async () => {
   const t0 = new Date(Date.parse("2026-12-01T00:00:00Z"));
-  const s = Result.unwrap(parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { include: ["/a"] }, viewports: ["desktop"] } as const satisfies SiteInput));
+  const s = testSite({ id: "fx", name: "テスト", kind: "app", baseUrl: fx.baseUrl, pages: { include: ["/a"] }, viewports: ["desktop"] });
   await runSite(s, { now: t0 });
   await assert.rejects(runSite(s, { now: t0 }), /EEXIST/);
 });
 
 test("baselines.json にあって画像が無いページは、新しいページとして扱い、実行を止めない", async () => {
-  const s = Result.unwrap(parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { include: ["/a"] }, viewports: ["desktop"] } as const satisfies SiteInput));
+  const s = testSite({ id: "fx", name: "テスト", kind: "app", baseUrl: fx.baseUrl, pages: { include: ["/a"] }, viewports: ["desktop"] });
   const key = [...await readBaselines("fx")].find(([, b]) => b.url.endsWith("/a"))![0];
   await rm(join(siteDir("fx"), "baselines", `${key}.png`));
   const r = await runSite(s, { now: now() });
@@ -271,7 +271,7 @@ test("baselines.json にあって画像が無いページは、新しいペー�
 });
 
 test("壊れた基準画像（途中までしか書かれていない PNG）のページも、新しいページとして扱う", async () => {
-  const s = Result.unwrap(parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { include: ["/b"] }, viewports: ["desktop"] } as const satisfies SiteInput));
+  const s = testSite({ id: "fx", name: "テスト", kind: "app", baseUrl: fx.baseUrl, pages: { include: ["/b"] }, viewports: ["desktop"] });
   const key = [...await readBaselines("fx")].find(([, b]) => b.url.endsWith("/b"))![0];
   await writeFile(join(siteDir("fx"), "baselines", `${key}.png`), Buffer.from("\x89PNG\r\n"));
   const r = await runSite(s, { now: now() });
@@ -279,7 +279,7 @@ test("壊れた基準画像（途中までしか書かれていない PNG）の�
 });
 
 test("見つからなくなったページの基準画像が無くても、実行を止めず、画像の無い missing にする", async () => {
-  const s = Result.unwrap(parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { include: ["/a"] }, viewports: ["desktop"] } as const satisfies SiteInput));
+  const s = testSite({ id: "fx", name: "テスト", kind: "app", baseUrl: fx.baseUrl, pages: { include: ["/a"] }, viewports: ["desktop"] });
   const key = [...await readBaselines("fx")].find(([, b]) => b.url.endsWith("/c"))![0];
   await rm(join(siteDir("fx"), "baselines", `${key}.png`));
   const page = pagesOf(await runSite(s, { now: now() })).find((p) => p.key === key);
@@ -288,7 +288,7 @@ test("見つからなくなったページの基準画像が無くても、実�
 
 test("集めた・撮った・別のサイトだった・件数の上限で撮らなかった URL の数を、run の結果に残す", async () => {
   const include = ["/a", "/b", "/c", "/x", "https://other.example/1", "https://other.example/2"];
-  const s = Result.unwrap(parseSite({ id: "fx", name: "テスト", baseUrl: fx.baseUrl, pages: { include, maxPages: 1 }, viewports: ["desktop"] } as const satisfies SiteInput));
+  const s = testSite({ id: "fx", name: "テスト", kind: "app", baseUrl: fx.baseUrl, pages: { include, maxPages: 1 }, viewports: ["desktop"] });
   const r = await runSite(s, { now: now() });
   assert.ok(r.kind === "completed");
   assert.deepEqual([r.urlCount, r.selectedCount, r.offOriginCount, r.skippedCount], [4, 1, 2, 3]);

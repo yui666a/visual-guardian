@@ -1,7 +1,7 @@
 import { matchesGlob } from "node:path";
 import { Result } from "@praha/byethrow";
 import { assertNever } from "@vg/shared/assert-never";
-import type { SiteConfig } from "@vg/shared/config";
+import type { ShootSite } from "./browser.ts";
 
 export const USER_AGENT_TAG = "visual-guardian";
 const MAX_SITEMAPS = 50;
@@ -153,7 +153,7 @@ async function fetchSitemap(url: string, fetcher: Fetcher): Result.ResultAsync<s
 }
 
 /** サイトマップと include から URL を集め、除外と並べ替えをして maxPages 件を選ぶ（poc.md 3.2-1）。 */
-export async function collectUrls(site: SiteConfig, baselineUrls: Set<string>, fetcher: Fetcher = fetch): Result.ResultAsync<Collected, SitemapFailure> {
+export async function collectUrls(site: ShootSite, baselineUrls: Set<string>, fetcher: Fetcher = fetch): Result.ResultAsync<Collected, SitemapFailure> {
   const origin = new URL(site.baseUrl).origin;
   const found = new Set<string>();
   let offOriginCount = 0;

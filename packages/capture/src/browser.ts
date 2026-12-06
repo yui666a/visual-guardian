@@ -4,6 +4,8 @@ import { USER_AGENT_TAG } from "./urls.ts";
 
 export const FIXED_TIME = "2026-01-01T12:00:00+09:00";
 
+export type ShootSite = Omit<SiteConfig, "environments"> & { baseUrl: string };
+
 // UA は画面幅に合う端末のものを使う。サーバー側で UA を見てスマホ向けの HTML を返すサイト（WordPress の wp_is_mobile など）があるため
 const UA_BASE: Record<Viewport, string> = {
   desktop: devices["Desktop Chrome"].userAgent,
@@ -27,7 +29,7 @@ export type NetLog = { blocked: Blocked[]; aborted: WeakSet<PwRequest> };
 
 const hostMatches = (host: string, list: string[]) => list.some((h) => host === h || host.endsWith("." + h));
 
-export function isTracker(url: string, block: SiteConfig["block"]): boolean {
+export function isTracker(url: string, block: ShootSite["block"]): boolean {
   let u: URL;
   try {
     u = new URL(url);
@@ -56,7 +58,7 @@ export function launch(): Promise<Browser> {
 }
 
 /** 画面幅ごとのコンテキストを作り、書き込みの通信と解析タグを止める（poc.md 3.2-2・3）。 */
-export async function newContext(browser: Browser, site: SiteConfig, viewport: Viewport): Promise<{ context: BrowserContext; log: NetLog }> {
+export async function newContext(browser: Browser, site: ShootSite, viewport: Viewport): Promise<{ context: BrowserContext; log: NetLog }> {
   const v = VIEWPORTS[viewport];
   const context = await browser.newContext({
     viewport: { width: v.width, height: v.height },

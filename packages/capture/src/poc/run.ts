@@ -3,8 +3,8 @@ import { join } from "node:path";
 import { Result } from "@praha/byethrow";
 import type { BrowserContext } from "playwright";
 import { BaselineKey } from "./baseline-key.ts";
-import { launch, newContext, type NetLog } from "../browser.ts";
-import type { SiteConfig, Viewport } from "@vg/shared/config";
+import { launch, newContext, type NetLog, type ShootSite } from "../browser.ts";
+import type { Viewport } from "@vg/shared/config";
 import { imageNames, judgeShot, missingEntries, missingPage } from "./judge.ts";
 import { isMissingFile } from "@vg/shared/missing-file";
 import { renderReport } from "./report.ts";
@@ -20,7 +20,7 @@ const ignoreMissing = (e: unknown): false => {
 };
 
 /** 撮って比べ、result.json と report.html を run のフォルダに書く（poc.md 3.2〜3.6）。 */
-export async function runSite(site: SiteConfig, opts: { now?: Date; fetcher?: Fetcher; onRunDirCreated?: () => void } = {}): Promise<RunResult> {
+export async function runSite(site: ShootSite, opts: { now?: Date; fetcher?: Fetcher; onRunDirCreated?: () => void } = {}): Promise<RunResult> {
   const started = opts.now ?? new Date();
   const runId = RunId.fromDate(started);
   // 先に run のフォルダを作らないのは、基準画像の一覧が壊れているときに空のフォルダを残さないため
@@ -50,7 +50,7 @@ async function save(dir: string, result: RunResult): Promise<RunResult> {
   return result;
 }
 
-async function shootPages(site: SiteConfig, dir: string, baselines: Baselines, urls: string[]): Promise<PageResult[]> {
+async function shootPages(site: ShootSite, dir: string, baselines: Baselines, urls: string[]): Promise<PageResult[]> {
   const pages: PageResult[] = [];
   const browser = await launch();
   try {
@@ -69,7 +69,7 @@ async function shootPages(site: SiteConfig, dir: string, baselines: Baselines, u
   return pages;
 }
 
-async function findMissing(site: SiteConfig, dir: string, baselines: Baselines, urls: string[]): Promise<PageResult[]> {
+async function findMissing(site: ShootSite, dir: string, baselines: Baselines, urls: string[]): Promise<PageResult[]> {
   const pages: PageResult[] = [];
   for (const entry of missingEntries(baselines, new Set(urls), site.viewports)) {
     const copied = await copyFile(baselineFile(site.id, entry.key), join(dir, imageNames(entry.key).before)).then(() => true, ignoreMissing);
@@ -78,7 +78,7 @@ async function findMissing(site: SiteConfig, dir: string, baselines: Baselines, 
   return pages;
 }
 
-async function judge(dir: string, shot: Shot, baselinePng: Buffer | undefined, site: SiteConfig): Promise<PageResult> {
+async function judge(dir: string, shot: Shot, baselinePng: Buffer | undefined, site: ShootSite): Promise<PageResult> {
   const { page, images } = judgeShot(shot, baselinePng, site.threshold);
   for (const { name, data } of images) await writeFile(join(dir, name), data);
   return page;
