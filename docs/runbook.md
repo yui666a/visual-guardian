@@ -157,7 +157,16 @@ done
 
 段 C の後、段 E の前に、計画 P1 の完了条件の 8 番目（終わっていない撮影ジョブの実行の引数）と 11 番目（`vg-run` から起動した実行名、取り消し、`ACTIVE`）を確かめます。段 E で撮影ジョブが本物のイメージに替わると、待つ引数（`--sleep=`）を受け付けないためです。
 
+リポジトリの `vg-run.yaml` は本物で、`sleepSeconds` を受け付けません。P1 のスタブの `vg-run.yaml` をデプロイ担当が一時的にデプロイして確かめ、段 E の `scripts/deploy.sh`（Terraform）で本物に戻します。
+
 ```sh
+stub=$(mktemp)
+git show 7a96299:infra/workflows/vg-run.yaml > "$stub"
+gcloud workflows deploy vg-run --location=asia-northeast1 --project=vg-example-123456 \
+  --source="$stub" \
+  --service-account=vg-launcher@vg-example-123456.iam.gserviceaccount.com \
+  --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+rm "$stub"
 gcloud workflows execute vg-run --location=asia-northeast1 --project=vg-example-123456 \
   --data='{"siteId":"<サイト id>","env":"prod","sleepSeconds":600}'
 ```
@@ -178,10 +187,18 @@ unset T
 
 1 つ目の curl で残っている文書を出し、残っていれば 2 つ目で消します。
 
+確かめ終わってから段 E に進みます。段 E の `scripts/deploy.sh` が Terraform で `vg-run` をリポジトリの本物に戻すので、スタブのまま毎日の見守り（`vg-daily`）を動かすことはありません（`vg-daily` は `daily_paused` を外すまで止まっています）。
+
 ### 段 E: ベースイメージと最初のデプロイ
 
 1. `scripts/build-base.sh` でベースイメージを作ります。出力された `ARG BASE_DIGEST=...` の行で `packages/capture/Dockerfile` の同じ行を置き換える PR を出し、レビューを経てマージします。
 2. main を取り、4 章の手順で `scripts/deploy.sh` を実行します。
+3. `vg-run` がリポジトリの本物に戻ったことを確かめます。出力が 1 以上なら本物です（スタブの間の確認で入れたスタブには `validate_input` がありません）。
+
+   ```sh
+   gcloud workflows describe vg-run --location=asia-northeast1 --project=vg-example-123456 \
+     --format='value(sourceContents)' | grep -c validate_input
+   ```
 
 ### 消すとき
 
@@ -254,6 +271,16 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
 | 環境変数 `TF_...` があります | シェルに Terraform の環境変数が残っています。`unset` してから実行し直します。`TF_CLI_CONFIG_FILE` の中身（provider の mirror など）が要るなら、`~/.terraformrc` に移します |
 | `Error acquiring the state lock`（Terraform） | apply の途中で端末が落ちると、Terraform の state のロックが残ります。表示された Lock ID を、ほかのデプロイ担当が動かしていないことを確かめてから、`GOOGLE_IMPERSONATE_SERVICE_ACCOUNT=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com terraform -chdir=infra force-unlock <Lock ID>` で外します（デプロイのロックとは別のものです） |
 | 古い設定の世代を消せませんでした | デプロイは終わっています。残った世代は次のデプロイが消します |
+
+### 毎日の見守り（`vg-daily`）を動かす
+
+`vg-daily` は Terraform の変数 `daily_paused`（既定 `true`）で止めてあります。最初の撮影で基準画像を作ってから（計画 P2）、次の手順で動かします。
+
+1. デプロイ担当の 2 名とも、手元の `infra/terraform.tfvars` に `daily_paused = false` を書きます。片方だけ書くと、もう 1 人のデプロイで既定の `true` に戻り、`vg-daily` が止まります。`vg-check-daily` を動かす P4 までは `daily_overdue` も出ないので、止まったことに気づく手がかりは朝の投稿が来ないことだけです。
+2. `scripts/deploy.sh --infra-only` で反映します。
+3. `gcloud scheduler jobs describe vg-daily --location=asia-northeast1 --project=vg-example-123456` で `state: ENABLED` を確かめます。
+
+止めるときは、2 名とも `daily_paused = true` に戻してから同じ手順で反映します。
 
 ### デプロイ担当を替える
 
