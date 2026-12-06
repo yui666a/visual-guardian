@@ -218,7 +218,7 @@ test("v1 の収集は、子サイトマップとページの相対の <loc> を�
 test("v1 の収集は、読めない子サイトマップを読み飛ばさずにサイトマップの失敗にする。% の壊れた子サイトマップは取得する", async () => {
   const bad = await v1({ sitemap: "/i.xml" }, { [BASE + "i.xml"]: new Response(index("/ok.xml", "http://[bad")), [BASE + "ok.xml"]: new Response(urlset("/a")) });
   assert.ok(Result.isFailure(bad));
-  assert.equal(bad.error.kind, "not_sitemap");
+  assert.deepEqual(bad.error, { kind: "not_sitemap", url: BASE + "i.xml" }, "読めない子サイトマップが載っていたサイトマップを返す");
   const percent = await v1({ sitemap: "/i.xml" }, { [BASE + "i.xml"]: new Response(index("/s-%zz.xml")), [BASE + "s-%zz.xml"]: new Response(urlset("/a")) });
   assert.ok(Result.isSuccess(percent));
   assert.deepEqual(percent.value.all, [BASE + "a"]);

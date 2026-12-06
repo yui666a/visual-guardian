@@ -10,6 +10,11 @@ const RULES: AllowPostRule[] = [
   { path: "/multi", form: { field: "action", values: ["search"] } },
   { path: "/multi", form: { field: "mode", values: ["read"] } },
   { path: "/お知らせ", form: { field: "action", values: ["search"] } },
+  { path: "/two", form: { field: "action", values: ["search"] } },
+  { path: "/two", form: { field: "action", values: ["load_more"] } },
+  { path: "//www.example.com/odd", form: { field: "action", values: ["search"] } },
+  { path: "/odd?x", form: { field: "action", values: ["search"] } },
+  { path: "//[", form: { field: "action", values: ["search"] } },
 ];
 const json = { "content-type": "application/json" };
 const form = { "content-type": "application/x-www-form-urlencoded; charset=UTF-8" };
@@ -48,6 +53,7 @@ test("GraphQL で通さないもの", async (t) => {
     ["本文の _method", gql({ ...query, _method: "DELETE" })],
     ["決めた 4 つ以外のトップレベルのキー", gql({ ...query, id: "abc" })],
     ["persisted query", gql({ ...query, extensions: { persistedQuery: { version: 1, sha256Hash: "x" } } })],
+    ["大文字を混ぜたキーの persisted query", gql({ ...query, Extensions: { persistedQuery: { version: 1, sha256Hash: "x" } } })],
     ["X-HTTP-Method-Override", gql(query, { headers: { ...json, "x-http-method-override": "DELETE" } })],
     ["X-HTTP-Method", gql(query, { headers: { ...json, "x-http-method": "DELETE" } })],
     ["X-Method-Override", gql(query, { headers: { ...json, "x-method-override": "DELETE" } })],
@@ -71,6 +77,8 @@ test("フォームは、指定のフィールドがちょうど 1 回で値が�
   assert.deepEqual(match(ajax("action=search", { cookieNames: ["wordpress_logged_in", "session"] })), { matchedBy: "search" }, "別の名前の Cookie は止めない");
   assert.deepEqual(match(ajax("action=search&mode=read", { url: `${BASE}multi` })), { matchedBy: "search" }, "同じパスの全てのルールに合えば通す");
   assert.deepEqual(match(ajax("mode=read", { url: `${BASE}multi` })), { matchedBy: "read" });
+  assert.deepEqual(match(ajax("action=search", { url: `${BASE}two` })), { matchedBy: "search" }, "同じフィールドのルールは許可リストを足し合わせる");
+  assert.deepEqual(match(ajax("action=load_more", { url: `${BASE}two` })), { matchedBy: "load_more" });
   assert.deepEqual(match(ajax("action=search", { url: `${BASE}%E3%81%8A%E7%9F%A5%E3%82%89%E3%81%9B` })), { matchedBy: "search" }, "設定の日本語のパスも、要求の %xx の形にそろえて比べる");
   assert.deepEqual(match(gql({ ...query, variables: { q: 1 }, extensions: { tracing: true } })), { matchedBy: "SearchCustomers" });
   assert.deepEqual(match(ajax("action=search", { headers: { "content-type": "application/x-www-form-urlencoded; charset=UTF-8" } })), { matchedBy: "search" });
@@ -102,6 +110,10 @@ test("フォームで通さないもの", async (t) => {
     ["同じ名前の Cookie", ajax("action=search", { cookieNames: ["action"] })],
     ["_method の Cookie", ajax("action=search", { cookieNames: ["_method"] })],
     ["%xx を戻すと同じ名前になる Cookie", ajax("action=search", { cookieNames: ["%61ction"] })],
+    ["壊れた % を含み、残りの %xx を戻すと同じ名前になる Cookie", ajax("action=search", { cookieNames: ["%61ction[x]%"] })],
+    ["同じパスのほかのルールのフィールドを、%xx の Cookie で置いた", ajax("action=search", { url: `${BASE}multi`, cookieNames: ["%6Dode"] })],
+    ["読み直すとトップページになる設定のパス", ajax("action=search", { url: BASE })],
+    ["クエリを含む設定のパス", ajax("action=search", { url: `${BASE}odd` })],
     ["同じパスのほかのルールのフィールドの値が許可リストに無い", ajax("action=delete&mode=read", { url: `${BASE}multi` })],
     ["同じパスのほかのルールのフィールドの値がクエリにある", ajax("action=search", { url: `${BASE}multi?mode=write` })],
     ["Content-Encoding", ajax("action=search", { headers: { ...form, "content-encoding": "gzip" } })],
@@ -115,4 +127,14 @@ test("フィールド名の骨格は、記号を除いた英数字の小文字�
   assert.deepEqual(nameSkeletons(" a.b c[d]"), ["abcd", "abc"]);
   assert.deepEqual(nameSkeletons("[Action]x"), ["actionx", "action"]);
   assert.deepEqual(nameSkeletons("a\0b"), ["a", "a"]);
+});
+
+test("設定のパスは要求と同じ形にそろえ、読み直すと別の場所を指す値と読めない値は、どの要求にも当てない", async () => {
+  const { rulePath } = await import("../src/allow-post.ts");
+  const origin = "https://www.example.com";
+  const cases: [string, string | null][] = [
+    ["/graphql", "/graphql"], ["/お知らせ", "/%E3%81%8A%E7%9F%A5%E3%82%89%E3%81%9B"], ["/a b", "/a%20b"],
+    ["//graphql", null], ["/search?x", null], ["/a#x", null], ["/a/../b", null], ["//[", null], ["/\\evil.example/api", null],
+  ];
+  for (const [path, want] of cases) assert.equal(rulePath(path, origin), want, path);
 });

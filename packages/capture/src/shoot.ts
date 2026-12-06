@@ -13,6 +13,7 @@ import {
   capList, encodeManifest, LIST_KEYS, LIST_MAX_ITEMS, listUrl, MANIFEST_LISTS_MAX_BYTES, pageHasImage, TEXT_MAX, truncateText,
   type CaptureUnconfirmedReason, type FailedResource, type HealthIssue, type IgnoreCandidate, type Manifest, type ManifestPage,
 } from "@vg/shared/manifest";
+import { rulePath } from "./allow-post.ts";
 import type { Sink } from "./sink.ts";
 import { collectUrls, V1_COLLECT, type Fetcher } from "./urls.ts";
 
@@ -39,9 +40,12 @@ export type ShootLimits = Readonly<{ settleMs?: number; measureMs: number; candi
 export type ShootOptions = Partial<ShootLimits> & Readonly<{ ignoreCandidates?: boolean }>;
 const DEFAULT_LIMITS: ShootLimits = { measureMs: 10_000, candidatesMs: 10_000 };
 
-/** settle の中の待ちの合計の上限（画面の高さずつ送る段の数 × 1 段の待ちの上限 + 画像の待ち）に、1 分の余裕を足した値。 */
+/**
+ * settle の中の待ちの合計の上限（段の数 × 1 段の待ちの上限 + 画像の待ち）に、1 分の余裕を足した値。段の高さを画面の高さの半分で数えるのは、
+ * スマホ幅でページが viewport の meta で拡大すると、settle が実際に送る innerHeight が画面の高さより小さくなるため。
+ */
 export const settleLimitMs = (maxHeight: number, viewportHeight: number): number =>
-  Math.ceil(maxHeight / Math.max(200, viewportHeight)) * (SCROLL_PAUSE_MS + SCROLL_STEP_MAX_MS) + IMAGE_WAIT_MS + 60_000;
+  Math.ceil(maxHeight / Math.max(200, viewportHeight / 2)) * (SCROLL_PAUSE_MS + SCROLL_STEP_MAX_MS) + IMAGE_WAIT_MS + 60_000;
 
 /** 結果に使う最後の 1 回の通信の記録。切る前の全件で、URL もそのまま。 */
 export type NetRecord = Readonly<{ failed: readonly FailedResource[]; blocked: readonly Blocked[] }>;
@@ -443,7 +447,7 @@ export function healthIssues(net: NetRecord, site: Pick<ShootSite, "baseUrl" | "
     if (!URL.canParse(f.url)) return false;
     const u = new URL(f.url);
     return (site.expectedErrors ?? []).some((x) =>
-      (x.origin ?? baseOrigin) === u.origin && (x.method === undefined || x.method === f.method) && new URL(x.path, u.origin).pathname === u.pathname && x.status === f.status);
+      (x.origin ?? baseOrigin) === u.origin && (x.method === undefined || x.method === f.method) && rulePath(x.path, u.origin) === u.pathname && x.status === f.status);
   };
   const issues: HealthIssue[] = [];
   for (const f of net.failed) {

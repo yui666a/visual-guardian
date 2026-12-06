@@ -18,6 +18,7 @@ const html = (r: ServerResponse, body: string, status = 200) => {
   r.writeHead(status, { "content-type": "text/html; charset=utf-8" });
   r.end(`<!doctype html><html><body style="margin:0">${body}</body></html>`);
 };
+let crashOnStuck: (() => void) | undefined;
 const PAGES = {
   "/a": (_q: IncomingMessage, r: ServerResponse) => html(r, `<h1>a</h1>`),
   // 1 回目だけ 503 を返し、再試行で撮れる
@@ -31,7 +32,10 @@ const PAGES = {
   // 測った寸法を壊す（時間切れ以外のページの例外）
   "/broken": (_q: IncomingMessage, r: ServerResponse) => html(r, `<h1>broken</h1><script>Math.max = () => NaN</script>`),
   // スクロールと待ちを返らなくする（時間切れ）
-  "/stuck": (_q: IncomingMessage, r: ServerResponse) => html(r, `<div style="height:3000px"></div><script>window.setTimeout = () => 0</script>`),
+  "/stuck": (_q: IncomingMessage, r: ServerResponse) => {
+    crashOnStuck?.();
+    html(r, `<div style="height:3000px"></div><script>window.setTimeout = () => 0</script>`);
+  },
   // 注意ありの原因と、止めた書き込みとコンソールエラーを、クエリ付きの URL で出す
   "/noisy": (_q: IncomingMessage, r: ServerResponse) => html(r, `<h1>noisy</h1><script>
     fetch("/api500?token=secret-q");
@@ -230,15 +234,20 @@ test("task の締め切りは、task が始まった時刻から timeout の 10 
   assert.equal(TASK_MARGIN_MS, 10 * 60_000);
 });
 
-test("撮影中にブラウザが落ちたら、manifest.json を書かずに例外にする", async () => {
-  await assert.rejects(run({ site: { pages: { include: ["/stuck", "/a"] } } }, {
-    limits: { settleMs: 60_000 },
-    launchBrowser: async () => {
-      const b = await launch();
-      setTimeout(() => { void b.close(); }, 2_000);
-      return b;
-    },
+test("撮影中にブラウザが落ちたら、manifest.json を書かずに例外にする", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "vg-job-crash-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const browser = await launch();
+  // /stuck を開いた時点でブラウザを落とす（時刻で落とすと、撮り始める前に当たりうる）
+  crashOnStuck = () => { void browser.close(); };
+  t.after(() => { crashOnStuck = undefined; });
+  await assert.rejects(runCaptureJob({
+    runId: "daily-20260101-1", siteId: "t", execution: EXEC, imageDigest: DIGEST, config: config({ site: { pages: { include: ["/a", "/stuck"] } } }),
+    openSink: (outDir) => localSink(join(dir, outDir)), deadline: Date.now() + 10 * 60_000, log: () => {},
+    limits: { settleMs: 60_000 }, launchBrowser: async () => browser,
   }), /ブラウザが落ちました/);
+  const out = join(dir, "t/out/runs/daily-20260101-1", EXEC, "t_prod");
+  assert.ok(!(await readdir(out).catch(() => [] as string[])).includes("manifest.json"));
 });
 
 test("画像を 1 枚書けなかったページは、画像の無い page_error にして、残りのページを撮り続ける", async () => {

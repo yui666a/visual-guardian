@@ -29,13 +29,19 @@ const queryKeys = (url: URL) => url.search.slice(1).split(/[&;]/).filter((p) => 
 
 const GRAPHQL_KEYS = new Set(["operationname", "query", "variables", "extensions"]);
 
-const decodeOrSelf = (s: string) => {
-  try {
-    return decodeURIComponent(s);
-  } catch {
-    return s;
-  }
-};
+// 壊れた % があっても残りの %xx を戻す（古い PHP と同じく、名前の全体を戻せなくても部分は戻す）
+const loosePercentDecode = (s: string) => s.replace(/%([0-9a-fA-F]{2})/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+const cookieNames = (req: PostRequest) => (req.cookieNames ?? []).flatMap((n) => [n, loosePercentDecode(n)]);
+
+/**
+ * 設定のパスを、要求の pathname と同じ形（非 ASCII と空白は %xx）にそろえる。読み直すと別の場所を指す値（`//host`、`?` や `#` を含むもの、
+ * `..` で解決されるもの）と読めない値は null にして、どの要求にも当てない。設定の書き損じで、許可が広がったりジョブが落ちたりしないため。
+ */
+export function rulePath(path: string, origin: string): string | null {
+  const u = URL.parse(path, origin);
+  if (!u || u.origin !== origin || u.search !== "" || u.hash !== "") return null;
+  return loosePercentDecode(u.pathname) === loosePercentDecode(encodeURI(path)) ? u.pathname : null;
+}
 
 const mediaType = (contentType: string | undefined) => (contentType ?? "").split(";")[0].trim().toLowerCase();
 
@@ -88,7 +94,8 @@ function matchGraphql(operations: readonly string[], url: URL, req: PostRequest)
   // 大文字と小文字を区別せずにキーを読むサーバー（ASP.NET など）もあるので、小文字に直して重複を数える
   const keys = topLevelKeys(req.body).map((k) => k.toLowerCase());
   if (new Set(keys).size !== keys.length || !keys.every((k) => GRAPHQL_KEYS.has(k))) return null;
-  const { operationName, query, extensions } = value as Record<string, unknown>;
+  const { operationName, query } = value as Record<string, unknown>;
+  const extensions = Object.entries(value).find(([k]) => k.toLowerCase() === "extensions")?.[1];
   // 保存済みの文書を query より優先して実行するサーバーでは、判定した query と実際に動く文書が食い違う
   if (typeof extensions === "object" && extensions !== null && Object.keys(extensions).some((k) => k.toLowerCase() === "persistedquery")) return null;
   if (typeof operationName !== "string" || !operations.includes(operationName) || typeof query !== "string") return null;
@@ -110,7 +117,7 @@ function matchForm(field: string, values: readonly string[], url: URL, req: Post
   const query = queryKeys(url);
   // PHP の $_REQUEST は、php.ini の request_order が空なら Cookie も混ぜ、Cookie が本文の値を上書きする（variables_order の既定 EGPCS）
   // 古い PHP（7.4.32・8.0.24 より前）は Cookie の名前も %xx を戻して読むので、戻した形でも比べる
-  const cookies = (req.cookieNames ?? []).flatMap((n) => [n, decodeOrSelf(n)]);
+  const cookies = cookieNames(req);
   if ([...bodyKeys, ...query, ...cookies].some(isMethodOverride)) return null;
   const target = nameSkeletons(field)[0];
   const sameName = (k: string) => nameSkeletons(k).includes(target);
@@ -122,7 +129,7 @@ function matchForm(field: string, values: readonly string[], url: URL, req: Post
 
 function mentions(field: string, url: URL, req: PostRequest): boolean {
   const target = nameSkeletons(field)[0];
-  const keys = [...(req.body ?? "").split(/[&;]/).map((p) => [...new URLSearchParams(p).keys()][0] ?? ""), ...queryKeys(url), ...(req.cookieNames ?? [])];
+  const keys = [...(req.body ?? "").split(/[&;]/).map((p) => [...new URLSearchParams(p).keys()][0] ?? ""), ...queryKeys(url), ...cookieNames(req)];
   return keys.some((k) => nameSkeletons(k).includes(target));
 }
 
@@ -137,7 +144,7 @@ export function matchAllowPost(rules: readonly AllowPostRule[], baseUrl: string,
   if (url.origin !== new URL(baseUrl).origin) return null;
   if (OVERRIDE_HEADERS.some((h) => h in req.headers) || !plainUtf8(req.headers)) return null;
   // 設定のパスも要求と同じ形（非 ASCII と空白は %xx）にそろえてから比べる
-  const samePath = rules.filter((rule) => new URL(rule.path, url.origin).pathname === url.pathname);
+  const samePath = rules.filter((rule) => rulePath(rule.path, url.origin) === url.pathname);
   for (const rule of samePath) {
     if ("graphql" in rule) {
       const matchedBy = matchGraphql(rule.graphql.operations, url, req);
@@ -147,7 +154,9 @@ export function matchAllowPost(rules: readonly AllowPostRule[], baseUrl: string,
     const matchedBy = matchForm(rule.form.field, rule.form.values, url, req);
     // 同じパスのほかのフォームのルールのフィールドが本文やクエリにあれば、その値も許可リストにあることを求める。
     // どれか 1 つに合えば通すと、action=delete&mode=read のように、サーバーが使う方のフィールドを判定に使わずに通すため
-    const others = samePath.flatMap((r) => ("form" in r && r !== rule ? [r.form] : []));
+    // 同じフィールドのルールは、値の許可リストを足し合わせたものとして働くので、ほかのルールに数えない
+    const field = nameSkeletons(rule.form.field)[0];
+    const others = samePath.flatMap((r) => ("form" in r && nameSkeletons(r.form.field)[0] !== field ? [r.form] : []));
     if (matchedBy !== null && others.every((o) => !mentions(o.field, url, req) || matchForm(o.field, o.values, url, req) !== null)) return { matchedBy };
   }
   return null;

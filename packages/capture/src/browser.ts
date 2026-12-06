@@ -130,7 +130,7 @@ export async function newContext(
       // 不正な UTF-8 を U+FFFD に読み替えて判定すると、不正なバイトを捨てるサーバーと読み方が食い違うので、読めない本文は止める
       let text: string | null = null;
       try {
-        text = body && new TextDecoder("utf-8", { fatal: true }).decode(body);
+        text = body && new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body);
       } catch {
         text = null;
       }
