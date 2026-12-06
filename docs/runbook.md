@@ -200,6 +200,8 @@ unset T
      --format='value(sourceContents)' | grep -c validate_input
    ```
 
+   0 なら、`scripts/deploy.sh` が apply まで進んでいません（作業ツリーの確認・ロック・plan の確認のどこかで止まった）。止まった理由を片付けてから、流し直します。
+
 ### 消すとき
 
 `terraform destroy` は、次のもので止まります。
@@ -277,10 +279,12 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
 `vg-daily` は Terraform の変数 `daily_paused`（既定 `true`）で止めてあります。最初の撮影で基準画像を作ってから（計画 P2）、次の手順で動かします。
 
 1. デプロイ担当の 2 名とも、手元の `infra/terraform.tfvars` に `daily_paused = false` を書きます。片方だけ書くと、もう 1 人のデプロイで既定の `true` に戻り、`vg-daily` が止まります。`vg-check-daily` を動かす P4 までは `daily_overdue` も出ないので、止まったことに気づく手がかりは朝の投稿が来ないことだけです。
-2. `scripts/deploy.sh --infra-only` で反映します。
+2. `scripts/deploy.sh --infra-only` で反映します。表示される `terraform plan` に `vg-daily` の `paused` の変更が出るのは、`daily_paused` を変えたときだけです。変えていないのに `paused` が `true` に戻る変更が出たら、手元の `terraform.tfvars` に `daily_paused = false` が無いので、`yes` を押さずに止めます。
 3. `gcloud scheduler jobs describe vg-daily --location=asia-northeast1 --project=vg-example-123456` で `state: ENABLED` を確かめます。
 
 止めるときは、2 名とも `daily_paused = true` に戻してから同じ手順で反映します。
+
+デプロイ担当を替えるときと、端末を作り直して `terraform.tfvars` を例から写したときも、`daily_paused = false` を書き足します。例のままでは既定の `true` になり、次のデプロイで `vg-daily` が止まります。
 
 ### デプロイ担当を替える
 
