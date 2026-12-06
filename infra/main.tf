@@ -212,7 +212,7 @@ resource "google_cloud_scheduler_job" "schedules" {
   schedule = each.value.schedule
   # 指定しないと UTC で動く
   time_zone = "Asia/Tokyo"
-  # スタブの vg-run は kind・env の引数を受け付けないので、本物に置き換えるまで（vg-daily は P2、vg-check-daily は P4）止めておく
+  # スタブの vg-run は siteId を必須にしていて Scheduler の引数（kind・env）では動かないので、本物に置き換えるまで（vg-daily は P2、vg-check-daily は P4）止めておく
   paused = true
 
   http_target {

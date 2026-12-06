@@ -45,12 +45,11 @@ test("通常のデプロイは、ロック → 確認 → ビルド → 設定�
   // show は apply の前と切り替えの前に、ロックがまだ自分のものかを確かめる
   assert.deepEqual(fsCalls(r), [`acquire ${TOKEN} dev@example.com`, "check", "show", "show", `release ${TOKEN}`]);
   const order = [
-    "pnpm vg config check",
+    "pnpm vg config build --out /",
     `node <root>/scripts/deploy-firestore.ts vg-example-123456 acquire ${TOKEN}`,
     "node <root>/scripts/deploy-firestore.ts vg-example-123456 check",
     "docker build --platform linux/amd64 -f packages/capture/Dockerfile --build-arg BASE_REPO=asia-northeast1-docker.pkg.dev/vg-example-123456/vg",
     "docker build --platform linux/amd64 -f packages/web/Dockerfile",
-    "pnpm vg config build --out /",
     "gcloud storage cp --if-generation-match=0 ",
     `terraform -chdir=infra plan -input=false -var capture_digest=${CAPTURE} -var web_digest=${WEB} -out=/`,
     "node <root>/scripts/deploy-firestore.ts vg-example-123456 show",
@@ -130,7 +129,7 @@ test("Terraform の override ファイルがあれば、git が無視してい�
   assert.deepEqual(fsCalls(r), []);
 });
 
-test("設定に誤りがあれば、ロックを取る前に止める", () => {
+test("設定に誤りがあれば（vg config build の失敗）、ロックを取る前に止める", () => {
   const r = deploy([], { STUB_PNPM_RC: "1" });
   assert.equal(r.status, 1);
   assert.deepEqual(fsCalls(r), []);
@@ -234,6 +233,14 @@ test("設定の差の確認に yes 以外を答えると、設定を置かずに
   assert.match(r.stdout, /-.*"gone"/);
   assert.ok(!has(r, "gcloud storage cp "));
   assert.ok(fsCalls(r).includes(`release ${TOKEN}`));
+});
+
+test("--config-only の疎通確認の失敗は、イメージを変えていないと出す", () => {
+  const r = deploy(["--config-only"], { STUB_ACTIVE: "old", STUB_SELF_CHECK_RC: "1" });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /--config-only はイメージを変えていません/);
+  const full = deploy([], { STUB_ACTIVE: "old", STUB_SELF_CHECK_RC: "1" });
+  assert.match(full.stderr, /apply は済んでいて/);
 });
 
 test("--config-only は、イメージと Terraform に触れず、設定の世代と vg-ops の疎通確認と切り替えだけを行う", () => {

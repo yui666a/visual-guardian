@@ -2,7 +2,7 @@
 # 本システムのデプロイ（docs/implementation-plan.md 10.2、docs/runbook.md）。デプロイ担当が手元で実行する。
 #   scripts/deploy.sh                 イメージのビルド、設定の新しい世代、terraform apply、設定の切り替え
 #   scripts/deploy.sh --config-only   設定の新しい世代と切り替えだけ
-#   scripts/deploy.sh --infra-only    今のイメージのまま terraform apply だけ（実行中の run が終わるまで最大 60 分待つ）
+#   scripts/deploy.sh --infra-only    今のイメージのまま terraform apply だけ（設定を検証してサイトの差を出し、実行中の run が終わるまで最大 60 分待つ）
 #   scripts/deploy.sh --unlock        外れ損ねたデプロイのロックを、持ち主と取得時刻を確かめてから外す
 #   --force                           実行中の run や組にできる「前」があっても、一覧を出して続ける（通常と --config-only だけ）
 set -euo pipefail
@@ -100,9 +100,6 @@ for f in infra/*.auto.tfvars infra/*.auto.tfvars.json infra/terraform.tfvars.jso
   [[ ! -e $f ]] || extra+=("$f")
 done
 ((${#extra[@]} == 0)) || die "${extra[*]} があります。Terraform だけが読むので、消してから実行してください"
-# ロックを取る前に確かめるのは、ビルドや 60 分の待ちの後に設定の誤りで止まらないため
-pnpm vg config check
-
 tmp=$(mktemp -d)
 token=
 docker_logged_in=0
@@ -120,6 +117,10 @@ finish() {
 }
 trap finish EXIT
 trap 'exit 130' INT TERM
+
+# ロックを取る前に作るのは、ビルドや 60 分の待ちの後に設定の誤りで止まらないため。check ではなく build にするのは、
+# check が通す対応表の欠けやサイトが 0 件の状態も、build なら弾くため
+pnpm vg config build --out "$tmp/sites.json"
 
 # --- 2. デプロイのロックと、実行中の run・組にできる「前」の確認 ---
 token=$(uuidgen | tr '[:upper:]' '[:lower:]')
@@ -187,11 +188,6 @@ read_active() {
   [[ -z ${1:-} ]] || gcloud storage cat "$config_bucket/sites/$active_name.json" >"$1"
 }
 
-build_config() {
-  pnpm vg config build --out "$tmp/sites.json"
-  read_active "$tmp/current.json"
-}
-
 json_or_empty() { if [[ -s $1 ]]; then jq -S . "$1"; else echo '{}'; fi; }
 
 # --- 3. イメージ ---
@@ -212,7 +208,7 @@ fi
 
 # --- 4. 設定の新しい世代（まだ使わない） ---
 if [[ $mode != infra-only ]]; then
-  build_config
+  read_active "$tmp/current.json"
   diff -u --label "今の設定（sites/active）" --label "手元の設定" <(json_or_empty "$tmp/current.json") <(jq -S . "$tmp/sites.json") || true
   confirm "上の差で設定を置きます。知らない削除や変更があれば止めてください。" || die "設定を置かずに止めました"
   gcloud storage cp --if-generation-match=0 "$tmp/sites.json" "$config_bucket/sites/$token.json"
@@ -221,7 +217,7 @@ fi
 # --- 5. terraform apply ---
 if [[ $mode != config-only ]]; then
   if [[ $mode == infra-only ]]; then
-    build_config
+    read_active "$tmp/current.json"
     diff -u --label "撮影ジョブのあるサイト（sites/active）" --label "手元の config/sites" \
       <(json_or_empty "$tmp/current.json" | jq -r '.sites[]?.id' | sort) <(jq -r '.sites[].id' "$tmp/sites.json" | sort) || true
     image_of() { jq -r '[.. | .image? // empty | strings] | first // empty'; }
@@ -249,8 +245,12 @@ if [[ $mode == full ]]; then
     die "vg-web の最新のリビジョンが Ready でないか、トラフィックの 100% を受けていません。sites/active は前の世代のままです"
 fi
 # 待ちを Job の task timeout（3 時間）に任せないのは、そのあいだロックを持ち続けるため
-gcloud run jobs execute vg-ops --region "$region" --args=--self-check --task-timeout=600s --wait ||
-  die "vg-ops の --self-check が失敗しました。sites/active は前の世代のままです"
+if [[ $mode == full ]]; then
+  self_check_failed="vg-ops の --self-check が失敗しました。apply は済んでいて、Job と service は新しいイメージです（sites/active は前の世代のまま）。docs/runbook.md の「止まったとき」"
+else
+  self_check_failed="今のイメージの vg-ops が --self-check に失敗しました（--config-only はイメージを変えていません）。sites/active は前の世代のままです"
+fi
+gcloud run jobs execute vg-ops --region "$region" --args=--self-check --task-timeout=600s --wait || die "$self_check_failed"
 
 still_mine
 read_active
