@@ -32,7 +32,7 @@
 組織管理者に、次のものを依頼済みであること（計画 4.2-1）。
 
 - 段 A を行う人に、組織かフォルダの `roles/resourcemanager.projectCreator` と、請求先アカウントの `roles/billing.user` を一時的に付けること（プロジェクトを作り、請求先アカウントにつなぐため）
-- 請求先アカウントの `roles/billing.costsManager` を `vg-tf-admin` に付けること（予算を Terraform で作るため。P4 で予算を作る前まで）
+- P4 の前までに、請求先アカウントの `roles/billing.costsManager` を `vg-tf-admin` に付けること（請求先アカウント単位の予算を Terraform で作るため。P1 の構築には要らない。P4 で予算をこのプロジェクトだけに限るなら、プロジェクトの owner で作れるので要らない）
 - 組織ポリシーの確認（`gcp.resourceLocations`、`iam.allowedPolicyMemberDomains`、`run.allowedIngress`）。あわせて `iam.disableServiceAccountKeyCreation` を有効にしてもらいます（`vg-tf-admin` は owner なので、鍵を作れると、借りる権限を外した人も鍵で使い続けられるため）
 
 ### 段 A: プロジェクトと土台（組織管理者から借りた権限、手元の state）
@@ -129,20 +129,24 @@ gcloud projects get-iam-policy vg-example-123456 \
 
 Terraform が付けたもの（`infra/iam.tf`。`vg-cap-*` のシークレットの付与は条件付き）と Google のサービスエージェントだけであることを確かめます。
 
-フォルダや組織から継承した権限は、`vg-tf-admin` の権限では読めません。組織の `roles/iam.securityReviewer` と、Policy Analyzer（`cloudasset.googleapis.com`）を使える組織管理者に、次のコマンドを自分の権限で実行してもらい、結果を受け取ります。ロールの名前ではなく権限で問うのは、同じ結果に届くロール（カスタムロールを含む）を一覧で取りこぼさないためです。
+フォルダや組織から継承した権限は、`vg-tf-admin` の権限では読めません。組織の `roles/cloudasset.viewer` を持ち、Cloud Asset API を有効にしたプロジェクトで `serviceusage.serviceUsageConsumer` を持つ組織管理者に、次の 2 つのコマンドを自分の権限で実行してもらい、結果を受け取ります（1 回に問える権限は 10 個までなので 2 回に分けます）。ロールの名前ではなく権限で問うのは、同じ結果に届くロール（カスタムロールを含む）を一覧で取りこぼさないためです。
 
 ```sh
-P='resourcemanager.projects.setIamPolicy,iam.serviceAccounts.getAccessToken,iam.serviceAccounts.setIamPolicy,iam.serviceAccounts.actAs,iam.serviceAccountKeys.create,iam.roles.update,run.jobs.runWithOverrides,run.jobs.update,workflows.workflows.update,secretmanager.versions.access,datastore.entities.update,storage.objects.create'
-gcloud asset analyze-iam-policy --organization=<組織 ID> \
-  --full-resource-name=//cloudresourcemanager.googleapis.com/projects/vg-example-123456 \
-  --permissions="$P" --expand-groups --expand-resources
+for P in \
+  'resourcemanager.projects.setIamPolicy,iam.serviceAccounts.getAccessToken,iam.serviceAccounts.setIamPolicy,iam.serviceAccounts.actAs,iam.serviceAccountKeys.create,iam.roles.update' \
+  'run.jobs.runWithOverrides,run.jobs.update,workflows.workflows.update,secretmanager.versions.access,datastore.entities.update,storage.objects.create'; do
+  gcloud asset analyze-iam-policy --organization=<組織 ID> \
+    --full-resource-name=//cloudresourcemanager.googleapis.com/projects/vg-example-123456 \
+    --permissions="$P" --expand-groups --expand-resources
+done
 ```
 
-この権限のどれかに届く主体が、次のものだけであることを確かめます。
+両方の結果で、どれかの権限に届く主体が、次のものだけであることを確かめます。
 
 - 組織管理者
 - `vg-tf-admin`（owner）
-- `infra/iam.tf` が付けたサービスアカウント（`vg-ops`・`vg-web`・`vg-launcher` の `datastore.user`、`vg-launcher` の `run.jobsExecutorWithOverrides`、`vg-cap-*` の条件付きの `secretmanager.secretAccessor`、`vg-ops` などのバケットの付与）
+- デプロイ担当（`deployers`。`vg-tf-admin` の `serviceAccountTokenCreator` で `iam.serviceAccounts.getAccessToken` に届く）
+- `infra/iam.tf` が付けたサービスアカウント（`vg-ops`・`vg-web`・`vg-launcher` の `datastore.user`、`vg-launcher` の `run.jobsExecutorWithOverrides`、`vg-cap-*` の条件付きの `secretmanager.secretAccessor`、`mattermost-bot-token` の `vg-ops`・`vg-web` の `secretmanager.secretAccessor`、`vg-ops` などのバケットの付与）
 - Google のサービスエージェント
 
 これ以外の主体がいると、上書き付きの起動で環境変数を差し込んで Secret を読めるか、`vg-run` や撮影ジョブの定義を書き換えられるか、Firestore や設定・tfstate のバケットに書けるか、自分に権限を付け直せます（計画 4.1）。見つけたら、組織管理者に外してもらいます。

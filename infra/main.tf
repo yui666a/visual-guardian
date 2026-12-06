@@ -28,6 +28,9 @@ locals {
     "billingbudgets.googleapis.com",
     "cloudresourcemanager.googleapis.com",
     "storage.googleapis.com",
+    # 計画 4 章の一覧に無いが足すのは、google_project が plan と apply のたびに請求先の情報を Cloud Billing API で読み、
+    # vg-tf-admin の認証情報ではこのプロジェクトの API として使われるため
+    "cloudbilling.googleapis.com",
   ])
 
   registry = "${local.region}-docker.pkg.dev/${var.project_id}/${google_artifact_registry_repository.vg.repository_id}"
