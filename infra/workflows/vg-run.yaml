@@ -238,7 +238,7 @@ run_capture:
                     generation: ${default(map.get(generations, "stringValue"), map.get(generations, "integerValue"))}
                     jobs: ${jobs}
                     docs: ${docs}
-    # 枝の except で落ちたシャードを除かないのは、取り込みがそのシャードを「撮影ジョブの失敗」として記録するため
+    # 枝の except で落ちたシャードを除かないのは、取り込みが、出力があれば取り込み、無ければ「撮影ジョブの失敗」にするため
     - writeIngestShards:
         try:
           call: googleapis.firestore.v1.projects.databases.documents.patch
@@ -284,7 +284,9 @@ run_capture:
                       fields:
                         ingestExecution:
                           stringValue: ${ingestExecution}
-                # 取り込みの task が実行名の記録を待つのは 2 分までなので、やり直しの待ちの合計（30 秒）をそれより十分短くする
+                    connector_params:
+                      timeout: 10
+                # 待ちを長くせず 1 回の呼び出しに 10 秒の上限を置くのは、取り込みの task が実行名の記録を待つのが 2 分までで、6 回の呼び出しとやり直しの待ち（合計 30 秒）をその中に収めるため
                 retry:
                   predicate: ${is_retryable_get}
                   max_retries: 5
@@ -651,8 +653,15 @@ record_execution:
 is_retryable_transaction:
   params: [e]
   steps:
+    - byTags:
+        call: is_connection_error
+        args:
+          e: ${e}
+        result: connection
     - check:
         switch:
+          - condition: ${connection}
+            return: true
           - condition: ${get_type(map.get(e, "code")) != "integer"}
             return: false
           - condition: ${map.get(e, "code") in [409, 429, 500, 502, 503, 504]}
@@ -1123,11 +1132,34 @@ wait:
           - polls: ${polls + 1}
         next: poll
 
+# 送った後に接続が切れたかタイムアウトした要求は、届いたかが分からず、コネクタも POST をやり直さないので、同じ値を書き直す呼び出し元のためにここでやり直す
+is_connection_error:
+  params: [e]
+  steps:
+    - tagsOf:
+        assign:
+          - tags: ${map.get(e, "tags")}
+    - check:
+        switch:
+          - condition: ${get_type(tags) != "list"}
+            return: false
+          - condition: ${"ConnectionError" in tags or "ConnectionFailedError" in tags or "TimeoutError" in tags}
+            return: true
+    - other:
+        return: false
+
 is_retryable_get:
   params: [e]
   steps:
+    - byTags:
+        call: is_connection_error
+        args:
+          e: ${e}
+        result: connection
     - check:
         switch:
+          - condition: ${connection}
+            return: true
           - condition: ${get_type(map.get(e, "code")) != "integer"}
             return: false
           - condition: ${map.get(e, "code") in [429, 500, 502, 503, 504]}

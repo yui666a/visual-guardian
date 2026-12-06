@@ -429,7 +429,7 @@ test("起動を拒まれたとみなすのは 408・429 を除く 4xx だけで�
   );
 });
 
-test("実行名は、ロックの runId・workflowExecution が自分のもので run が active のときだけ書き、409 と 500 系だけをやり直す", () => {
+test("実行名は、ロックの runId・workflowExecution が自分のもので run が active のときだけ書き、409・429・500 系と接続のエラーだけをやり直す", () => {
   assert.deepEqual(conditionsOf("record_execution", "owner").map((c) => [c.condition, c.next]), [
     ['${map.get(lock, ["fields", "runId", "stringValue"]) == runId and map.get(lock, ["fields", "workflowExecution", "stringValue"]) == execId and map.get(run, ["fields", "state", "stringValue"]) == "active"}', "commit"],
   ]);
@@ -437,6 +437,14 @@ test("実行名は、ロックの runId・workflowExecution が自分のもの�
   assert.equal(asObj(transaction?.body.retry).predicate, "${is_retryable_transaction}");
   assert.ok(exprsOf("is_retryable_transaction").includes('map.get(e, "code") in [409, 429, 500, 502, 503, 504]'));
   assert.ok(!exprsOf("is_retryable_transaction").some((e) => e.includes("lock_lost")), "lock_lost はやり直さない");
+  const attempt = bodies("record_execution").find(({ step }) => step === "attempt");
+  assert.deepEqual(asList(asObj(attempt?.body.try).steps).map((st) => Object.keys(asObj(st))[0]).slice(0, 2), ["resetTransaction", "begin"], "やり直しのたびに前の回のトランザクションを忘れてから begin する");
+  assert.deepEqual(conditionsOf("record_execution", "abandoned").map((c) => [c.condition, c.raise]), [
+    ['${tx == null or get_type(map.get(te, "code")) == "string"}', "${te}"],
+  ]);
+  assert.equal(bodies("record_execution").find(({ step }) => step === "rethrowTransaction")?.body.raise, "${te}");
+  assert.ok(exprsOf("is_connection_error").includes('"ConnectionError" in tags or "ConnectionFailedError" in tags or "TimeoutError" in tags'));
+  assert.deepEqual(calls("is_connection_error").map(({ sub }) => sub).sort(), ["is_retryable_get", "is_retryable_transaction"]);
 });
 
 test("既にある run は撮らずに返し、撮るのは自分のロックのシャードだけ", () => {
@@ -450,6 +458,11 @@ test("Firestore の patch は、どれも 500 系を含めてやり直す", () =
   const patches = all.filter(({ body }) => tryCalls(body).includes("googleapis.firestore.v1.projects.databases.documents.patch"));
   assert.equal(patches.length, calls("googleapis.firestore.v1.projects.databases.documents.patch").length);
   for (const { step, body } of patches) assert.equal(asObj(body.retry).predicate, "${is_retryable_get}", String(step));
+  const write = bodies("run_capture").find(({ step }) => step === "writeIngestShards");
+  assert.ok(write && !("except" in write.body), "ingestShards を書けなければ、取り込む一覧の無い run を finalize に渡さず外側の except に回す");
+  const record = bodies("run_capture").find(({ step }) => step === "recordIngest");
+  assert.deepEqual(asObj(record?.body.retry).backoff, { initial_delay: 2, max_delay: 8, multiplier: 2 }, "やり直しの待ちは合計 30 秒まで");
+  assert.equal(asObj(asObj(asObj(record?.body.try).args).connector_params).timeout, 10, "1 回の呼び出しは 10 秒まで");
 });
 
 test("取り込みの except は、実行名があるときだけ止めてから finalize に進み、通常の経路は 0 件の書き込みを飛ばす", () => {
@@ -457,6 +470,8 @@ test("取り込みの except は、実行名があるときだけ止めてから
   assert.deepEqual(running.map((c) => c.condition), ["${ingestExecution != null}"]);
   assert.ok(JSON.stringify(running[0]?.steps).includes('"call":"stop"'));
   assert.equal(bodies("run_capture").find(({ step }) => step === "dedupe")?.body.next, "finalize");
+  const ingest = tryOf("run_capture", "launch");
+  assert.ok(!JSON.stringify(ingest?.body.except).includes('"raise"'), "取り込みの失敗を外に出さない");
 });
 
 test("unlock は、runId と assumeNotFoundEnded の組ごとに決まった args で起動する", () => {
@@ -473,4 +488,7 @@ test("unlock は、runId と assumeNotFoundEnded の組ごとに決まった arg
 test("Terraform は vg-daily だけを daily_paused で動かし、vg-check-daily は止めたままにする", () => {
   const main = readFileSync(join(import.meta.dirname, "../../infra/main.tf"), "utf8");
   assert.match(main, /^\s*paused = each\.key == "vg-daily" \? var\.daily_paused : true$/m);
+  const variables = readFileSync(join(import.meta.dirname, "../../infra/variables.tf"), "utf8");
+  const block = variables.slice(variables.indexOf('variable "daily_paused"'));
+  assert.match(block.slice(0, block.indexOf("\n}")), /nullable\s*=\s*false[\s\S]*default\s*=\s*true/);
 });
