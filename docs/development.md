@@ -54,6 +54,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `capture/src/poc/report.ts` | 結果の画面（`report.html`）の組み立て | 無し |
 | `capture/src/poc/notify.ts` | 通知の文と終了コード、Mattermost への投稿 | 通信する、標準出力 |
 | `capture/src/poc/cli.ts` | コマンドの入口（`run`・`adopt`・`config check`・`config build`） | ファイルを読み書きする、ブラウザ、通信する、標準出力 |
+| `stub/stub.js` | 最初の構築で Cloud Run の Job と service を作るためのスタブ（イメージだけで使う） | 通信を受ける、標準出力 |
 | `web/src/app.ts` | 画面の入口（P1 では `PORT` で 200 を返すだけと `--self-check`） | 通信を受ける、標準出力 |
 
 テストは各パッケージの `test/` に置く（`capture/test/poc/` は `src/poc/` のテスト）。

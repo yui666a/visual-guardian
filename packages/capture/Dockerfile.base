@@ -1,0 +1,7 @@
+# 月 1 回の基盤の更新のときだけ scripts/build-base.sh でビルドする。OS・ブラウザ・フォントの版をここで固定し、
+# 普段のデプロイ（packages/capture/Dockerfile）はこのイメージをダイジェストで参照するだけにする
+# Playwright の版は packages/capture/package.json の playwright と同じにする（ブラウザの版が npm のパッケージと合わないと起動しない）
+FROM mcr.microsoft.com/playwright:v1.64.1-noble@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends fonts-noto-cjk \
+  && rm -rf /var/lib/apt/lists/*

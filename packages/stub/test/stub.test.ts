@@ -1,0 +1,47 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const stub = fileURLToPath(new URL("../stub.js", import.meta.url));
+const { PORT: _port, ...envWithoutPort } = process.env;
+const job = (...args: string[]) => spawnSync(process.execPath, [stub, ...args], { encoding: "utf8", env: envWithoutPort, timeout: 10_000 });
+
+test("PORT が無ければ（Cloud Run Jobs）、引数にかかわらず ok を出して 0 で終わる", () => {
+  for (const args of [[], ["prepare", "daily", "daily-20261207-1"], ["--self-check"]]) {
+    const r = job(...args);
+    assert.equal(r.stdout, "ok\n", JSON.stringify(args));
+    assert.equal(r.status, 0, JSON.stringify(args));
+  }
+});
+
+test("--sleep=<秒> があれば、その秒数だけ待ってから ok を出す", () => {
+  const started = Date.now();
+  const r = job("capture", "--sleep=1");
+  assert.ok(Date.now() - started >= 1000);
+  assert.equal(r.stdout, "ok\n");
+  assert.equal(r.status, 0);
+});
+
+test("--sleep の値が 0〜3600 の整数でなければ、理由を出して 2 で終わる", () => {
+  for (const v of ["3601", "-1", "1.5", "x", ""]) {
+    const r = job(`--sleep=${v}`);
+    assert.match(r.stderr, /^--sleep は 0〜3600 の整数で指定してください/, v);
+    assert.equal(r.status, 2, v);
+  }
+});
+
+test("PORT があれば（Cloud Run の service）待ち受けて 200 を返し、SIGTERM で終わる", async () => {
+  const child = spawn(process.execPath, [stub], { env: { ...process.env, PORT: "18089" } });
+  try {
+    let res: Response | undefined;
+    for (let i = 0; i < 50 && !res; i++) res = await fetch("http://127.0.0.1:18089/x").catch(() => new Promise<undefined>((r) => setTimeout(r, 100)));
+    assert.equal(res?.status, 200);
+    assert.equal(await res?.text(), "ok");
+  } finally {
+    child.kill("SIGTERM");
+  }
+  const [code] = await once(child, "exit");
+  assert.equal(code, 0);
+});
