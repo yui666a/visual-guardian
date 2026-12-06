@@ -125,6 +125,14 @@ test("ログインの送信先への POST は、フラグを開いている間�
   assert.deepEqual(opened.entries.find((e) => e.method === "POST"), { method: "POST", url: `${fx.baseUrl}session`, decision: "allowed", reason: "login" });
 });
 
+test("許可したパスやログインの送信先でも、POST 以外の書き込みと、UTF-8 として読めない本文は届かない", async () => {
+  const send = `${["PUT", "DELETE", "PATCH"].map((m) => `await fetch("/ajax", { method: "${m}", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "action=search" }).catch(() => {});
+await fetch("/session", { method: "${m}", body: "x" }).catch(() => {});`).join("\n")}
+await fetch("/graphql", { method: "POST", headers: { "content-type": "application/json" }, body: new Uint8Array([...new TextEncoder().encode('{"operationName":"Search","query":"query Search { a }","que'), 0xff, ...new TextEncoder().encode('ry":"mutation { a }"}')]) }).catch(() => {});`;
+  const { got } = await during(send, { login: "/session" });
+  assert.deepEqual(got, []);
+});
+
 test("ログインの送信先は、閉じた後の POST を止める", async () => {
   const entries: RequestLogEntry[] = [];
   const { context, gate } = await newContext(browser, site(), "desktop", { onRequest: (e) => entries.push(e) });

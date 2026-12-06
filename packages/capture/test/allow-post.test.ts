@@ -7,6 +7,9 @@ const RULES: AllowPostRule[] = [
   { path: "/graphql", graphql: { operations: ["SearchCustomers", "ListOrders"] } },
   { path: "/wp-admin/admin-ajax.php", form: { field: "action", values: ["search"] } },
   { path: "/search", form: { field: "my_action", values: ["search"] } },
+  { path: "/multi", form: { field: "action", values: ["search"] } },
+  { path: "/multi", form: { field: "mode", values: ["read"] } },
+  { path: "/お知らせ", form: { field: "action", values: ["search"] } },
 ];
 const json = { "content-type": "application/json" };
 const form = { "content-type": "application/x-www-form-urlencoded; charset=UTF-8" };
@@ -43,6 +46,8 @@ test("GraphQL で通さないもの", async (t) => {
     ["エスケープで書いた重複", gql(`{"operationName":"SearchCustomers","\\u0071uery":"mutation { a }","query":"query SearchCustomers { a }"}`)],
     ["大文字と小文字だけが違うキーの重複", gql(`{"operationName":"SearchCustomers","Query":"mutation { a }","query":"query SearchCustomers { a }"}`)],
     ["本文の _method", gql({ ...query, _method: "DELETE" })],
+    ["決めた 4 つ以外のトップレベルのキー", gql({ ...query, id: "abc" })],
+    ["persisted query", gql({ ...query, extensions: { persistedQuery: { version: 1, sha256Hash: "x" } } })],
     ["X-HTTP-Method-Override", gql(query, { headers: { ...json, "x-http-method-override": "DELETE" } })],
     ["X-HTTP-Method", gql(query, { headers: { ...json, "x-http-method": "DELETE" } })],
     ["X-Method-Override", gql(query, { headers: { ...json, "x-method-override": "DELETE" } })],
@@ -64,6 +69,10 @@ test("フォームは、指定のフィールドがちょうど 1 回で値が�
   assert.deepEqual(match(ajax("action=search&q=%E9%9D%B4")), { matchedBy: "search" });
   assert.deepEqual(match(ajax("action=search&action_nonce=1&filter[cat]=2")), { matchedBy: "search" }, "名前の一部が同じだけのフィールドは止めない");
   assert.deepEqual(match(ajax("action=search", { cookieNames: ["wordpress_logged_in", "session"] })), { matchedBy: "search" }, "別の名前の Cookie は止めない");
+  assert.deepEqual(match(ajax("action=search&mode=read", { url: `${BASE}multi` })), { matchedBy: "search" }, "同じパスの全てのルールに合えば通す");
+  assert.deepEqual(match(ajax("mode=read", { url: `${BASE}multi` })), { matchedBy: "read" });
+  assert.deepEqual(match(ajax("action=search", { url: `${BASE}%E3%81%8A%E7%9F%A5%E3%82%89%E3%81%9B` })), { matchedBy: "search" }, "設定の日本語のパスも、要求の %xx の形にそろえて比べる");
+  assert.deepEqual(match(gql({ ...query, variables: { q: 1 }, extensions: { tracing: true } })), { matchedBy: "SearchCustomers" });
   assert.deepEqual(match(ajax("action=search", { headers: { "content-type": "application/x-www-form-urlencoded; charset=UTF-8" } })), { matchedBy: "search" });
 });
 
@@ -92,6 +101,9 @@ test("フォームで通さないもの", async (t) => {
     ["X-Rewrite-URL", ajax("action=search", { headers: { ...form, "x-rewrite-url": "/wp-admin/post.php" } })],
     ["同じ名前の Cookie", ajax("action=search", { cookieNames: ["action"] })],
     ["_method の Cookie", ajax("action=search", { cookieNames: ["_method"] })],
+    ["%xx を戻すと同じ名前になる Cookie", ajax("action=search", { cookieNames: ["%61ction"] })],
+    ["同じパスのほかのルールのフィールドの値が許可リストに無い", ajax("action=delete&mode=read", { url: `${BASE}multi` })],
+    ["同じパスのほかのルールのフィールドの値がクエリにある", ajax("action=search", { url: `${BASE}multi?mode=write` })],
     ["Content-Encoding", ajax("action=search", { headers: { ...form, "content-encoding": "gzip" } })],
     ["Content-Type がフォームでない", ajax("action=search", { headers: { "content-type": "multipart/form-data; boundary=x" } })],
     ["本文が無い", ajax("action=search", { body: null })],
