@@ -200,7 +200,7 @@ unset T
      --format='value(sourceContents)' | grep -c validate_input
    ```
 
-   0 なら、`scripts/deploy.sh` が apply まで進んでいません（作業ツリーの確認・ロック・plan の確認のどこかで止まった）。止まった理由を片付けてから、流し直します。
+   0 なら、`scripts/deploy.sh` が `vg-run` を更新し終える前に、途中で止まったか apply が失敗しています。出力の最後に表示された止まった理由を、「止まったとき」に従って片付けてから、流し直します。
 
 ### 消すとき
 
@@ -279,7 +279,7 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
 `vg-daily` は Terraform の変数 `daily_paused`（既定 `true`）で止めてあります。最初の撮影で基準画像を作ってから（計画 P2）、次の手順で動かします。
 
 1. デプロイ担当の 2 名とも、手元の `infra/terraform.tfvars` に `daily_paused = false` を書きます。片方だけ書くと、もう 1 人のデプロイで既定の `true` に戻り、`vg-daily` が止まります。`vg-check-daily` を動かす P4 までは `daily_overdue` も出ないので、止まったことに気づく手がかりは朝の投稿が来ないことだけです。
-2. `scripts/deploy.sh --infra-only` で反映します。表示される `terraform plan` に `vg-daily` の `paused` の変更が出るのは、`daily_paused` を変えたときだけです。変えていないのに `paused` が `true` に戻る変更が出たら、手元の `terraform.tfvars` に `daily_paused = false` が無いので、`yes` を押さずに止めます。
+2. `scripts/deploy.sh --infra-only` で反映します。表示される `terraform plan` に `vg-daily` の `paused` の変更が出るのは、`daily_paused` を変えたときと、`gcloud` で Scheduler を一時停止・再開したままのときだけです。変えていないのに `paused` が `true` に戻る変更が出たら、手元の `terraform.tfvars` に `daily_paused = false` が無いので、`yes` を押さずに止めます。
 3. `gcloud scheduler jobs describe vg-daily --location=asia-northeast1 --project=vg-example-123456` で `state: ENABLED` を確かめます。
 
 止めるときは、2 名とも `daily_paused = true` に戻してから同じ手順で反映します。
@@ -288,7 +288,9 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
 
 ### `vg-run` の失敗を見る
 
-撮影の種類（`daily` など）の `vg-run` は、途中で例外になると、`unlock` で後始末をしてから値（`outcome: error`）を返して終わります。そのため Workflows の実行の一覧では「成功」と表示されます。エラーは、Cloud Logging の `jsonPayload.event="workflow_error"`（ERROR）のログと、Workflows の `severity>=ERROR` のアラートで見ます。後始末そのもの（`unlock`）が失敗したときだけ、実行が「失敗」になります。
+撮影の種類（`daily` など）の `vg-run` は、途中で例外になると、`unlock` で後始末をしてから値（`outcome: error`）を返して終わります。そのため Workflows の実行の一覧では「成功」と表示されます。エラーは、Cloud Logging の `jsonPayload.event="workflow_error"`（ERROR）のログで見ます。Workflows の `severity>=ERROR` のアラートは P4 で監視を作ってから届くので、それまでは、このログと、`unlock` が投稿する「撮影が途中で止まりました」で気づきます。
+
+実行が「失敗」と表示されるのは、入力の検証で拒んだとき（`invalid_input`。何も起動していないので後始末は要りません）と、後始末そのもの（`unlock`）が失敗したとき（撮影のロックが残っているかもしれないので、`vg-run` を `kind: unlock` で起動して外します。計画 9 章）です。
 
 ### デプロイ担当を替える
 
