@@ -286,6 +286,10 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
 
 デプロイ担当を替えるときと、端末を作り直して `terraform.tfvars` を例から写したときも、`daily_paused = false` を書き足します。例のままでは既定の `true` になり、次のデプロイで `vg-daily` が止まります。
 
+### `vg-run` の失敗を見る
+
+撮影の種類（`daily` など）の `vg-run` は、途中で例外になると、`unlock` で後始末をしてから値（`outcome: error`）を返して終わります。そのため Workflows の実行の一覧では「成功」と表示されます。エラーは、Cloud Logging の `jsonPayload.event="workflow_error"`（ERROR）のログと、Workflows の `severity>=ERROR` のアラートで見ます。後始末そのもの（`unlock`）が失敗したときだけ、実行が「失敗」になります。
+
 ### デプロイ担当を替える
 
 1. 2 名とも、手元の `infra/terraform.tfvars` の `deployers` を新しい顔ぶれに替えます。片方だけ替えると、もう 1 人のデプロイで外した人の権限が付け直されます。

@@ -93,7 +93,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
    - 撮影ジョブに渡すのは、検証した値と、この Workflows の実行 ID（`sys.get_env("GOOGLE_CLOUD_WORKFLOW_EXECUTION_ID")`）から組み立てた `args` だけです。環境変数は上書きしません。実行 ID はロックのフェンシングトークンと、撮影ジョブの実行の見分け（2.2 の手順 2）に使います。
    - `check-daily` と `unlock` は、ここから先の prepare・capture・finalize を通りません。`vg-ops` を `args: [check-daily, --exec=<execId>]` か `args: [unlock, --run=<runId>, --sites=<siteIds>, --env=<env>, --exec=<execId>, --assume-not-found-ended?]`（task 1 つ。`--run` か `--sites` と `--env` のどちらかを指定。入力の `assumeNotFoundEnded` が真のときだけ最後の引数を付ける）で起動し、終わるのを待って、その結果を返すだけです。run は作りません。
    - どちらも、二重に起動されても害はありません。check-daily の各処理（2.4）と共通の後始末（2.2）は、状態を確かめてから書くトランザクションなので、2 つ目は何もしないか、同じ結果になります。
-2. **prepare**（`vg-ops` を `args: [prepare, kind, runId, siteId?, env, execId, triggeredBy, releaseId?, beforeRunId?, acceptShrink?]`、task は 1 つで起動する）
+2. **prepare**（`vg-ops` を `args: [prepare, kind, runId, siteId, env, execId, triggeredBy, releaseId, beforeRunId, acceptShrink]`、task は 1 つで起動する。引数はいつも 10 個で、無い値（`siteId`・`releaseId`・`beforeRunId`）は `_`、`acceptShrink` は `true` か `false` を入れる。`_` はどの値の書式にも当たらない）
    - 最初に、要求の対象が設定（`sites/active` が指す世代）にあることを確かめます。設定に無い `siteId`、そのサイトの `environments` に無い `env`、本番の無いサイトだけを指定した `daily`、`kind: app` でないサイトの `release-*` は、`rejectReason: unknown_target` で拒否します（Workflows の入力検証は書式しか見ないため、運用チームが `gcloud` から送った要求をここで止めます）。
    - `vg-run` から受け取った runId を使います。既にある `runs/{runId}` の `kind`・サイト・環境のどれかが要求と違えば、`rejectReason: key_conflict` で拒否します。このとき既にある run には書かず、`prepareOutcomes/{execId}` に拒否を書きます（2.1-3）。
    - 同じ runId の run が既にあれば、何もせず、その `state` と `rejectReason` を返します（§5.5「排他制御と冪等」）。`active` の run もそのまま返すので、同じ要求が重なっても撮影は 1 回だけです。Workflows が止まって `active` のまま残った run は、check-daily と unlock が `failed` にします（2.2）。
