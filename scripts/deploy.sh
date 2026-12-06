@@ -199,9 +199,12 @@ if [[ $mode == full ]]; then
   docker_logged_in=1
   gcloud auth print-access-token | docker login -u oauth2accesstoken --password-stdin "https://$registry_host"
   digest_of() { gcloud artifacts docker images describe "$1" --format='value(image_summary.digest)'; }
-  docker build --platform linux/amd64 -f packages/capture/Dockerfile --build-arg "BASE_REPO=$registry" -t "$registry/vg-capture:$token" .
+  # TLS を中継する CA のある端末では、イメージの中の pnpm が registry に出られない。build-arg や COPY で渡さないのは、CA がイメージに残るため
+  ca_secret=()
+  [[ -z ${NODE_EXTRA_CA_CERTS:-} ]] || ca_secret=(--secret "id=ca,src=$NODE_EXTRA_CA_CERTS")
+  docker build --platform linux/amd64 -f packages/capture/Dockerfile --build-arg "BASE_REPO=$registry" ${ca_secret[@]+"${ca_secret[@]}"} -t "$registry/vg-capture:$token" .
   docker push "$registry/vg-capture:$token"
-  docker build --platform linux/amd64 -f packages/web/Dockerfile -t "$registry/vg-web:$token" .
+  docker build --platform linux/amd64 -f packages/web/Dockerfile ${ca_secret[@]+"${ca_secret[@]}"} -t "$registry/vg-web:$token" .
   docker push "$registry/vg-web:$token"
   capture_digest=$(digest_of "$registry/vg-capture:$token")
   web_digest=$(digest_of "$registry/vg-web:$token")

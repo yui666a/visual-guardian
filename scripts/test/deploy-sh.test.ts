@@ -67,6 +67,16 @@ test("通常のデプロイは、ロック → 確認 → ビルド → 設定�
   assert.ok(has(r, "docker logout https://asia-northeast1-docker.pkg.dev"));
 });
 
+test("NODE_EXTRA_CA_CERTS があるときだけ、capture と web のビルドに CA を secret で渡す", () => {
+  const withCa = deploy([], { STUB_GENERATIONS: TOKEN, NODE_EXTRA_CA_CERTS: "/etc/ca.pem" });
+  assert.equal(withCa.status, 0, withCa.stderr);
+  const builds = withCa.log.filter((l) => l.startsWith("docker build "));
+  assert.equal(builds.length, 2);
+  assert.ok(builds.every((l) => l.includes(" --secret id=ca,src=/etc/ca.pem ")));
+  const without = deploy([], { STUB_GENERATIONS: TOKEN });
+  assert.ok(without.log.filter((l) => l.startsWith("docker build ")).every((l) => !l.includes("--secret")));
+});
+
 test("古い世代の削除は、新しい世代と直前の世代を残し、残りを消す", () => {
   const r = deploy([], { STUB_ACTIVE: "old", STUB_GENERATIONS: `old ${TOKEN} stale failed` });
   const removed = r.log.filter((l) => l.startsWith("gcloud storage rm ")).map((l) => l.split("/").at(-1));
