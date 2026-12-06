@@ -6,18 +6,62 @@ Web サイトを撮って前回と比べ、見た目が崩れていないかを�
 
 ```sh
 pnpm install
-pnpm exec playwright install chromium   # 初回だけ
+pnpm --filter @vg/capture exec playwright install chromium   # 初回だけ
 ```
 
 Node 24.12 以上（TypeScript を型ストリップで直接動かします）と、`package.json` の `packageManager` の版の pnpm が要ります。npm は使いません。公開から 1 週間経っていない版の依存は、`pnpm-workspace.yaml` の `minimumReleaseAge` で入れません。
 
 ## サイトを登録する
 
-`config/sites/<id>.yaml` を作ります。項目と既定値は `docs/poc.md` の 3.1 にあります。ファイル名と `id` はそろえます。顧客の名前と URL が入るので、`config/sites/` は `example.yaml` 以外を git の管理から外しています。
+`config/sites/<id>.yaml` を作ります。項目と既定値は `docs/spec.md` の §4.1（v1 の書式）にあります（比較のしきい値の既定値は `docs/implementation-plan.md` の P1）。§4.1 に既定値の無い項目は、省くと `pages.maxPages` が 100、`viewports` が `[desktop, mobile]`、`include`・`exclude`・`ignore`・`allowPost`・`roles`・`block`・`apiOrigins`・`expectedErrors` が空、`keepAllImages` が false になります。ファイル名と `id` はそろえます。顧客の名前と URL が入るので、`config/sites/` は `example.yaml` 以外を git の管理から外しています。
 
 ```sh
 pnpm check:config
 ```
+
+POC が撮るのは `environments.prod`（本番）だけです。基準画像をサイトごとに 1 組しか持たず、環境で分けていないためです。`prod` の無いサイトは、撮る前に止まります。v1 の項目のうち、`roles`（ログイン）、`basicAuthSecret`、`versionUrl`・`versionHeader`、`apiOrigins`・`expectedErrors`、`allowPost`、`keepAllImages`、`notify`、`dataClass` は、POC では使いません（`confidential` のサイトの画像も `data/` に残ります）。`roles` を書いたサイトも、ログインせずに撮ります。
+
+`example.yaml` はサンプルです。`pnpm check:config` では検証しますが、本番の設定（下の `config build` の出力）には入れません。そのため `example` はサイト id に使えません。
+
+`pnpm check:config` は `pnpm vg config check` と同じです。`--sites <dir>` と `--users <path>` で、読む場所を変えられます。
+
+### Mattermost の対応表
+
+v1 は、Mattermost でメールから利用者を引けないサーバーのとき、`config/mattermost-users.yaml` の対応表で本人あての DM の宛先を決めます。社員のメールが入るので、git の管理から外しています。
+
+```yaml
+users:
+  someone@example.com: abcdefghijklmnopqrstuvwxyz   # Mattermost の利用者 ID（英小文字と数字 26 文字）
+```
+
+対応表が無くても `pnpm check:config` は通ります。デプロイで使う `pnpm vg config build --out <path>` の出力には社員のメールと全サイトの設定が入るので、リポジトリの外（`mktemp` で作った場所など）に書きます（リポジトリのルートの `sites.json` は `.gitignore` で外しています）。`config build` は、対応表が無いと失敗します。対応表を持たない端末からデプロイして、本番の対応表が空に置き換わらないためです。空でよいときは `users: {}` と書いたファイルを置きます。
+
+### POC の書式の設定を移す
+
+v1 の書式では、`baseUrl` を環境ごとに書き、`kind` と `dataClass` が必須になりました。POC の書式のままの設定は `pnpm check:config` で弾かれるので、次のように書き換えます。
+
+```yaml
+# 前（POC の書式）
+id: corphp
+name: 会社 HP
+baseUrl: https://www.example.co.jp
+pages:
+  sitemap: /wp-sitemap.xml
+
+# 後（v1 の書式）
+id: corphp
+name: 会社 HP
+kind: wordpress           # WordPress のサイト
+dataClass: public         # 顧客情報が写らない公開のサイト
+environments:
+  prod:
+    baseUrl: https://www.example.co.jp
+pages:
+  sitemap: /wp-sitemap.xml
+```
+
+- `sitemap` を書かずに `include` だけで撮っていたサイトは、`kind: wordpress` にすると既定の `/wp-sitemap.xml` を取りに行くようになり、取れなければ撮りません。そのサイトに WordPress のサイトマップがあるかを確かめます。サイトマップを使わずに `include` だけを撮るなら、`kind: app` にします。
+- ほかの項目（`pages`・`viewports`・`ignore`・`threshold` など）は、そのまま使えます。
 
 `exclude` の glob は Node の `path.matchesGlob` で当てます。macOS では、`*` などを含む部分が大文字と小文字を区別しません（Linux では区別します）。
 
@@ -66,7 +110,7 @@ pnpm test
 pnpm typecheck
 ```
 
-比較の処理の時間とメモリは `node scripts/bench-diff.ts full taller` で測れます（比較だけを測ります）。
+比較の処理の時間とメモリは `node packages/shared/scripts/bench-diff.ts full taller` で測れます（比較だけを測ります）。
 
 ## ライセンス
 

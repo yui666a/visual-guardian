@@ -1,4 +1,8 @@
 node_modules/
 data/
+# config/ は許可リスト。実サイトの設定と、社員のメールが入る対応表は、名前を誤っても追跡しない
+config/*
+!config/sites/
 config/sites/*
 !config/sites/example.yaml
+/sites.json

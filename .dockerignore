@@ -1,0 +1,10 @@
+# 必要なものだけを戻す。config/・infra/・data/ の git 管理外のファイル（実サイトの設定・対応表・tfvars・tfstate・撮影画像）を、全サイト共通のイメージに入れないため
+*
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!packages/*/package.json
+!packages/*/src/
+!packages/stub/stub.js
+**/node_modules
+**/.env*
