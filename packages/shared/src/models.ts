@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { Result } from "@praha/byethrow";
 import type { Env, SiteConfig, Viewport } from "./config.ts";
 import type { Region } from "./diff.ts";
 
@@ -47,6 +48,7 @@ export type Run = Readonly<{
   rejectReason?: RejectReason;
   failedCondition?: FailedCondition;
   failReason?: FailReason;
+  acceptShrink?: boolean;
 }>;
 
 /** `runs/{runId}/baselineUrlChunks/{siteId}_{n}` */
@@ -73,9 +75,11 @@ export type Shard = Readonly<{
 }>;
 
 export type ResultStatus = "captured" | "unchanged" | "changed" | "new" | "missing" | "unconfirmed";
-export type UnconfirmedReason =
-  | "timeout" | "denied" | "http_4xx" | "http_5xx" | "login_failed" | "logged_out" | "unstable"
-  | "no_before" | "off_origin" | "version_changed" | "too_tall" | "too_large";
+export const UNCONFIRMED_REASONS = [
+  "timeout", "denied", "http_4xx", "http_5xx", "page_error", "login_failed", "logged_out", "unstable",
+  "no_before", "off_origin", "version_changed", "too_tall", "too_large",
+] as const;
+export type UnconfirmedReason = (typeof UNCONFIRMED_REASONS)[number];
 
 /** `runs/{runId}/results/{resultId}` */
 export type ResultDoc = Readonly<{
@@ -125,6 +129,7 @@ export type RunSummary = Readonly<{
 
 /** `baselines/{baselineKey}` */
 export type Baseline = Readonly<{
+  url: string;
   version: number;
   object: string;
   generation: string;
@@ -191,14 +196,44 @@ export type ShardLock = Readonly<{ runId: string; workflowExecution: string; job
 export type DataClass = SiteConfig["dataClass"];
 export type ArtifactImage = "shot" | "base" | "diff";
 
-// 組み立ての関数が値を検査しないのは、入る値（サイト id・ロール id・runId・実行名）が、設定のスキーマと vg-run の入力検証を通ったものだけであるため。
-// deploymentId の uiKey は vg-run を通らないので、呼び出す側（vg-web）が ^ui-[0-9a-f-]{36}$ で確かめてから渡す
+export type InvalidUrl = Readonly<{ kind: "invalid_url"; input: string }>;
+
+const UNRESERVED = /^[A-Za-z0-9\-._~]$/;
+const LONE_PERCENT = /%(?![0-9A-Fa-f]{2})/;
+const normalizePercent = (s: string): string =>
+  s.replace(/%[0-9A-Fa-f]{2}/g, (m) => {
+    const c = String.fromCharCode(Number.parseInt(m.slice(1), 16));
+    return UNRESERVED.test(c) ? c : m.toUpperCase();
+  });
+
+// %xx のそろえ方は RFC 3986 §6.2.2.1・§6.2.2.2 の構文上の同値だけにする。クエリの並べ替え、+ と %20、末尾の / の有無、
+// 予約文字の %xx（/a%2Fb と /a/b）はサーバーが別のページとして扱いうるので、そろえない
+export function canonicalUrl(raw: string, base?: string): Result.Result<string, InvalidUrl> {
+  const u = URL.parse(raw.trim(), base);
+  const invalid = Result.fail({ kind: "invalid_url", input: raw } as const);
+  if (!u || (u.protocol !== "http:" && u.protocol !== "https:") || u.username || u.password) return invalid;
+  // 16 進 2 桁が続かない % を残すと、戻した文字と組んで新しい %xx になり、2 回目の正規化で値が変わる
+  if (LONE_PERCENT.test(u.pathname + u.search)) return invalid;
+  u.hash = "";
+  u.pathname = normalizePercent(u.pathname);
+  u.search = normalizePercent(u.search);
+  return Result.succeed(u.href);
+}
+
+export const isCanonicalUrl = (url: string): boolean => {
+  const c = canonicalUrl(url);
+  return Result.isSuccess(c) && c.value === url;
+};
 
 export const pageKey = (url: string): string => {
-  const u = new URL(url);
+  const c = canonicalUrl(url);
+  if (Result.isFailure(c)) throw new Error(`pageKey に正規化できない URL が渡されました: ${url}`);
+  const u = new URL(c.value);
   return createHash("sha1").update(u.pathname + u.search).digest("hex").slice(0, 16);
 };
 
+// 組み立ての関数が値を検査しないのは、入る値（サイト id・ロール id・runId・実行名）が、設定のスキーマと vg-run の入力検証を通ったものだけであるため。
+// deploymentId の uiKey は vg-run を通らないので、呼び出す側（vg-web）が ^ui-[0-9a-f-]{36}$ で確かめてから渡す
 export type PageRef = Readonly<{ siteId: string; env: Env; role: string; viewport: Viewport; pageKey: string }>;
 export const resultId = (p: PageRef): string => `${p.siteId}_${p.env}_${p.role}_${p.viewport}_${p.pageKey}`;
 export const baselineKey = resultId;

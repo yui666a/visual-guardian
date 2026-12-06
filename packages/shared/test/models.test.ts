@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { Result } from "@praha/byethrow";
 import {
-  artifactImagePath, artifactRequestsPath, baselineKey, baselineObjectPath, captureConfigPath, captureOutDir, DEPLOY_LOCK_PATH, resultId,
-  CONFIG_ACTIVE_PATH, configGenerationPath, pageKey, type PageRef,
+  artifactImagePath, artifactRequestsPath, baselineKey, baselineObjectPath, canonicalUrl, captureConfigPath, captureOutDir, DEPLOY_LOCK_PATH,
+  isCanonicalUrl, resultId, CONFIG_ACTIVE_PATH, configGenerationPath, pageKey, type PageRef,
 } from "../src/models.ts";
 
 // 期待値は shasum で別に求めた値（printf '/a?x=1' | shasum）
@@ -16,6 +17,69 @@ test("pageKey は、パスとクエリの sha1 の先頭 16 桁で、origin と�
 test("pageKey は、非 ASCII のパスをパーセントエンコードした形で数える", () => {
   assert.equal(pageKey("https://www.example.co.jp/会"), "f28514e29b5f5b13");
   assert.equal(pageKey("https://www.example.co.jp/%E4%BC%9A"), "f28514e29b5f5b13");
+});
+
+const canonical = (raw: string, base?: string) => Result.unwrap(canonicalUrl(raw, base));
+
+const BASE = "https://a.example/sitemap.xml";
+// [入力, base, 正規化した値]
+const canonicalCases: readonly (readonly [string, string | undefined, string])[] = [
+  ["https://a.example/%e4%bc%9a?q=%e4%bc%9a", undefined, "https://a.example/%E4%BC%9A?q=%E4%BC%9A"],
+  ["https://a.example/%7Euser/%41%2d%2E%5f?k=%7e%30", undefined, "https://a.example/~user/A-._?k=~0"],
+  ["https://a.example/a%2fb?x=%26y%3d", undefined, "https://a.example/a%2Fb?x=%26y%3D"],
+  ["https://A.Example:443/a?#top", undefined, "https://a.example/a"],
+  ["https://a.example/a?x=1#top", undefined, "https://a.example/a?x=1"],
+  ["https://a.example/会?q=会", undefined, "https://a.example/%E4%BC%9A?q=%E4%BC%9A"],
+  ["  /a/../b?x=1\n", BASE, "https://a.example/b?x=1"],
+  ["\u3000\u00a0/a\ufeff", BASE, "https://a.example/a"],
+  ["https://a.example/%25%34%31", undefined, "https://a.example/%2541"],
+  ["https://a.example/a/%2e%2E/b", undefined, "https://a.example/b"],
+  ["https://a.example/a?x=\\y", undefined, "https://a.example/a?x=\\y"],
+  ["https://bücher.example/ü", undefined, "https://xn--bcher-kva.example/%C3%BC"],
+];
+
+test("canonicalUrl は、%xx の 16 進を大文字にそろえ、非予約文字を表す %xx は戻し、予約文字の %xx は戻さず、フラグメントと空のクエリを落とし、前後の空白を落として base で解決する", () => {
+  for (const [raw, base, expected] of canonicalCases) assert.equal(canonical(raw, base), expected, raw);
+});
+
+test("canonicalUrl は、後ろに 16 進 2 桁が続かない % を含む URL を失敗にする（戻した文字と新しい %xx を作らないため）", () => {
+  for (const raw of ["https://a.example/%4%31", "https://a.example/%%61b", "https://a.example/a%zz", "https://a.example/a?q=50%", "https://a.example/a%"]) {
+    assert.deepEqual(canonicalUrl(raw), Result.fail({ kind: "invalid_url", input: raw }), raw);
+  }
+});
+
+test("canonicalUrl は、http(s) 以外・利用者名かパスワードを持つ・解析できない URL を失敗にする", () => {
+  for (const raw of ["ftp://a.example/a", "javascript:alert(1)", "https://u:p@a.example/a", "https://u@a.example/a", "https://:p@a.example/a", "/relative", "https://"]) {
+    assert.equal(Result.isFailure(canonicalUrl(raw)), true, raw);
+  }
+});
+
+test("canonicalUrl は冪等で、返す値は ASCII だけからなる", () => {
+  for (const [raw, base] of canonicalCases) {
+    const once = canonical(raw, base);
+    assert.equal(canonical(once), once, raw);
+    assert.match(once, /^[\x21-\x7e]+$/, raw);
+  }
+});
+
+test("isCanonicalUrl は、正規化しても変わらない URL だけを真にする", () => {
+  assert.equal(isCanonicalUrl("https://a.example/%E4%BC%9A?q=~"), true);
+  assert.equal(isCanonicalUrl("https://a.example/%e4%bc%9a"), false);
+  assert.equal(isCanonicalUrl("https://a.example/%7E"), false);
+  assert.equal(isCanonicalUrl("https://a.example/a?"), false);
+  assert.equal(isCanonicalUrl("https://a.example/a#x"), false);
+  assert.equal(isCanonicalUrl("https://a.example/a%zz"), false);
+});
+
+test("pageKey は、書き方の違う同じ URL で一致する", () => {
+  assert.equal(pageKey("https://a.example/%e4%bc%9a"), pageKey("https://a.example/%E4%BC%9A"));
+  assert.equal(pageKey("https://a.example/%7Euser"), pageKey("https://a.example/~user"));
+  assert.equal(pageKey("https://a.example/a?q=%7e"), pageKey("https://a.example/a?q=~"));
+});
+
+test("pageKey は、正規化できない URL で例外を投げる", () => {
+  assert.throws(() => pageKey("https://a.example/a%zz"), /正規化できない URL/);
+  assert.throws(() => pageKey("/relative"), /正規化できない URL/);
 });
 
 const page = { siteId: "corphp", env: "prod", role: "anon", viewport: "desktop", pageKey: "0123456789abcdef" } as const satisfies PageRef;
