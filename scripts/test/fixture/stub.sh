@@ -5,6 +5,17 @@ cmd=$(basename "$0")
 echo "$cmd $*" >>"$STUB_LOG"
 digest() { printf 'sha256:%064d' "$1"; }
 
+# vg-tf-admin を借りずに GCP を呼んでいれば、ここで気づけるようにする（ロックの持ち主を読む gcloud config get account だけは借りる前）
+sa=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+if [[ ($cmd == gcloud && "$*" != "config get account") || $cmd == node ]] && [[ ${CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT:-} != "$sa" ]]; then
+  echo "ERROR: vg-tf-admin を借りていません" >&2
+  exit 1
+fi
+if [[ $cmd == terraform && ${GOOGLE_IMPERSONATE_SERVICE_ACCOUNT:-} != "$sa" ]]; then
+  echo "ERROR: vg-tf-admin を借りていません" >&2
+  exit 1
+fi
+
 case $cmd in
   git)
     case $1 in
@@ -31,7 +42,10 @@ case $cmd in
   node)
     sub=$3
     var=STUB_FS_$(echo "$sub" | tr '[:lower:]-' '[:upper:]_')
-    [[ $sub == show && ${!var:-0} == 0 ]] && printf '持ち主: other@example.com  取得時刻: 2026-12-06T10:00:00Z  token: %s\n2026-12-06T10:00:01.123Z\n' "${STUB_LOCK_TOKEN:-abcdef-0001}"
+    # STUB_LOCK_LOST_AT 回目以降の show は、別の人が取り直したロックを返す
+    lock_token=${STUB_LOCK_TOKEN:-abcdef-0001}
+    if [[ $sub == show && -n ${STUB_LOCK_LOST_AT:-} ]] && (($(grep -c ' show$' "$STUB_LOG") >= STUB_LOCK_LOST_AT)); then lock_token=someone-else; fi
+    [[ $sub == show && ${!var:-0} == 0 ]] && printf '持ち主: other@example.com  取得時刻: 2026-12-06T10:00:00Z  token: %s\n2026-12-06T10:00:01.123Z\n' "$lock_token"
     exit "${!var:-0}"
     ;;
   gcloud)
@@ -46,6 +60,10 @@ case $cmd in
       "artifacts docker images describe "*vg-capture*) digest 1 ;;
       "artifacts docker images describe "*) digest 2 ;;
       "storage objects describe "*)
+        [[ -z ${STUB_ACTIVE_ERROR:-} ]] || {
+          echo "ERROR: (gcloud.storage.objects.describe) HTTPError 403: permission denied" >&2
+          exit 1
+        }
         [[ -n ${STUB_ACTIVE:-} ]] || {
           echo "ERROR: (gcloud.storage.objects.describe) gs://p-config/sites/active not found: 404." >&2
           exit 1
@@ -59,6 +77,8 @@ case $cmd in
       "storage cat "*) echo '{"sites":[{"id":"a"},{"id":"gone"}],"mattermostUsers":{}}' ;;
       "storage ls "*) for g in ${STUB_GENERATIONS:-}; do echo "gs://vg-example-123456-config/sites/$g.json"; done ;;
       "storage rm "*) exit "${STUB_RM_RC:-0}" ;;
+      "storage cp "*/sites/active) exit "${STUB_CP_ACTIVE_RC:-0}" ;;
+      "run jobs list "*) printf 'vg-ops\nvg-ingest\nvg-cap-a\nvg-cap-gone\n' ;;
       "run services describe "*)
         echo "{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"image\":\"r/vg-web@$(digest 4)\"}]}}},\"status\":{\"conditions\":[{\"type\":\"Ready\",\"status\":\"${STUB_WEB_READY:-True}\"}],\"latestReadyRevisionName\":\"r2\",\"latestCreatedRevisionName\":\"${STUB_WEB_CREATED:-r2}\",\"traffic\":[{\"latestRevision\":true,\"percent\":${STUB_WEB_PERCENT:-100}}]}}"
         ;;

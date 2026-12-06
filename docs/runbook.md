@@ -93,8 +93,11 @@ terraform -chdir=infra apply -var capture_digest=$Z -var web_digest=$Z \
 
 ### 段 C: 全体の apply（`vg-tf-admin` を借りる）
 
+段 C からは、デプロイ担当が自分の端末で行います（`vg-tf-admin` を借りられるのはデプロイ担当だけのため）。段 B と別の端末なら、1 章の準備をしてから始めます。
+
 ```sh
 export GOOGLE_IMPERSONATE_SERVICE_ACCOUNT=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+terraform -chdir=infra init -backend-config=bucket=vg-example-123456-tfstate
 S=<段 B で控えたスタブのダイジェスト>
 terraform -chdir=infra apply -var capture_digest=$S -var web_digest=$S
 unset GOOGLE_IMPERSONATE_SERVICE_ACCOUNT
@@ -154,6 +157,8 @@ gcloud workflows execute vg-run --location=asia-northeast1 --project=vg-example-
 
 `execute` は実行を作ってすぐ戻るので、待っている 600 秒のあいだに、撮影ジョブの実行の引数、取り消し、Workflows の実行の `ACTIVE` を確かめます。
 
+確かめ終えたら、Firestore の `locks` コレクションに文書が残っていないことを確かめます。スタブは、撮影ジョブを取り消したり待ちの途中で失敗したりすると、自分の書いたロックを消さずに終わります。残っていれば、コンソールから消します（残ったままだと、P2 の撮影がそのサイトで動きません）。
+
 ### 段 E: ベースイメージと最初のデプロイ
 
 1. `scripts/build-base.sh` でベースイメージを作ります。出力された `ARG BASE_DIGEST=...` の行で `packages/capture/Dockerfile` の同じ行を置き換える PR を出し、レビューを経てマージします。
@@ -163,7 +168,7 @@ gcloud workflows execute vg-run --location=asia-northeast1 --project=vg-example-
 
 `terraform destroy` は、次のもので止まります。
 
-- `vg-ops`・`vg-ingest`・`vg-web` の `deletion_protection`、バケットの `force_destroy = false`（中身のあるバケット）
+- `vg-ops`・`vg-ingest`・`vg-web` と Workflows の `vg-run` の `deletion_protection`、バケットの `force_destroy = false`（中身のあるバケット）
 - 監査ログのバケット（P3）はロックするので、プロジェクトを消すまで残ります
 
 ## 3. `mattermost-bot-token`
@@ -201,7 +206,7 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
 | サイト設定・`config/mattermost-users.yaml` だけ | `scripts/deploy.sh --config-only` |
 | IAM・Terraform・`mattermost_token_version` だけ | `scripts/deploy.sh --infra-only` |
 | サイトの追加 | `scripts/deploy.sh --infra-only` で撮影ジョブとサービスアカウントを作ってから、`scripts/deploy.sh --config-only`（`--config-only` だけでは新しいサイトの撮影ジョブが無く、撮影が失敗します） |
-| サイトの削除 | 手元の `config/sites/` からそのサイトの YAML を消し、追加と逆の順に、先に `scripts/deploy.sh --config-only` で今の設定から外してから、`scripts/deploy.sh --infra-only` で撮影ジョブとサービスアカウントを消します（逆にすると、そのあいだの撮影が、撮影ジョブの無いサイトで失敗します） |
+| サイトの削除 | 手元の `config/sites/` からそのサイトの YAML を消し、追加と逆の順に、先に `scripts/deploy.sh --config-only` で今の設定から外してから、`scripts/deploy.sh --infra-only` で撮影ジョブとサービスアカウントを消します（逆にすると、そのあいだの撮影が、撮影ジョブの無いサイトで失敗します）。コードの変更と同じデプロイに含めません（通常のデプロイは撮影ジョブを消してから設定を切り替えるので、疎通確認で止まると、設定にあるのに撮影ジョブの無いサイトが残ります） |
 
 毎日の見守りの時間帯（3:00〜5:00）を避けます。`--unlock` 以外は、ロックを取る前に `vg config build` で手元の設定を確かめるので、`config/mattermost-users.yaml` を含めて設定が正しいことが前提です。
 
@@ -224,6 +229,9 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
 | `--config-only` で、今のイメージの `vg-ops` が `--self-check` に失敗した | イメージは変えていません。今動いている版そのものが壊れているので、直した版をマージして `scripts/deploy.sh` を実行します |
 | vg-web が Ready でない、`vg-ops --self-check` が失敗した（通常のデプロイ） | apply は済んでいて、Job と service はもう新しいイメージで動いています（`sites/active` だけが前の世代のままです）。次の毎日の見守り（3:00）までに、main でその変更を revert するか直した版をマージして、`scripts/deploy.sh` を実行し直します（`--infra-only` は今のイメージ、つまり失敗した版のまま apply するので、戻すのには使えません） |
 | ロックが残りました | 下の「ロックを外す」 |
+| デプロイのロックが外されています・別の人が取り直しています | 誰かが `--unlock` しました。apply の後に止まったときは、Job と service はもう新しいイメージで、`sites/active` は前の世代のままです。ロックの持ち主に確かめてから、`scripts/deploy.sh` を流し直します |
+| `sites/active` の書き込みで `412`（Precondition Failed）などのエラー | 切り替えの直前に別の書き込みがありました。apply は済んでいて、`sites/active` は前の世代のままです。ほかのデプロイが動いていないことを確かめてから、`scripts/deploy.sh` を流し直します |
+| 環境変数 `TF_...` があります | シェルに Terraform の環境変数が残っています。`unset` してから実行し直します |
 | `Error acquiring the state lock`（Terraform） | apply の途中で端末が落ちると、Terraform の state のロックが残ります。表示された Lock ID を、ほかのデプロイ担当が動かしていないことを確かめてから、`GOOGLE_IMPERSONATE_SERVICE_ACCOUNT=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com terraform -chdir=infra force-unlock <Lock ID>` で外します（デプロイのロックとは別のものです） |
 | 古い設定の世代を消せませんでした | デプロイは終わっています。残った世代は次のデプロイが消します |
 

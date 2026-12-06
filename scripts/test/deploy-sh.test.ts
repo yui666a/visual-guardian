@@ -42,14 +42,18 @@ const indexOf = (r: Run, prefix: string) => r.log.findIndex((l) => l.startsWith(
 test("通常のデプロイは、ロック → 確認 → ビルド → 設定の世代 → plan と apply → 疎通確認 → 切り替え → 古い世代の削除 → ロックの解放の順に行う", () => {
   const r = deploy([], { STUB_ACTIVE: "old", STUB_GENERATIONS: `old ${TOKEN} stale failed` });
   assert.equal(r.status, 0, r.stderr);
-  // show は apply の前と切り替えの前に、ロックがまだ自分のものかを確かめる
-  assert.deepEqual(fsCalls(r), [`acquire ${TOKEN} dev@example.com`, "check", "show", "show", `release ${TOKEN}`]);
+  // show は apply の前、切り替えの前、古い世代の削除の前に、ロックがまだ自分のものかを確かめる
+  assert.deepEqual(fsCalls(r), [`acquire ${TOKEN} dev@example.com`, "check", "show", "show", "show", `release ${TOKEN}`]);
   const order = [
     "pnpm vg config build --out /",
     `node <root>/scripts/deploy-firestore.ts vg-example-123456 acquire ${TOKEN}`,
     "node <root>/scripts/deploy-firestore.ts vg-example-123456 check",
+    "docker login -u oauth2accesstoken --password-stdin https://asia-northeast1-docker.pkg.dev",
     "docker build --platform linux/amd64 -f packages/capture/Dockerfile --build-arg BASE_REPO=asia-northeast1-docker.pkg.dev/vg-example-123456/vg",
+    "docker push asia-northeast1-docker.pkg.dev/vg-example-123456/vg/vg-capture:",
     "docker build --platform linux/amd64 -f packages/web/Dockerfile",
+    "docker push asia-northeast1-docker.pkg.dev/vg-example-123456/vg/vg-web:",
+    "gcloud artifacts docker images describe asia-northeast1-docker.pkg.dev/vg-example-123456/vg/vg-capture:",
     "gcloud storage cp --if-generation-match=0 ",
     `terraform -chdir=infra plan -input=false -var capture_digest=${CAPTURE} -var web_digest=${WEB} -out=/`,
     "node <root>/scripts/deploy-firestore.ts vg-example-123456 show",
@@ -120,6 +124,15 @@ test("tfvars が無いか、project_id が読めなければ、理由を出し�
   const missing = spawnSync(join(r.root, "scripts", "deploy.sh"), [], { encoding: "utf8", env: { PATH: `${join(r.root, "bin")}:${process.env.PATH}`, HOME: r.root, STUB_LOG: join(r.root, "stub.log") } });
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /terraform\.tfvars がありません/);
+});
+
+test("Terraform だけが読む環境変数がシェルに残っていれば、ロックを取らずに止める", () => {
+  for (const name of ["TF_VAR_iap_enabled", "TF_CLI_ARGS_plan", "TF_WORKSPACE", "TF_DATA_DIR"]) {
+    const r = deploy([], { [name]: "x" });
+    assert.equal(r.status, 1, name);
+    assert.ok(r.stderr.includes(name), name);
+    assert.deepEqual(fsCalls(r), [], name);
+  }
 });
 
 test("Terraform の override ファイルがあれば、git が無視していてもロックを取らずに止める", () => {
@@ -205,6 +218,36 @@ test("途中でロックが外されていれば、apply せずに止め、理�
     assert.match(r.stderr, message);
     assert.ok(!has(r, "terraform -chdir=infra apply"), JSON.stringify(env));
   }
+});
+
+test("切り替えの後にロックが外されていれば、古い世代を消さずに止める", () => {
+  const r = deploy([], { STUB_ACTIVE: "old", STUB_GENERATIONS: `old ${TOKEN} stale`, STUB_LOCK_LOST_AT: "3" });
+  assert.equal(r.status, 1);
+  assert.ok(r.log.some((l) => l.startsWith("gcloud storage cp ") && l.endsWith("sites/active")));
+  assert.ok(!has(r, "gcloud storage rm "));
+});
+
+test("sites/active の切り替え（CAS）が失敗したら、古い世代を消さずにロックを外して止める", () => {
+  const r = deploy([], { STUB_ACTIVE: "old", STUB_GENERATIONS: `old ${TOKEN} stale`, STUB_CP_ACTIVE_RC: "1" });
+  assert.equal(r.status, 1);
+  assert.ok(!has(r, "gcloud storage rm "));
+  assert.ok(fsCalls(r).includes(`release ${TOKEN}`));
+});
+
+test("sites/active を 404 以外の理由で読めなければ、設定を置かずに止める", () => {
+  const r = deploy(["--config-only"], { STUB_ACTIVE_ERROR: "1" });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /403/);
+  assert.ok(!has(r, "gcloud storage cp "));
+});
+
+test("--config-only は、組にできる「前」があれば止まり、--force なら続ける", () => {
+  const stopped = deploy(["--config-only"], { STUB_ACTIVE: "old", STUB_FS_CHECK: "4" });
+  assert.equal(stopped.status, 1);
+  assert.ok(!has(stopped, "gcloud storage cp "));
+  const forced = deploy(["--config-only", "--force"], { STUB_ACTIVE: "old", STUB_FS_CHECK: "4", STUB_GENERATIONS: `old ${TOKEN}` });
+  assert.equal(forced.status, 0, forced.stderr);
+  assert.ok(forced.log.some((l) => l.startsWith("gcloud storage cp ") && l.endsWith("sites/active")));
 });
 
 test("古い世代を消せなくても、切り替えは済んでいるので警告を出して 0 で終える", () => {

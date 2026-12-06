@@ -100,13 +100,16 @@ for f in infra/*.auto.tfvars infra/*.auto.tfvars.json infra/terraform.tfvars.jso
   [[ ! -e $f ]] || extra+=("$f")
 done
 ((${#extra[@]} == 0)) || die "${extra[*]} があります。Terraform だけが読むので、消してから実行してください"
+# 同じ理由で、シェルに残った Terraform の環境変数（別の workspace・state・変数・引数を読ませる）も止める
+tf_env=$(env | sed -nE 's/^(TF_VAR_[^=]*|TF_CLI_ARGS[^=]*|TF_WORKSPACE|TF_DATA_DIR)=.*/\1/p' | tr '\n' ' ')
+[[ -z $tf_env ]] || die "環境変数 ${tf_env}があります。Terraform だけが読むので、unset してから実行してください"
 tmp=$(mktemp -d)
 token=
 docker_logged_in=0
 finish() {
   local rc=$?
   # 解放の途中の 2 回目の Ctrl-C で、ロックを残したまま案内も出さずに終わらないため
-  trap '' INT TERM
+  trap '' INT TERM HUP
   if ((docker_logged_in)); then docker logout "https://$registry_host" >/dev/null 2>&1 || true; fi
   if [[ -n $token ]] && ! fs release "$token"; then
     echo "deploy.sh: ロックが残りました。scripts/deploy.sh --unlock で外してください" >&2
@@ -117,6 +120,8 @@ finish() {
 }
 trap finish EXIT
 trap 'exit 130' INT TERM
+# 端末を閉じたとき（SIGHUP）もロックを外すため
+trap 'exit 129' HUP
 
 # ロックを取る前に作るのは、ビルドや 60 分の待ちの後に設定の誤りで止まらないため。check ではなく build にするのは、
 # check が通す対応表の欠けやサイトが 0 件の状態も、build なら弾くため
@@ -217,9 +222,10 @@ fi
 # --- 5. terraform apply ---
 if [[ $mode != config-only ]]; then
   if [[ $mode == infra-only ]]; then
-    read_active "$tmp/current.json"
-    diff -u --label "撮影ジョブのあるサイト（sites/active）" --label "手元の config/sites" \
-      <(json_or_empty "$tmp/current.json" | jq -r '.sites[]?.id' | sort) <(jq -r '.sites[].id' "$tmp/sites.json" | sort) || true
+    # sites/active と比べないのは、サイトの追加の途中（撮影ジョブを作った後、設定を切り替える前）に、知らない撮影ジョブの削除を見落とすため
+    gcloud run jobs list --region "$region" --format='value(metadata.name)' >"$tmp/jobs"
+    diff -u --label "今ある撮影ジョブのサイト" --label "手元の config/sites" \
+      <(sed -n 's/^vg-cap-//p' "$tmp/jobs" | sort) <(jq -r '.sites[].id' "$tmp/sites.json" | sort) || true
     image_of() { jq -r '[.. | .image? // empty | strings] | first // empty'; }
     capture_digest=$(gcloud run jobs describe vg-ops --region "$region" --format=json | image_of)
     web_digest=$(gcloud run services describe vg-web --region "$region" --format=json | image_of)
@@ -260,6 +266,8 @@ gcloud storage cp --if-generation-match="$active_generation" "$tmp/active" "$con
 echo "sites/active を $token に切り替えました（直前の世代: ${previous:-無し}）。" >&2
 
 # --- 7. 古い世代の削除（新しい世代と直前の世代を残す） ---
+# --unlock の後に別の人が取り直していれば、その人がいま置いた世代を消さないよう止める
+still_mine
 # 失敗しても 0 で終えるのは、切り替えは済んでいて、やり直すと新しい世代をもう 1 つ作るだけになるため。残った世代は次のデプロイが消す
 if ! gcloud storage ls "$config_bucket/sites/*.json" | (
   failed=0
