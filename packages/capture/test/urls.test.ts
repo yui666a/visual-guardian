@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Result } from "@praha/byethrow";
 import { testSite, type TestSiteInput } from "./site.ts";
-import { collectUrls, isExcluded, normalizeUrl, orderUrls, parseSitemap, sitemapFailureText, type Fetcher, type SitemapFailure } from "../src/urls.ts";
+import { collectUrls, isExcluded, normalizeUrl, orderUrls, parseSitemap, sitemapFailureText, V1_COLLECT, type Fetcher, type SitemapFailure } from "../src/urls.ts";
 
 const BASE = "https://www.example.co.jp/";
 // サイトマップを書かないサイトは kind: app（include だけを撮る）にする。wordpress は既定のサイトマップを取りに行くため
@@ -177,7 +177,78 @@ test("サイトマップの失敗の文は、種類ごとに決まり、転送�
     [{ kind: "not_sitemap", url }, "ページの一覧の形式ではありません"],
     [{ kind: "empty", url }, "このサイトのページが 1 件も載っていません"],
     [{ kind: "too_many_sitemaps", url }, "一覧のファイルが多すぎます"],
-    [{ kind: "too_many_urls", url }, "ページが多すぎます（5,000 件超）"],
+    [{ kind: "too_many_urls", url, count: 5_001 }, "ページが多すぎます（5,000 件超）"],
   ] as const satisfies readonly (readonly [SitemapFailure, string])[];
   for (const [failure, text] of texts) assert.equal(sitemapFailureText(failure), text);
+});
+
+const v1 = (pages: TestSiteInput["pages"], table: Record<string, Response | (() => Response) | Error>, baselines = new Set<string>()) =>
+  collectUrls(site(pages), baselines, fakeFetch(table).fetcher, V1_COLLECT);
+
+test("v1 の収集は、非予約文字の %xx を戻し、ほかの %xx を大文字にし、空のクエリとフラグメントを落とす", async () => {
+  const r = await v1({ sitemap: "/s.xml" }, { [BASE + "s.xml"]: new Response(urlset("/a%7Eb?", "/%e4%bc%9a#top", "/q?x=%2f")) });
+  assert.ok(Result.isSuccess(r));
+  assert.deepEqual(r.value.all.sort(), [BASE + "%E4%BC%9A", BASE + "a~b", BASE + "q?x=%2F"]);
+});
+
+test("v1 の収集は、壊れた % と UTF-8 で 2,048 バイトを超える URL を、数えずに除く", async () => {
+  const long = "/" + "a".repeat(2_048 - BASE.length);
+  const r = await v1({ sitemap: "/s.xml" }, { [BASE + "s.xml"]: new Response(urlset("/ok", "/%4%31", long, long + "b")) });
+  assert.ok(Result.isSuccess(r));
+  assert.deepEqual(r.value.all.sort(), [BASE + "a".repeat(2_048 - BASE.length), BASE + "ok"]);
+  assert.equal(r.value.offOriginCount, 0);
+});
+
+test("v1 の収集は、子サイトマップとページの相対の <loc> を、サイトマップの URL ではなく baseUrl を基準に解決する", async () => {
+  const r = await v1({ sitemap: "/maps/index.xml" }, {
+    [BASE + "maps/index.xml"]: new Response(index("child-a.xml", "/maps/child-b.xml")),
+    [BASE + "child-a.xml"]: new Response(urlset("a")),
+    [BASE + "maps/child-b.xml"]: new Response(urlset("b")),
+  });
+  assert.ok(Result.isSuccess(r));
+  assert.deepEqual(r.value.all.sort(), [BASE + "a", BASE + "b"]);
+});
+
+test("v1 の収集は、読めない子サイトマップを読み飛ばさずにサイトマップの失敗にする。% の壊れた子サイトマップは取得する", async () => {
+  const bad = await v1({ sitemap: "/i.xml" }, { [BASE + "i.xml"]: new Response(index("/ok.xml", "http://[bad")), [BASE + "ok.xml"]: new Response(urlset("/a")) });
+  assert.ok(Result.isFailure(bad));
+  assert.equal(bad.error.kind, "not_sitemap");
+  const percent = await v1({ sitemap: "/i.xml" }, { [BASE + "i.xml"]: new Response(index("/s-%zz.xml")), [BASE + "s-%zz.xml"]: new Response(urlset("/a")) });
+  assert.ok(Result.isSuccess(percent));
+  assert.deepEqual(percent.value.all, [BASE + "a"]);
+});
+
+test("v1 の収集は、基準画像がある URL をパスとクエリで突き合わせ、origin の書き換えの後も先に取る", async () => {
+  const r = await v1({ sitemap: "/s.xml", maxPages: 1 }, { [BASE + "s.xml"]: new Response(urlset("/a", "/b", "/%7ec")) }, new Set(["http://old.example.co.jp/%7Ec"]));
+  assert.ok(Result.isSuccess(r));
+  assert.deepEqual(r.value.selected, [BASE + "~c"]);
+});
+
+test("v1 の収集は、5,000 件の上限を exclude で絞った後に数え、超えたら絞った後の件数を返す", async () => {
+  const locs = [...Array.from({ length: 5_000 }, (_, i) => `/p${i}`), ...Array.from({ length: 10 }, (_, i) => `/tag/${i}`)];
+  const table = { [BASE + "s.xml"]: new Response(urlset(...locs)) };
+  const narrowed = await v1({ sitemap: "/s.xml", exclude: ["/tag/*"], maxPages: 100 }, table);
+  assert.ok(Result.isSuccess(narrowed), "exclude で 5,000 件に絞れば通る");
+  assert.equal(narrowed.value.all.length, 5_000);
+  assert.equal(narrowed.value.skippedCount, 4_900);
+  const overInSitemap = await v1({ sitemap: "/s.xml", exclude: ["/tag/*"] }, { [BASE + "s.xml"]: new Response(urlset(...locs, "/p0", "/p5000")) });
+  assert.ok(Result.isFailure(overInSitemap));
+  assert.partialDeepStrictEqual(overInSitemap.error, { kind: "too_many_urls", count: 5_001 }, "サイトマップを読む途中の打ち切りも、絞った後に数える");
+  const wide = await v1({ sitemap: "/s.xml" }, table);
+  assert.ok(Result.isFailure(wide));
+  assert.partialDeepStrictEqual(wide.error, { kind: "too_many_urls", count: 5_010 });
+});
+
+test("v1 の収集の打ち切りの件数は、exclude・別の origin・重複を除いた後で、include も数える", async () => {
+  const locs = [...Array.from({ length: 5_000 }, (_, i) => `/p${i}`), ...Array.from({ length: 10 }, (_, i) => `/tag/${i}`), ...Array.from({ length: 10 }, (_, i) => `https://other.example/x${i}`), "/p0"];
+  const table = { [BASE + "s.xml"]: new Response(urlset(...locs)) };
+  const r = await v1({ sitemap: "/s.xml", exclude: ["/tag/*"], include: ["/extra", "/tag/z"] }, table);
+  assert.ok(Result.isFailure(r));
+  assert.partialDeepStrictEqual(r.error, { kind: "too_many_urls", count: 5_001 });
+});
+
+test("v1 の収集でも、exclude ですべて除いた後ではなく、サイトマップに同じ origin の URL が無いときだけ empty にする", async () => {
+  const r = await v1({ sitemap: "/s.xml", include: ["/top"], exclude: ["/p/*"] }, { [BASE + "s.xml"]: new Response(urlset("/p/1", "/p/2")) });
+  assert.ok(Result.isSuccess(r));
+  assert.deepEqual(r.value.all, [BASE + "top"]);
 });
