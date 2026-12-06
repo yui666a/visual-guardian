@@ -159,6 +159,11 @@ test("スキーマは、一覧の URL のうち listUrl の形（http(s)・ws(s)
   for (const u of ["javascript:alert(1)", `${BASE}/x?token=secret`, `${BASE}/x#frag`, "https://u:p@www.example.com/x", `${BASE}/\u202ex`, "data:image/png;base64,AAAA", "not a url"]) {
     assertRejected(blockedUrl(u), /blockedRequests\.items\.0\.url: listUrl の形ではない URL/);
   }
+  for (const u of [
+    `${BASE}/<svg/onload=alert(1)>`, `${BASE}/"onclick="alert(1)`, "HTTPS://EVIL.EXAMPLE/", `${BASE}:443/`, "https://evil.example\\@good.example/", `${BASE}/a/../../b`, `${BASE}`,
+  ]) {
+    assertRejected(blockedUrl(u), /blockedRequests\.items\.0\.url: listUrl の形ではない URL/);
+  }
   for (const u of [`${BASE}/x`, "wss://www.example.com/socket", "data:", "blob:", ""]) assertAccepted(blockedUrl(u));
 });
 
@@ -192,7 +197,7 @@ test("capList で上限ちょうどまで切った一覧と、使い切った 7.
   const urls = Array.from({ length: pageCount }, (_, i) => `${BASE}/p${i}`);
   let budget = MANIFEST_LISTS_MAX_BYTES;
   const pages = urls.map((u, i) => {
-    const { capped, bytes } = capList(Array.from({ length: 50 }, () => item), Math.min(LIST_MAX_BYTES, budget));
+    const { capped, bytes } = capList(Array.from({ length: 50 }, () => item), budget);
     budget -= bytes;
     return page(`/p${i}`, { blockedRequests: capped });
   });
@@ -299,7 +304,13 @@ test("取り込みの issues は、先頭 20 件・1 件 200 文字までに切�
   assert.equal(many.length, 20);
 });
 
-test("capList は、50 件か maxBytes のどちらかに達したところで止め、後ろの小さい要素で埋めない", () => {
+test("capList は、残りの予算が 64 KiB より大きくても、1 つの一覧を 64 KiB までにする", () => {
+  const item = { reason: "tracker" as const, method: "GET", url: `${BASE}/${"x".repeat(1_990)}` };
+  const { capped, bytes } = capList(Array.from({ length: 50 }, () => item), MANIFEST_LISTS_MAX_BYTES);
+  assert.ok(bytes <= LIST_MAX_BYTES && capped.items.length < 50);
+});
+
+test("capList は、50 件か残りの予算のどちらかに達したところで止め、後ろの小さい要素で埋めない", () => {
   const items = Array.from({ length: 60 }, (_, i) => i);
   assert.deepEqual(capList(items).capped, { items: items.slice(0, 50), total: 60 });
   const sized = ["a".repeat(10), "b".repeat(30), "c"];
@@ -330,6 +341,10 @@ test("listUrl は、クエリ・フラグメント・利用者名・パスワー
   assert.equal(listUrl("wss://www.example.com/socket?t=1"), "wss://www.example.com/socket");
   assert.equal(listUrl(`${"a".repeat(2_048)}:x`), "");
   assert.equal(listUrl(`${prefix}${pad}yz`).length, 2_048);
+  assert.equal(listUrl(`${BASE}/${"x".repeat(3_000)}`).length, 2_048);
+  const dots = listUrl(`${BASE}${"/.x".repeat(700)}`);
+  assert.ok(dots.startsWith(`${BASE}/.x`) && dots.length <= 2_048, "切った位置が . の区切りに当たっても、URL が scheme だけにならない");
+  assert.equal(listUrl(`https://${"a".repeat(2_039)}:8443/x`), "https:");
 });
 
 test("encodeManifest は、正しい manifest を、取り込みで同じ値に戻る文字列にする", () => {
@@ -352,7 +367,7 @@ test("encodeManifest は、撮影ジョブが書きうる最大の manifest（UR
   const control = (n: number) => "\u0001".repeat(n);
   let budget = MANIFEST_LISTS_MAX_BYTES;
   const pages = urls.slice(0, 600).map((url) => {
-    const { capped, bytes } = capList(Array.from({ length: 50 }, () => control(TEXT_MAX.console)), Math.min(LIST_MAX_BYTES, budget));
+    const { capped, bytes } = capList(Array.from({ length: 50 }, () => control(TEXT_MAX.console)), budget);
     budget -= bytes;
     return { ...page("/"), url, error: control(TEXT_MAX.pageError), console: capped };
   });
