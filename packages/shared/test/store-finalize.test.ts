@@ -308,3 +308,28 @@ emulatorTest("集計しないシャードの形の崩れた result があって�
   assert.ok(outcome.kind === "finalized");
   assert.deepEqual(outcome.summary.needsDecision.visual, ["s1_a"]);
 });
+
+emulatorTest("ロックの runId だけが違っても書かない", async (db) => {
+  await seedIngesting(db);
+  await db.doc("locks/s1_prod").set({ runId: "other-run", workflowExecution: "exec-run" });
+  const created = await fencedCreateResult(testDeps(db), fence(), "r1", resultDoc("new"));
+  assert.ok(Result.isFailure(created) && created.error.kind === "discarded");
+});
+
+emulatorTest("任意の欄が undefined の result と shard も書け、同じ内容の 2 回目は食い違いにならない", async (db) => {
+  await seedIngesting(db);
+  const doc = { ...resultDoc("unconfirmed"), unconfirmedReason: undefined, images: { shot: undefined } };
+  assert.ok(Result.isSuccess(await fencedCreateResult(testDeps(db), fence(), "r1", doc)));
+  assert.ok(Result.isSuccess(await fencedCreateResult(testDeps(db), fence(), "r1", doc)));
+  assert.ok(Result.isSuccess(await fencedWriteShard(testDeps(db), fence(), { status: "ok", ingest: "ok", error: undefined })));
+  assert.deepEqual((await db.doc(`runs/${R}/shards/s1_prod`).get()).data(), { status: "ok", ingest: "ok" });
+});
+
+emulatorTest("取り込みが失敗を書いたシャードは、status が version_changed などでも shard_failed にする", async (db) => {
+  await seedFinalizable(db);
+  await putShard(db, "s1_prod", { status: "version_changed", ingest: "failed" });
+  await putShard(db, "s2_prod", { status: "sitemap_failed", ingest: "failed" });
+  const outcome = await finalizeRun(testDeps(db, { now: () => NOW }), R, "exec-run");
+  assert.ok(outcome.kind === "finalized");
+  assert.deepEqual(outcome.shardFailed, ["s1_prod", "s2_prod"]);
+});

@@ -213,7 +213,7 @@ emulatorTest("基準画像の URL は、隣のサイト（s10）と別の環境�
   await seedBaseline(db, "s1_prod_anon_desktop_cccc", "https://s1.example.co.jp/gone", true);
   await seedBaseline(db, "s1_stg_anon_desktop_dddd", "https://stg.s1.example.co.jp/x");
   await seedBaseline(db, "s10_prod_anon_desktop_eeee", "https://s10.example.co.jp/x");
-  assert.deepEqual(await readBaselineUrls(db, "s1", "prod"), ["https://s1.example.co.jp/a"]);
+  assert.deepEqual(await readBaselineUrls(testDeps(db), "s1", "prod"), ["https://s1.example.co.jp/a"]);
 });
 
 emulatorTest("同じキーの 2 回目の prepare（別の Workflows の実行）は、既にある run の状態を返すだけで何も書かない", async (db) => {
@@ -397,4 +397,12 @@ emulatorTest("記録した基準画像の URL の一覧は、文書 ID の辞書
 
   await db.doc(`runs/${runId}`).update({ baselineUrlCount: { s1: 11 } });
   await assert.rejects(prepareRun(testDeps(db, { capture: fakeCapture() }), daily({ siteId: "s1", runId, execId: "exec-c" }), bundle, DIGEST), /件数とハッシュに合いません/);
+});
+
+emulatorTest("形の崩れた基準画像の文書は飛ばして警告し、prepare を止めない", async (db) => {
+  await seedBaseline(db, "s1_prod_anon_desktop_aaaa", "https://s1.example.co.jp/a");
+  await db.doc("baselines/s1_prod_anon_desktop_bbbb").set({ version: 1 });
+  const deps = testDeps(db);
+  assert.deepEqual(await readBaselineUrls(deps, "s1", "prod"), ["https://s1.example.co.jp/a"]);
+  assert.ok(deps.warnings.includes("baseline_unreadable"));
 });

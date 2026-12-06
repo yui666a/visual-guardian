@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { FieldPath, FieldValue, Timestamp, type DocumentSnapshot, type Firestore, type Transaction } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
-import type { GoogleAuth } from "google-auth-library";
 import { z } from "zod";
 import { captureInputBytes, FIXED_TIME, runKindSchema, type CaptureInput } from "./capture-input.ts";
 import { ALL_SITES, canonicalJson, configHash, envSchema, siteSchema, type Env, type SiteConfig, type SitesBundle } from "./config.ts";
@@ -11,6 +10,8 @@ import {
   type FailReason, type PrepareOutcome, type RejectReason, type ResultCounts, type ResultDoc, type ResultStatus, type Run, type RunKind, type RunState, type RunSummary,
   type Shard, type ShardLock, type ShardStatus,
 } from "./models.ts";
+
+const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 // ---- 外部 API の差し替え口 ----
 
@@ -101,7 +102,7 @@ export async function checkWorkflowLiveness(
   now: Date,
   assumeNotFoundEnded: boolean,
 ): Promise<Liveness> {
-  const result = await workflows.executionState(execId).catch((e: unknown) => ({ kind: "error", message: e instanceof Error ? e.message : String(e) }) as const);
+  const result = await workflows.executionState(execId).catch((e: unknown) => ({ kind: "error", message: messageOf(e) }) as const);
   return workflowLiveness(result, startedAt, now, assumeNotFoundEnded);
 }
 
@@ -119,9 +120,10 @@ const rejectReasonSchema = z.enum([
 const failReasonSchema = z.enum(["cancelled", "timeout", "error"] as const satisfies readonly FailReason[]);
 const shardStatusSchema = z.enum(["ok", "busy", "lock_check_failed", "sitemap_failed", "version_changed", "prereject", "failed"] as const satisfies readonly ShardStatus[]);
 const shardIngestSchema = z.enum(["ok", "failed"]);
+const resultStatusSchema = z.enum(["captured", "unchanged", "changed", "new", "missing", "unconfirmed"] as const satisfies readonly ResultStatus[]);
 const prepareOutcomeKindSchema = z.enum(["created", "existing", "rejected"]);
 type EnumsCovered = [
-  Covers<z.output<typeof runKindSchema>, RunKind>,
+  Covers<z.output<typeof resultStatusSchema>, ResultStatus>,
   Covers<z.output<typeof runStateSchema>, RunState>,
   Covers<z.output<typeof rejectReasonSchema>, RejectReason>,
   Covers<z.output<typeof failReasonSchema>, FailReason>,
@@ -130,7 +132,7 @@ type EnumsCovered = [
   Covers<z.output<typeof prepareOutcomeKindSchema>, PrepareOutcome["outcome"]>,
 ];
 
-// acceptShrink は models.ts の Run にまだ無い欄で、交差型で補う。models.ts を変えないのは、地図で models.ts が contract の範囲のため
+// acceptShrink は models.ts の Run にまだ無い欄なので、交差型で補う
 export const runDocSchema = z.object({
   kind: runKindSchema,
   env: envSchema,
@@ -260,13 +262,13 @@ async function cancelAndWait(deps: Pick<Deps, "jobs" | "warn" | "sleep">, target
   let pending: readonly JobRef[] = cancelled;
   for (let i = 0; pending.length > 0; i++) {
     if (i >= CANCEL_POLL_ATTEMPTS) {
-      throw new AggregateError(errors, `撮影ジョブの取り消しが終わりません: ${pending.map((t) => t.execution).join(", ")}（取り消しの失敗 ${errors.length} 件）`);
+      throw new AggregateError(errors, `撮影ジョブの取り消しが終わりません: ${pending.map((t) => t.execution).join(", ")}（取り消しの失敗: ${errors.map(messageOf).join("; ") || "無し"}）`);
     }
     if (i > 0) await deps.sleep(CANCEL_POLL_MS);
     const done = await Promise.all(pending.map((t) => jobExecutionDone(deps, t.job, t.execution)));
     pending = pending.filter((_, k) => !done[k]);
   }
-  if (errors.length > 0) throw new AggregateError(errors, `撮影ジョブの取り消しに失敗しました（${errors.length} 件）`);
+  if (errors.length > 0) throw new AggregateError(errors, `撮影ジョブの取り消しに失敗しました: ${errors.map(messageOf).join("; ")}`);
 }
 
 const hasRunArg = (e: JobExecution, runId: string): boolean | undefined => executionArgs(e)?.includes(runId);
@@ -328,15 +330,10 @@ async function cancelDuplicates(deps: Deps, runId: string, run: RunDoc, sites: r
 // ---- 共通の後始末 ----
 
 export type CleanupSteps = "all" | "cancel" | "dedupe";
-export type CleanupInput = Readonly<{
-  runId: string;
-  execId: string;
-  steps: CleanupSteps;
-  sites?: readonly string[];
-  skipLiveness?: boolean;
-  assumeNotFoundEnded?: boolean;
-  failReason?: FailReason;
-}>;
+// sites を all で受け付けないのは、指定外のサイトの撮影ジョブを止めないまま、run の全シャードのロックを外してしまうため
+export type CleanupInput =
+  | Readonly<{ runId: string; execId: string; steps: "all"; skipLiveness?: boolean; assumeNotFoundEnded?: boolean; failReason?: FailReason }>
+  | Readonly<{ runId: string; execId: string; steps: Exclude<CleanupSteps, "all">; sites?: readonly string[] }>;
 // 失敗を Result にしないのは、run が無い・持ち主が動いているも、呼び出し側が分岐して扱う正規の結果で失敗ではないため
 export type CleanupOutcome = Readonly<
   | { kind: "missing" }
@@ -374,13 +371,9 @@ const parseJsonOrUndefined = (bytes: Buffer): unknown => {
 export async function cleanupRun(deps: Deps, input: CleanupInput): Promise<CleanupOutcome> {
   const run = parseDoc(runDocSchema, await runRef(deps.db, input.runId).get());
   if (run === undefined) return { kind: "missing" };
-  const sites = input.sites ?? run.siteIds;
-  if (input.steps === "dedupe") {
-    await cancelDuplicates(deps, input.runId, run, sites);
-    return { kind: "done", state: run.state, transitioned: false };
-  }
-  if (input.steps === "cancel") {
-    await cancelCaptureJobs(deps, input.runId, run, sites);
+  if (input.steps !== "all") {
+    const sites = input.sites ?? run.siteIds;
+    await (input.steps === "dedupe" ? cancelDuplicates(deps, input.runId, run, sites) : cancelCaptureJobs(deps, input.runId, run, sites));
     return { kind: "done", state: run.state, transitioned: false };
   }
   let failReason = input.failReason ?? "error";
@@ -389,7 +382,7 @@ export async function cleanupRun(deps: Deps, input: CleanupInput): Promise<Clean
     if (liveness.kind !== "ended") return liveness;
     if (liveness.state === "CANCELLED") failReason = "cancelled";
   }
-  if (run.state !== "finalized" && run.state !== "notified") await cancelCaptureJobs(deps, input.runId, run, sites);
+  if (run.state !== "finalized" && run.state !== "notified") await cancelCaptureJobs(deps, input.runId, run, run.siteIds);
   const rejectReason = run.state === "active" ? await prerejectReason(deps, input.runId, run) : undefined;
   const result = await deps.db.runTransaction(async (tx): Promise<{ state: RunState; transitioned: boolean } | undefined> => {
     const current = parseDoc(runDocSchema, await tx.get(runRef(deps.db, input.runId)));
@@ -420,7 +413,7 @@ export async function unlockSites(
 ): Promise<readonly UnlockSiteOutcome[]> {
   const outcomes: UnlockSiteOutcome[] = [];
   for (const siteId of input.siteIds) {
-    const outcome = await unlockSite(deps, siteId, input).catch((e: unknown) => ({ kind: "error", message: e instanceof Error ? e.message : String(e) }) as const);
+    const outcome = await unlockSite(deps, siteId, input).catch((e: unknown) => ({ kind: "error", message: messageOf(e) }) as const);
     outcomes.push({ siteId, outcome });
   }
   return outcomes;
@@ -485,7 +478,8 @@ export function idempotencyKeyOf(runId: string, siteId: string | undefined): str
 // models.ts の Baseline にまだ url が無いので、ここで読む欄だけを持つ
 const baselineUrlDocSchema = z.object({ url: z.string(), retired: z.boolean().optional() });
 
-export async function readBaselineUrls(db: Firestore, siteId: string, env: Env): Promise<readonly string[]> {
+export async function readBaselineUrls(deps: Pick<Deps, "db" | "warn">, siteId: string, env: Env): Promise<readonly string[]> {
+  const db = deps.db;
   const prefix = `${shardId(siteId, env)}_`;
   const snap = await db
     .collection("baselines")
@@ -493,7 +487,12 @@ export async function readBaselineUrls(db: Firestore, siteId: string, env: Env):
     .where(FieldPath.documentId(), "<", `${shardId(siteId, env)}\``)
     .get();
   // retired を != で絞らないのは、欄の無い文書（普段の基準画像）を返さなくなるため
-  const urls = snap.docs.map((d) => baselineUrlDocSchema.parse(d.data())).filter((b) => b.retired !== true).map((b) => b.url);
+  // 一覧は撮る URL の並べ方にしか使わないので、形の崩れた 1 件で全サイトの prepare を止めず、警告して飛ばす
+  const urls = snap.docs.flatMap((d) => {
+    const parsed = baselineUrlDocSchema.safeParse(d.data());
+    if (!parsed.success) deps.warn("baseline_unreadable", { baselineKey: d.id });
+    return parsed.success && parsed.data.retired !== true ? [parsed.data.url] : [];
+  });
   return [...new Set(urls)].sort();
 }
 
@@ -553,7 +552,7 @@ export async function acquireShardLock(deps: Deps, runId: string, execId: string
     });
     if (tried.kind !== "held") return { ...tried, released };
     if (attempt >= LOCK_ATTEMPTS) return { kind: "busy", released };
-    const freed = await releaseStaleOwner(deps, tried.owner, execId).catch((e: unknown) => ({ kind: "lock_check_failed", reason: e instanceof Error ? e.message : String(e) }) as const);
+    const freed = await releaseStaleOwner(deps, tried.owner, execId).catch((e: unknown) => ({ kind: "lock_check_failed", reason: messageOf(e) }) as const);
     if (freed.kind !== "released") return { ...freed, released };
     released.push({ runId: tried.owner, outcome: freed.outcome });
   }
@@ -598,7 +597,7 @@ export async function prepareRun(
   if (req.kind === "release-after" || req.kind === "update-after") throw new Error(`${req.kind} の prepare は未対応です（組の条件と一緒に作る）`);
   const targets = resolveTargets(req, bundle.sites);
   const urls = new Map<string, readonly string[]>();
-  if (targets.kind === "ok") for (const site of targets.sites) urls.set(site.id, await readBaselineUrls(deps.db, site.id, req.env));
+  if (targets.kind === "ok") for (const site of targets.sites) urls.set(site.id, await readBaselineUrls(deps, site.id, req.env));
 
   const decided = await deps.db.runTransaction(async (tx): Promise<Decided> => {
     const outcomeRef = deps.db.collection("prepareOutcomes").doc(req.execId);
@@ -772,6 +771,16 @@ export type FenceDiscarded = Readonly<{ kind: "discarded" }>;
 // status と ingest を必須にするのは、途中で落ちたシャードが成功に見えないよう、2 つを同じ書き込みで書くため
 export type IngestedShard = Shard & Readonly<{ status: ShardStatus; ingest: "ok" | "failed" }>;
 
+// Firestore は undefined を書けず、読み戻した文書にはそのキーが無いので、書く前と比べる前に落とす
+function withoutUndefined(value: object): Record<string, unknown> {
+  const strip = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(strip);
+    if (v === null || typeof v !== "object" || Object.getPrototypeOf(v) !== Object.prototype) return v;
+    return Object.fromEntries(Object.entries(v).flatMap(([k, e]) => (e === undefined ? [] : [[k, strip(e)]])));
+  };
+  return Object.fromEntries(Object.entries(value).flatMap(([k, e]) => (e === undefined ? [] : [[k, strip(e)]])));
+}
+
 export async function fencedCreateResult(deps: Pick<Deps, "db">, fence: IngestFence, resultId: string, doc: ResultDoc): Result.ResultAsync<void, FencedWriteError> {
   // 別のシャードの結果を自分のフェンスで書くと、そのシャードの集計に数えられてしまうので、境界でも確かめる
   if (shardId(doc.siteId, doc.env) !== fence.shard) return Result.fail({ kind: "wrong_shard" });
@@ -779,18 +788,19 @@ export async function fencedCreateResult(deps: Pick<Deps, "db">, fence: IngestFe
   return deps.db.runTransaction(async (tx): Result.ResultAsync<void, FencedWriteError> => {
     if (!(await fenceHolds(deps.db, tx, fence))) return Result.fail({ kind: "discarded" });
     const existing = await tx.get(ref);
+    const clean = withoutUndefined(doc);
     if (!existing.exists) {
-      tx.create(ref, doc);
+      tx.create(ref, clean);
       return Result.succeed(undefined);
     }
-    return isDeepStrictEqual(existing.data(), doc) ? Result.succeed(undefined) : Result.fail({ kind: "conflict" });
+    return isDeepStrictEqual(existing.data(), clean) ? Result.succeed(undefined) : Result.fail({ kind: "conflict" });
   });
 }
 
 export async function fencedWriteShard(deps: Pick<Deps, "db">, fence: IngestFence, data: IngestedShard): Result.ResultAsync<void, FenceDiscarded> {
   return deps.db.runTransaction(async (tx): Result.ResultAsync<void, FenceDiscarded> => {
     if (!(await fenceHolds(deps.db, tx, fence))) return Result.fail({ kind: "discarded" });
-    tx.set(shardRef(deps.db, fence.runId, fence.shard), data);
+    tx.set(shardRef(deps.db, fence.runId, fence.shard), withoutUndefined(data));
     return Result.succeed(undefined);
   });
 }
@@ -805,7 +815,7 @@ const FINALIZE_ATTEMPTS = 3;
 const resultCountSchema = z.object({
   siteId: z.string(),
   env: envSchema,
-  status: z.enum(["captured", "unchanged", "changed", "new", "missing", "unconfirmed"] as const satisfies readonly ResultStatus[]),
+  status: resultStatusSchema,
   healthIssues: z.array(z.unknown()),
   carriedFrom: z.string().optional(),
 });
@@ -913,7 +923,8 @@ export async function finalizeRun(deps: Pick<Deps, "db" | "now">, runId: string,
       tx.update(runRef(deps.db, runId), { state: "finalized", completedAt: FieldValue.serverTimestamp(), ...(stgVersionBefore === undefined ? {} : { stgVersionBefore }) });
       const failedShardIds = current.shards.filter((id) => {
         const s = now[id];
-        return s === undefined || (!NOT_SHARD_FAILURES.has(s.status) && !countable(s));
+        // 取り込みが失敗を書いたシャードは、status が何であれ取り込みの失敗として知らせる
+        return s === undefined || s.ingest === "failed" || (!NOT_SHARD_FAILURES.has(s.status) && !countable(s));
       });
       return {
         kind: "finalized",
@@ -985,7 +996,6 @@ const NOTIFY_RESEND_AFTER_MS = 60 * 60 * 1000;
 
 export type ResendReport = Readonly<{ runId: string; result: "notified" | "failed" | "gave_up" | "skipped" | "error"; error?: string }>;
 
-const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 // 1 つの run の記録の失敗で残りの run の送り直しを止めない。送れた後の記録の失敗を送信の失敗として数えないよう、送信と記録の try を分ける
 export async function resendNotifications(
@@ -1009,7 +1019,9 @@ async function resendOne(
   send: (runId: string, run: RunDoc) => Promise<void>,
 ): Promise<ResendReport | undefined> {
   const summary = parseDoc(runSummaryNotifyDocSchema, await deps.db.collection("runSummaries").doc(runId).get());
-  if (summary?.notifyFailed === true) return undefined;
+  // 集計の記録が無いと、送れても通知済みにも失敗の回数にも記録できず、毎回送り直すことになる
+  if (summary === undefined) return { runId, result: "error", error: `runSummaries/${runId} がありません` };
+  if (summary.notifyFailed === true) return undefined;
   const run = runDocSchema.parse(data);
   const sent = await send(runId, run).then(
     () => undefined,
@@ -1022,16 +1034,24 @@ async function resendOne(
 }
 
 const prodSiteIds = (sites: readonly SiteConfig[]): readonly string[] => sites.filter((s) => s.environments.prod !== undefined).map((s) => s.id);
-const isCompleted = (r: RunDoc): boolean => r.state === "finalized" || r.state === "notified";
+const isCompleted = (r: Pick<RunDoc, "state">): boolean => r.state === "finalized" || r.state === "notified";
 
-async function dailyRunsSince(db: Firestore, from: Date): Promise<readonly (RunDoc & { id: string })[]> {
-  const snap = await db.collection("runs").where("kind", "==", "daily").where("startedAt", ">=", Timestamp.fromDate(from)).get();
-  return snap.docs.map((d) => ({ id: d.id, ...runDocSchema.parse(d.data()) }));
+const dailyRunSummarySchema = z.object({ siteIds: z.array(z.string()), state: runStateSchema, startedAt: timestampSchema });
+type DailyRun = Readonly<{ id: string } & z.output<typeof dailyRunSummarySchema>>;
+
+// 読めない文書を数えないのは、揃っていない側（アラートが鳴る側）に倒すため。1 件の不備で確認全体を止めない
+async function dailyRunsSince(deps: Pick<Deps, "db" | "warn">, from: Date): Promise<readonly DailyRun[]> {
+  const snap = await deps.db.collection("runs").where("kind", "==", "daily").where("startedAt", ">=", Timestamp.fromDate(from)).get();
+  return snap.docs.flatMap((d) => {
+    const parsed = dailyRunSummarySchema.safeParse(d.data());
+    if (!parsed.success) deps.warn("run_unreadable", { runId: d.id });
+    return parsed.success ? [{ id: d.id, ...parsed.data }] : [];
+  });
 }
 
-export async function missingDailySites(deps: Pick<Deps, "db" | "now">, sites: readonly SiteConfig[]): Promise<readonly string[]> {
+export async function missingDailySites(deps: Pick<Deps, "db" | "now" | "warn">, sites: readonly SiteConfig[]): Promise<readonly string[]> {
   const today = jstDayStart(deps.now());
-  const covered = new Set((await dailyRunsSince(deps.db, today)).filter(isCompleted).flatMap((r) => r.siteIds));
+  const covered = new Set((await dailyRunsSince(deps, today)).filter(isCompleted).flatMap((r) => r.siteIds));
   return prodSiteIds(sites).filter((id) => !covered.has(id));
 }
 
@@ -1039,10 +1059,10 @@ const REPEAT_DAYS = 3;
 
 export type RepeatedFailures = Readonly<{ sitemapFailed: readonly string[]; loginFailed: readonly Readonly<{ siteId: string; roleId: string }>[] }>;
 
-export async function repeatedFailures(deps: Pick<Deps, "db" | "now">, sites: readonly SiteConfig[]): Promise<RepeatedFailures> {
+export async function repeatedFailures(deps: Pick<Deps, "db" | "now" | "warn">, sites: readonly SiteConfig[]): Promise<RepeatedFailures> {
   const now = deps.now();
   const days = Array.from({ length: REPEAT_DAYS }, (_, i) => jstDayStart(now, -i).getTime());
-  const runs = (await dailyRunsSince(deps.db, jstDayStart(now, 1 - REPEAT_DAYS))).filter(isCompleted);
+  const runs = (await dailyRunsSince(deps, jstDayStart(now, 1 - REPEAT_DAYS))).filter(isCompleted);
   const sitemapFailed: string[] = [];
   const loginFailed: { siteId: string; roleId: string }[] = [];
   for (const siteId of prodSiteIds(sites)) {
@@ -1092,7 +1112,11 @@ export function workflowsApi(where: GcpLocation & Readonly<{ workflow: string }>
 export type HttpRequest = (opts: Readonly<{ url: string; method: "GET" | "POST"; data?: unknown }>) => Promise<Readonly<{ status: number; data: unknown }>>;
 
 /** GoogleAuth で認証した HTTP の要求。状態コードは呼び出し側で見るので、2xx 以外でも例外にしない */
-export const googleAuthRequest = (auth: Readonly<{ request: GoogleAuth["request"] }>): HttpRequest => async (opts) => {
+export type AuthorizedClient = Readonly<{
+  request(opts: { url: string; method: "GET" | "POST"; data?: unknown; validateStatus: (status: number) => boolean }): Promise<{ status: number; data: unknown }>;
+}>;
+
+export const googleAuthRequest = (auth: AuthorizedClient): HttpRequest => async (opts) => {
   const res = await auth.request({ ...opts, validateStatus: () => true });
   return { status: res.status, data: res.data };
 };

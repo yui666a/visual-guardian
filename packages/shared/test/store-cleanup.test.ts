@@ -274,3 +274,20 @@ emulatorTest("dedupe は、引数が読めない実行を取り消さず、重�
   assert.deepEqual(jobs.cancelled, []);
   assert.ok(deps.warnings.includes("job_args_unreadable"));
 });
+
+emulatorTest("all の後始末で撮影ジョブの取り消しが失敗すれば、run もロックもそのままにして例外にする", async (db) => {
+  await seedRun(db, R, { jobExecutions: { s1: "vg-cap-s1-a" } });
+  await seedLock(db, "s1_prod", R);
+  const jobs = fakeJobs({ "vg-cap-s1": [running("vg-cap-s1-a", [R])] });
+  const api: JobsApi = { ...jobs.api, cancel: () => Promise.reject(new Error("PERMISSION_DENIED")) };
+  await assert.rejects(cleanupRun(testDeps(db, { jobs: api }), { runId: R, execId: "exec-run", steps: "all" }), /PERMISSION_DENIED/);
+  assert.equal((await readRun(db)).state, "active");
+  assert.equal(await lockExists(db, "s1_prod"), true);
+});
+
+emulatorTest("Workflows が完全なリソース名で記録した撮影ジョブの実行名でも、その実行名のフォルダの manifest を読む", async (db) => {
+  const runId = "ui-s1-release-after-full";
+  await seedRun(db, runId, { kind: "release-after", env: "stg", shards: ["s1_stg"], jobExecutions: { s1: "projects/p/locations/l/jobs/vg-cap-s1/executions/vg-cap-s1-a" } });
+  const capture = fakeCapture({ [manifestAt(runId)]: JSON.stringify({ status: "prereject", error: "bad_version" }) });
+  assert.deepEqual(await cleanupRun(testDeps(db, { capture }), { runId, execId: "exec-run", steps: "all" }), { kind: "done", state: "rejected", transitioned: true });
+});

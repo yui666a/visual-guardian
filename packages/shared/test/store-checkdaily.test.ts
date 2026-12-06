@@ -8,7 +8,7 @@ import type { GoogleAuth } from "google-auth-library";
 import { parseSite, type SiteConfig } from "../src/config.ts";
 import {
   captureBucketApi, cleanupActiveRuns, cloudRunJobsApi, googleAuthRequest, jstDayStart, missingDailySites, repeatedFailures, resendNotifications,
-  runDocSchema, workflowsApi, type ExecutionsClientLike, type GcsBucketLike, type HttpRequest,
+  runDocSchema, workflowsApi, type AuthorizedClient, type ExecutionsClientLike, type GcsBucketLike, type HttpRequest,
 } from "../src/store.ts";
 import { emulatorTest } from "./emulator.ts";
 import { fakeJobs, fakeWorkflows, running, seedLock, seedRun, testDeps } from "./store-fakes.ts";
@@ -247,4 +247,32 @@ test("capture バケットのアダプタは、無ければ not_found、大き�
   assert.deepEqual(await api.read("gzip", 5), { kind: "too_large" });
   assert.deepEqual(await api.read("lying", 5), { kind: "too_large" });
   assert.deepEqual(bucket.downloads, ["ok@1 decompress=false", "lying@1 decompress=false"]);
+});
+
+emulatorTest("読めない run 文書は数えずに警告し、揃っていない側に倒す", async (db) => {
+  await seedRun(db, "daily-20260110-1", { siteIds: ["s1", "s2"], state: "notified", startedAt: jst("2026-01-10T03:00:00") });
+  await db.doc("runs/ops-broken").set({ kind: "daily", startedAt: jst("2026-01-10T04:00:00"), siteIds: "s1" });
+  const deps = testDeps(db, { now: () => NOW });
+  assert.deepEqual(await missingDailySites(deps, SITES), []);
+  assert.ok(deps.warnings.includes("run_unreadable"));
+});
+
+emulatorTest("集計の記録が無い run には送らず error にする", async (db) => {
+  await seedRun(db, "nosummary", { state: "finalized", completedAt: Timestamp.fromMillis(NOW.getTime() - 2 * 60 * 60 * 1000) });
+  const sent: string[] = [];
+  const reports = await resendNotifications(testDeps(db, { now: () => NOW }), async (runId) => void sent.push(runId));
+  assert.deepEqual(sent, []);
+  assert.deepEqual(reports.map((r) => r.result), ["error"]);
+});
+
+test("GoogleAuth の要求は、2xx 以外でも例外にせず状態コードを返すように頼む", async () => {
+  const seen: unknown[] = [];
+  const auth: AuthorizedClient = {
+    request: async (opts) => {
+      seen.push(opts.validateStatus(404));
+      return { status: 404, data: { error: "not found" } };
+    },
+  };
+  const res = await googleAuthRequest(auth)({ url: "https://run.googleapis.com/x", method: "GET" });
+  assert.deepEqual([res.status, seen], [404, [true]]);
 });
