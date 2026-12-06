@@ -256,7 +256,7 @@ const ARGV = [
   `["cleanup", "--run=" + runId, "--sites=" + siteId, "--exec=" + execId, "--steps=cancel"]`,
 ];
 
-test("Job に渡す args は、ほかのレーンとの契約（仕様 5 章）の並びだけ", { todo: "ステップ 3b" }, () => {
+test("Job に渡す args は、ほかのレーンとの契約（仕様 5 章）の並びだけ", () => {
   const got = new Set([...callArgs("launch"), ...callArgs("run_ops")].map((a) => expr(String(a.argv))).filter((e) => e !== "argv"));
   assert.deepEqual([...got].sort(), [...ARGV].sort());
 });
@@ -307,7 +307,7 @@ test("Job の起動は args と taskCount だけを上書きし、環境変数�
   assert.equal(asObj(runs[0]!.connector_params).skip_polling, true);
 });
 
-test("ポーリングは、撮影 4 時間・取り込み 2 時間・vg-ops 3 時間 10 分・取り消しの確認 10 分で切れる", { todo: "ステップ 3b" }, () => {
+test("ポーリングは、撮影 4 時間・取り込み 2 時間・vg-ops 3 時間 10 分・取り消しの確認 10 分で切れる", () => {
   const got = callArgs("wait").map((a) => `${a.intervalSeconds}x${a.maxPolls}`).sort();
   assert.deepEqual(got, ["10x1140", "10x60", "30x240", "30x480"]);
 });
@@ -329,6 +329,24 @@ test("Execution の終わりは、completionTime か Completed の終わりの�
   assert.ok(callArgs("is_done").length >= 1 && calls("is_done").every(({ sub }) => sub === "wait"), "終わりの判定は wait だけが is_done で行う");
 });
 
+test("例外の code は、同じ switch の前の条件で型を確かめてから比べる（整数と文字列の比較は例外になる）", () => {
+  const uses = (text: string): string[] =>
+    [...text.replace(/get_type\(map\.get\(\w+, "code"\)\)/g, "").matchAll(/map\.get\((\w+), "code"\)/g)].map((m) => m[1]!);
+  for (const sub of subworkflows) {
+    for (const { body } of bodies(sub)) {
+      if ("condition" in body) continue;
+      const checked = new Set<string>();
+      for (const c of asList(body.switch).map(asObj)) {
+        const cond = String(c.condition);
+        if (/map\.get\(\w+, "code"\)/.test(cond)) for (const v of uses(cond)) assert.ok(checked.has(v), `${sub}: ${cond}`);
+        for (const [, v] of cond.matchAll(/get_type\(map\.get\((\w+), "code"\)\)/g)) checked.add(v!);
+      }
+      const rest = JSON.stringify({ ...body, switch: undefined, steps: undefined, try: undefined, except: undefined, for: undefined, parallel: undefined });
+      assert.ok(!/map\.get\(\w+, \\"code\\"\)/.test(rest), `${sub}: switch の外で code を読む ${rest}`);
+    }
+  }
+});
+
 test("Firestore の読み取りは、いつも mask.fieldPaths で絞る", () => {
   const gets = callArgs("googleapis.firestore.v1.projects.databases.documents.get");
   assert.ok(gets.length >= 1);
@@ -340,7 +358,7 @@ test("Firestore の読み取りは、いつも mask.fieldPaths で絞る", () =>
 
 const WRITES = ["ingestShards", "ingestExecution", "jobExecution", '${"jobExecutions.`" + siteId + "`"}'];
 
-test("Firestore に書くのは仕様 5 章の 4 つのフィールドだけで、どの書き込みも updateMask と exists を付ける", { todo: "ステップ 3b" }, () => {
+test("Firestore に書くのは仕様 5 章の 4 つのフィールドだけで、どの書き込みも updateMask と exists を付ける", () => {
   const writes = [
     ...callArgs("googleapis.firestore.v1.projects.databases.documents.patch"),
     ...callArgs("googleapis.firestore.v1.projects.databases.documents.commit").flatMap((a) => asList(asObj(a.body).writes).map(asObj)),
@@ -355,7 +373,7 @@ test("Firestore に書くのは仕様 5 章の 4 つのフィールドだけで�
   assert.deepEqual([...fields].sort(), [...WRITES].sort());
 });
 
-test("枝の except は、408・429 以外の 4xx の起動の失敗（launch_rejected）だけを記録して進み、それ以外の cleanup の失敗は外に出す", { todo: "ステップ 3b" }, () => {
+test("枝の except は、408・429 以外の 4xx の起動の失敗（launch_rejected）だけを記録して進み、それ以外の cleanup の失敗は外に出す", () => {
   const launchTry = tryOf("capture_site", "launch");
   assert.ok(launchTry, "launch だけを囲む try がある");
   assert.deepEqual(tryCalls(launchTry.body), ["launch"]);
