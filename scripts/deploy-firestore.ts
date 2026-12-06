@@ -2,11 +2,14 @@
 // 使い方: node scripts/deploy-firestore.ts <project> <acquire|release|show|delete-if|check|wait-idle> [引数]
 import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
+import type { RunKind } from "../packages/shared/src/models.ts";
 
 export const EXIT = { ok: 0, failed: 1, held: 2, absent: 3, found: 4, timeout: 5, changed: 6 } as const;
 
-const LOCK = "systemLocks/deploy";
-const BEFORE_KINDS = ["release-before", "update-before"] as const;
+// models.ts の DEPLOY_LOCK_PATH を実行時に import しないのは、ルートの scripts が @vg/shared に依存せず、デプロイの道具を
+// packages の変更から切り離すため。値の一致は scripts/test/deploy-firestore.test.ts で確かめる
+export const LOCK = "systemLocks/deploy";
+const BEFORE_KINDS = ["release-before", "update-before"] as const satisfies readonly RunKind[];
 const BEFORE_TTL_MS = 24 * 60 * 60 * 1000;
 const IDLE_LIMIT_MS = 60 * 60 * 1000;
 const IDLE_POLL_MS = 30 * 1000;

@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
+import { EXAMPLE_SITE_FILE } from "../../packages/shared/src/config.ts";
+import { DEPLOY_LOCK_PATH } from "../../packages/shared/src/models.ts";
 import {
   EXIT,
+  LOCK,
   acquire,
   check,
   deleteIf,
@@ -411,4 +416,13 @@ test("main はサブコマンドの引数の数が違えば例外にする", asy
   await assert.rejects(main(["p", "nope"], d), /知らないサブコマンド/);
   await assert.rejects(main([], d), /使い方/);
   assert.equal(await main(["p", "show"], d), EXIT.absent);
+});
+
+test("デプロイのロックの文書は、prepare が読む models.ts の DEPLOY_LOCK_PATH と同じ", () => {
+  assert.equal(LOCK, DEPLOY_LOCK_PATH);
+});
+
+test("Terraform が撮影ジョブを作らないサンプルのファイル名は、vg config build が除く EXAMPLE_SITE_FILE と同じ", () => {
+  const main = readFileSync(join(import.meta.dirname, "..", "..", "infra", "main.tf"), "utf8");
+  assert.ok(main.includes(`if f != "${EXAMPLE_SITE_FILE}"`));
 });
