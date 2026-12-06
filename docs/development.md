@@ -27,7 +27,7 @@ pnpm workspace で、3 つのパッケージに分けている。
 tsconfig の `paths` は使わない。Node が解釈しないためである。
 
 - `packages/shared`：撮影ジョブ・取り込み・画面で共通に使うもの
-- `packages/capture`：ブラウザを動かす撮影。`src/poc/` は POC のコマンド（`pnpm vg`・`pnpm check:config`）だけが使うもの
+- `packages/capture`：ブラウザを動かす撮影。`src/poc/` は POC のコマンド（`pnpm vg`）だけが使うもの
 - `packages/web`：画面
 
 各パッケージの中は、処理の段階ごとに 1 ファイルにしている。
@@ -35,7 +35,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 
 | ファイル | 役割 | 入出力 |
 |---|---|---|
-| `shared/src/config.ts` | サイト設定のスキーマと読み込み | ファイルを読む |
+| `shared/src/config.ts` | サイト設定と Mattermost の対応表のスキーマ、読み込み、本番の設定（`sites.json`）の組み立て | ファイルを読む |
 | `shared/src/diff.ts` | 2 枚の画像の比較と、変化の領域の算出 | 無し |
 | `shared/src/missing-file.ts` | ファイルかフォルダが無い（ENOENT）例外かどうかの判定 | 無し |
 | `shared/src/assert-never.ts` | 判別共用体の枝を全て扱ったことを確かめる関数 | 無し |
@@ -51,8 +51,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `capture/src/poc/store.ts` | `data/` の置き場所、基準画像、採用（adopt） | ファイルを読み書きする |
 | `capture/src/poc/report.ts` | 結果の画面（`report.html`）の組み立て | 無し |
 | `capture/src/poc/notify.ts` | 通知の文と終了コード、Mattermost への投稿 | 通信する、標準出力 |
-| `capture/src/poc/cli.ts` | コマンドの入口 | ファイルを読み書きする、ブラウザ、通信する、標準出力 |
-| `capture/src/poc/check-config.ts` | サイト設定を検証するコマンドの入口 | ファイルを読む、標準出力 |
+| `capture/src/poc/cli.ts` | コマンドの入口（`run`・`adopt`・`config check`・`config build`） | ファイルを読み書きする、ブラウザ、通信する、標準出力 |
 
 テストは各パッケージの `test/` に置く（`capture/test/poc/` は `src/poc/` のテスト）。
 

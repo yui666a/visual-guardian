@@ -1,7 +1,8 @@
+import { writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 import { join } from "node:path";
 import { Result } from "@praha/byethrow";
-import { loadSiteById, siteErrorText, SITES_DIR } from "@vg/shared/config";
+import { buildBundle, bundleErrorText, checkConfig, checkPassed, loadSiteById, MATTERMOST_USERS_PATH, siteErrorText, SITES_DIR, type ConfigCheck } from "@vg/shared/config";
 import { buildMessage, exitCode, notify, notifyEnvErrorText, parseNotifyEnv } from "./notify.ts";
 import { RunId, runIdErrorText } from "./run-id.ts";
 import { runSite } from "./run.ts";
@@ -10,10 +11,14 @@ import { adopt, adoptErrorText, runDir } from "./store.ts";
 
 const USAGE = `使い方:
   pnpm vg run --site <id>                   撮って比べ、report.html を作り、通知する
-  pnpm vg adopt --site <id> --run <runId>   その実行の新しいページと変化ありを基準画像にする`;
+  pnpm vg adopt --site <id> --run <runId>   その実行の新しいページと変化ありを基準画像にする
+  pnpm vg config check [--sites <dir>] [--users <path>]
+                                            サイト設定と Mattermost の対応表を検証する
+  pnpm vg config build --out <path> [--sites <dir>] [--users <path>]
+                                            検証して、本番の設定（sites.json）を書く`;
 
-const { positionals, values } = parseArgs({ allowPositionals: true, options: { site: { type: "string" }, run: { type: "string" } } });
-const [command] = positionals;
+const { positionals, values } = parseArgs({ allowPositionals: true, options: { site: { type: "string" }, run: { type: "string" }, sites: { type: "string" }, users: { type: "string" }, out: { type: "string" } } });
+const [command, subcommand] = positionals;
 
 // run のフォルダを作る前に止まったときは、途中で止まった run が無いので、やり直しの案内を出さない
 let runStarted = false;
@@ -50,8 +55,32 @@ async function main(): Promise<void> {
     const r = await adopt(site.id, runId.value);
     if (Result.isFailure(r)) return stop(adoptErrorText(r.error));
     console.log(`基準画像を ${r.value.adopted} 件採用し、${r.value.removed} 件外しました。この adopt を始める直前の状態は ${r.value.backup} にあります。`);
+  } else if (command === "config" && positionals.length === 2 && subcommand === "check") {
+    const check = await checkConfigAndPrint("対応表は空として扱います");
+    process.exitCode = checkPassed(check) ? 0 : 1;
+  } else if (command === "config" && positionals.length === 2 && subcommand === "build" && values.out) {
+    const bundle = buildBundle(await checkConfigAndPrint("本番の設定は作りません"));
+    if (Result.isFailure(bundle)) return stop(bundleErrorText(bundle.error));
+    await writeFile(values.out, JSON.stringify(bundle.value, null, 2) + "\n");
+    console.log(`${values.out} に ${bundle.value.sites.length} サイトを書きました`);
   } else {
     console.error(USAGE);
     process.exitCode = 2;
   }
+}
+
+async function checkConfigAndPrint(whenUsersMissing: string): Promise<ConfigCheck> {
+  const sitesDir = values.sites ?? SITES_DIR;
+  const usersPath = values.users ?? MATTERMOST_USERS_PATH;
+  const c = await checkConfig(sitesDir, usersPath);
+  if (c.sites === undefined) console.error(`NG   ${sitesDir} を読めません`);
+  else if (c.sites.length === 0) console.error(`NG   ${sitesDir} にサイト設定（*.yaml）がありません`);
+  for (const s of c.sites ?? []) {
+    if (s.kind === "ok") console.log(`ok   ${s.file}`);
+    else console.error(`NG   ${s.file}\n${s.text}`);
+  }
+  if (c.users.kind === "ok") console.log(`ok   ${usersPath}`);
+  else if (c.users.kind === "missing") console.log(`--   ${usersPath} がありません（${whenUsersMissing}）`);
+  else console.error(`NG   ${usersPath}\n${c.users.text}`);
+  return c;
 }

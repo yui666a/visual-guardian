@@ -8,7 +8,7 @@
   "scripts": {
     "test": "node --test 'packages/*/test/**/*.test.ts' 'scripts/test/**/*.test.ts'",
     "typecheck": "tsc --noEmit",
-    "check:config": "node packages/capture/src/poc/check-config.ts",
+    "check:config": "node packages/capture/src/poc/cli.ts config check",
     "vg": "node packages/capture/src/poc/cli.ts"
   },
   "devDependencies": {

@@ -21,6 +21,21 @@ pnpm check:config
 
 POC が撮るのは `environments.prod`（本番）だけです。基準画像をサイトごとに 1 組しか持たず、環境で分けていないためです。`prod` の無いサイトは、撮る前に止まります。v1 の項目のうち、`roles`（ログイン）、`basicAuthSecret`、`versionUrl`・`versionHeader`、`apiOrigins`・`expectedErrors`、`allowPost`、`keepAllImages`、`notify` は、POC では使いません。`roles` を書いたサイトも、ログインせずに撮ります。
 
+`example.yaml` はサンプルです。`pnpm check:config` では検証しますが、本番の設定（下の `config build` の出力）には入れません。そのため `example` はサイト id に使えません。
+
+`pnpm check:config` は `pnpm vg config check` と同じです。`--sites <dir>` と `--users <path>` で、読む場所を変えられます。
+
+### Mattermost の対応表
+
+v1 は、Mattermost でメールから利用者を引けないサーバーのとき、`config/mattermost-users.yaml` の対応表で本人あての DM の宛先を決めます。社員のメールが入るので、git の管理から外しています。
+
+```yaml
+users:
+  someone@example.com: abcdefghijklmnopqrstuvwxyz   # Mattermost の利用者 ID（英小文字と数字 26 文字）
+```
+
+対応表が無くても `pnpm check:config` は通ります。デプロイで使う `pnpm vg config build --out <path>` の出力には社員のメールと全サイトの設定が入るので、リポジトリの外（`mktemp` で作った場所など）に書きます（リポジトリのルートの `sites.json` は `.gitignore` で外しています）。`config build` は、対応表が無いと失敗します。対応表を持たない端末からデプロイして、本番の対応表が空に置き換わらないためです。空でよいときは `users: {}` と書いたファイルを置きます。
+
 ### POC の書式の設定を移す
 
 v1 の書式では、`baseUrl` を環境ごとに書き、`kind` と `dataClass` が必須になりました。POC の書式のままの設定は `pnpm check:config` で弾かれるので、次のように書き換えます。

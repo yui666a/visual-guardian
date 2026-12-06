@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Result } from "@praha/byethrow";
-import { loadSite, loadSiteById, parseSite, secretName, siteErrorText, type LoadSiteByIdError, type SiteConfig, type SiteInput } from "../src/config.ts";
+import { buildBundle, loadSite, loadSiteById, parseSite, secretName, siteErrorText, type ConfigCheck, type LoadSiteByIdError, type SiteConfig, type SiteInput } from "../src/config.ts";
 
 const BASE = "https://www.example.co.jp";
 const minimal = { id: "corphp", name: "会社 HP", kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: BASE } } } as const satisfies SiteInput;
@@ -350,4 +350,16 @@ test("規則に合わない設定の文は、zod の誤りの一覧の JSON", ()
   const r = parseSite({ ...minimal, viewports: ["desktop", "desktop"] } as const satisfies SiteInput);
   assert.ok(Result.isFailure(r));
   assert.deepEqual(JSON.parse(siteErrorText(r.error)), [{ code: "custom", path: ["viewports"], message: "viewports が重複しています" }]);
+});
+
+const siteOf = (id: string) => parsed({ ...minimal, id, name: id });
+
+test("サイトは読んだ順ではなく id の順に、対応表はメールの順に並べる", () => {
+  const check = {
+    sites: [{ kind: "ok", file: "s/b.yaml", site: siteOf("b") }, { kind: "ok", file: "s/a.yaml", site: siteOf("a") }],
+    users: { kind: "ok", users: { "z@example.com": "z".repeat(26), "a@example.com": "a".repeat(26) } },
+  } as const satisfies ConfigCheck;
+  const b = Result.unwrap(buildBundle(check));
+  assert.deepEqual(b.sites.map((s) => s.id), ["a", "b"]);
+  assert.deepEqual(Object.keys(b.mattermostUsers), ["a@example.com", "z@example.com"]);
 });

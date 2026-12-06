@@ -260,3 +260,87 @@ export async function loadSiteById(dir: string, id: string): Result.ResultAsync<
 export async function listSiteFiles(dir: string): Promise<string[]> {
   return (await readdir(dir)).filter((f) => f.endsWith(".yaml")).map((f) => join(dir, f));
 }
+
+export const MATTERMOST_USERS_PATH = "config/mattermost-users.yaml";
+export const EXAMPLE_SITE_FILE = "example.yaml";
+
+// メールを小文字に限るのは、大文字と小文字だけが違う 2 行を書けて、引く側がどちらを使うか決まらないため
+const mattermostUsersSchema = z.strictObject({
+  users: z.record(z.email().refine((m) => m === m.toLowerCase(), "メールは小文字で書いてください"), z.string().regex(/^[a-z0-9]{26}$/)),
+});
+export type MattermostUsers = Readonly<Record<string, string>>;
+
+export type SiteFileCheck = Readonly<{ kind: "ok"; file: string; site: SiteConfig } | { kind: "ng"; file: string; text: string }>;
+export type UsersCheck = Readonly<{ kind: "ok"; users: MattermostUsers } | { kind: "missing" } | { kind: "ng"; text: string }>;
+export type ConfigCheck = Readonly<{
+  /** 置き場所を読めなければ undefined。 */
+  sites: readonly SiteFileCheck[] | undefined;
+  users: UsersCheck;
+}>;
+
+const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+export async function checkConfig(sitesDir: string, usersPath: string): Promise<ConfigCheck> {
+  const files = await listSiteFiles(sitesDir).catch(() => undefined);
+  const sites = files && (await Promise.all(files.map(checkSiteFile)));
+  return { sites, users: await checkUsers(usersPath) };
+}
+
+async function checkSiteFile(file: string): Promise<SiteFileCheck> {
+  try {
+    const site = await loadSite(file);
+    return Result.isSuccess(site) ? { kind: "ok", file, site: site.value } : { kind: "ng", file, text: siteErrorText(site.error) };
+  } catch (e) {
+    // 例外のまま投げないのは、読めないファイルが 1 つあるだけで、残りの設定を検証できなくなるため
+    return { kind: "ng", file, text: errorText(e) };
+  }
+}
+
+async function checkUsers(path: string): Promise<UsersCheck> {
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (e) {
+    if (isMissingFile(e)) return { kind: "missing" };
+    return { kind: "ng", text: errorText(e) };
+  }
+  const parsed = Result.pipe(parseYaml(text), Result.andThen((v) => {
+    const r = mattermostUsersSchema.safeParse(v);
+    return r.success ? Result.succeed(r.data.users) : Result.fail({ kind: "broken_yaml" as const, message: JSON.stringify(r.error.issues, null, 2) });
+  }));
+  return Result.isSuccess(parsed) ? { kind: "ok", users: parsed.value } : { kind: "ng", text: parsed.error.message };
+}
+
+// 対応表が無いことは問わない。CI の端末には対応表が無いため
+export const checkPassed = (c: ConfigCheck): boolean =>
+  c.sites !== undefined && c.sites.length > 0 && c.sites.every((s) => s.kind === "ok") && c.users.kind !== "ng";
+
+export type SitesBundle = Readonly<{ sites: readonly SiteConfig[]; mattermostUsers: MattermostUsers }>;
+
+export type BundleError = Readonly<{ kind: "check_failed" } | { kind: "users_missing" } | { kind: "no_sites" }>;
+
+export function bundleErrorText(e: BundleError): string {
+  switch (e.kind) {
+    case "check_failed":
+      return "検証が通らない設定があります";
+    case "users_missing":
+      return "対応表のファイルがありません。空でよければ users: {} のファイルを置いてください";
+    case "no_sites":
+      return `${EXAMPLE_SITE_FILE} のほかにサイト設定がありません`;
+    default:
+      return assertNever(e);
+  }
+}
+
+// 対応表が無い・サイトが 0 件の世代を作らないのは、それを持たない端末からのデプロイで、本番の対応表や全サイトの撮影が黙って消えるため
+export function buildBundle(c: ConfigCheck): Result.Result<SitesBundle, BundleError> {
+  if (!checkPassed(c)) return Result.fail({ kind: "check_failed" });
+  if (c.users.kind !== "ok") return Result.fail({ kind: "users_missing" });
+  const sites = (c.sites ?? []).flatMap((s) => (s.kind === "ok" && basename(s.file) !== EXAMPLE_SITE_FILE ? [s.site] : []));
+  if (sites.length === 0) return Result.fail({ kind: "no_sites" });
+  const byKey = <T>(entries: [string, T][]) => entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return Result.succeed({
+    sites: [...sites].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
+    mattermostUsers: Object.fromEntries(byKey(Object.entries(c.users.users))),
+  });
+}
