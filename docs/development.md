@@ -18,6 +18,7 @@ pnpm --filter @vg/capture exec playwright install chromium   # 初回だけ
 pnpm typecheck
 pnpm test                               # 全体で 1 分ほど。撮影のテストが Chromium を動かす
 node --test packages/shared/test/diff.test.ts   # 1 ファイルだけ
+packages/shared/scripts/firestore-emulator.sh pnpm test   # Firestore emulator を使うテストも流す（Docker が要る。無いと skip になる）
 ```
 
 ## コードの配置
