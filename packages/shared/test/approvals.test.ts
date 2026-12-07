@@ -619,7 +619,7 @@ emulatorTest("出し直しで形の崩れた承認は、中身を出さない un
   });
   await db.collection("deployments").doc("s1_uuid").set(pendingDeployment);
   assert.deepEqual(await resendAuditLogs({ db: brokenDb, log: () => {} }), [
-    { collection: "approvals", docId: "*", result: "failed", reason: "write_failed" },
+    { collection: "approvals", docId: "*", result: "failed", reason: "query_failed", detail: "UNAVAILABLE" },
     { collection: "deployments", docId: "s1_uuid", result: "emitted" },
   ]);
 });

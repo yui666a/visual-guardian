@@ -603,7 +603,8 @@ export async function decide(deps: ApprovalDeps, by: Decider, raw: unknown): Res
   let beforeRead = false;
   for (let restart = 0; restart < RESTARTS_MAX; restart++) {
     const read = await readState(deps.db, plainReader(), input, beforeStartedAt);
-    if (!beforeRead) {
+    // 「前」の startedAt を使うのは見た目の判断だけ。ほかの scope まで「前」の run の崩れで止めないため
+    if (!beforeRead && input.target.scope === "visual") {
       beforeStartedAt = await readBeforeStartedAt(deps.db, read.state.run?.kind, read.beforeRunId);
       beforeRead = true;
     }
@@ -721,6 +722,8 @@ export const artifactsExistsApi = (bucket: CopyBucketLike): ArtifactsExists => (
 export type ResendItem = Readonly<
   | { collection: "approvals" | "deployments"; docId: string; result: "emitted" }
   | { collection: "approvals" | "deployments"; docId: string; result: "failed"; reason: UnreadableReason | "write_failed" }
+  /** コレクションの問い合わせそのものの失敗。detail は例外の文（文書の欄の値は入らない） */
+  | { collection: "approvals" | "deployments"; docId: "*"; result: "failed"; reason: "query_failed"; detail: string }
 >;
 
 const RESEND_TARGETS = [
@@ -736,9 +739,12 @@ export async function resendAuditLogs(deps: Pick<ApprovalDeps, "db" | "log">): P
   const items: ResendItem[] = [];
   for (const { collection, event, lineOf } of RESEND_TARGETS) {
     // 問い合わせの失敗も 1 件の失敗として返して次のコレクションへ進む。片方の一時的な失敗で、もう片方の出し直しと失敗の報告を落とさないため
-    const pending = await deps.db.collection(collection).where("auditPending", "==", true).get().catch(() => undefined);
-    if (pending === undefined) {
-      items.push({ collection, docId: "*", result: "failed", reason: "write_failed" });
+    const pending = await deps.db.collection(collection).where("auditPending", "==", true).get().then(
+      (snap) => snap,
+      (e: unknown) => e instanceof Error ? e.message : String(e),
+    );
+    if (typeof pending === "string") {
+      items.push({ collection, docId: "*", result: "failed", reason: "query_failed", detail: pending });
       continue;
     }
     for (const d of pending.docs) {

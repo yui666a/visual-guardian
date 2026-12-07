@@ -396,7 +396,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
       for (const r of await resendAuditLogs({ db, log })) {
         if (r.result !== "failed") continue;
         // error は理由のコードだけにする（文書の欄の値を vg-ops のログに流さない）
-        log("audit_resend_failed", { severity: "ERROR", collection: r.collection, docId: r.docId, error: r.reason });
+        log("audit_resend_failed", { severity: "ERROR", collection: r.collection, docId: r.docId, error: r.reason, ...(r.reason === "query_failed" ? { detail: r.detail } : {}) });
         ok = false;
       }
       return ok;

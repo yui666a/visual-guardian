@@ -341,7 +341,7 @@ gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-1234
 
 #### 最初の撮影の結果を基準画像にする（`dev-adopt`。P3 の画面ができるまで）
 
-初回の毎日の見守りでは全ページが「新しいページ」になります。採用する run は、通知チャンネルの集計の投稿の最後の行 `run: <runId>` で分かります。その投稿に「撮影ジョブが失敗しました」などの失敗の行があるサイトのページは採用されない（件数だけが出る）ので、そのサイトは下の撮り直しの後に採用します。それ以外のサイトは、デプロイ担当が手元で次を実行し、その run の新しいページの画像を基準画像の 1 版目にします。人のアカウントは Firestore に書けないので、`vg-tf-admin` を借ります。2 回実行しても、既にある基準画像は飛ばすので同じ結果になります。途中で止まったら、同じ `--run` で実行し直します（写しだけが残った画像を、別の run の結果として記録しないため）。同じ理由で、2 人で別の run を同時に採用しません。初回に確認できなかったページ（`unconfirmed`）は、翌朝に新しいページとして出るので、その run でもう一度実行します。`baselineKey` か `images.shot` で止まったときは、取り込みの不具合として報告し、実行し直しません（何度実行しても同じ所で止まります）。「既にあり、中身が違います」で止まったときは、別の run の dev-adopt が写した後に止まって画像だけが残っています。その run を同じ `--run` で実行し直すか、分からなければそのページは P3 の承認に回します。取り込みに失敗したシャードの新しいページは採用しない（件数だけを出す）ので、計画 9 章のとおり、そのサイトを `ops-` のキーで撮り直し（`siteId` を指定した `daily`）、撮り直した run で実行します。
+初回の毎日の見守りでは全ページが「新しいページ」になります。採用する run は、通知チャンネルの集計の投稿の最後の行 `run: <runId>` で分かります。その投稿に「撮影ジョブが失敗しました」などの失敗の行があるサイトのページは採用されない（件数だけが出る）ので、そのサイトは下の撮り直しの後に採用します。それ以外のサイトは、デプロイ担当が手元で次を実行し、その run の新しいページの画像を基準画像の 1 版目にします。人のアカウントは Firestore に書けないので、`vg-tf-admin` を借ります。2 回実行しても、既にある基準画像は飛ばすので同じ結果になります。途中で止まったら、同じ `--run` で実行し直します（写しだけが残った画像を、別の run の結果として記録しないため）。同じ理由で、2 人で別の run を同時に採用しません。初回に確認できなかったページ（`unconfirmed`）は、翌朝に新しいページとして出るので、その run でもう一度実行します。`baselineKey` か `images.shot` で止まったときは、取り込みの不具合として報告し、実行し直しません（何度実行しても同じ所で止まります）。「既にあり、中身が違います」で止まったときは、別の run の dev-adopt が写した後に止まったか、承認（P3）が作って記録せずに残した孤児の画像だけが残っています。その run を同じ `--run` で実行し直すか、分からなければそのページは P3 の承認に回します。取り込みに失敗したシャードの新しいページは採用しない（件数だけを出す）ので、計画 9 章のとおり、そのサイトを `ops-` のキーで撮り直し（`siteId` を指定した `daily`）、撮り直した run で実行します。
 
 実行する前に、main の最新を取り、CI が通っていることを確かめ、`pnpm install --frozen-lockfile` で依存を揃えます（`vg-tf-admin` の権限で動くので、レビューを経たコードだけを動かすため。`scripts/deploy.sh` と同じ前提）。`approvedBy` に残るのは `--by` に書いた値（本人の申告）で、ほかに誰が実行したかの記録は残りません（`vg-tf-admin` を借りる呼び出しと Firestore・GCS への書き込みは Data Access の監査ログで、このプロジェクトでは有効にしていないため）。`--by` には必ず自分のメールを書きます。
 
@@ -389,14 +389,18 @@ node packages/capture/src/ops.ts dev-adopt --project vg-example-123456 \
 
 `audit_resend_failed` の `error` で分けます。
 
-- `write_failed`: ログの出力か印の更新の一時的な失敗。次の完了確認に任せます。同じ文書で 2 回続けて出たら、vg-ops の `approvals`・`deployments` への権限（`datastore.user`）と Firestore の状態を確かめます。`docId` が `*` のものは、コレクションの問い合わせそのものが失敗しています。
+- `write_failed`: ログの出力か印の更新の一時的な失敗。次の完了確認に任せます。同じ文書で 2 回続けて出たら、vg-ops の `approvals`・`deployments` への権限（`datastore.user`）と Firestore の状態を確かめます。
+- `query_failed`（`docId` は `*`）: コレクションの問い合わせそのものが失敗した。`detail` の例外の文で、権限（PERMISSION_DENIED）か一時的な障害（UNAVAILABLE など）かを見分けます。
+
+形の崩れた文書が残っているあいだは、完了確認が毎回 1 で終わり、Workflows の失敗が届き続けます。直すまでは、Workflows の失敗を受けるたびに `check_daily_step_failed` の `step` が 5 だけか（ほかの手順の新しい失敗が混ざっていないか）を確かめます。
+
 - `schema_mismatch`・`audit_id_mismatch`: 文書の形が崩れている（読み取りのスキーマに合わない、承認の欄の `auditId` が文書 ID と違う）。この文書は中身を出さずに `unreadable: true` の行だけを監査ログに出していて、印は残したままです。
   - 同じ理由で複数の文書に出ているときは、コードの側（読み取りのスキーマの変更、vg-web と vg-ops の版のずれ）を疑い、直して次の回の出し直しに任せます。印は外しません。
-  - 1 件だけのときは、まず監査ログのバケットにその文書 ID の `unreadable: true` の行が出ていることを確かめます。そのうえでデプロイ担当が `vg-tf-admin` を借りて、印だけを外します（内容は書き換えません。人のアカウントは Firestore を読むことしかできません）。
+  - 1 件だけのときは、まず監査ログのバケットにその文書 ID の `unreadable: true` の行が出ていることを確かめます（承認は `auditId`、デプロイ記録は `deploymentId` の欄に文書 ID が入ります）。そのうえでデプロイ担当が `vg-tf-admin` を借りて、印だけを外します（内容は書き換えません。人のアカウントは Firestore を読むことしかできません）。
 
 ```sh
 TOKEN=$(gcloud auth print-access-token --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com)
-curl -sf -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl -sS --fail-with-body -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   "https://firestore.googleapis.com/v1/projects/vg-example-123456/databases/(default)/documents/<approvals か deployments>/<docId>?updateMask.fieldPaths=auditPending&currentDocument.exists=true" \
   -d '{"fields":{"auditPending":{"booleanValue":false}}}'
 ```
@@ -409,8 +413,10 @@ issue に残すのは、コレクションと理由のコードと `audit_resend
 
 | event | 意味 | 最初に見るもの |
 |---|---|---|
-| `baseline_orphans_exhausted` | 承認で基準画像の次の版のファイルを作ろうとして、既にあるファイル（前に落ちた承認の孤児）に 5 つ続けて当たった（`baselineKey`、`skipped` に飛ばしたファイルのパスと作成時刻）。同じ結果の承認が何度押しても失敗する、という問い合わせで見つかる | 同じ鍵の承認が 6 件以上同時に進んでいたのでなければ、承認し直しても直らない。`skipped` のファイルのうち、作ってから 1 時間を過ぎたものを、デプロイ担当が `gcloud storage rm gs://vg-example-123456-baselines/<パス> --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で消してから承認し直す。1 時間を過ぎていないものがあれば、過ぎるまで待つ（待つ間に承認し直しても直らない）。承認は、ファイルを作ってから 10 分を超えた試行では書かないので、1 時間を過ぎたファイルを指す版が後からコミットされることはない。消すのは `skipped` に出たパスだけ。消す前に Console で `baselines/<baselineKey>` の `version`・`object` を確かめ、`object` と同じパスと、`version` 以下の番号のパスは除く（`skipped` を記録した後に、同時に進んでいた承認がそのファイルを現行の版にしていることがあるため） |
-| `audit_emit_failed`（WARNING） | 承認は記録できたが、直後の監査ログの 1 行を出せなかったか、出した後に印（`auditPending`）を外せなかった（`auditId` 付き）。印が残る（出した後なら、出し直しで同じ承認がもう 1 行出る） | 対処は要らない。次の完了確認が `reemitted: true` 付きで出し直す（P4 までは手で起動した完了確認だけ） |
+| `baseline_orphans_exhausted` | 承認で基準画像の次の版のファイルを作ろうとして、既にあるファイル（前に落ちた承認の孤児）に 5 つ続けて当たった（`baselineKey`、`skipped` に飛ばしたファイルのパスと作成時刻）。同じ結果の承認が何度押しても失敗する、という問い合わせで見つかる | 同じ鍵の承認が 6 件以上同時に進んでいたのでなければ、承認し直しても直らない。`skipped` のファイルのうち、作ってから 1 時間を過ぎたものを、デプロイ担当が `gcloud storage rm gs://vg-example-123456-baselines/<パス> --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で消してから承認し直す。1 時間を過ぎていないものがあれば、過ぎるまで待つ（待つ間に承認し直しても直らない）。承認は、ファイルを作ってから 10 分を超えた試行では書かないので、1 時間を過ぎたファイルを指す版が後からコミットされることはない。消すのは `skipped` に出たパスだけ。消す前に Console で `baselines/<baselineKey>` の `version`・`object` を確かめ、`object` と同じパスと、`version` 以下の番号のパスは除く（`skipped` を記録した後に、同時に進んでいた承認がそのファイルを現行の版にしていることがあるため）。作成時刻が `unknown` のパスは既に消えているので触らない。`dev-adopt` を動かしているあいだは消さない（412 の既存のファイルを採ることがあるため） |
+| `audit_emit_failed`（WARNING） | 承認は記録できたが、直後の監査ログの 1 行を出せなかったか、出した後に印（`auditPending`）を外せなかった（`auditId` 付き）。印が残る（出した後なら、出し直しで同じ承認がもう 1 行出る） | 対処は要らない。次の完了確認が `reemitted: true` 付きで出し直す（P4 までは手で起動した完了確認だけ）。同じ日に何件も出ていれば、vg-web の `approvals` への権限と、vg-web と vg-ops の版のずれを疑う（その間の承認は `reemitted` の行だけで監査ログに入る） |
+
+「本番の更新前後チェックで承認したのに、翌朝また変化ありになった」という問い合わせは、その結果の `approvals` の `baselineKept`（監査ログの `approval` の行にもある）を見ます。`before_mismatch` は「前」が基準の画像と違っていた、`advanced` は「前」を撮った後に基準が動いていた、`exists` は既に基準があった、`missing_after` は「後」に無いページで、どれも基準を更新していません。
 
 ### デプロイ担当を替える
 
