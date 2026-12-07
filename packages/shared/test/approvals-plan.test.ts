@@ -219,8 +219,14 @@ test("差し戻しは基準に触れず、承認の文書に判断した人を�
   });
 });
 
+test("結果の baselineKey が結果の ID と違えば例外", () => {
+  assert.throws(() => plan(state({ result: result({ baselineKey: "s1_prod_anon_desktop_0000000000000000" }) }), input({ decision: "reject" })), /結果の ID と違います/);
+});
+
 test("結果の baselineKey が URL から組み立てた鍵と違えば例外", () => {
-  assert.throws(() => plan(state({ result: result({ baselineKey: "s1_prod_anon_desktop_0000000000000000" }) })), /baselineKey/);
+  const other = "s1_prod_anon_desktop_0000000000000000";
+  const s = state({ result: result({ baselineKey: other }), summary: { needsDecision: { visual: [other], health: [], unconfirmed: [] }, imagesExpireAt: { s1: ms("2026-02-01T00:00:00Z") } } });
+  assert.throws(() => plan(s, input({ target: { scope: "visual", resultId: other } })), /URL から組み立てた鍵/);
 });
 
 test("作る計画で結果に shot が無ければ images_expired", () => {

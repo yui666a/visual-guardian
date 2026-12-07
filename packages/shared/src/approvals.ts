@@ -1,4 +1,4 @@
-import { Timestamp as FirestoreTimestamp } from "@google-cloud/firestore";
+import { FieldValue, Timestamp as FirestoreTimestamp, type DocumentReference, type DocumentSnapshot, type Firestore, type Query, type QuerySnapshot, type Transaction } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import { runKindSchema } from "./capture-input.ts";
@@ -171,6 +171,8 @@ export function planDecision(state: DecisionState, input: DecisionInput, by: Dec
     if (!WAIVABLE_RUN_STATES.has(run.state)) return fail({ kind: "not_decidable", reason: "run_state" });
     if (run.siteIds.length !== 1) return fail({ kind: "not_decidable", reason: "run_sites" });
   }
+  // 基準画像の文書は baselines/{resultId} として読むので、取り込みが書いた鍵と結果の文書 ID が同じことを確かめる
+  if (target.scope === "visual" && result !== undefined && result.baselineKey !== target.resultId) throw new Error(`結果の baselineKey（${result.baselineKey}）が結果の ID と違います`);
   if (target.scope === "visual" && result !== undefined) {
     // サイト id は ^[a-z0-9]+$ で constructor なども通るので、自分のキーだけを引く
     const expiresAt = summary !== undefined && Object.hasOwn(summary.imagesExpireAt, result.siteId) ? summary.imagesExpireAt[result.siteId] : undefined;
@@ -382,4 +384,331 @@ export function deploymentAuditLine(docId: string, data: unknown, reemitted: boo
 export const unreadableAuditLine = (event: AuditLine["event"], docId: string, reason: UnreadableReason): AuditLine => ({
   event,
   fields: { severity: "NOTICE", ...(event === "approval" ? { auditId: docId } : { deploymentId: docId }), reemitted: true, unreadable: true, reason },
+});
+
+// ---- 記録（Firestore と GCS） ----
+
+export type CopyResult = Readonly<{ kind: "created"; generation: string; createdAt: Date } | { kind: "exists"; createdAt?: Date } | { kind: "source_missing" }>;
+export type BaselineFiles = Readonly<{
+  /** artifacts の src を baselines の dst に、上書きしない作成（ifGenerationMatch: 0）で写す。消す口は持たない（作ったファイルはどの結果でも消さない） */
+  copyFromArtifacts(src: string, dst: string): Promise<CopyResult>;
+}>;
+export type ArtifactsExists = Readonly<{ exists(path: string): Promise<boolean> }>;
+
+export type ApprovalDeps = Readonly<{
+  db: Firestore;
+  now: () => Date;
+  newAuditId: () => string;
+  artifacts: ArtifactsExists;
+  baselines: BaselineFiles;
+  /** 1 行の JSON.stringify を stdout に書く呼び出しをしてから返す。書き出しの完了は待たない */
+  log: AuditLog;
+}>;
+
+const FILE_FRESH_MS = 10 * 60 * 1000;
+const ORPHANS_MAX = 5;
+const RESTARTS_MAX = 5;
+export const BATCH_MAX = 100;
+
+const runReadSchema = z.object({
+  kind: z.enum(["daily", "release-before", "release-after", "update-before", "update-after"] as const satisfies readonly RunKind[]),
+  env: envSchema,
+  siteIds: z.array(z.string()),
+  state: z.enum(["active", "finalized", "notified", "failed", "rejected"] as const satisfies readonly RunState[]),
+  beforeRunId: z.string().optional(),
+});
+const startedAtSchema = z.object({ startedAt: timestampSchema });
+const summaryReadSchema = z.object({
+  needsDecision: z.object({ visual: z.array(z.string()), health: z.array(z.string()), unconfirmed: z.array(z.string()) }),
+  imagesExpireAt: z.record(z.string(), timestampSchema),
+});
+const resultReadSchema = z.object({
+  url: z.string(),
+  siteId: z.string(),
+  env: envSchema,
+  role: z.string(),
+  viewport: viewportSchema,
+  status: z.enum(["captured", "unchanged", "changed", "new", "missing", "unconfirmed"] as const satisfies readonly ResultStatus[]),
+  baselineKey: z.string(),
+  baselineVersion: z.number().int().optional(),
+  beforeMatchesBaseline: z.boolean().optional(),
+  images: z.object({ shot: z.string().optional(), base: z.string().optional(), diff: z.string().optional() }),
+});
+const baselineReadSchema = z.object({
+  version: z.number().int().nonnegative(),
+  retired: z.boolean().optional(),
+  updatedAt: timestampSchema,
+  object: z.string(),
+  generation: z.string(),
+});
+const decisionReadSchema = z.object({
+  scope: scopeSchema,
+  resultId: z.string().optional(),
+  at: timestampSchema,
+  baselineVersionTo: z.number().int().optional(),
+});
+const committedReadSchema = approvalDocSchema.pick({ baselineVersionFrom: true, baselineVersionTo: true, baselineKept: true });
+
+type Reader = Readonly<{ get(ref: DocumentReference): Promise<DocumentSnapshot>; query(q: Query): Promise<QuerySnapshot> }>;
+
+const parseSnap = <T>(schema: z.ZodType<T>, snap: DocumentSnapshot): T | undefined => (snap.exists ? schema.parse(snap.data()) : undefined);
+
+const refs = (db: Firestore, input: DecisionInput) => {
+  const run = db.collection("runs").doc(input.runId);
+  const resultId = input.target.scope === "run" ? undefined : input.target.resultId;
+  const approvals = db.collection("approvals").where("runId", "==", input.runId).where("scope", "==", input.target.scope);
+  return {
+    run,
+    summary: db.collection("runSummaries").doc(input.runId),
+    result: resultId === undefined ? undefined : run.collection("results").doc(resultId),
+    // baselineKey は resultId と同じ形（models.ts）。結果の baselineKey との照合は baselineOp で行う
+    baseline: input.target.scope === "visual" ? db.collection("baselines").doc(input.target.resultId) : undefined,
+    decisions: resultId === undefined ? approvals : approvals.where("resultId", "==", resultId),
+  };
+};
+
+type Snaps = Readonly<{ state: DecisionState; beforeRunId: string | undefined; summaryReadTime: FirestoreTimestamp | undefined }>;
+
+/** 判断の一覧は等価だけのクエリで引く。単一フィールドのインデックスで足り、複合インデックスは要らない */
+async function readState(db: Firestore, reader: Reader, input: DecisionInput, beforeStartedAt: Timestamp | undefined): Promise<Snaps> {
+  const r = refs(db, input);
+  const baselineSnap = r.baseline === undefined ? undefined : await reader.get(r.baseline);
+  const runDoc = parseSnap(runReadSchema, await reader.get(r.run));
+  const summarySnap = await reader.get(r.summary);
+  const result = r.result === undefined ? undefined : parseSnap(resultReadSchema, await reader.get(r.result));
+  const decisions = (await reader.query(r.decisions)).docs.map((d) => {
+    const parsed = decisionReadSchema.safeParse(d.data());
+    if (!parsed.success) throw new Error(`approvals/${d.id} の形が崩れています`);
+    return { auditId: d.id, ...parsed.data };
+  });
+  const b = baselineSnap === undefined ? undefined : parseSnap(baselineReadSchema, baselineSnap);
+  return {
+    state: {
+      run: runDoc === undefined ? undefined : { kind: runDoc.kind, env: runDoc.env, siteIds: runDoc.siteIds, state: runDoc.state },
+      summary: parseSnap(summaryReadSchema, summarySnap),
+      result,
+      decisions,
+      baseline: b === undefined ? undefined : { ...b, retired: b.retired === true },
+      beforeStartedAt,
+    },
+    beforeRunId: runDoc?.beforeRunId,
+    // 型は必須だが、応答に readTime が無ければ SDK は埋めない
+    summaryReadTime: summarySnap.readTime as FirestoreTimestamp | undefined,
+  };
+}
+
+const plainReader = (): Reader => ({ get: (ref) => ref.get(), query: (q) => q.get() });
+const txReader = (tx: Transaction): Reader => ({ get: (ref) => tx.get(ref), query: (q) => tx.get(q) });
+
+/** 集計の後の run は書き換えないので、「前」の startedAt は 1 回だけ読んで使い続ける */
+async function readBeforeStartedAt(db: Firestore, kind: RunKind | undefined, beforeRunId: string | undefined): Promise<Timestamp | undefined> {
+  if (kind !== "update-after" || beforeRunId === undefined) return undefined;
+  return parseSnap(startedAtSchema, await db.collection("runs").doc(beforeRunId).get())?.startedAt;
+}
+
+const sameExpect = (a: BaselineExpect, b: BaselineExpect): boolean =>
+  a.kind === "absent" ? b.kind === "absent" : b.kind === "present" && a.version === b.version && a.retired === b.retired;
+
+type PlacedFile = Readonly<{ version: number; generation: string; createdAt: Date; expect: BaselineExpect }>;
+type Placement = Readonly<{ kind: "placed"; file: PlacedFile } | { kind: "restart" } | { kind: "source_missing" }>;
+
+/** 4.2-2・3: 次の版に写し、412 なら読み直して、変わっていなければ孤児として版を飛ばす。孤児は消さない */
+async function placeFile(deps: ApprovalDeps, op: Extract<BaselineOp, { kind: "create" }>, resultId: string): Promise<Placement> {
+  const skipped: { path: string; createdAt: string }[] = [];
+  let version = (op.expect.kind === "present" ? op.expect.version : 0) + 1;
+  while (skipped.length < ORPHANS_MAX) {
+    const path = baselineObjectPath(op.ref, version);
+    const copied = await deps.baselines.copyFromArtifacts(op.shot, path);
+    if (copied.kind === "source_missing") return { kind: "source_missing" };
+    if (copied.kind === "created") return { kind: "placed", file: { version, generation: copied.generation, createdAt: copied.createdAt, expect: op.expect } };
+    const cur = parseSnap(baselineReadSchema, await deps.db.collection("baselines").doc(resultId).get());
+    const now = cur === undefined ? undefined : { ...cur, retired: cur.retired === true };
+    if (!sameExpect(expectOf(now), op.expect)) return { kind: "restart" };
+    skipped.push({ path, createdAt: copied.createdAt?.toISOString() ?? "unknown" });
+    version++;
+  }
+  deps.log("baseline_orphans_exhausted", { severity: "ERROR", baselineKey: resultId, skipped });
+  throw new Error(`baselines/${resultId} の次の版のファイルが ${ORPHANS_MAX} つ続けて既にあります`);
+}
+
+type TxOutcome = Readonly<{ kind: "written"; effect: BaselineEffect } | { kind: "committed"; effect: BaselineEffect } | { kind: "failed"; error: DecisionError }>;
+
+async function commit(
+  deps: ApprovalDeps, by: Decider, input: DecisionInput, auditId: string, file: PlacedFile | undefined, beforeStartedAt: Timestamp | undefined,
+): Promise<TxOutcome> {
+  const { db } = deps;
+  const approvalRef = db.collection("approvals").doc(auditId);
+  return db.runTransaction(async (tx): Promise<TxOutcome> => {
+    const existing = await tx.get(approvalRef);
+    if (existing.exists) {
+      // コミットの応答が失われて SDK が関数をやり直した。外の変数に持った計画は中断された別の試行のものでありうるので、文書から組み立てる
+      const r = refs(db, input);
+      const status = r.result === undefined ? undefined : parseSnap(resultReadSchema, await tx.get(r.result))?.status;
+      return { kind: "committed", effect: effectFromApproval(committedReadSchema.parse(existing.data()), status) };
+    }
+    const { state, summaryReadTime } = await readState(db, txReader(tx), input, beforeStartedAt);
+    if (input.target.scope === "visual" && summaryReadTime === undefined) throw new Error(`runSummaries/${input.runId} の読み取りに readTime がありません`);
+    const now = summaryReadTime?.toDate() ?? deps.now();
+    const planned = planDecision(state, input, by, now);
+    if (Result.isFailure(planned)) return { kind: "failed", error: planned.error };
+    const { approval, baseline: op } = planned.value;
+    if (op.kind === "create") {
+      if (file === undefined || !sameExpect(op.expect, file.expect)) return { kind: "failed", error: { kind: "stale", reason: "baseline_advanced" } };
+      // 試行ごとに確かめる。SDK は期限切れのトランザクションも関数を呼び直すので、止まっていたインスタンスが後で再開しても、手で消されたファイルを指す版をコミットしない
+      if (now.getTime() - file.createdAt.getTime() > FILE_FRESH_MS) throw new Error(`作ってから 10 分を超えた基準画像のファイルでは書きません: ${baselineObjectPath(op.ref, file.version)}`);
+    }
+    const { fields, effect } = effectOf(op, file?.version);
+    tx.create(approvalRef, { ...approval, ...fields, auditId, auditPending: true, at: FieldValue.serverTimestamp() });
+    if ((op.kind === "create" || op.kind === "retire") && input.target.scope === "visual") {
+      const baselineRef = db.collection("baselines").doc(input.target.resultId);
+      const source = { sourceResultPath: `runs/${input.runId}/results/${input.target.resultId}`, approvedBy: by.email, updatedAt: FieldValue.serverTimestamp() };
+      if (op.kind === "retire") tx.update(baselineRef, { version: op.version + 1, retired: true, ...source });
+      else if (file !== undefined) tx.set(baselineRef, { url: op.url, version: file.version, object: baselineObjectPath(op.ref, file.version), generation: file.generation, retired: false, ...source });
+    }
+    return { kind: "written", effect };
+  });
+}
+
+/** トランザクションの後の出力。ここでの例外は decide の結果を変えない（auditPending が残り、check-daily が出し直す） */
+async function emitAfterCommit(deps: ApprovalDeps, auditId: string): Promise<void> {
+  const ref = deps.db.collection("approvals").doc(auditId);
+  try {
+    const line = approvalAuditLine(auditId, (await ref.get()).data(), false);
+    if (Result.isFailure(line)) throw new Error(line.error);
+    deps.log(line.value.event, line.value.fields);
+    await ref.update({ auditPending: false });
+  } catch (e) {
+    // ここでの失敗を投げないのは、log そのものが壊れていても、コミット済みの判断を失敗に見せないため（印が残り、出し直しで拾う）
+    try {
+      deps.log("audit_emit_failed", { severity: "WARNING", auditId, error: e instanceof Error ? e.message : String(e) });
+    } catch {}
+  }
+}
+
+function assertDecider(by: Decider): void {
+  if (by.sub === "" || by.email === "") throw new Error("判断した人（sub とメール）がありません");
+}
+
+/** 判定 → 画像の確かめ → 基準画像のファイルの写し → トランザクションで立て直して記録 → 監査ログ。入力は信頼境界の外の値、by は IAP で検証した値 */
+export async function decide(deps: ApprovalDeps, by: Decider, raw: unknown): Result.ResultAsync<DecisionOutcome, DecisionError> {
+  assertDecider(by);
+  const parsed = decisionInputSchema.safeParse(raw);
+  if (!parsed.success) return Result.fail({ kind: "invalid_input", reason: "malformed" });
+  const input = parsed.data;
+  const auditId = deps.newAuditId();
+  let beforeStartedAt: Timestamp | undefined;
+  let beforeRead = false;
+  for (let restart = 0; restart < RESTARTS_MAX; restart++) {
+    const read = await readState(deps.db, plainReader(), input, beforeStartedAt);
+    if (!beforeRead) {
+      beforeStartedAt = await readBeforeStartedAt(deps.db, read.state.run?.kind, read.beforeRunId);
+      beforeRead = true;
+    }
+    const state: DecisionState = { ...read.state, beforeStartedAt };
+    const { result } = state;
+    const planned = planDecision(state, input, by, deps.now());
+    if (Result.isFailure(planned)) return planned;
+    if (input.target.scope === "visual" && result !== undefined && !(await imagesPresent(deps, result))) return Result.fail({ kind: "images_expired" });
+    const op = planned.value.baseline;
+    let file: PlacedFile | undefined;
+    if (op.kind === "create") {
+      const placed = await placeFile(deps, op, input.target.scope === "run" ? "" : input.target.resultId);
+      if (placed.kind === "restart") continue;
+      if (placed.kind === "source_missing") return Result.fail({ kind: "images_expired" });
+      file = placed.file;
+    }
+    const out = await commit(deps, by, input, auditId, file, beforeStartedAt);
+    if (out.kind === "failed") return Result.fail(out.error);
+    await emitAfterCommit(deps, auditId);
+    return Result.succeed({ auditId, baseline: out.effect });
+  }
+  throw new Error(`baselines の状態が読み直すたびに変わり、${RESTARTS_MAX} 回で確定しませんでした`);
+}
+
+async function imagesPresent(deps: ApprovalDeps, r: ResultView): Promise<boolean> {
+  for (const k of requiredImages(r)) {
+    const path = r.images[k];
+    if (path === undefined || !(await deps.artifacts.exists(path))) return false;
+  }
+  return true;
+}
+
+export type BatchItem = Readonly<
+  | { index: number; kind: "recorded"; outcome: DecisionOutcome }
+  | { index: number; kind: "failed"; error: DecisionError }
+  | { index: number; kind: "unknown"; message: string }
+>;
+export type BatchReport = Readonly<{ recorded: number; stale: number; items: readonly BatchItem[] }>;
+
+/** 1 件ずつ順に CAS を行う。1 件の例外は記録できたか分からない unknown にして続ける */
+export async function decideBatch(deps: ApprovalDeps, by: Decider, inputs: readonly unknown[]): Promise<BatchReport> {
+  assertDecider(by);
+  if (inputs.length > BATCH_MAX) throw new Error(`一括の判断は 1 回 ${BATCH_MAX} 件までです: ${inputs.length} 件`);
+  const items: BatchItem[] = [];
+  for (const [index, raw] of inputs.entries()) {
+    const item = await decide(deps, by, raw).then(
+      (r): BatchItem => (Result.isSuccess(r) ? { index, kind: "recorded", outcome: r.value } : { index, kind: "failed", error: r.error }),
+      (e: unknown): BatchItem => ({ index, kind: "unknown", message: e instanceof Error ? e.message : String(e) }),
+    );
+    items.push(item);
+  }
+  return {
+    recorded: items.filter((i) => i.kind === "recorded").length,
+    stale: items.filter((i) => i.kind === "failed" && i.error.kind === "stale").length,
+    items,
+  };
+}
+
+// ---- GCS の本物のアダプタ ----
+
+const HTTP_PRECONDITION_FAILED = 412;
+const HTTP_NOT_FOUND = 404;
+const errorCode = (e: unknown): number | undefined => z.object({ code: z.number() }).safeParse(e).data?.code;
+
+type ObjectMeta = Readonly<{ generation?: string | number | null; timeCreated?: string | null }>;
+export type CopyFileLike = Readonly<{
+  copy(dest: CopyFileLike, options: { preconditionOpts: { ifGenerationMatch: number } }): Promise<unknown>;
+  getMetadata(): Promise<readonly [ObjectMeta, ...unknown[]]>;
+  exists(): Promise<readonly [boolean, ...unknown[]]>;
+}>;
+export type CopyBucketLike = Readonly<{ file(name: string): CopyFileLike }>;
+
+const createdAtOf = (m: ObjectMeta, path: string): Date => {
+  const t = m.timeCreated === undefined || m.timeCreated === null ? Number.NaN : Date.parse(m.timeCreated);
+  if (Number.isNaN(t)) throw new Error(`${path} の作成時刻が取れません`);
+  return new Date(t);
+};
+
+// 写しの応答から generation を取らないのは、@google-cloud/storage の File.copy が写し先の metadata を埋めないため
+export function baselineFilesApi(artifacts: CopyBucketLike, baselines: CopyBucketLike): BaselineFiles {
+  return {
+    copyFromArtifacts: async (src, dst) => {
+      const target = baselines.file(dst);
+      try {
+        await artifacts.file(src).copy(target, { preconditionOpts: { ifGenerationMatch: 0 } });
+      } catch (e) {
+        const code = errorCode(e);
+        // 写し先のバケットの誤りなどの 404 を、画像の保存期間切れとして黙って返さない
+        if (code === HTTP_NOT_FOUND) {
+          if ((await artifacts.file(src).exists())[0]) throw e;
+          return { kind: "source_missing" };
+        }
+        if (code !== HTTP_PRECONDITION_FAILED) throw e;
+        // 412 の後に手作業や古い基準画像の削除で消えていても、孤児として飛ばせばよい（作成時刻はログにしか使わない）
+        const meta = await target.getMetadata().then(([m]) => m, (e2: unknown) => {
+          if (errorCode(e2) === HTTP_NOT_FOUND) return undefined;
+          throw e2;
+        });
+        return meta === undefined ? { kind: "exists" } : { kind: "exists", createdAt: createdAtOf(meta, dst) };
+      }
+      const [meta] = await target.getMetadata();
+      const g = meta.generation;
+      if (g === undefined || g === null || g === "") throw new Error(`${dst} の generation が取れません`);
+      return { kind: "created", generation: String(g), createdAt: createdAtOf(meta, dst) };
+    },
+  };
+}
+
+export const artifactsExistsApi = (bucket: CopyBucketLike): ArtifactsExists => ({
+  exists: async (path) => (await bucket.file(path).exists())[0],
 });
