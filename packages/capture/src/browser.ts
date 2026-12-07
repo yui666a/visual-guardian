@@ -1,10 +1,12 @@
 import { chromium, devices, type Browser, type BrowserContext, type Request as PwRequest } from "playwright";
-import { VIEWPORTS, type SiteConfig, type Viewport } from "@vg/shared/config";
+import { FIXED_TIME } from "@vg/shared/capture-input";
+import { VIEWPORTS, type EnvironmentConfig, type SiteConfig, type Viewport } from "@vg/shared/config";
+import { listUrl } from "@vg/shared/manifest";
+import { matchAllowPost } from "./allow-post.ts";
 import { USER_AGENT_TAG } from "./urls.ts";
 
-export const FIXED_TIME = "2026-01-01T12:00:00+09:00";
-
-export type ShootSite = Omit<SiteConfig, "environments"> & { baseUrl: string };
+// apiOrigins・expectedErrors を省略できるのは、PoC が環境の設定を渡さないため（PoC は「注意あり」を作らない）
+export type ShootSite = Omit<SiteConfig, "environments"> & { baseUrl: string } & Partial<Pick<EnvironmentConfig, "apiOrigins" | "expectedErrors">>;
 
 // UA は画面幅に合う端末のものを使う。サーバー側で UA を見てスマホ向けの HTML を返すサイト（WordPress の wp_is_mobile など）があるため
 const UA_BASE: Record<Viewport, string> = {
@@ -26,6 +28,18 @@ export type Blocked = { url: string; method: string; kind: "write" | "tracker" |
 
 /** ページごとに入れ替える、止めた通信の記録先。 */
 export type NetLog = { blocked: Blocked[]; aborted: WeakSet<PwRequest> };
+
+/** 通信の一覧の 1 行（spec §6）。本文・ヘッダーは持たず、url はクエリ・フラグメント・ユーザー情報を落として 2,048 文字で切った値（listUrl）。 */
+export type RequestLogEntry = Readonly<{
+  method: string;
+  url: string;
+  decision: "allowed" | "blocked";
+  reason?: Blocked["kind"] | "login" | "allow_post";
+  matchedBy?: string;
+}>;
+
+/** ログインの送信先への POST を通すかどうか。ログインの手順の間だけ開く（spec §5.3）。 */
+export type Gate = { openLogin(url: string): void; closeLogin(): void };
 
 const hostMatches = (host: string, list: string[]) => list.some((h) => host === h || host.endsWith("." + h));
 
@@ -58,8 +72,15 @@ export function launch(): Promise<Browser> {
   return chromium.launch({ chromiumSandbox: true, env: browserEnv(process.env) });
 }
 
-/** 画面幅ごとのコンテキストを作り、書き込みの通信と解析タグを止める（poc.md 3.2-2・3）。 */
-export async function newContext(browser: Browser, site: ShootSite, viewport: Viewport): Promise<{ context: BrowserContext; log: NetLog }> {
+/** 画面幅ごとのコンテキストを作り、書き込みの通信と解析タグを止める（spec §5.3）。onRequest には route を通った全ての要求が届く（止める要求は止めた後に）。
+ * onRequest は例外を投げない関数にする。投げると、その要求は送られずに止まり、Playwright の route の拒否が処理されずにプロセスごと落ちる。
+ */
+export async function newContext(
+  browser: Browser,
+  site: ShootSite,
+  viewport: Viewport,
+  opts: { onRequest?: (entry: RequestLogEntry) => void } = {},
+): Promise<{ context: BrowserContext; log: NetLog; gate: Gate }> {
   const v = VIEWPORTS[viewport];
   const context = await browser.newContext({
     viewport: { width: v.width, height: v.height },
@@ -73,21 +94,71 @@ export async function newContext(browser: Browser, site: ShootSite, viewport: Vi
     userAgent: `${UA_BASE[viewport]} ${USER_AGENT_TAG}`,
   });
   const log: NetLog = { blocked: [], aborted: new WeakSet() };
+  const baseOrigin = new URL(site.baseUrl).origin;
+  let loginTarget: URL | null = null;
+  const gate: Gate = {
+    openLogin(url) {
+      const target = new URL(url, site.baseUrl);
+      // 設定のスキーマでも弾いているが、送信の直前にも確かめる（spec §6）
+      if (target.origin !== baseOrigin) throw new Error(`ログインの送信先が baseUrl と別の origin です: ${target.origin}`);
+      loginTarget = target;
+    },
+    closeLogin() {
+      loginTarget = null;
+    },
+  };
+  const isLoginTarget = (url: string) => {
+    if (loginTarget === null || !URL.canParse(url)) return false;
+    const u = new URL(url);
+    return u.origin === loginTarget.origin && u.pathname === loginTarget.pathname;
+  };
 
   await context.route("**/*", async (route, request) => {
     const method = request.method();
-    // 解析タグの一覧は、撮るページの本文の文書には当てない（/collect のような名前の固定ページを撮れるように）。iframe の文書には当てる
-    const kind = method !== "GET" && method !== "HEAD" ? "write" : !isMainDocument(request) && isTracker(request.url(), site.block) ? "tracker" : null;
+    const url = request.url();
+    const entry = { method, url: listUrl(url) };
+    // 解析タグの一覧は、撮るページの本文の文書には当てない（/collect のような名前の固定ページを撮れるように）。iframe の文書には当てる。
+    // メソッドで分けずに先に当てるのは、block に書いた第一者の計測の POST を「注意あり」の write にしないため
+    const kind = !isMainDocument(request) && isTracker(url, site.block) ? "tracker" : method === "GET" || method === "HEAD" ? null : "write";
+    if (kind === "write" && method === "POST") {
+      if (isLoginTarget(url)) {
+        opts.onRequest?.({ ...entry, decision: "allowed", reason: "login" });
+        return route.continue().catch(() => {});
+      }
+      const body = request.postDataBuffer();
+      // 不正な UTF-8 を U+FFFD に読み替えて判定すると、不正なバイトを捨てるサーバーと読み方が食い違うので、読めない本文は止める
+      let text: string | null = null;
+      try {
+        text = body && new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body);
+      } catch {
+        text = null;
+      }
+      // Cookie はページの JS が送る直前にも書けるので、ここで見ても防ぎきれない（issue #72）。先に置いた Cookie だけを止める。
+      // 名前が空の Cookie は値だけで送られ、PHP はその値（最初の = より前）を名前として読むので、そこを名前として扱う
+      const cookieNames = site.allowPost.length > 0 ? (await context.cookies(url).catch(() => null))?.map((c) => (c.name === "" ? c.value.split("=")[0] : c.name)) : [];
+      const allowed = cookieNames && matchAllowPost(site.allowPost, site.baseUrl, { url, headers: request.headers(), body: text, cookieNames });
+      if (allowed) {
+        opts.onRequest?.({ ...entry, decision: "allowed", reason: "allow_post", matchedBy: allowed.matchedBy });
+        // 判定したバイト列だけを送る。Playwright は本文のうちバイト列でない部分（File など）を postDataBuffer から落とすため
+        return route.continue({ postData: body ?? undefined }).catch(() => {});
+      }
+    }
     // ページを閉じた後は continue・abort が失敗する。離脱時に送られうる通信は初期化スクリプトで止めているので、失敗は捨ててよい
-    if (kind === null) return route.continue().catch(() => {});
-    log.blocked.push({ url: request.url(), method, kind });
+    if (kind === null) {
+      opts.onRequest?.({ ...entry, decision: "allowed" });
+      return route.continue().catch(() => {});
+    }
+    log.blocked.push({ url, method, kind });
     log.aborted.add(request);
     await route.abort("blockedbyclient").catch(() => {});
+    opts.onRequest?.({ ...entry, decision: "blocked", reason: kind });
   });
   // ハンドラーで connectToServer を呼ばないので、サーバーにはつながらない。ページの側にも閉じたことを知らせる
   await context.routeWebSocket(/.*/, (ws) => {
-    log.blocked.push({ url: ws.url(), method: "WEBSOCKET", kind: "websocket" });
-    void ws.close();
+    const kind = isTracker(ws.url(), site.block) ? "tracker" : "websocket";
+    log.blocked.push({ url: ws.url(), method: "WEBSOCKET", kind });
+    ws.close().catch(() => {});
+    opts.onRequest?.({ method: "WEBSOCKET", url: listUrl(ws.url()), decision: "blocked", reason: kind });
   });
   // Worker の中は初期化スクリプトも routeWebSocket も届かない。Playwright 1.64.1 の Chromium で、SharedWorker の fetch の POST と
   // Dedicated Worker の WebSocket の接続がサーバーに届いた（Dedicated Worker の fetch は route で止まる）。生成そのものを止める
@@ -97,6 +168,10 @@ export async function newContext(browser: Browser, site: ShootSite, viewport: Vi
     const lock = (obj: object, name: string, value: unknown) => Object.defineProperty(obj, name, { value, configurable: false, writable: false });
     lock(window, "Worker", undefined);
     lock(window, "SharedWorker", undefined);
+    // WebTransport（HTTP/3）と WebSocketStream も route と routeWebSocket を通らない（routeWebSocket が差し替えるのは WebSocket だけ）ので、
+    // 生成そのものを止める。Worker を消してあるので、Worker の中からも作れない
+    lock(window, "WebTransport", undefined);
+    lock(window, "WebSocketStream", undefined);
     lock(window, "fetchLater", undefined);
     lock(Navigator.prototype, "sendBeacon", () => true);
     // 判定は Request に 1 回だけ直してから行い、その Request を渡す（getter や別の realm の Request で、判定と送信の値が食い違わないため）。
@@ -130,5 +205,5 @@ export async function newContext(browser: Browser, site: ShootSite, viewport: Vi
     });
   });
   if (site.fixedClock) await context.clock.install({ time: FIXED_TIME });
-  return { context, log };
+  return { context, log, gate };
 }

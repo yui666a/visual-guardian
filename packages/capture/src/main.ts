@@ -1,3 +1,6 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Firestore, Timestamp } from "@google-cloud/firestore";
 import { Storage, type Bucket } from "@google-cloud/storage";
@@ -9,7 +12,7 @@ import { z } from "zod";
 import { envSchema, siteSchema, type SitesBundle } from "@vg/shared/config";
 import { decodePng } from "@vg/shared/diff";
 import { runKindSchema } from "@vg/shared/capture-input";
-import { CONFIG_ACTIVE_PATH, configGenerationPath, DEPLOY_LOCK_PATH, shardId, type RejectReason, type RunKind } from "@vg/shared/models";
+import { captureConfigPath, CONFIG_ACTIVE_PATH, configGenerationPath, DEPLOY_LOCK_PATH, shardId, type RejectReason, type RunKind } from "@vg/shared/models";
 import {
   captureBucketApi, cleanupActiveRuns, cleanupRun, cloudRunJobsApi, finalizeRun, googleAuthRequest, markNotified, missingDailySites, prepareRun, repeatedFailures,
   resendNotifications, runDocSchema, unlockSites, workflowsApi, type CleanupOutcome, type Deps, type PrepareRequest, type RunDoc,
@@ -19,6 +22,8 @@ import {
   checkUnconfirmedMessage, notifierFromEnv, overdueMessage, rejectedMessage, shardViewSchema, stoppedMessage, summaryMessage, summaryViewSchema, versionChangedMessage,
   type Audience, type Log, type Notifier, type RunView, type ShardView,
 } from "./notify.ts";
+import { ID, runCaptureJob, taskDeadline, type JobLog } from "./shoot.ts";
+import { GCS_PUT_LIMIT_MS, GCS_REQUEST_TIMEOUT_MS, gcsSink, localSink, readGcsConfig, type Sink } from "./sink.ts";
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
@@ -402,14 +407,19 @@ async function realContext(): Promise<ModeContext & Readonly<{ close: () => Prom
 
 // ---- 入口 ----
 
-const UNWIRED = new Set(["capture", "ingest"]);
-const MODES = new Set(["prepare", "finalize", "check-daily", "unlock", "cleanup", ...UNWIRED]);
+const UNWIRED = new Set(["ingest"]);
+const MODES = new Set(["prepare", "capture", "finalize", "check-daily", "unlock", "cleanup", ...UNWIRED]);
 const USAGE = `使い方: node packages/capture/src/main.ts <${[...MODES].join("|")}> [引数...]
+       node packages/capture/src/main.ts capture <runId> <execId> <configGeneration>
        node packages/capture/src/main.ts --self-check   Chromium を sandbox 付きで起動して 1 枚撮る`;
+
+// Cloud Logging が JSON の 1 行を構造化ログとして読む（severity と message）
+const captureLog: JobLog = (event, fields = {}) => console.log(JSON.stringify({ severity: "INFO", message: event, event, ...fields }));
 
 if (import.meta.main) {
   const [mode, ...rest] = process.argv.slice(2);
   if (mode === "--self-check") await selfCheck();
+  else if (mode === "capture") await capture(rest);
   else if (mode !== undefined && UNWIRED.has(mode)) {
     console.error(`${mode} はまだ実装していません`);
     process.exitCode = 1;
@@ -441,4 +451,51 @@ async function shootBlankPage(browser: Browser): Promise<string> {
   const page = await browser.newPage();
   await page.setContent("<h1>visual-guardian</h1>");
   return `${decodePng(await page.screenshot()).width}px`;
+}
+
+/**
+ * 撮影ジョブ（計画 2.1-4）。サイト id はジョブ名（vg-cap-<siteId>）から、出力フォルダの実行名は CLOUD_RUN_EXECUTION から取る。
+ * VG_CAPTURE_DIR があれば、GCS の代わりにそのフォルダを capture バケットと同じ配置で読み書きする（手元の確認用）。
+ */
+async function capture([runId, execId, generation]: string[]): Promise<void> {
+  const siteId = /^vg-cap-([a-z0-9]+)$/.exec(process.env.CLOUD_RUN_JOB ?? "")?.[1];
+  const execution = process.env.CLOUD_RUN_EXECUTION;
+  if (runId === undefined || execId === undefined || generation === undefined || siteId === undefined || execution === undefined) {
+    console.error(`${USAGE}\ncapture は環境変数 CLOUD_RUN_JOB（vg-cap-<siteId>）と CLOUD_RUN_EXECUTION も要ります`);
+    process.exitCode = 2;
+    return;
+  }
+  // パスの組み立てに使うので、/ や .. を含む値で入力フォルダの外を読まない
+  if (!ID.test(runId)) {
+    console.error(`runId が不正です: ${runId}`);
+    process.exitCode = 2;
+    return;
+  }
+  const deadline = taskDeadline(Date.now(), performance.now());
+  try {
+    const dir = process.env.VG_CAPTURE_DIR;
+    let config: Buffer;
+    let openSink: (outDir: string) => Sink;
+    if (dir) {
+      config = await readFile(join(dir, captureConfigPath(siteId, runId)));
+      openSink = (outDir) => localSink(join(dir, outDir));
+    } else {
+      // 1 回の要求と再試行の合計に上限を付ける。put の全体の上限は gcsSink が壁時計で当てる
+      const storage = new Storage({ timeout: GCS_REQUEST_TIMEOUT_MS, retryOptions: { maxRetries: 3, totalTimeout: GCS_PUT_LIMIT_MS / 1000 } });
+      const bucket = storage.bucket(`${await storage.storageTransport.authClient.getProjectId()}-capture`);
+      config = await readGcsConfig(bucket, captureConfigPath(siteId, runId), generation);
+      openSink = (outDir) => gcsSink(bucket, outDir);
+    }
+    captureLog("capture_started", { runId, execId, siteId, execution });
+    const done = await runCaptureJob({ runId, siteId, execution, imageDigest: process.env.VG_IMAGE_DIGEST, config, openSink, deadline, log: captureLog, writeLimitMs: dir ? 0 : GCS_PUT_LIMIT_MS });
+    if (Result.isFailure(done)) {
+      console.log(JSON.stringify({ severity: "ERROR", message: done.error.message, event: "capture_refused", reason: done.error.kind }));
+      process.exitCode = 1;
+      return;
+    }
+    captureLog("capture_done", { status: done.value });
+  } catch (e) {
+    console.log(JSON.stringify({ severity: "ERROR", message: e instanceof Error ? e.message : String(e), event: "capture_failed" }));
+    process.exitCode = 1;
+  }
 }
