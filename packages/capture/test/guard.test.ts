@@ -234,7 +234,7 @@ test("400〜999 のステータスを読み込めなかったに記録し、注�
   assert.deepEqual(healthIssues(shot.net, site()).map((i) => new URL(i.url).pathname), ["/e599"]);
 });
 
-test("WebTransport・Worker・SharedWorker は、ページの本体と、JS で作った iframe（about:blank・srcdoc・blob:）のどれからも作れない", async () => {
+test("WebTransport・Worker・SharedWorker は、ページの本体、作った直後の iframe と window.open のページ、JS で作った iframe（about:blank・srcdoc・blob:）のどれからも作れない", async () => {
   const { context } = await newContext(browser, site(), "desktop");
   try {
     const page = await context.newPage();
@@ -249,9 +249,15 @@ test("WebTransport・Worker・SharedWorker は、ページの本体と、JS で�
         await loaded;
         return kinds(f.contentWindow!);
       };
+      // 初期化スクリプトが間に合う前に読む攻撃を見込み、作った直後に同期で読む
+      const syncFrame = document.createElement("iframe");
+      document.body.append(syncFrame);
+      const popup = window.open("about:blank");
       return {
         secure: isSecureContext,
         top: kinds(window),
+        syncIframe: kinds(syncFrame.contentWindow!),
+        syncPopup: popup ? kinds(popup) : "null",
         blank: await frame(() => {}),
         srcdoc: await frame((f) => { f.srcdoc = "<p>x</p>"; }),
         blob: await frame((f) => { f.src = URL.createObjectURL(new Blob(["<p>b</p>"], { type: "text/html" })); }),
@@ -259,7 +265,7 @@ test("WebTransport・Worker・SharedWorker は、ページの本体と、JS で�
     });
     assert.equal(found.secure, true, "WebTransport が使える安全な文脈で確かめる");
     const none = "WebTransport:undefined Worker:undefined SharedWorker:undefined";
-    assert.deepEqual(found, { secure: true, top: none, blank: none, srcdoc: none, blob: none });
+    assert.deepEqual(found, { secure: true, top: none, syncIframe: none, syncPopup: none, blank: none, srcdoc: none, blob: none });
   } finally {
     await context.close();
   }
