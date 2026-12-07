@@ -3,6 +3,7 @@ import type { Env, SiteConfig, Viewport } from "@vg/shared/config";
 import {
   RUN_KIND_NAMES, shardId, type FailedCondition, type FailReason, type RejectReason, type RunState, type ShardError, type UnconfirmedReason,
 } from "@vg/shared/models";
+import type { BaselineKeptReason } from "@vg/shared/approvals";
 import { isCandidateSelector } from "@vg/shared/manifest";
 import { countable } from "@vg/shared/store";
 import { html } from "hono/html";
@@ -120,8 +121,41 @@ const RESOURCE_TEXT: ReadonlyMap<string, string> = new Map([
 ]);
 const resourceText = (t: string): string => RESOURCE_TEXT.get(t) ?? t;
 const BLOCKED_TEXT: ReadonlyMap<string, string> = new Map([["write", "書き込み"], ["tracker", "解析・広告"], ["websocket", "WebSocket"]]);
-const KEPT_TEXT = "更新前の時点で基準の画像と違っていたため、基準は更新しません（次の毎日の見守りで確認してください）";
-const KEPT_WITH_TEXT: ReadonlySet<string> = new Set(["before_mismatch", "advanced"]);
+/** 承認したのに基準を更新しなかった理由の文。exists・missing_after は基準が今のまま正しいので出さない */
+export const KEPT_TEXT = {
+  before_mismatch: "更新前の時点で基準の画像と違っていたため、基準は更新しません（次の毎日の見守りで確認してください）",
+  advanced: "「前」を撮った後に基準の画像が更新されていたため、基準は更新しません（次の毎日の見守りで確認してください）",
+  exists: undefined,
+  missing_after: undefined,
+} as const satisfies Record<BaselineKeptReason, string | undefined>;
+// 文書の baselineKept は列挙で絞らずに読むので、Map で引く（constructor などの名前で Object.prototype の値を文にしないため）
+const KEPT_TEXTS: ReadonlyMap<string, string | undefined> = new Map(Object.entries(KEPT_TEXT));
+export const keptText = (reason: string | undefined): string | undefined => (reason === undefined ? undefined : KEPT_TEXTS.get(reason));
+
+export const BASELINED_TEXT = "既に基準にしました。基準の画像は戻せません。サイトを直すと、次の毎日の見守り（または更新前後チェック）で違いとして出るので、それを承認すると基準が直った見た目に戻ります。それまでは同じ崩れを検知しません";
+export const RETIRED_TEXT = "基準の画像は外しました。ページが戻ると『新しいページ』として出ます。集めた URL が maxPages を超えるサイトでは、include に足してください";
+export const EXPIRED_TEXT = "画像の保存期間が過ぎています。撮り直してください";
+
+/** 判断を送った後に画面に出す文（spec §5.5、計画 3.2） */
+export const NOTICE_TEXT = {
+  recorded: "記録しました",
+  stale_latest: "この結果は古くなりました。先に別の判断が記録されています。開き直して最新の判断（した人と時刻）を確かめてから、もう一度操作してください",
+  stale_baseline: "この結果は古くなりました。より新しい結果で基準が更新されています。開き直しても承認できません。次の毎日の見守りが今の基準と比べます。崩れと判断したら差し戻してください",
+  expired: EXPIRED_TEXT,
+  baselined: BASELINED_TEXT,
+  retired: RETIRED_TEXT,
+  not_found: "この結果は見つかりません。開き直してください",
+  not_decidable: "この結果には、この判断を記録できません",
+  malformed: "送った内容を読めませんでした。開き直してください",
+  comment_required: "確認不要には理由を書いてください",
+  comment_too_long: "コメントは 1,000 文字までです",
+  decision_scope: "この判断はできません",
+  unknown: "記録できたか確かめられませんでした。開き直して判断の記録を確かめてください",
+} as const;
+export type NoticeCode = keyof typeof NOTICE_TEXT;
+// クエリから来た値で引くので、Map で引く（Object.prototype の名前を文にしないため）
+const NOTICES: ReadonlyMap<string, string> = new Map(Object.entries(NOTICE_TEXT));
+export const noticeText = (code: string | undefined): string | undefined => (code === undefined ? undefined : NOTICES.get(code));
 
 const STATUS_TEXT = {
   changed: "変化あり",
@@ -289,12 +323,11 @@ ${r.carriedFrom !== undefined ? html`<span class="badge">前回から続いて�
 }
 
 function decisionLine(a: ApprovalRow, status: ResultView["status"] | undefined): Html {
-  const effect = a.decision !== "approve"
-    ? ""
-    : a.baselineVersionTo !== undefined
-      ? status === "missing" ? "基準の画像から外しました" : `基準の画像を更新しました（版 ${a.baselineVersionTo}）`
-      : a.baselineKept !== undefined && KEPT_WITH_TEXT.has(a.baselineKept) ? KEPT_TEXT : "";
-  return html`<li><strong>${DECISION_TEXT[a.decision]}</strong> <span class="note">${a.userEmail}・${when(a.at)}</span>
+  // baselineVersionTo は種類を読めなくても見るのは、decide がこの欄だけで「既に基準にした」を決めるため
+  const effect = a.baselineVersionTo !== undefined
+    ? status === "missing" ? "基準の画像から外しました" : `基準の画像を更新しました（版 ${a.baselineVersionTo}）`
+    : a.decision === "approve" ? (keptText(a.baselineKept) ?? "") : "";
+  return html`<li><strong>${a.decision === undefined ? "判断（種類を読めません）" : DECISION_TEXT[a.decision]}</strong> <span class="note">${a.userEmail === "" ? "—" : a.userEmail}・${when(a.at)}</span>
 ${effect === "" ? "" : html`<p class="note">${effect}</p>`}
 ${a.comment === "" ? "" : html`<p class="comment">${a.comment}</p>`}</li>`;
 }

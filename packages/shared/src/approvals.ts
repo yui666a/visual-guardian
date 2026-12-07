@@ -691,8 +691,10 @@ const HTTP_NOT_FOUND = 404;
 const errorCode = (e: unknown): number | undefined => z.object({ code: z.number() }).safeParse(e).data?.code;
 
 type ObjectMeta = Readonly<{ generation?: string | number | null; timeCreated?: string | null }>;
+// 写し先を CopyFileLike にしないのは、本物の File.copy の引数（string | Bucket | File）に CopyFileLike を代入できず、本物の Bucket を渡せないため。
+// unknown にした引数に本物を代入できるのはメソッドの書き方の引数が双方向に比べられるからで、copy を関数型の欄にすると通らない
 export type CopyFileLike = Readonly<{
-  copy(dest: CopyFileLike, options: { preconditionOpts: { ifGenerationMatch: number } }): Promise<unknown>;
+  copy(dest: unknown, options: { preconditionOpts: { ifGenerationMatch: number } }): Promise<unknown>;
   getMetadata(): Promise<readonly [ObjectMeta, ...unknown[]]>;
   exists(): Promise<readonly [boolean, ...unknown[]]>;
 }>;

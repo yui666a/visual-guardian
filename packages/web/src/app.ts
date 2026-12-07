@@ -1,8 +1,13 @@
+import { randomUUID } from "node:crypto";
 import type { Readable } from "node:stream";
 import { Firestore } from "@google-cloud/firestore";
 import { Storage } from "@google-cloud/storage";
 import { serve } from "@hono/node-server";
 import { Result } from "@praha/byethrow";
+import {
+  artifactsExistsApi, BATCH_MAX, baselineFilesApi, decide, decideBatch,
+  type ApprovalDeps, type BatchItem, type BatchReport, type Decider, type DecisionError, type DecisionOutcome,
+} from "@vg/shared/approvals";
 import { VIEWPORTS } from "@vg/shared/config";
 import { baselineObjectPath } from "@vg/shared/models";
 import { GoogleAuth } from "google-auth-library";
@@ -14,16 +19,34 @@ import {
 } from "./data.ts";
 import { AUDIENCE_PATTERN, IAP_JWT_HEADER, keyStoreFromEnv, verifyIap, type IapError, type IapUser } from "./iap.ts";
 import { APP_CSS, APP_JS } from "./static.ts";
-import { isDone, notFoundPage, pendingFor, resultPage, runPage, siteStatus, topPage, type ImageRef, type RejectVersions, type SiteStatus } from "./views.ts";
+import {
+  isDone, keptText, NOTICE_TEXT, notFoundPage, pendingFor, resultPage, runPage, siteStatus, topPage,
+  type ImageRef, type NoticeCode, type RejectVersions, type SiteStatus,
+} from "./views.ts";
 
 export type Verify = (token: string | undefined) => Result.ResultAsync<IapUser, IapError>;
-export type AppDeps = Readonly<{ data: WebData; blobs: Blobs; verify: Verify; now: () => number; warn: Warn }>;
+export type Decide = (by: Decider, input: unknown) => Result.ResultAsync<DecisionOutcome, DecisionError>;
+export type DecideBatch = (by: Decider, inputs: readonly unknown[]) => Promise<BatchReport>;
+export type AppDeps = Readonly<{
+  data: WebData;
+  blobs: Blobs;
+  verify: Verify;
+  now: () => number;
+  warn: Warn;
+  decide: Decide;
+  decideBatch: DecideBatch;
+  /** 状態を変える要求の Origin と比べる自分の origin の scheme。本番は https だけ（環境変数にしないのは、設定の誤りで http を許す道を作らないため） */
+  scheme: "https" | "http";
+}>;
 
-/** 画面の応答のヘッダー（spec §5.8）。スクリプトは同じ origin の /static/app.js だけ */
+/**
+ * 画面の応答のヘッダー（spec §5.8）。スクリプトは同じ origin の /static/app.js だけで、通信（一括承認の fetch）も同じ origin だけ。
+ * Referrer-Policy を no-referrer にしないのは、Fetch の仕様でフォームの送信の Origin が null になり、Origin の検査で自分の画面のフォームを拒むため
+ */
 export const PAGE_HEADERS = {
-  "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
   "x-content-type-options": "nosniff",
-  "referrer-policy": "no-referrer",
+  "referrer-policy": "same-origin",
   "cache-control": "no-store",
 } as const;
 
@@ -47,7 +70,7 @@ const ID_PATTERN = /^(?!__.*__$)[A-Za-z0-9_-]{1,200}$/;
 type Env = { Variables: { user: IapUser } };
 
 /** 文字だけの応答。中継の経路にも返すので、中継と同じく sandbox を付ける */
-const plain = (c: Context, status: 401 | 404 | 502 | 503 | 500, text: string) =>
+const plain = (c: Context, status: 400 | 401 | 403 | 404 | 502 | 503 | 500, text: string) =>
   c.body(text, status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "content-security-policy": "sandbox" });
 
 const page = async (c: Context, view: unknown, status: 200 | 404 = 200) => c.body(String(await view), status, { "content-type": "text/html; charset=utf-8", ...PAGE_HEADERS });
@@ -115,6 +138,30 @@ async function rejectVersions(data: WebData, warn: Warn, p: RunPage): Promise<Re
   return { ...(observed === undefined ? {} : { observed }), ...(before === undefined ? {} : { before }) };
 }
 
+const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+function noticeOf(e: DecisionError): NoticeCode {
+  switch (e.kind) {
+    case "stale": return e.reason === "latest_changed" ? "stale_latest" : "stale_baseline";
+    case "images_expired": return "expired";
+    case "already_baselined": return e.retired ? "retired" : "baselined";
+    case "not_found": return "not_found";
+    case "not_decidable": return "not_decidable";
+    case "invalid_input": return e.reason;
+  }
+}
+
+/** 一括承認の結果ごとの文。記録できたものは、基準を更新しなかった理由の文だけを出す */
+function batchText(item: BatchItem): string {
+  switch (item.kind) {
+    case "recorded": return item.outcome.baseline.kind === "kept" ? (keptText(item.outcome.baseline.reason) ?? "") : "";
+    case "failed": return NOTICE_TEXT[noticeOf(item.error)];
+    case "unknown": return NOTICE_TEXT.unknown;
+  }
+}
+
+const batchBodySchema = z.object({ items: z.array(z.unknown()).min(1).max(BATCH_MAX) });
+
 /** Readable.toWeb を使わないのは、node:stream/web の型が Response の受ける global の ReadableStream と合わないため */
 function webStream(stream: Readable): ReadableStream<Uint8Array> {
   const chunks = stream[Symbol.asyncIterator]();
@@ -143,6 +190,18 @@ export function createApp(deps: AppDeps): Hono<Env> {
       return plain(c, 401, "ログインを確かめられませんでした");
     }
     c.set("user", verified.value);
+    await next();
+  });
+
+  // 状態を変える要求は、画面自身の origin からのものだけを受け付ける（spec §5.8）。run.app の URL が 2 系統あるので、固定値でなく Host から組む
+  app.use("*", async (c, next) => {
+    if (c.req.method === "GET" || c.req.method === "HEAD") return next();
+    const origin = c.req.header("origin");
+    const host = c.req.header("host");
+    if (origin === undefined || host === undefined || origin !== `${deps.scheme}://${host}`) {
+      deps.warn("origin_rejected", { severity: "WARNING", origin: origin ?? null, host: host ?? null, path: c.req.path });
+      return plain(c, 403, "この操作は受け付けられません。画面を開き直してください");
+    }
     await next();
   });
 
@@ -225,6 +284,57 @@ export function createApp(deps: AppDeps): Hono<Env> {
     return page(c, resultPage({ page: p, id, result: r, images, beforeExpired: before === "expired", approvals, sites, now: deps.now() }));
   });
 
+  // 欄をここで検証しないのは、decide の strict スキーマと同じ検証を 2 か所に持たないため。応答を 303 にするのは、再読み込みで送り直さないため
+  app.post("/runs/:runId/decisions", async (c) => {
+    const runId = c.req.param("runId");
+    if (!ID_PATTERN.test(runId)) return page(c, notFoundPage(), 404);
+    const body = await c.req.parseBody().catch(() => undefined);
+    const scope = body?.["scope"];
+    const resultId = body?.["resultId"];
+    const back = (code: NoticeCode) =>
+      c.redirect(`/runs/${runId}${scope !== "run" && typeof resultId === "string" && ID_PATTERN.test(resultId) ? `/results/${resultId}` : ""}?done=${code}`, 303);
+    if (body === undefined) return back("malformed");
+    const comment = body["comment"] ?? "";
+    const expected = body["expectedLatest"];
+    // 本文の by などを入力に入れないのは、判断した人を本文から決める道を作らないため（判断した人は IAP で検証した利用者）
+    const input = {
+      runId,
+      target: scope === "run" ? { scope } : { scope, resultId },
+      decision: body["decision"],
+      // フォームの送信は改行を CRLF にするので、maxlength で止めた長さを decide の数え方で超えさせない
+      comment: typeof comment === "string" ? comment.replaceAll("\r\n", "\n") : comment,
+      expectedLatest: expected === undefined || expected === "" ? null : expected,
+    };
+    try {
+      const out = await deps.decide(c.get("user"), input);
+      return back(Result.isSuccess(out) ? "recorded" : noticeOf(out.error));
+    } catch (e) {
+      deps.warn("decision_failed", { severity: "ERROR", runId, message: messageOf(e) });
+      return back("unknown");
+    }
+  });
+
+  // 画面は 100 件ごとに分けて順に送る（1 回の要求を Cloud Run の要求の時間の上限に収めるため）
+  app.post("/runs/:runId/decisions/batch", async (c) => {
+    const runId = c.req.param("runId");
+    if (!ID_PATTERN.test(runId)) return plain(c, 404, "見つかりません");
+    // Origin の検査に加えて JSON に限るのは、別の origin から preflight 無しで送れる形（text/plain のフォーム）を受けないため
+    if (c.req.header("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") return plain(c, 400, "送った内容を読めませんでした");
+    const body = batchBodySchema.safeParse(await c.req.json().catch(() => undefined));
+    if (!body.success) return plain(c, 400, "送った内容を読めませんでした");
+    const inputs = body.data.items.map((item) => {
+      const o: object = typeof item === "object" && item !== null ? item : {};
+      return { runId, target: { scope: "visual", resultId: Reflect.get(o, "resultId") }, decision: "approve", comment: "", expectedLatest: Reflect.get(o, "expectedLatest") };
+    });
+    const report = await deps.decideBatch(c.get("user"), inputs);
+    for (const i of report.items) if (i.kind === "unknown") deps.warn("decision_failed", { severity: "ERROR", runId, index: i.index, message: i.message });
+    return c.json(
+      { recorded: report.recorded, stale: report.stale, items: report.items.map((i) => ({ index: i.index, kind: i.kind, text: batchText(i) })) },
+      200,
+      { "cache-control": "no-store", "x-content-type-options": "nosniff" },
+    );
+  });
+
   app.notFound((c) => page(c, notFoundPage(), 404));
   app.onError((e, c) => {
     deps.warn("web_error", { severity: "ERROR", path: c.req.path, message: e.message });
@@ -263,12 +373,24 @@ async function main(): Promise<void> {
   const db = new Firestore({ projectId: project });
   const storage = new Storage({ projectId: project });
   const sites = cachedSites(() => loadActiveSites(storage.bucket(`${project}-config`)), jsonLog);
+  const artifacts = storage.bucket(`${project}-artifacts`);
+  const approvals: ApprovalDeps = {
+    db,
+    now: () => new Date(),
+    newAuditId: randomUUID,
+    artifacts: artifactsExistsApi(artifacts),
+    baselines: baselineFilesApi(artifacts, storage.bucket(`${project}-baselines`)),
+    log: jsonLog,
+  };
   const app = createApp({
     data: firestoreData(db, sites, jsonLog),
     blobs: gcsBlobs(storage, project),
     verify: (token) => verifyIap(token, { audience, keys: keys.value }),
     now: Date.now,
     warn: jsonLog,
+    decide: (by, input) => decide(approvals, by, input),
+    decideBatch: (by, inputs) => decideBatch(approvals, by, inputs),
+    scheme: "https",
   });
   const server = serve({ fetch: app.fetch, port: port.data }, (info) => console.log(`listening on ${info.port}`));
   // Firestore を閉じるのは、処理中の要求が終わって待ち受けが閉じた後（途中の読み取りを 500 にしないため）

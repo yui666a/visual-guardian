@@ -6,7 +6,8 @@ import { Readable } from "node:stream";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Result } from "@praha/byethrow";
-import { createApp, type AppDeps, type Verify } from "../src/app.ts";
+import { decisionInputSchema, type BatchReport, type DecisionError } from "@vg/shared/approvals";
+import { createApp, type AppDeps, type Decide, type DecideBatch, type Verify } from "../src/app.ts";
 import {
   approvalViewSchema, resultViewSchema, runViewSchema, shardViewSchema, summaryViewSchema,
   type Blobs, type ResultView, type RunPage, type WebData,
@@ -126,7 +127,7 @@ function fakeData(docs: Docs, opts: Readonly<{ failSite?: string; sites?: readon
     summary: async (id) => (reads.push(`summary ${id}`), pageOf(id)?.summary),
     results: async (p) => Object.entries(docs.runs[p.id]?.results ?? {}).map(([id, r]) => ({ id, result: resultViewSchema.parse(r) })),
     result: async (runId, id) => (reads.push(`result ${runId} ${id}`), resultOf(runId, id)),
-    approvals: async () => [approvalViewSchema.parse(approvalDoc({ resultId: ID, at: T1 }))],
+    approvals: async () => [{ ...approvalViewSchema.parse(approvalDoc({ resultId: ID, at: T1 })), auditId: "a1" }],
     sites: async () => (opts.sites === null ? undefined : (opts.sites ?? [site])),
   };
 }
@@ -166,14 +167,29 @@ const baseDocs: Docs = {
   },
 };
 
+/** 入力の形だけを decide と同じスキーマで確かめる偽物（形が合えば記録できたとする） */
+const shapeOnlyDecide: Decide = async (_by, input) =>
+  decisionInputSchema.safeParse(input).success ? Result.succeed({ auditId: "new", baseline: { kind: "none" } }) : Result.fail({ kind: "invalid_input", reason: "malformed" });
+const noBatch: DecideBatch = async () => { throw new Error("decideBatch は呼ばれない想定"); };
+/** 判断を送らないテストの createApp に渡す口 */
+const noDecisions = { decide: shapeOnlyDecide, decideBatch: noBatch, scheme: "http" } as const satisfies Pick<AppDeps, "decide" | "decideBatch" | "scheme">;
+
+type Logged = Readonly<{ event: string; fields: Readonly<Record<string, unknown>> }>;
+
 function harness(docs: Docs = baseDocs, over: Partial<AppDeps> = {}, dataOpts: Parameters<typeof fakeData>[1] = {}) {
   const warned: string[] = [];
+  const logs: Logged[] = [];
   const data = fakeData(docs, dataOpts);
   const blobs = fakeBlobs({ "artifacts/public/a.png": "PNG", "artifacts/public/requests/corp_prod.ndjson": "{}\n", "artifacts/public/a b.png": "SP", "artifacts/public/a%20b.png": "PCT" }, new Set(["artifacts/public/down.png"]));
-  const deps: AppDeps = { data, blobs, verify, now: () => T1.toMillis(), warn: (e) => void warned.push(e), ...over };
+  const deps: AppDeps = {
+    data, blobs, verify, now: () => T1.toMillis(), warn: (event, fields) => { warned.push(event); logs.push({ event, fields }); }, ...noDecisions, ...over,
+  };
   const a = createApp(deps);
   const get = (path: string, token: string | null = "ok", method = "GET") => a.request(path, { method, headers: token === null ? {} : { [IAP_JWT_HEADER]: token } });
-  return { get, blobs, warned, data };
+  /** 画面自身の origin（http://vg.example）からの POST。headers で Origin・Host を差し替える */
+  const post = (path: string, body: BodyInit, headers: Record<string, string> = {}) =>
+    a.request(path, { method: "POST", body, headers: { [IAP_JWT_HEADER]: "ok", host: "vg.example", origin: "http://vg.example", ...headers } });
+  return { get, post, blobs, warned, logs, data };
 }
 
 describe("IAP", () => {
@@ -199,10 +215,11 @@ describe("IAP", () => {
 });
 
 describe("画面", () => {
-  test("画面の応答に CSP（script-src 'self'）・nosniff・no-store を付ける", async () => {
+  test("画面の応答に CSP（script-src・connect-src は 'self'）・nosniff・no-store・Referrer-Policy: same-origin を付ける", async () => {
     for (const path of ["/", `/runs/${RUN}`, `/runs/${RUN}/results/${ID}`, "/nothing"]) {
       const res = await harness().get(path);
-      assert.equal(res.headers.get("content-security-policy"), "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'", path);
+      assert.equal(res.headers.get("content-security-policy"), "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'", path);
+      assert.equal(res.headers.get("referrer-policy"), "same-origin", path);
       assert.equal(res.headers.get("x-content-type-options"), "nosniff", path);
       assert.equal(res.headers.get("cache-control"), "no-store", path);
       assert.match(res.headers.get("content-type") ?? "", /^text\/html; charset=utf-8$/, path);
@@ -273,7 +290,7 @@ describe("画面", () => {
   });
 
   test("毎日の見守りの run を読めないサイトは「状態を読めませんでした」とし、トップ全体は出す", async () => {
-    const h = createApp({ data: fakeData(baseDocs, { failSite: "corp" }), blobs: fakeBlobs({}), verify, now: () => 0, warn: () => {} });
+    const h = createApp({ data: fakeData(baseDocs, { failSite: "corp" }), blobs: fakeBlobs({}), verify, now: () => 0, warn: () => {}, ...noDecisions });
     const res = await h.request("/", { headers: { [IAP_JWT_HEADER]: "ok" } });
     assert.equal(res.status, 200);
     assert.match(await res.text(), /状態を読めませんでした/);
@@ -416,10 +433,10 @@ describe("画像の中継", () => {
 
   test("中継の読み出しの例外は 502、処理の例外の 500 にも nosniff と sandbox を付ける", async () => {
     const throwing: Blobs = { open: () => { throw new Error("sync"); } };
-    const a = createApp({ data: fakeData(baseDocs), blobs: { open: async (b, n) => throwing.open(b, n) }, verify, now: () => 0, warn: () => {} });
+    const a = createApp({ data: fakeData(baseDocs), blobs: { open: async (b, n) => throwing.open(b, n) }, verify, now: () => 0, warn: () => {}, ...noDecisions });
     const res = await a.request("/files/artifacts/public/a.png", { headers: { [IAP_JWT_HEADER]: "ok" } });
     assert.equal(res.status, 502);
-    const crashing = createApp({ data: { ...fakeData(baseDocs), recentRuns: async () => { throw new Error("db down"); } }, blobs: fakeBlobs({}), verify, now: () => 0, warn: () => {} });
+    const crashing = createApp({ data: { ...fakeData(baseDocs), recentRuns: async () => { throw new Error("db down"); } }, blobs: fakeBlobs({}), verify, now: () => 0, warn: () => {}, ...noDecisions });
     const err = await crashing.request("/", { headers: { [IAP_JWT_HEADER]: "ok" } });
     assert.equal(err.status, 500);
     assert.deepEqual(relayHeaders(err), { nosniff: "nosniff", csp: "sandbox" });
@@ -435,5 +452,189 @@ describe("画像の中継", () => {
     assert.equal(down.status, 502);
     assert.equal(down.headers.get("cache-control"), "no-store");
     assert.deepEqual(relayHeaders(down), { nosniff: "nosniff", csp: "sandbox" });
+  });
+});
+
+// ---- 判断の記録 ----
+
+type DecideCall = Readonly<{ by: unknown; input: unknown }>;
+/** 呼ばれた入力を残し、out を返す decide */
+function recordingDecide(out: Awaited<ReturnType<Decide>> | (() => never) = Result.succeed({ auditId: "new", baseline: { kind: "none" } })) {
+  const calls: DecideCall[] = [];
+  const decide: Decide = async (by, input) => {
+    calls.push({ by, input });
+    return typeof out === "function" ? out() : out;
+  };
+  return { calls, decide };
+}
+const form = (fields: Record<string, string>) => new URLSearchParams(fields);
+const USER = { sub: "s", email: "dev@example.com" };
+
+describe("Origin の検査", () => {
+  test("GET・HEAD 以外は、Origin が <scheme>://<Host> と一致するときだけ通し、違う・無い・Host が空か違うときは 403 と origin_rejected", async () => {
+    const d = recordingDecide();
+    const h = harness(baseDocs, { decide: d.decide });
+    const fields = { scope: "visual", resultId: ID, decision: "approve", comment: "", expectedLatest: "" };
+    assert.equal((await h.post(`/runs/${RUN}/decisions`, form(fields))).status, 303);
+    for (const headers of [{ origin: "https://vg.example" }, { origin: "http://evil.example" }, { origin: "null" }, { origin: "" }, { host: "" }, { host: "evil.example" }] as Record<string, string>[]) {
+      const res = await h.post(`/runs/${RUN}/decisions`, form(fields), headers);
+      assert.equal(res.status, 403, JSON.stringify(headers));
+      assert.equal(res.headers.get("content-security-policy"), "sandbox");
+    }
+    const noOrigin = await createApp({ data: fakeData(baseDocs), blobs: fakeBlobs({}), verify, now: () => 0, warn: () => {}, ...noDecisions, decide: d.decide })
+      .request(`/runs/${RUN}/decisions/batch`, { method: "POST", body: "{}", headers: { [IAP_JWT_HEADER]: "ok", host: "vg.example" } });
+    assert.equal(noOrigin.status, 403);
+    assert.equal(d.calls.length, 1, "拒んだ要求では decide を呼ばない");
+    assert.deepEqual(h.logs.find((l) => l.event === "origin_rejected")?.fields, { severity: "WARNING", origin: "https://vg.example", host: "vg.example", path: `/runs/${RUN}/decisions` });
+  });
+
+  test("GET・HEAD は Origin を見ず、PUT など POST 以外の状態を変えうるメソッドも検査する", async () => {
+    const h = harness();
+    assert.equal((await h.get(`/runs/${RUN}`)).status, 200);
+    assert.equal((await h.get(`/runs/${RUN}`, "ok", "HEAD")).status, 200);
+    const put = await createApp({ data: fakeData(baseDocs), blobs: fakeBlobs({}), verify, now: () => 0, warn: () => {}, ...noDecisions })
+      .request(`/runs/${RUN}/decisions`, { method: "PUT", body: "", headers: { [IAP_JWT_HEADER]: "ok", host: "vg.example", origin: "http://evil.example" } });
+    assert.equal(put.status, 403);
+  });
+
+  test("Host ヘッダーの無い POST は 403", async () => {
+    const res = await createApp({ data: fakeData(baseDocs), blobs: fakeBlobs({}), verify, now: () => 0, warn: () => {}, ...noDecisions })
+      .request(`/runs/${RUN}/decisions`, { method: "POST", body: form({}), headers: { [IAP_JWT_HEADER]: "ok", origin: "http://vg.example" } });
+    assert.equal(res.status, 403);
+  });
+
+  test("IAP の検証が先で、検証できない JWT の POST は Origin が違っても 401", async () => {
+    const h = harness();
+    assert.equal((await h.post(`/runs/${RUN}/decisions`, form({}), { [IAP_JWT_HEADER]: "bad", origin: "http://evil.example" })).status, 401);
+  });
+});
+
+describe("1 件の判断（フォーム）", () => {
+  test("欄から decide の入力を組み、判断した人は IAP の利用者で、本文の by は入力に入れない。comment の CRLF は LF にし、空の expectedLatest は null", async () => {
+    const d = recordingDecide();
+    const res = await harness(baseDocs, { decide: d.decide }).post(`/runs/${RUN}/decisions`, form({
+      scope: "visual", resultId: ID, decision: "approve", comment: "1 行目\r\n2 行目", expectedLatest: "", by: "someone-else@example.com",
+    }));
+    assert.equal(res.status, 303);
+    assert.equal(res.headers.get("location"), `/runs/${RUN}/results/${ID}?done=recorded`);
+    assert.deepEqual(d.calls, [{ by: USER, input: { runId: RUN, target: { scope: "visual", resultId: ID }, decision: "approve", comment: "1 行目\n2 行目", expectedLatest: null } }]);
+  });
+
+  test("scope: run は resultId を入力に入れず、チェック結果の画面に戻す", async () => {
+    const d = recordingDecide();
+    const res = await harness(baseDocs, { decide: d.decide }).post(`/runs/${RUN}/decisions`, form({ scope: "run", resultId: ID, decision: "waive", comment: "C で修正済み", expectedLatest: "a1" }));
+    assert.equal(res.headers.get("location"), `/runs/${RUN}?done=recorded`);
+    assert.deepEqual(d.calls[0]?.input, { runId: RUN, target: { scope: "run" }, decision: "waive", comment: "C で修正済み", expectedLatest: "a1" });
+  });
+
+  test("comment の欄が無ければ空、同じ名前の欄が 2 つあれば後の値を入力にする", async () => {
+    const d = recordingDecide();
+    const body = new URLSearchParams([["scope", "health"], ["resultId", ID], ["decision", "reject"], ["decision", "approve"], ["expectedLatest", "a1"]]);
+    await harness(baseDocs, { decide: d.decide }).post(`/runs/${RUN}/decisions`, body);
+    assert.deepEqual(d.calls[0]?.input, { runId: RUN, target: { scope: "health", resultId: ID }, decision: "approve", comment: "", expectedLatest: "a1" });
+  });
+
+  test("decide の失敗ごとに done のコードを決めて戻す", async () => {
+    const cases: readonly [DecisionError, string][] = [
+      [{ kind: "stale", reason: "latest_changed" }, "stale_latest"],
+      [{ kind: "stale", reason: "baseline_advanced" }, "stale_baseline"],
+      [{ kind: "images_expired" }, "expired"],
+      [{ kind: "already_baselined", retired: false }, "baselined"],
+      [{ kind: "already_baselined", retired: true }, "retired"],
+      [{ kind: "not_found" }, "not_found"],
+      [{ kind: "not_decidable", reason: "not_in_needs_decision" }, "not_decidable"],
+      [{ kind: "invalid_input", reason: "malformed" }, "malformed"],
+      [{ kind: "invalid_input", reason: "comment_required" }, "comment_required"],
+      [{ kind: "invalid_input", reason: "comment_too_long" }, "comment_too_long"],
+      [{ kind: "invalid_input", reason: "decision_scope" }, "decision_scope"],
+    ];
+    for (const [error, code] of cases) {
+      const d = recordingDecide(Result.fail(error));
+      const res = await harness(baseDocs, { decide: d.decide }).post(`/runs/${RUN}/decisions`, form({ scope: "health", resultId: ID, decision: "approve", comment: "", expectedLatest: "" }));
+      assert.equal(res.headers.get("location"), `/runs/${RUN}/results/${ID}?done=${code}`, JSON.stringify(error));
+    }
+  });
+
+  test("ID の形でない resultId は Location に使わず、チェック結果の画面に戻す", async () => {
+    for (const resultId of ["a/b", "x?done=recorded#", "改行\n"]) {
+      const res = await harness().post(`/runs/${RUN}/decisions`, form({ scope: "visual", resultId, decision: "approve", comment: "", expectedLatest: "" }));
+      assert.equal(res.headers.get("location"), `/runs/${RUN}?done=malformed`, resultId);
+    }
+  });
+
+  test("読めない本文（壊れた multipart）とファイルの comment は malformed で戻す", async () => {
+    const h = harness();
+    const broken = await h.post(`/runs/${RUN}/decisions`, "--x\r\nbroken", { "content-type": "multipart/form-data; boundary=x" });
+    assert.equal(broken.headers.get("location"), `/runs/${RUN}?done=malformed`);
+    const fd = new FormData();
+    for (const [k, v] of Object.entries({ scope: "visual", resultId: ID, decision: "approve", expectedLatest: "" })) fd.set(k, v);
+    fd.set("comment", new File(["x"], "c.txt"));
+    assert.equal((await h.post(`/runs/${RUN}/decisions`, fd)).headers.get("location"), `/runs/${RUN}/results/${ID}?done=malformed`);
+  });
+
+  test("decide の例外は、記録できたか分からない unknown で戻し、decision_failed を出す", async () => {
+    const d = recordingDecide(() => { throw new Error("firestore down"); });
+    const h = harness(baseDocs, { decide: d.decide });
+    const res = await h.post(`/runs/${RUN}/decisions`, form({ scope: "visual", resultId: ID, decision: "approve", comment: "", expectedLatest: "" }));
+    assert.equal(res.headers.get("location"), `/runs/${RUN}/results/${ID}?done=unknown`);
+    assert.deepEqual(h.logs.find((l) => l.event === "decision_failed")?.fields, { severity: "ERROR", runId: RUN, message: "firestore down" });
+  });
+
+  test("ID の形でない runId は decide を呼ばずに 404", async () => {
+    const d = recordingDecide();
+    assert.equal((await harness(baseDocs, { decide: d.decide }).post("/runs/__x__/decisions", form({}))).status, 404);
+    assert.equal(d.calls.length, 0);
+  });
+});
+
+describe("一括承認（JSON）", () => {
+  const report: BatchReport = {
+    recorded: 3,
+    stale: 1,
+    items: [
+      { index: 0, kind: "recorded", outcome: { auditId: "a", baseline: { kind: "kept", reason: "before_mismatch" } } },
+      { index: 1, kind: "recorded", outcome: { auditId: "b", baseline: { kind: "kept", reason: "advanced" } } },
+      { index: 2, kind: "recorded", outcome: { auditId: "c", baseline: { kind: "updated", to: 1 } } },
+      { index: 3, kind: "failed", error: { kind: "stale", reason: "latest_changed" } },
+      { index: 4, kind: "unknown", message: "deadline exceeded" },
+    ],
+  };
+
+  test("要素から見た目の承認の入力を組み、要素のほかの欄（by など）は入れず、オブジェクトでない要素は欄を undefined にする", async () => {
+    const calls: { by: unknown; inputs: readonly unknown[] }[] = [];
+    const h = harness(baseDocs, { decideBatch: async (by, inputs) => (calls.push({ by, inputs }), { recorded: 0, stale: 0, items: [] }) });
+    const res = await h.post(`/runs/${RUN}/decisions/batch`, JSON.stringify({ items: [{ resultId: ID, expectedLatest: null, by: "x@example.com" }, null, 3] }), { "content-type": "application/json" });
+    assert.equal(res.status, 200);
+    const visual = (resultId: unknown, expectedLatest: unknown) => ({ runId: RUN, target: { scope: "visual", resultId }, decision: "approve", comment: "", expectedLatest });
+    assert.deepEqual(calls, [{ by: USER, inputs: [visual(ID, null), visual(undefined, undefined), visual(undefined, undefined)] }]);
+    for (const input of calls[0]?.inputs.slice(1) ?? []) assert.equal(decisionInputSchema.safeParse(input).success, false, "decide が malformed にする形");
+  });
+
+  test("応答は件数と、結果ごとの文（基準を更新しなかった理由・失敗・分からない）で、分からない結果には decision_failed を出す", async () => {
+    const h = harness(baseDocs, { decideBatch: async () => report });
+    const res = await h.post(`/runs/${RUN}/decisions/batch`, JSON.stringify({ items: [1, 2, 3, 4, 5] }), { "content-type": "application/json; charset=utf-8" });
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    const body = await res.json();
+    assert.deepEqual(body, {
+      recorded: 3,
+      stale: 1,
+      items: [
+        { index: 0, kind: "recorded", text: "更新前の時点で基準の画像と違っていたため、基準は更新しません（次の毎日の見守りで確認してください）" },
+        { index: 1, kind: "recorded", text: "「前」を撮った後に基準の画像が更新されていたため、基準は更新しません（次の毎日の見守りで確認してください）" },
+        { index: 2, kind: "recorded", text: "" },
+        { index: 3, kind: "failed", text: "この結果は古くなりました。先に別の判断が記録されています。開き直して最新の判断（した人と時刻）を確かめてから、もう一度操作してください" },
+        { index: 4, kind: "unknown", text: "記録できたか確かめられませんでした。開き直して判断の記録を確かめてください" },
+      ],
+    });
+    assert.deepEqual(h.logs.find((l) => l.event === "decision_failed")?.fields, { severity: "ERROR", runId: RUN, index: 4, message: "deadline exceeded" });
+  });
+
+  test("Content-Type が application/json でない・JSON でない・items が配列でない・0 件・101 件の本文は、decideBatch を呼ばずに 400", async () => {
+    const h = harness();
+    const json = { "content-type": "application/json" };
+    assert.equal((await h.post(`/runs/${RUN}/decisions/batch`, JSON.stringify({ items: [{}] }), { "content-type": "text/plain" })).status, 400, "text/plain");
+    for (const body of ["{", JSON.stringify({}), JSON.stringify({ items: {} }), JSON.stringify({ items: [] }), JSON.stringify({ items: Array.from({ length: 101 }, () => ({})) })]) {
+      assert.equal((await h.post(`/runs/${RUN}/decisions/batch`, body, json)).status, 400, body.slice(0, 20));
+    }
   });
 });

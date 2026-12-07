@@ -99,6 +99,9 @@ async function withWeb(db: Firestore, fn: (base: string, browser: Browser) => Pr
     // 画像の期限（imagesExpireAt）を固定のデータに合わせる。実際の時刻にすると、期限の日を過ぎたら画像が出なくなる
     now: () => T1.toMillis(),
     warn: () => {},
+    decide: async () => { throw new Error("判断の e2e はまだ無い"); },
+    decideBatch: async () => { throw new Error("判断の e2e はまだ無い"); },
+    scheme: "http",
   });
   const server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" });
   let browser: Browser | undefined;

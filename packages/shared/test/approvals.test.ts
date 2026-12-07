@@ -567,7 +567,7 @@ function fakeBucket(objects: Map<string, { generation: number; timeCreated: stri
   const file = (name: string): CopyFileLike & { name: string } => ({
     name,
     copy: async (dest, options) => {
-      const to = String(Reflect.get(dest, "name"));
+      const to = String(Reflect.get(Object(dest), "name"));
       calls.copies.push({ from: name, to, options });
       if (copyError !== undefined) throw Object.assign(new Error("gcs"), { code: copyError });
       objects.set(to, { generation: 42, timeCreated: "2026-01-10T00:00:00.000Z" });

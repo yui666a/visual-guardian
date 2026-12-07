@@ -21,7 +21,10 @@ const page = (over: Readonly<{ run?: Record<string, unknown>; summary?: Record<s
   shards: Object.fromEntries(Object.entries(over.shards ?? { corp_prod: shardDoc() }).map(([k, v]) => [k, shardViewSchema.parse(v)])),
 });
 const row = (id: string, over: Record<string, unknown> = {}): Readonly<{ id: string; result: ResultView }> => ({ id, result: resultViewSchema.parse(resultDoc(over)) });
-const approval = (over: Record<string, unknown> = {}): ApprovalRow => approvalViewSchema.parse(approvalDoc(over));
+const approval = (over: Record<string, unknown> = {}): ApprovalRow => {
+  const doc = approvalDoc(over);
+  return { ...approvalViewSchema.parse(doc), auditId: doc.auditId };
+};
 
 const ID = { changed: rid("corp", "c000000000000001"), news: rid("corp", "c000000000000002"), missing: rid("corp", "c000000000000003"), quietAttention: rid("corp", "c000000000000004"), unconfirmed: rid("corp", "c000000000000005"), quiet: rid("corp", "c000000000000006"), captured: rid("corp", "c000000000000007") };
 
@@ -377,6 +380,12 @@ describe("resultPage", () => {
       assert.ok(out.indexOf("差し戻し") < out.indexOf("<strong>承認"), "新しい順");
     });
 
+    test("種類を読めない判断は「判断（種類を読めません）」、メールが空なら「—」と出し、baselineVersionTo があれば基準の更新を添える", async () => {
+      const out = await view(row(ID.changed, { status: "changed" }), { summary: needs, approvals: [approval({ resultId: ID.changed, decision: undefined, userEmail: "", baselineVersionTo: 4 })] });
+      assert.match(out, /<strong>判断（種類を読めません）<\/strong> <span class="note">—・/);
+      assert.match(out, /基準の画像を更新しました（版 4）/);
+    });
+
     test("コメントはエスケープし、改行を保つ（white-space: pre-wrap）", async () => {
       const out = await view(row(ID.changed), { summary: needs, approvals: [approval({ resultId: ID.changed, comment: "1 行目\n<script>alert(1)</script>" })] });
       assert.match(out, /<p class="comment">1 行目\n&lt;script&gt;alert\(1\)&lt;\/script&gt;<\/p>/);
@@ -387,10 +396,9 @@ describe("resultPage", () => {
       assert.match(await view(row(ID.changed, { status: "changed" }), { summary: needs, approvals: [a({ baselineVersionFrom: 1, baselineVersionTo: 2 })] }), /基準の画像を更新しました（版 2）/);
       const missingNeeds = { needsDecision: { visual: [ID.missing], health: [], unconfirmed: [] } };
       assert.match(await view(row(ID.missing, { status: "missing" }), { summary: missingNeeds, approvals: [approval({ resultId: ID.missing, baselineVersionTo: 3 })] }), /基準の画像から外しました/);
-      for (const kept of ["before_mismatch", "advanced"]) {
-        assert.match(await view(row(ID.changed), { summary: needs, approvals: [a({ baselineKept: kept })] }), /更新前の時点で基準の画像と違っていたため/, kept);
-      }
-      for (const kept of ["exists", "missing_after", "something_new"]) {
+      assert.match(await view(row(ID.changed), { summary: needs, approvals: [a({ baselineKept: "before_mismatch" })] }), /更新前の時点で基準の画像と違っていたため、基準は更新しません/);
+      assert.match(await view(row(ID.changed), { summary: needs, approvals: [a({ baselineKept: "advanced" })] }), /「前」を撮った後に基準の画像が更新されていたため、基準は更新しません/);
+      for (const kept of ["exists", "missing_after", "something_new", "constructor", "toString"]) {
         assert.doesNotMatch(await view(row(ID.changed), { summary: needs, approvals: [a({ baselineKept: kept })] }), /基準の画像を|基準は更新しません/, kept);
       }
     });
