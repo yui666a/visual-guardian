@@ -215,8 +215,8 @@ resource "google_cloud_scheduler_job" "schedules" {
   schedule = each.value.schedule
   # 指定しないと UTC で動く
   time_zone = "Asia/Tokyo"
-  # スタブの vg-run は siteId を必須にしていて Scheduler の引数（kind・env）では動かないので、本物に置き換えるまで（vg-daily は P2、vg-check-daily は P4）止めておく
-  paused = true
+  # vg-check-daily をここで動かせるようにしないのは、計画 4.2-2 で停止を外すのを P4 と決めているため
+  paused = each.key == "vg-daily" ? var.daily_paused : true
 
   http_target {
     http_method = "POST"

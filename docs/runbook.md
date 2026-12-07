@@ -157,7 +157,16 @@ done
 
 段 C の後、段 E の前に、計画 P1 の完了条件の 8 番目（終わっていない撮影ジョブの実行の引数）と 11 番目（`vg-run` から起動した実行名、取り消し、`ACTIVE`）を確かめます。段 E で撮影ジョブが本物のイメージに替わると、待つ引数（`--sleep=`）を受け付けないためです。
 
+リポジトリの `vg-run.yaml` は本物で、`sleepSeconds` を受け付けません。P1 のスタブの `vg-run.yaml` をデプロイ担当が一時的にデプロイして確かめ、段 E の `scripts/deploy.sh`（Terraform）で本物に戻します。
+
 ```sh
+stub=$(mktemp)
+git show 7a96299:infra/workflows/vg-run.yaml > "$stub"
+gcloud workflows deploy vg-run --location=asia-northeast1 --project=vg-example-123456 \
+  --source="$stub" \
+  --service-account=vg-launcher@vg-example-123456.iam.gserviceaccount.com \
+  --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+rm "$stub"
 gcloud workflows execute vg-run --location=asia-northeast1 --project=vg-example-123456 \
   --data='{"siteId":"<サイト id>","env":"prod","sleepSeconds":600}'
 ```
@@ -178,10 +187,20 @@ unset T
 
 1 つ目の curl で残っている文書を出し、残っていれば 2 つ目で消します。
 
+確かめ終わってから段 E に進みます。段 E の `scripts/deploy.sh` が Terraform で `vg-run` をリポジトリの本物に戻すので、スタブのまま毎日の見守り（`vg-daily`）を動かすことはありません（`vg-daily` は `daily_paused` を外すまで止まっています）。
+
 ### 段 E: ベースイメージと最初のデプロイ
 
 1. `scripts/build-base.sh` でベースイメージを作ります。出力された `ARG BASE_DIGEST=...` の行で `packages/capture/Dockerfile` の同じ行を置き換える PR を出し、レビューを経てマージします。
 2. main を取り、4 章の手順で `scripts/deploy.sh` を実行します。
+3. `vg-run` がリポジトリの本物に戻ったことを確かめます。出力が 1 以上なら本物です（スタブの間の確認で入れたスタブには `validate_input` がありません）。
+
+   ```sh
+   gcloud workflows describe vg-run --location=asia-northeast1 --project=vg-example-123456 \
+     --format='value(sourceContents)' | grep -c validate_input
+   ```
+
+   0 なら、`scripts/deploy.sh` が `vg-run` を更新し終える前に、途中で止まったか apply が失敗しています。出力の最後に表示された理由を見ます。apply が `vg-run` の定義を拒んだ（Workflows がデプロイの時点で構文を拒んだなど）ときは、流し直しても直らないので、`infra/workflows/vg-run.yaml` を直す PR をマージしてから流し直します。それ以外は「止まったとき」に従って片付けてから流し直します。流し直して deploy.sh が最後まで成功しても 0 のままなら、`terraform plan` に `google_workflows_workflow.vg_run` の変更が出るかを確かめます（出なければ、gcloud で入れたスタブとの差を Terraform が見ていない。「スタブの間の確認」の `gcloud workflows deploy` と同じフラグ（`--location`・`--project`・`--service-account`・`--impersonate-service-account`）で、`--source=infra/workflows/vg-run.yaml` を入れ直します）。
 
 ### 消すとき
 
@@ -254,6 +273,31 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
 | 環境変数 `TF_...` があります | シェルに Terraform の環境変数が残っています。`unset` してから実行し直します。`TF_CLI_CONFIG_FILE` の中身（provider の mirror など）が要るなら、`~/.terraformrc` に移します |
 | `Error acquiring the state lock`（Terraform） | apply の途中で端末が落ちると、Terraform の state のロックが残ります。表示された Lock ID を、ほかのデプロイ担当が動かしていないことを確かめてから、`GOOGLE_IMPERSONATE_SERVICE_ACCOUNT=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com terraform -chdir=infra force-unlock <Lock ID>` で外します（デプロイのロックとは別のものです） |
 | 古い設定の世代を消せませんでした | デプロイは終わっています。残った世代は次のデプロイが消します |
+
+### 毎日の見守り（`vg-daily`）を動かす
+
+`vg-daily` は Terraform の変数 `daily_paused`（既定 `true`）で止めてあります。最初の撮影で基準画像を作ってから（計画 P2）、次の手順で動かします。
+
+1. デプロイ担当の 2 名とも、手元の `infra/terraform.tfvars` に `daily_paused = false` を書きます。片方だけ書くと、もう 1 人のデプロイで既定の `true` に戻り、`vg-daily` が止まります。`vg-check-daily` を動かす P4 までは `daily_overdue` も出ないので、止まったことに気づく手がかりは朝の投稿が来ないことだけです。
+2. `scripts/deploy.sh --infra-only` で反映します。表示される `terraform plan` に `vg-daily` の `paused` の変更が出るのは、`daily_paused` を変えたときと、`gcloud` で Scheduler を一時停止・再開したままのときだけです。`daily_paused` を変えていないのに `paused` の変更が出たら、向きにかかわらず `yes` を押さずに止め、2 名の `terraform.tfvars` の `daily_paused` が意図どおり揃っているか（片方に書き忘れていないか）と、誰がなぜ `gcloud` で止めた・動かしたかを確かめます。
+3. `gcloud scheduler jobs describe vg-daily --location=asia-northeast1 --project=vg-example-123456` で `state: ENABLED` を確かめます。
+
+止めるときは、2 名とも `daily_paused = true` に戻してから同じ手順で反映します。
+
+デプロイ担当を替えるときと、端末を作り直して `terraform.tfvars` を例から写したときも、`daily_paused` に今の 2 名と同じ値を書きます。例のままでは既定の `true` になり、動かしている `vg-daily` が次のデプロイで止まります。
+
+### `vg-run` の失敗を見る
+
+撮影の種類（`daily` など）の `vg-run` は、途中で例外になっても、`unlock` で後始末をしてから値（`outcome: error`）を返して終わります。そのため Workflows の実行の一覧では「成功」と表示されます。エラーは、Cloud Logging で `resource.type="workflows.googleapis.com/Workflow" severity>=ERROR` のログを見ます。ログの `event`（`workflow_error`・`cleanup_failed`・`ingest_cancel_failed`・`stop_failed`）と `error` に理由が出ます。Workflows の ERROR のアラートは P4 で監視を作ってから届き、それまでは check-daily も動いていません。毎日の見守りの朝の投稿が来なかった日と、「撮影が途中で止まりました」が届いた日は、このログを見ます。
+
+ERROR のログを見たら、そのログを出した Workflows の実行が一覧で動作中でなくなるのを待ってから、`vg-run` を `kind: unlock` で起動します（計画 2.2・9 章）。`runId` は、同じ実行の `workflow_error` のログに出ます（`stop_failed` などには出ません）。見つからなければ、`siteIds` と `env` で起動します。unlock は、持ち主の実行が動いていれば何もせず、終わっていればロックを外し、残ったロックと run の状態を返します。
+
+```sh
+gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-123456 \
+  --data='{"kind":"unlock","runId":"<ログの runId>"}'
+```
+
+実行の一覧で「失敗」と表示されたときは、まず実行のエラー（`gcloud workflows executions describe`）を見ます。撮影の種類で、エラーが入力の検証の拒否（`invalid_input`。何も起動していません）でなければ、後始末が済んでいない（撮影のロックが残りうる）ので、上と同じく `kind: unlock` で外します。`check-daily` と `unlock` の種類は、入力の検証で拒んだときと、vg-ops の起動・実行や結果の読み取りが失敗したときに失敗と表示されます。エラーが `ops_failed` なら vg-ops の実行（Cloud Run Jobs の `vg-ops`）のログで理由を見ます。
 
 ### デプロイ担当を替える
 
