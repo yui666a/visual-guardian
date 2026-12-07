@@ -175,6 +175,12 @@ function batchText(item: BatchItem): string {
 
 const batchBodySchema = z.object({ items: z.array(z.unknown()).min(1).max(BATCH_MAX) });
 
+/** decision_failed に出す対象。本文から来た値なので、ID の形のときだけ出す */
+const targetOf = (scope: unknown, resultId: unknown) => ({
+  scope: typeof scope === "string" && ["visual", "health", "unconfirmed", "run"].includes(scope) ? scope : null,
+  resultId: typeof resultId === "string" && ID_PATTERN.test(resultId) ? resultId : null,
+});
+
 /** Readable.toWeb を使わないのは、node:stream/web の型が Response の受ける global の ReadableStream と合わないため */
 function webStream(stream: Readable): ReadableStream<Uint8Array> {
   const chunks = stream[Symbol.asyncIterator]();
@@ -315,7 +321,7 @@ export function createApp(deps: AppDeps): Hono<Env> {
       const out = await deps.decide(c.get("user"), input);
       return back(Result.isSuccess(out) ? "recorded" : noticeOf(out.error));
     } catch (e) {
-      deps.warn("decision_failed", { severity: "ERROR", runId, message: messageOf(e) });
+      deps.warn("decision_failed", { severity: "ERROR", runId, ...targetOf(scope, resultId), message: messageOf(e) });
       return back("unknown");
     }
   });
@@ -333,7 +339,9 @@ export function createApp(deps: AppDeps): Hono<Env> {
       return { runId, target: { scope: "visual", resultId: Reflect.get(o, "resultId") }, decision: "approve", comment: "", expectedLatest: Reflect.get(o, "expectedLatest") };
     });
     const report = await deps.decideBatch(c.get("user"), inputs);
-    for (const i of report.items) if (i.kind === "unknown") deps.warn("decision_failed", { severity: "ERROR", runId, index: i.index, message: i.message });
+    for (const i of report.items) {
+      if (i.kind === "unknown") deps.warn("decision_failed", { severity: "ERROR", runId, ...targetOf("visual", inputs[i.index]?.target.resultId), index: i.index, message: i.message });
+    }
     return c.json(
       { recorded: report.recorded, stale: report.stale, items: report.items.map((i) => ({ index: i.index, kind: i.kind, text: batchText(i) })) },
       200,

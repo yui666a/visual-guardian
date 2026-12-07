@@ -409,7 +409,7 @@ describe("resultPage", () => {
 });
 
 test("app.js は DOM に HTML として解釈させる書き方を使わない", () => {
-  for (const api of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "DOMParser", "createContextualFragment", "setHTMLUnsafe", "srcdoc"]) {
+  for (const api of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "DOMParser", "createContextualFragment", "setHTMLUnsafe", "setHTML", "parseHTMLUnsafe", "srcdoc"]) {
     assert.ok(!APP_JS.includes(api), api);
   }
 });
@@ -470,6 +470,27 @@ describe("判断のフォームと一括承認", () => {
     assert.match(expired, /画像の保存期間が過ぎています。撮り直してください/);
     const kept = await view(row(ID.changed, { status: "changed" }), { summary: needs, approvals: [approval({ resultId: ID.changed, baselineKept: "before_mismatch" })] });
     assert.equal(forms(kept).length, 1, "基準を更新しなかった承認の後は、差し戻しを記録できる");
+  });
+
+  test("そのサイトの画像の期限が無い結果には見た目のフォームを出さず（decide が拒むため）、画像は出す", async () => {
+    const out = await view(row(ID.changed, { status: "changed" }), {
+      summary: { needsDecision: { visual: [ID.changed], health: [], unconfirmed: [] }, imagesExpireAt: {} },
+      images: { after: { bucket: "artifacts", path: "a.png" } },
+    });
+    assert.equal(forms(out).length, 0);
+    assert.match(out, /画像の保存期間が過ぎています。撮り直してください/);
+    assert.match(out, /src="\/files\/artifacts\/a\.png"/);
+  });
+
+  test("種類を読めない判断でも baselineVersionTo があれば、チェックボックスを付けない", async () => {
+    const out = await render(runPage({
+      now: T1.toMillis(),
+      page: page({ summary: { needsDecision: { visual: [ID.news], health: [], unconfirmed: [] } } }),
+      results: [row(ID.news, { status: "new" })],
+      approvals: [approval({ resultId: ID.news, decision: undefined, baselineVersionTo: 1 })],
+      sites: [site],
+    }));
+    assert.doesNotMatch(out, /data-pick/);
   });
 
   test("done のコードの文をページの先頭に出し、知らないコードと Object.prototype の名前では何も出さない", async () => {

@@ -602,7 +602,14 @@ describe("1 件の判断（フォーム）", () => {
     const h = harness(baseDocs, { decide: d.decide });
     const res = await h.post(`/runs/${RUN}/decisions`, form({ scope: "visual", resultId: ID, decision: "approve", comment: "", expectedLatest: "" }));
     assert.equal(res.headers.get("location"), `/runs/${RUN}/results/${ID}?done=unknown`);
-    assert.deepEqual(h.logs.find((l) => l.event === "decision_failed")?.fields, { severity: "ERROR", runId: RUN, message: "firestore down" });
+    assert.deepEqual(h.logs.find((l) => l.event === "decision_failed")?.fields, { severity: "ERROR", runId: RUN, scope: "visual", resultId: ID, message: "firestore down" });
+  });
+
+  test("decision_failed には、ID の形でない resultId と知らない scope を出さない", async () => {
+    const d = recordingDecide(() => { throw new Error("x"); });
+    const h = harness(baseDocs, { decide: d.decide });
+    await h.post(`/runs/${RUN}/decisions`, form({ scope: "evil\n", resultId: "a/b", decision: "approve", comment: "", expectedLatest: "" }));
+    assert.deepEqual(h.logs.find((l) => l.event === "decision_failed")?.fields, { severity: "ERROR", runId: RUN, scope: null, resultId: null, message: "x" });
   });
 
   test("ID の形でない runId は decide を呼ばずに 404", async () => {
@@ -637,7 +644,8 @@ describe("一括承認（JSON）", () => {
 
   test("応答は件数と、結果ごとの文（基準を更新しなかった理由・失敗・分からない）で、分からない結果には decision_failed を出す", async () => {
     const h = harness(baseDocs, { decideBatch: async () => report });
-    const res = await h.post(`/runs/${RUN}/decisions/batch`, JSON.stringify({ items: [1, 2, 3, 4, 5] }), { "content-type": "application/json; charset=utf-8" });
+    const items = [1, 2, 3, 4, { resultId: ID, expectedLatest: null }];
+    const res = await h.post(`/runs/${RUN}/decisions/batch`, JSON.stringify({ items }), { "content-type": "application/json; charset=utf-8" });
     assert.equal(res.headers.get("cache-control"), "no-store");
     const body = await res.json();
     assert.deepEqual(body, {
@@ -651,7 +659,7 @@ describe("一括承認（JSON）", () => {
         { index: 4, kind: "unknown", text: "記録できたか確かめられませんでした。判断の記録を確かめてください" },
       ],
     });
-    assert.deepEqual(h.logs.find((l) => l.event === "decision_failed")?.fields, { severity: "ERROR", runId: RUN, index: 4, message: "deadline exceeded" });
+    assert.deepEqual(h.logs.find((l) => l.event === "decision_failed")?.fields, { severity: "ERROR", runId: RUN, scope: "visual", resultId: ID, index: 4, message: "deadline exceeded" });
   });
 
   test("Content-Type が application/json でない・JSON でない・items が配列でない・0 件・101 件の本文は、decideBatch を呼ばずに 400", async () => {

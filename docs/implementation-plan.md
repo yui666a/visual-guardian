@@ -546,7 +546,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
   - `infra/workflows/vg-run.yaml`: 2.1 の手順（サイトごとの撮影ジョブを `parallel` で起動して待つ分岐、枝ごとの `except` での `cleanup --sites`、ingest の起動と待ち、`prereject` のシャードの扱い、撮るシャードが 0 件のときに capture を飛ばす分岐、`skip_polling` での起動と実行名の記録、`executions.get` のポーリング、ロックを取った後の拒否での後始末を含む）
   - `capture/src/notify.ts`: テキストの投稿だけ（§5.7 の各行と、撮影ジョブ自体の失敗）
   - `capture/test/`: 7 章のフィクスチャのテストと、書き込みを止めるテスト
-  - `vg-daily` の Scheduler の停止を外す（デプロイ担当が Terraform の変数で行う。`vg-check-daily` は P4 まで止めたまま）
+  - `vg-daily` の Scheduler の停止を外す準備（デプロイ担当が Terraform の変数で行う。外すのは P3 の画面で最初の撮影の結果を基準画像にした後。`vg-check-daily` は P4 まで止めたまま）
 - **完了条件**
   - 手動で起動（`gcloud workflows run vg-run --location=asia-northeast1 --data='{"kind":"daily","env":"prod"}'`）すると、次のようになる
     - 初回は全ページが `new` になる

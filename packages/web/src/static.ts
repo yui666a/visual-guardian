@@ -49,10 +49,12 @@ ul.results li, ul.decisions li { margin-bottom: 0.5rem; }
 }
 `;
 
+import { BATCH_MAX } from "@vg/shared/approvals";
+
 /**
  * `/static/app.js`。スライダー、一括承認、判断のフォームの二度押しの防止と書きかけの保存。
  * DOM には textContent と createElement だけで書く（撮影から来た URL を HTML として解釈させないため）。
- * テンプレートリテラルを使わないのは、この TS のテンプレートの中に置くため
+ * JS の中でテンプレートリテラルを使わないのは、この TS のテンプレートの中に置くため（差し込むのは 1 回に送る件数の上限だけ）
  */
 export const APP_JS = `
 for (const slider of document.querySelectorAll("[data-slider]")) {
@@ -162,7 +164,7 @@ for (const all of document.querySelectorAll("input[data-select-all]")) {
   });
 }
 
-const BATCH_SIZE = 100;
+const BATCH_SIZE = ${BATCH_MAX};
 const batch = document.querySelector("[data-batch]");
 const start = batch?.querySelector("[data-batch-start]");
 const status = batch?.querySelector("[data-batch-status]");
@@ -175,11 +177,14 @@ const holdPage = (e) => {
 };
 if (batch instanceof HTMLElement && start instanceof HTMLButtonElement && status !== null && list !== null) {
   start.addEventListener("click", async () => {
+    // 判断のフォームの送信と排他にするのは、先に始めた側の結果が画面に出ないまま、遷移で後の側が切れるため
+    if (sending) return;
     const picked = [...document.querySelectorAll("input[data-pick]")].filter((c) => c.checked);
     if (picked.length === 0) {
       status.textContent = "承認する結果を選んでください";
       return;
     }
+    sending = true;
     start.disabled = true;
     for (const c of document.querySelectorAll("input[data-pick], input[data-select-all]")) c.disabled = true;
     list.replaceChildren();
@@ -208,7 +213,8 @@ if (batch instanceof HTMLElement && start instanceof HTMLButtonElement && status
           if (item?.kind === "unknown") unknown++;
           if (typeof item?.text !== "string" || item.text === "") continue;
           const li = document.createElement("li");
-          li.textContent = (chunk[item.index]?.dataset.name ?? "") + "：" + item.text;
+          const row = Number.isInteger(item.index) ? chunk[item.index] : undefined;
+          li.textContent = (row?.dataset.name ?? "") + "：" + item.text;
           list.append(li);
         }
         sentCount += chunk.length;
@@ -217,8 +223,11 @@ if (batch instanceof HTMLElement && start instanceof HTMLButtonElement && status
       }
       const failed = picked.length - recorded - stale - unknown;
       status.textContent = picked.length + " 件のうち " + recorded + " 件を記録しました（古くなった " + stale + " 件、記録できなかった " + failed + " 件、記録できたか確かめられなかった " + unknown + " 件）。開き直すと最新の状態になります";
+    } catch {
+      status.textContent = "途中で止まりました（" + sentCount + " / " + picked.length + " 件まで送りました）。開き直して判断の記録を確かめてください";
     } finally {
       removeEventListener("beforeunload", holdPage);
+      sending = false;
     }
   });
 }

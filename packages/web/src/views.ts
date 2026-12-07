@@ -3,7 +3,7 @@ import type { Env, SiteConfig, Viewport } from "@vg/shared/config";
 import {
   RUN_KIND_NAMES, shardId, type ApprovalScope, type Decision, type FailedCondition, type FailReason, type RejectReason, type RunState, type ShardError, type UnconfirmedReason,
 } from "@vg/shared/models";
-import { decisionTargetKey, latestDecisions, touchesBaseline, WAIVABLE_RUN_KINDS, WAIVABLE_RUN_STATES, type BaselineKeptReason } from "@vg/shared/approvals";
+import { COMMENT_MAX_CODE_POINTS, decisionTargetKey, latestDecisions, touchesBaseline, WAIVABLE_RUN_KINDS, WAIVABLE_RUN_STATES, type BaselineKeptReason } from "@vg/shared/approvals";
 import { isCandidateSelector } from "@vg/shared/manifest";
 import { countable } from "@vg/shared/store";
 import { html } from "hono/html";
@@ -148,7 +148,7 @@ export const NOTICE_TEXT = {
   not_decidable: "この結果には、この判断を記録できません",
   malformed: "送った内容を読めませんでした。もう一度操作してください",
   comment_required: "確認不要には理由を書いてください",
-  comment_too_long: "コメントは 1,000 文字までです",
+  comment_too_long: `コメントは ${COMMENT_MAX_CODE_POINTS.toLocaleString("en-US")} 文字までです`,
   decision_scope: "この判断はできません",
   unknown: "記録できたか確かめられませんでした。判断の記録を確かめてください",
 } as const;
@@ -370,11 +370,12 @@ const BUTTON_TEXT = { approve: "承認する", reject: "差し戻す", waive: "�
 function decisionForm(runId: string, target: Readonly<{ scope: ApprovalScope; resultId?: string }>, expected: string | undefined, decisions: readonly Decision[], labelledBy: string): Html {
   const reasonOnly = decisions.length === 1 && decisions[0] === "waive";
   const label = reasonOnly ? "理由（必須）" : decisions.includes("waive") ? "コメント（確認不要にするときは必須）" : "コメント";
-  return html`<form method="post" action="${runPath(runId)}/decisions" class="decide" data-decide aria-labelledby="${labelledBy}">
+  // autocomplete="off" にするのは、Firefox が再読み込みで hidden の scope・expectedLatest を前の画面の並びのまま戻し、別の対象や古い最新の判断で送らせないため
+  return html`<form method="post" action="${runPath(runId)}/decisions" class="decide" data-decide aria-labelledby="${labelledBy}" autocomplete="off">
 <input type="hidden" name="scope" value="${target.scope}">
 ${target.resultId === undefined ? "" : html`<input type="hidden" name="resultId" value="${target.resultId}">`}
 <input type="hidden" name="expectedLatest" value="${expected ?? ""}">
-<label>${label}<br><textarea name="comment" maxlength="1000" rows="2"${reasonOnly ? html` required` : ""}></textarea></label>
+<label>${label}<br><textarea name="comment" maxlength="${COMMENT_MAX_CODE_POINTS}" rows="2"${reasonOnly ? html` required` : ""}></textarea></label>
 <p class="buttons">${decisions.map((d) => html`<button type="submit" name="decision" value="${d}">${BUTTON_TEXT[d]}</button>`)}</p>
 </form>`;
 }
@@ -391,7 +392,7 @@ function approveEffectText(run: RunRow["run"], status: ResultView["status"] | "b
     if (status === "batch") return "承認すると、選んだ画像を基準の画像にします（見つからなくなったページは基準の画像を外します）。戻せません";
     return status === "missing" ? "承認すると、基準の画像を外します（戻せません）" : "承認すると、この画像を基準の画像にします（戻せません）";
   }
-  // 本番の update-after は、「前」が基準と同じだったなどの条件を満たすときだけ作り、missing は外さない
+  // 条件（「前」が基準と同じだったか）を画面で先に判定しないのは、判定に要る基準の版が画面を開いた後に変わるため
   if (status === "batch") return "承認すると、条件を満たせば選んだ画像を基準の画像にします（見つからなくなったページは外しません）。戻せません";
   return status === "missing" ? "承認しても基準の画像は外しません" : "承認すると、条件を満たせばこの画像を基準の画像にします（戻せません）";
 }
@@ -459,7 +460,9 @@ ${runWaivable(run) ? decisionForm(page.id, { scope: "run" }, latest.get(decision
   const needsVisual = new Set(summary?.needsDecision.visual ?? []);
   const pickable: Pickable = (row) => {
     const expiresAt = expiresAtOf(summary, row.result.siteId);
-    return needsVisual.has(row.id) && latestFor(latest, "visual", row.id)?.decision !== "approve" && expiresAt !== undefined && input.now < expiresAt.toMillis();
+    // 種類を読めない判断でも baselineVersionTo があれば基準にした結果なので選ばせない（decide はこの欄だけで「既に基準にした」を決める）
+    const baselined = input.approvals.some((a) => a.scope === "visual" && a.resultId === row.id && a.baselineVersionTo !== undefined);
+    return needsVisual.has(row.id) && !baselined && latestFor(latest, "visual", row.id)?.decision !== "approve" && expiresAt !== undefined && input.now < expiresAt.toMillis();
   };
   const anyPickable = input.results.some((r) => PICK_SECTIONS.has(r.result.status) && pickable(r));
   const batchBlock = !anyPickable
@@ -627,7 +630,8 @@ ${isBroadSelector(c.selector) ? html`<p class="warn">class も id も無いか�
       case "visual":
         // decide は baselineVersionTo の有無だけで「既に基準にした」を決めるので、表示も同じ条件にする
         if (rows.some((a) => a.baselineVersionTo !== undefined)) return html`<p class="box">${r.status === "missing" ? RETIRED_TEXT : BASELINED_TEXT}</p>`;
-        if (expired) return html`<p class="box warn">${EXPIRED_TEXT}</p>`;
+        // 期限の無いサイトも期限切れとして扱うのは、decide がそうするため（画像はそのまま出す）
+        if (expired || expiresAt === undefined) return html`<p class="box warn">${EXPIRED_TEXT}</p>`;
         return html`<p class="note">${approveEffectText(page.run, r.status)}</p>${decisionForm(page.id, { scope, resultId: id }, expected, ["approve", "reject"], `h-${scope}`)}`;
       case "health":
         return decisionForm(page.id, { scope, resultId: id }, expected, ["approve", "reject", "waive"], `h-${scope}`);

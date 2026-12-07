@@ -427,7 +427,7 @@ emulatorTest("一括承認の要求が 200 以外を返すか、通信に失敗�
     for (const fail of ["status", "abort", "shape"] as const) {
       const page = await (await signedIn(browser)).newPage();
       await page.route("**/decisions/batch", (route) =>
-        fail === "abort" ? route.abort() : fail === "status" ? route.fulfill({ status: 500, body: "x" }) : route.fulfill({ status: 200, json: { recorded: "x", stale: 0, items: [] } }));
+        fail === "abort" ? route.abort() : fail === "status" ? route.fulfill({ status: 500, json: { recorded: 1, stale: 0, items: [] } }) : route.fulfill({ status: 200, json: { recorded: "x", stale: 0, items: [] } }));
       await page.goto(`${base}/runs/${A_RUN}`);
       await page.getByRole("checkbox", { name: `選ぶ：${NEW_URL}（ログインなし・PC）` }).check();
       await page.getByRole("button", { name: "選んだ結果を承認する" }).click();
@@ -468,25 +468,57 @@ emulatorTest("判断を送ったら押したボタンが無効になり、続け
   }, { seed: approvalSeed([]), objects: approvalObjects([CHANGED_URL]) });
 });
 
-emulatorTest("古くなって戻った画面には書いたコメントを戻し、記録できたらそのフォームの分を消す", async (db) => {
+emulatorTest("古くなって戻った画面には書いたコメントを戻し、記録できたら送ったフォームの分だけを消し、送った後でない画面には戻さない", async (db) => {
   await withWeb(db, async (base, browser) => {
     const ctx = await signedIn(browser);
     const [first, second] = [await ctx.newPage(), await ctx.newPage()];
     const health = (p: Page) => p.locator('form[aria-labelledby="h-health"]');
-    for (const p of [first, second]) await p.goto(`${base}/runs/${A_RUN}/results/${idOf(CHANGED_URL)}`);
+    const url = `${base}/runs/${A_RUN}/results/${idOf(CHANGED_URL)}`;
+    for (const p of [first, second]) await p.goto(url);
     await health(first).getByRole("button", { name: "承認する" }).click();
     await first.locator('[data-notice="recorded"]').waitFor();
+    await visualForm(second).getByRole("textbox").fill("見た目の書きかけ");
     await health(second).getByRole("textbox").fill("API の 500 は既知です");
     await health(second).getByRole("button", { name: "確認不要にする" }).click();
     await second.locator('[data-notice="stale_latest"]').waitFor();
     await scriptRan(second);
     assert.equal(await health(second).getByRole("textbox").inputValue(), "API の 500 は既知です", "古くなって戻ったら欄に戻す");
+    assert.equal(await visualForm(second).getByRole("textbox").inputValue(), "見た目の書きかけ", "送らなかったフォームの書きかけも戻す");
     await health(second).getByRole("button", { name: "確認不要にする" }).click();
     await second.locator('[data-notice="recorded"]').waitFor();
     await scriptRan(second);
-    assert.doesNotMatch(await second.evaluate(() => sessionStorage.getItem("vg-drafts") ?? ""), /既知/, "記録できたら書きかけを消す");
-    await second.goto(`${base}/runs/${A_RUN}/results/${idOf(CHANGED_URL)}`);
-    assert.equal(await health(second).getByRole("textbox").inputValue(), "", "送った後でない画面には書きかけを戻さない");
+    assert.equal(await health(second).getByRole("textbox").inputValue(), "", "記録できたフォームの分は消す");
+    assert.equal(await visualForm(second).getByRole("textbox").inputValue(), "見た目の書きかけ", "ほかのフォームの書きかけは残す");
+    await second.goto(url);
+    assert.equal(await visualForm(second).getByRole("textbox").inputValue(), "", "送った後でない画面には書きかけを戻さない");
     assert.deepEqual((await approvalsOf(db)).map((d) => [d.get("decision"), d.get("comment")]).sort(), [["approve", ""], ["waive", "API の 500 は既知です"]]);
   }, { seed: approvalSeed([]), objects: approvalObjects([CHANGED_URL]) });
+});
+
+emulatorTest("一括承認の結果は、古くなった・記録できなかった・確かめられなかった件数と、文のある結果の名前と文の一覧を出す", async (db) => {
+  const urls = ["https://www.example.com/n0", "https://www.example.com/n1", "https://www.example.com/n2", "https://www.example.com/n3"];
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    await page.route("**/decisions/batch", (route) => route.fulfill({
+      status: 200,
+      json: {
+        recorded: 1, stale: 1,
+        items: [
+          { index: 0, kind: "recorded", text: "" },
+          { index: 1, kind: "failed", text: "古い" },
+          { index: 2, kind: "failed", text: "期限" },
+          { index: 3, kind: "unknown", text: "不明" },
+          { index: "length", kind: "failed", text: "形の崩れた番号" },
+        ],
+      },
+    }));
+    await page.goto(`${base}/runs/${A_RUN}`);
+    await page.getByRole("checkbox", { name: "新しいページ（会社 HP）を全て選ぶ" }).check();
+    await page.getByRole("button", { name: "選んだ結果を承認する" }).click();
+    await page.getByText("4 件のうち 1 件を記録しました（古くなった 1 件、記録できなかった 1 件、記録できたか確かめられなかった 1 件）").waitFor();
+    // 名前は送った順（画面のチェックボックスの並び）の index で引く
+    const sent = await page.locator(`input[data-pick][data-section="corp:new"]`).evaluateAll((els) => els.map((e) => (e instanceof HTMLInputElement ? (e.dataset["name"] ?? "") : "")));
+    assert.deepEqual(await page.locator("[data-batch-items] li").allInnerTexts(), [`${sent[1]}：古い`, `${sent[2]}：期限`, `${sent[3]}：不明`, "：形の崩れた番号"]);
+    assert.deepEqual([...sent].sort(), urls.map((u) => `${u}（ログインなし・PC）`).sort());
+  }, { seed: approvalSeed(urls), objects: approvalObjects(urls) });
 });
