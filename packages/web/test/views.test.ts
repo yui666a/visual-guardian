@@ -52,6 +52,17 @@ describe("runPage", () => {
     assert.equal(pendingFor("corp", { visual: [ID.changed, rid("biz")], health: [ID.changed, ID.quietAttention] }), 2);
   });
 
+  test("集計に数えないシャードのサイトには、確認待ちの件数の代わりに確認していないことを出す", async () => {
+    const out = await render(runPage({
+      page: page({ run: { siteIds: ["corp", "biz"], shards: ["corp_prod", "biz_prod"], ingestShards: ["corp_prod", "biz_prod"] }, shards: { corp_prod: shardDoc(), biz_prod: shardDoc({ status: "failed", ingest: "failed", error: "ingest_failed" }) } }),
+      results: [], approvals: [], sites: [site, biz],
+    }));
+    const bizSection = out.slice(out.indexOf("<h2>業務システム</h2>"));
+    assert.match(bizSection, /撮影できなかったため確認していません/);
+    assert.doesNotMatch(bizSection, /確認待ち/);
+    assert.match(out.slice(out.indexOf("<h2>会社 HP</h2>"), out.indexOf("<h2>業務システム</h2>")), /確認待ち 0 件/);
+  });
+
   test("afterDeployment があれば「リリース（SHA）の後の最初のチェック」を出す", async () => {
     const sha = "a".repeat(40);
     assert.match(await render(runPage({ page: page({ run: { afterDeployment: sha } }), results: [], approvals: [], sites: [site] })), new RegExp(`リリース（${sha}）の後の最初のチェック`));
@@ -258,6 +269,12 @@ describe("resultPage", () => {
     const changed = row(ID.changed, { status: "changed" });
     const withAfter = await render(resultPage({ page: page(), id: changed.id, result: changed.result, images: { after: { bucket: "artifacts", path: "a.png" } }, beforeExpired: true, approvals: [], sites: [site], now: T1.toMillis() }));
     assert.match(withAfter, /「前」の画像は保存期間が過ぎています/);
+  });
+
+  test("画像をもともと持たない結果は、期限の後も「保存していません」と出す", async () => {
+    const out = await view(row(ID.quiet), { now: LATER.toMillis() });
+    assert.match(out, /このページの画像は保存していません/);
+    assert.doesNotMatch(out, /保存期間が過ぎています/);
   });
 
   test("画像の期限ちょうどから「画像の保存期間が過ぎています」を出し、画像を出さない", async () => {

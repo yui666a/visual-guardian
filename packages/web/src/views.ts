@@ -4,6 +4,7 @@ import {
   RUN_KIND_NAMES, shardId, type FailedCondition, type FailReason, type RejectReason, type RunState, type ShardError, type UnconfirmedReason,
 } from "@vg/shared/models";
 import { isCandidateSelector } from "@vg/shared/manifest";
+import { countable } from "@vg/shared/store";
 import { html } from "hono/html";
 import type { ApprovalRow, BucketName, ResultRow, ResultView, RunPage, RunRow, ShardView } from "./data.ts";
 
@@ -372,8 +373,9 @@ ${runDecisionBlock}
 ${run.siteIds.map((siteId) => {
   const rows = input.results.filter((r) => r.result.siteId === siteId);
   const shard = page.shards[shardId(siteId, run.env)];
+  // 集計に数えないシャードは結果を確かめていないので、「確認待ち 0 件」と出して判断の要るものが無いように見せない
   return html`<section class="site"><h2>${siteName(sites, siteId)}</h2>
-<p>確認待ち ${pendingFor(siteId, needs)} 件</p>
+${countable(shard) ? html`<p>確認待ち ${pendingFor(siteId, needs)} 件</p>` : html`<p class="warn">撮影できなかったため確認していません</p>`}
 ${logUrl(shard) === undefined ? "" : html`<p><a href="${logUrl(shard)}">通信の一覧をダウンロード</a></p>`}
 ${sections(rows, attention).map((s) => {
   if (s.rows.length === 0) return "";
@@ -445,7 +447,8 @@ export function resultPage(input: Readonly<{
     { key: "after", tab: shotName, label: shotName, url: after },
     { key: "diff", tab: "違い", label: "違い（赤枠）", url: diff },
   ].filter((v) => v.url !== undefined);
-  const imgs = expired || (shown.length === 0 && input.beforeExpired === true)
+  // 画像をもともと持たない結果は、期限の後も「保存していません」（期限切れは保存した画像にだけ言う）
+  const imgs = (expired && stored) || (shown.length === 0 && input.beforeExpired === true)
     ? html`<p class="box warn">画像の保存期間が過ぎています</p>`
     : shown.length === 0
       ? html`<p class="note">${stored ? "画像を表示できません" : "このページの画像は保存していません"}</p>`
