@@ -301,7 +301,7 @@ test("src は hono/html から html だけを import し、エスケープを外
     const fromHonoHtml = source.match(/\bfrom\s*["']hono\/(?:html|utils\/html)["']/g) ?? [];
     const allowed = source.match(/^import \{ html \} from "hono\/html";$/gm) ?? [];
     assert.equal(fromHonoHtml.length, allowed.length, `${name}: hono/html から html 以外を import している`);
-    assert.doesNotMatch(source, /\braw\s*\(|isEscaped|import\(\s*["']hono/, name);
+    assert.doesNotMatch(source, /\braw\s*\(|isEscaped|import\(\s*["'`]hono/, name);
   }
 });
 

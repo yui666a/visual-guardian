@@ -196,7 +196,8 @@ export type SiteStatus = Readonly<
 
 export type TopSite = Readonly<{ id: string; rows: readonly RunRow[]; summary?: Readonly<{ pending: number; unconfirmed: number; failedShards: boolean }> }>;
 
-const isDone = (r: RunRow): boolean => r.run.state === "finalized" || r.run.state === "notified";
+/** 集計済み（結果を一覧に出せる）run か */
+export const isDone = (r: RunRow): boolean => r.run.state === "finalized" || r.run.state === "notified";
 
 /** 確認待ちは、needsDecision の visual と health のうち、そのサイトの結果の重複を除いた数 */
 export const pendingFor = (siteId: string, needs: Readonly<{ visual: readonly string[]; health: readonly string[] }>): number =>
