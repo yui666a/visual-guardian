@@ -167,6 +167,8 @@ export type Approval = Readonly<{
   at: Timestamp;
   baselineVersionFrom?: number;
   baselineVersionTo?: number;
+  /** update-after の本番で、承認だけを記録して基準を更新しなかった理由 */
+  baselineKept?: "before_mismatch" | "advanced" | "exists" | "missing_after";
 }>;
 
 /** `prepareOutcomes/{execId}` */
