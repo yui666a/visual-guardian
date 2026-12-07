@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { lstat, readFile, readdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { Result } from "@praha/byethrow";
@@ -87,7 +88,7 @@ function isSecretFor(name: string, siteId: string, env: Env): boolean {
   return name.startsWith(prefix) && /^[a-z0-9-]+$/.test(name.slice(prefix.length));
 }
 
-const siteSchema = z
+export const siteSchema = z
   .strictObject({
     id: idSchema.refine((id) => id !== ALL_SITES, `${ALL_SITES} は予約語なのでサイト id に使えません`),
     name: nonEmpty,
@@ -197,6 +198,28 @@ const siteSchema = z
 
 export type SiteInput = z.input<typeof siteSchema>;
 export type SiteConfig = z.output<typeof siteSchema>;
+
+// JSON.stringify の replacer で並べ直さないのは、作り直したオブジェクトでは "10"・"9" のような整数の形のキーが数の順に戻り、辞書順にならないため
+export function canonicalJson(value: unknown): string {
+  const json = canonicalPart(value);
+  if (json === undefined) throw new TypeError("JSON にできない値です");
+  return json;
+}
+
+function canonicalPart(value: unknown): string | undefined {
+  const v = value !== null && typeof value === "object" && "toJSON" in value && typeof value.toJSON === "function" ? value.toJSON() : value;
+  if (Array.isArray(v)) return `[${Array.from(v, (e) => canonicalPart(e) ?? "null").join(",")}]`;
+  if (v === null || typeof v !== "object") return JSON.stringify(v);
+  const fields = Object.entries(v)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .flatMap(([k, e]) => {
+      const part = canonicalPart(e);
+      return part === undefined ? [] : [`${JSON.stringify(k)}:${part}`];
+    });
+  return `{${fields.join(",")}}`;
+}
+
+export const configHash = (site: SiteConfig): string => createHash("sha256").update(canonicalJson(site)).digest("hex");
 
 export type InvalidSite = Readonly<{ kind: "invalid_site"; issues: readonly z.core.$ZodIssue[] }>;
 type BrokenYaml = Readonly<{ kind: "broken_yaml"; message: string }>;

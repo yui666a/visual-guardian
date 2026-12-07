@@ -1,0 +1,1273 @@
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { FieldPath, FieldValue, Timestamp, type DocumentSnapshot, type Firestore, type Transaction } from "@google-cloud/firestore";
+import { Result } from "@praha/byethrow";
+import { z } from "zod";
+import { captureInputBytes, FIXED_TIME, runKindSchema, type CaptureInput } from "./capture-input.ts";
+import { ALL_SITES, ANON_ROLE, canonicalJson, configHash, envSchema, siteSchema, type Env, type SiteConfig, type SitesBundle } from "./config.ts";
+import { MANIFEST_MAX_BYTES, parseManifest, type ManifestExpect } from "./manifest.ts";
+import {
+  baselineUrlChunkId, captureConfigPath, captureManifestPath, captureOutDir, DEPLOY_LOCK_PATH, lockId, shardId,
+  type Baseline, type BaselineUrlChunk, type FailReason, type PrepareOutcome, type RejectReason, type ResultCounts, type ResultDoc, type ResultStatus, type Run, type RunKind, type RunState, type RunSummary,
+  type Shard, type ShardLock, type ShardStatus,
+} from "./models.ts";
+
+const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+// ---- 外部 API の差し替え口 ----
+
+export type WorkflowExecutionState = Readonly<{ kind: "state"; state: string } | { kind: "not_found" }>;
+export type WorkflowsApi = Readonly<{
+  /** 短い実行 ID（`GOOGLE_CLOUD_WORKFLOW_EXECUTION_ID`）で、vg-run の実行の状態を返す。見つからないとき以外の失敗は例外 */
+  executionState(execId: string): Promise<WorkflowExecutionState>;
+}>;
+
+// Cloud Run の応答はほかの欄も返すので、strict にせず使う欄だけを読む
+export const jobExecutionSchema = z.object({
+  name: z.string().min(1),
+  createTime: z.string().min(1),
+  completionTime: z.string().min(1).optional(),
+  conditions: z.array(z.object({ type: z.string(), state: z.string().optional(), executionReason: z.string().optional() })).optional(),
+  template: z.object({ containers: z.array(z.object({ args: z.array(z.string()).optional() })).optional() }).optional(),
+});
+export type JobExecution = z.output<typeof jobExecutionSchema>;
+
+export type JobsApi = Readonly<{
+  get(job: string, execution: string): Promise<Readonly<{ kind: "found"; execution: JobExecution } | { kind: "not_found" }>>;
+  /** ジョブの実行を全てのページをたどって返す。ジョブそのものが無いときは job_not_found */
+  list(job: string): Promise<Readonly<{ kind: "found"; executions: readonly JobExecution[] } | { kind: "job_not_found" }>>;
+  cancel(job: string, execution: string): Promise<void>;
+}>;
+
+export type CaptureBucket = Readonly<{
+  /** 上書きしない作成（ifGenerationMatch: 0）。既にあれば、その中身と generation を返す */
+  createOnce(path: string, bytes: Buffer): Promise<Readonly<{ kind: "created"; generation: string } | { kind: "exists"; generation: string; bytes: Buffer }>>;
+  read(path: string, maxBytes: number): Promise<Readonly<{ kind: "found"; bytes: Buffer } | { kind: "not_found" } | { kind: "too_large" }>>;
+}>;
+
+// ---- 実行名と実行の状態 ----
+
+export const shortExecutionName = (name: string): string => name.slice(name.lastIndexOf("/") + 1);
+
+const TERMINAL_CONDITION_STATES: ReadonlySet<string> = new Set(["CONDITION_SUCCEEDED", "CONDITION_FAILED"]);
+
+const executionCancelling = (e: JobExecution): boolean => (e.conditions ?? []).some((c) => c.executionReason === "CANCELLING");
+
+export function executionDone(e: JobExecution): boolean {
+  // 取り消しの途中でも Completed が FAILED を示しうるので、終わったとみなすと task が動いている間にロックを外してしまう
+  if (executionCancelling(e)) return false;
+  const completed = (e.conditions ?? []).find((c) => c.type === "Completed");
+  return e.completionTime !== undefined || (completed?.state !== undefined && TERMINAL_CONDITION_STATES.has(completed.state));
+}
+
+export const executionArgs = (e: JobExecution): readonly string[] | undefined => e.template?.containers?.[0]?.args;
+
+const NOT_FOUND_ENDED_AFTER_MS = 90 * 24 * 60 * 60 * 1000;
+const ENDED_STATES = ["SUCCEEDED", "FAILED", "CANCELLED"] as const;
+const LIVE_STATES: ReadonlySet<string> = new Set(["ACTIVE", "QUEUED"]);
+
+export type Liveness = Readonly<
+  | { kind: "ended"; state: (typeof ENDED_STATES)[number] | "NOT_FOUND" }
+  | { kind: "live" }
+  | { kind: "unknown"; reason: string }
+>;
+
+const isEndedState = (s: string): s is (typeof ENDED_STATES)[number] => ENDED_STATES.some((e) => e === s);
+
+export function workflowLiveness(
+  result: WorkflowExecutionState | Readonly<{ kind: "error"; message: string }>,
+  startedAt: Date,
+  now: Date,
+  assumeNotFoundEnded: boolean,
+): Liveness {
+  switch (result.kind) {
+    case "error":
+      return { kind: "unknown", reason: result.message };
+    case "not_found":
+      // 90 日以内の NOT_FOUND は実行名の組み立ての誤りでしか起きないので、終わったとみなすと動いている撮影を取り消しうる
+      return assumeNotFoundEnded || now.getTime() - startedAt.getTime() > NOT_FOUND_ENDED_AFTER_MS
+        ? { kind: "ended", state: "NOT_FOUND" }
+        : { kind: "unknown", reason: "NOT_FOUND within 90 days" };
+    case "state":
+      if (isEndedState(result.state)) return { kind: "ended", state: result.state };
+      if (LIVE_STATES.has(result.state)) return { kind: "live" };
+      // UNAVAILABLE と、今後増える状態を動作中とも終わったとも決めない
+      return { kind: "unknown", reason: result.state };
+  }
+}
+
+export async function checkWorkflowLiveness(
+  workflows: WorkflowsApi,
+  execId: string,
+  startedAt: Date,
+  now: Date,
+  assumeNotFoundEnded: boolean,
+): Promise<Liveness> {
+  const result = await workflows.executionState(execId).catch((e: unknown) => ({ kind: "error", message: messageOf(e) }) as const);
+  return workflowLiveness(result, startedAt, now, assumeNotFoundEnded);
+}
+
+// ---- Firestore の文書（読む欄だけ） ----
+
+type Fits<Model, Read extends Model> = Read;
+// satisfies は各要素が型に含まれるかしか見ないので、models.ts の列挙に値が足されたときの漏れはこの向きの制約で捕まえる
+type Covers<Schema, Model extends Schema> = Model;
+
+const timestampSchema = z.instanceof(Timestamp);
+const runStateSchema = z.enum(["active", "finalized", "notified", "failed", "rejected"] as const satisfies readonly RunState[]);
+const rejectReasonSchema = z.enum([
+  "running", "lock_check_failed", "deploying", "version_mismatch", "no_valid_before", "key_conflict", "no_version_url", "bad_version", "unknown_target",
+] as const satisfies readonly RejectReason[]);
+const failReasonSchema = z.enum(["cancelled", "timeout", "error"] as const satisfies readonly FailReason[]);
+const shardStatusSchema = z.enum(["ok", "busy", "lock_check_failed", "sitemap_failed", "version_changed", "prereject", "failed"] as const satisfies readonly ShardStatus[]);
+const shardIngestSchema = z.enum(["ok", "failed"]);
+const resultStatusSchema = z.enum(["captured", "unchanged", "changed", "new", "missing", "unconfirmed"] as const satisfies readonly ResultStatus[]);
+const prepareOutcomeKindSchema = z.enum(["created", "existing", "rejected"]);
+type EnumsCovered = [
+  Covers<z.output<typeof resultStatusSchema>, ResultStatus>,
+  Covers<z.output<typeof runStateSchema>, RunState>,
+  Covers<z.output<typeof rejectReasonSchema>, RejectReason>,
+  Covers<z.output<typeof failReasonSchema>, FailReason>,
+  Covers<z.output<typeof shardStatusSchema>, ShardStatus>,
+  Covers<z.output<typeof shardIngestSchema>, NonNullable<Shard["ingest"]>>,
+  Covers<z.output<typeof prepareOutcomeKindSchema>, PrepareOutcome["outcome"]>,
+];
+
+export const runDocSchema = z.object({
+  kind: runKindSchema,
+  env: envSchema,
+  siteIds: z.array(z.string()),
+  shards: z.array(z.string()),
+  ingestShards: z.array(z.string()).optional(),
+  workflowExecution: z.string(),
+  jobExecutions: z.record(z.string(), z.string()).optional(),
+  ingestExecution: z.string().optional(),
+  idempotencyKey: z.string().optional(),
+  stgVersionBefore: z.string().optional(),
+  imageDigest: z.string(),
+  configHashes: z.record(z.string(), z.string()),
+  configGenerations: z.record(z.string(), z.string()).optional(),
+  // siteSchema で読まないのは、サイト設定のスキーマが変わったときに、それより前の run を後始末や完了確認でも読めなくなるため。使う prepare・finalize が、要る欄だけを検証する
+  configSnapshot: z.record(z.string(), z.unknown()),
+  baselineUrlCount: z.record(z.string(), z.number()),
+  baselineUrlHash: z.record(z.string(), z.string()),
+  fixedTime: z.string(),
+  startedAt: timestampSchema,
+  completedAt: timestampSchema.optional(),
+  triggeredBy: z.string(),
+  state: runStateSchema,
+  rejectReason: rejectReasonSchema.optional(),
+  failReason: failReasonSchema.optional(),
+  acceptShrink: z.boolean().optional(),
+});
+export type RunDoc = z.output<typeof runDocSchema>;
+type RunFits = Fits<Run, RunDoc>;
+
+export const lockDocSchema = z.object({ runId: z.string(), workflowExecution: z.string(), jobExecution: z.string().optional() });
+export type LockDoc = z.output<typeof lockDocSchema>;
+type LockFits = Fits<ShardLock, LockDoc>;
+
+export const shardDocSchema = z.object({
+  status: shardStatusSchema.optional(),
+  ingest: shardIngestSchema.optional(),
+  stgVersionBefore: z.string().optional(),
+  offOriginUrlCount: z.number().optional(),
+  skippedUrlCount: z.number().optional(),
+  loginFailedRoles: z.array(z.string()).optional(),
+  error: z.string().optional(),
+});
+export type ShardDoc = z.output<typeof shardDocSchema>;
+type ShardFits = Fits<Shard, ShardDoc>;
+
+export const prepareOutcomeDocSchema = z.object({
+  runId: z.string(),
+  outcome: prepareOutcomeKindSchema,
+  rejectReason: rejectReasonSchema.optional(),
+  createdAt: timestampSchema,
+});
+export type PrepareOutcomeDoc = z.output<typeof prepareOutcomeDocSchema>;
+type PrepareOutcomeFits = Fits<PrepareOutcome, PrepareOutcomeDoc>;
+
+// 集計の中身（perSite・needsDecision など）は finalize が書くだけで store は読まないので、通知の送り直しで読む欄だけを持つ
+export const runSummaryNotifyDocSchema = z.object({
+  notifiedAt: timestampSchema.optional(),
+  notifyAttempts: z.number().int().min(0).optional(),
+  notifyFailed: z.boolean().optional(),
+});
+type RunSummaryNotifyFits = Fits<Pick<RunSummary, "notifiedAt" | "notifyAttempts" | "notifyFailed">, z.output<typeof runSummaryNotifyDocSchema>>;
+
+// ---- 依存 ----
+
+export type Deps = Readonly<{
+  db: Firestore;
+  workflows: WorkflowsApi;
+  jobs: JobsApi;
+  capture: CaptureBucket;
+  now: () => Date;
+  sleep: (ms: number) => Promise<void>;
+  warn: (event: string, fields: Readonly<Record<string, unknown>>) => void;
+}>;
+
+export const captureJobName = (siteId: string): string => `vg-cap-${siteId}`;
+export const INGEST_JOB_NAME = "vg-ingest";
+const CANCEL_POLL_MS = 5_000;
+const CANCEL_POLL_ATTEMPTS = 60;
+
+const runRef = (db: Firestore, runId: string) => db.collection("runs").doc(runId);
+const lockRefById = (db: Firestore, shard: string) => db.collection("locks").doc(shard);
+const lockRef = (db: Firestore, siteId: string, env: Env) => lockRefById(db, lockId(siteId, env));
+
+const parseDoc = <T>(schema: z.ZodType<T>, snap: DocumentSnapshot): T | undefined => (snap.exists ? schema.parse(snap.data()) : undefined);
+
+// ---- Cloud Run の実行の終わりの判定と取り消し ----
+
+const listExecutions = async (deps: Pick<Deps, "jobs" | "warn">, job: string): Promise<readonly JobExecution[]> => {
+  const listed = await deps.jobs.list(job);
+  if (listed.kind === "found") return listed.executions;
+  deps.warn("job_not_found", { job });
+  return [];
+};
+
+export async function jobExecutionDone(deps: Pick<Deps, "jobs" | "warn">, job: string, execution: string): Promise<boolean> {
+  const got = await deps.jobs.get(job, execution);
+  if (got.kind === "found") return executionDone(got.execution);
+  const listed = await listExecutions(deps, job);
+  const same = listed.find((e) => shortExecutionName(e.name) === execution);
+  if (same !== undefined) return executionDone(same);
+  deps.warn("job_execution_not_found", { job, execution });
+  return true;
+}
+
+export async function cancelJobExecution(deps: Pick<Deps, "jobs" | "warn">, job: string, execution: string): Promise<void> {
+  try {
+    await deps.jobs.cancel(job, execution);
+  } catch (e) {
+    // 別の後始末が先に取り消した実行（取り消しの途中）への取り消しも失敗しうるので、終わったかは呼び出し側の待ちで確かめる
+    const got = await deps.jobs.get(job, execution);
+    const settled = got.kind === "found" ? executionDone(got.execution) || executionCancelling(got.execution) : await jobExecutionDone(deps, job, execution);
+    if (!settled) throw e;
+  }
+}
+
+type JobRef = Readonly<{ job: string; execution: string }>;
+
+// 1 つの取り消しの失敗で残りを取り消さずに終わると、重複した撮影ジョブが動いたままロックが外れうるので、全てを試してから失敗を返す
+async function cancelAndWait(deps: Pick<Deps, "jobs" | "warn" | "sleep">, targets: readonly JobRef[]): Promise<void> {
+  const errors: unknown[] = [];
+  const cancelled: JobRef[] = [];
+  for (const t of targets) {
+    await cancelJobExecution(deps, t.job, t.execution).then(() => void cancelled.push(t), (e: unknown) => void errors.push(e));
+  }
+  let pending: readonly JobRef[] = cancelled;
+  for (let i = 0; pending.length > 0; i++) {
+    if (i >= CANCEL_POLL_ATTEMPTS) {
+      throw new AggregateError(errors, `撮影ジョブの取り消しが終わりません: ${pending.map((t) => t.execution).join(", ")}（取り消しの失敗: ${errors.map(messageOf).join("; ") || "無し"}）`);
+    }
+    if (i > 0) await deps.sleep(CANCEL_POLL_MS);
+    const done = await Promise.all(pending.map((t) => jobExecutionDone(deps, t.job, t.execution)));
+    pending = pending.filter((_, k) => !done[k]);
+  }
+  if (errors.length > 0) throw new AggregateError(errors, `撮影ジョブの取り消しに失敗しました: ${errors.map(messageOf).join("; ")}`);
+}
+
+const hasRunArg = (e: JobExecution, runId: string): boolean | undefined => executionArgs(e)?.includes(runId);
+
+// run の文書全体ではなく jobExecutions の欄だけを検証する（ほかの欄の不備では止めない）。この欄の不備を safeParse で飛ばさないのは、
+// その run の撮影ジョブが取り消しの除外から漏れ、動いている撮影を取り消す側に倒れるため。この欄が崩れていれば後始末は例外で止まる
+const jobExecutionsOnlySchema = z.object({ jobExecutions: z.record(z.string(), z.string()).optional() });
+
+async function otherActiveJobExecutions(db: Firestore, runId: string): Promise<ReadonlySet<string>> {
+  const active = await db.collection("runs").where("state", "==", "active").get();
+  return new Set(
+    active.docs.filter((d) => d.id !== runId).flatMap((d) => Object.values(jobExecutionsOnlySchema.parse(d.data()).jobExecutions ?? {}).map(shortExecutionName)),
+  );
+}
+
+async function cancelCaptureJobs(deps: Deps, runId: string, run: RunDoc, sites: readonly string[]): Promise<void> {
+  const others = await otherActiveJobExecutions(deps.db, runId);
+  const startedAt = run.startedAt.toMillis();
+  const targets: JobRef[] = [];
+  for (const siteId of sites) {
+    const job = captureJobName(siteId);
+    const recorded = run.jobExecutions?.[siteId];
+    const names = new Set<string>();
+    if (recorded !== undefined && !(await jobExecutionDone(deps, job, shortExecutionName(recorded)))) names.add(shortExecutionName(recorded));
+    for (const e of await listExecutions(deps, job)) {
+      const name = shortExecutionName(e.name);
+      // 引数が読めないときの作成の時刻での絞り込みは、別の環境の run が起動してから実行名を記録するまでの実行を除けず、取り消しうる。
+      // 引数が読めることを GCP で確かめられれば、この代わりの経路は要らない
+      const ofThisRun = hasRunArg(e, runId) ?? Date.parse(e.createTime) >= startedAt;
+      if (ofThisRun && !executionDone(e) && !others.has(name)) names.add(name);
+    }
+    for (const execution of names) targets.push({ job, execution });
+  }
+  await cancelAndWait(deps, targets);
+}
+
+async function cancelDuplicates(deps: Deps, runId: string, run: RunDoc, sites: readonly string[]): Promise<void> {
+  const others = await otherActiveJobExecutions(deps.db, runId);
+  const recordedJobs = [
+    ...sites.flatMap((siteId) => {
+      const recorded = run.jobExecutions?.[siteId];
+      return recorded === undefined ? [] : [{ job: captureJobName(siteId), recorded: shortExecutionName(recorded) }];
+    }),
+    ...(run.ingestExecution === undefined ? [] : [{ job: INGEST_JOB_NAME, recorded: shortExecutionName(run.ingestExecution) }]),
+  ];
+  const targets: JobRef[] = [];
+  for (const { job, recorded } of recordedJobs) {
+    for (const e of await listExecutions(deps, job)) {
+      const name = shortExecutionName(e.name);
+      if (name === recorded || executionDone(e) || others.has(name)) continue;
+      const ofThisRun = hasRunArg(e, runId);
+      // 正常に進んでいる run なので、引数が読めない実行を作成の時刻で絞って取り消すことはしない。代わりに、重複を見逃しうることを知らせる
+      if (ofThisRun === undefined) deps.warn("job_args_unreadable", { job, execution: name });
+      if (ofThisRun === true) targets.push({ job, execution: name });
+    }
+  }
+  await cancelAndWait(deps, targets);
+}
+
+// ---- 共通の後始末 ----
+
+export type CleanupSteps = "all" | "cancel" | "dedupe";
+// sites を all で受け付けないのは、指定外のサイトの撮影ジョブを止めないまま、run の全シャードのロックを外してしまうため
+export type CleanupInput =
+  | Readonly<{ runId: string; execId: string; steps: "all"; skipLiveness?: boolean; assumeNotFoundEnded?: boolean; failReason?: FailReason }>
+  | Readonly<{ runId: string; execId: string; steps: Exclude<CleanupSteps, "all">; sites?: readonly string[] }>;
+// 失敗を Result にしないのは、run が無い・持ち主が動いているも、呼び出し側が分岐して扱う正規の結果で失敗ではないため
+export type CleanupOutcome = Readonly<
+  | { kind: "missing" }
+  | { kind: "live" }
+  | { kind: "unknown"; reason: string }
+  // transitioned は、この呼び出しが run を終わりの状態にしたとき true。投稿を書いた側だけが送るため
+  | { kind: "done"; state: RunState; transitioned: boolean }
+>;
+
+// shards の記録の prereject（取り込みが manifest を検証してから書いたもの）を読む形
+const prerejectShardSchema = z.object({ status: z.literal("prereject"), error: z.enum(["version_mismatch", "bad_version"]) });
+
+// 取り込みと同じ検証（runId・シャード・イメージダイジェスト・種類と理由の組み合わせ）を通った manifest の prereject だけを拒否の理由にする
+function manifestExpect(runId: string, run: RunDoc, siteId: string): ManifestExpect | undefined {
+  const site = siteSchema.safeParse(run.configSnapshot[siteId]);
+  const env = site.success ? site.data.environments[run.env] : undefined;
+  if (!site.success || env === undefined) return undefined;
+  return {
+    runId,
+    shardId: shardId(siteId, run.env),
+    imageDigest: run.imageDigest,
+    baseUrl: env.baseUrl,
+    roles: site.data.roles.length === 0 ? [ANON_ROLE] : site.data.roles.map((r) => r.id),
+    viewports: site.data.viewports,
+    kind: run.kind,
+    shardCount: run.shards.length,
+    maxPages: site.data.pages.maxPages,
+  };
+}
+
+async function prerejectReason(deps: Deps, runId: string, run: RunDoc): Promise<"version_mismatch" | "bad_version" | undefined> {
+  const [siteId] = run.siteIds;
+  const execution = siteId === undefined ? undefined : run.jobExecutions?.[siteId];
+  if (!run.kind.startsWith("release-") || run.shards.length !== 1 || siteId === undefined || execution === undefined) return undefined;
+  const path = captureManifestPath(captureOutDir(siteId, runId, shortExecutionName(execution), run.env));
+  // 読めないときを例外にしないのは、GCS の一時的な失敗で後始末全体が止まり、run とロックが残り続けないため（拒否ではなく失敗にする）
+  const read = await deps.capture.read(path, MANIFEST_MAX_BYTES).catch((e: unknown) => {
+    deps.warn("manifest_unreadable", { path, error: messageOf(e) });
+    return undefined;
+  });
+  const expect = manifestExpect(runId, run, siteId);
+  if (read?.kind !== "found" || expect === undefined) return undefined;
+  const parsed = parseManifest(parseJsonOrUndefined(read.bytes), expect);
+  return Result.isSuccess(parsed) && parsed.value.status === "prereject" ? parsed.value.error : undefined;
+}
+
+const parseJsonOrUndefined = (bytes: Buffer): unknown => {
+  try {
+    return JSON.parse(bytes.toString("utf8"));
+  } catch {
+    return undefined;
+  }
+};
+
+export async function cleanupRun(deps: Deps, input: CleanupInput): Promise<CleanupOutcome> {
+  const run = parseDoc(runDocSchema, await runRef(deps.db, input.runId).get());
+  if (run === undefined) return { kind: "missing" };
+  if (input.steps !== "all") {
+    const sites = input.sites ?? run.siteIds;
+    await (input.steps === "dedupe" ? cancelDuplicates(deps, input.runId, run, sites) : cancelCaptureJobs(deps, input.runId, run, sites));
+    return { kind: "done", state: run.state, transitioned: false };
+  }
+  let failReason = input.failReason ?? "error";
+  if (run.state === "active" && input.skipLiveness !== true && input.execId !== run.workflowExecution) {
+    const liveness = await checkWorkflowLiveness(deps.workflows, run.workflowExecution, run.startedAt.toDate(), deps.now(), input.assumeNotFoundEnded === true);
+    if (liveness.kind !== "ended") return liveness;
+    if (liveness.state === "CANCELLED") failReason = "cancelled";
+  }
+  const capturing = run.state !== "finalized" && run.state !== "notified";
+  if (capturing) await cancelCaptureJobs(deps, input.runId, run, run.siteIds);
+  const rejectReason = run.state === "active" ? await prerejectReason(deps, input.runId, run) : undefined;
+  const result = await deps.db.runTransaction(async (tx): Promise<{ state: RunState; transitioned: boolean } | undefined> => {
+    const current = parseDoc(runDocSchema, await tx.get(runRef(deps.db, input.runId)));
+    if (current === undefined) return undefined;
+    const locks = await Promise.all(current.shards.map(async (shard) => ({ ref: lockRefById(deps.db, shard), lock: parseDoc(lockDocSchema, await tx.get(lockRefById(deps.db, shard))) })));
+    for (const { ref, lock } of locks) if (lock?.runId === input.runId) tx.delete(ref);
+    if (current.state !== "active") return { state: current.state, transitioned: false };
+    const state: RunState = rejectReason === undefined ? "failed" : "rejected";
+    tx.update(runRef(deps.db, input.runId), {
+      state,
+      ...(rejectReason === undefined ? { failReason } : { rejectReason }),
+      completedAt: FieldValue.serverTimestamp(),
+    });
+    return { state, transitioned: true };
+  });
+  if (result === undefined) return { kind: "missing" };
+  if (capturing) await cancelOrphanCaptures(deps, input.runId, run);
+  return { kind: "done", ...result };
+}
+
+// Workflows を取り消したときに起動の要求が途中だと、撮影ジョブの実行は一覧を取った後に遅れて作られうる。
+// 例外にしないのは、ロックも run の状態も書き終えていて、ここで止めても戻せないため。
+// 引数が読めない実行を作成の時刻で取り消さないのは、ロックを外した後は、次の run が起動した実行と見分けられないため
+async function cancelOrphanCaptures(deps: Deps, runId: string, run: RunDoc): Promise<void> {
+  try {
+    const others = await otherActiveJobExecutions(deps.db, runId);
+    for (const siteId of run.siteIds) {
+      const job = captureJobName(siteId);
+      for (const e of await listExecutions(deps, job)) {
+        const name = shortExecutionName(e.name);
+        if (executionDone(e) || others.has(name)) continue;
+        const ofThisRun = hasRunArg(e, runId);
+        if (ofThisRun === undefined) deps.warn("job_args_unreadable", { job, execution: name });
+        if (ofThisRun !== true) continue;
+        deps.warn("orphan_capture", { runId, job, execution: name });
+        await cancelJobExecution(deps, job, name).catch((err: unknown) => deps.warn("orphan_capture_cancel_failed", { runId, job, execution: name, error: messageOf(err) }));
+      }
+    }
+  } catch (e) {
+    deps.warn("orphan_capture_check_failed", { runId, error: messageOf(e) });
+  }
+}
+
+export type UnlockSiteOutcome = Readonly<{
+  siteId: string;
+  outcome: CleanupOutcome | { kind: "no_lock" } | { kind: "orphan_lock_deleted" } | { kind: "lock_changed" } | { kind: "error"; message: string };
+}>;
+
+// 1 つのサイトの失敗で残りのサイトを解放しないまま終わらないよう、全てのサイトを試す。失敗があったかは呼び出し側が outcome で見て、終了コードにする
+export async function unlockSites(
+  deps: Deps,
+  input: Readonly<{ siteIds: readonly string[]; env: Env; execId: string; assumeNotFoundEnded?: boolean }>,
+): Promise<readonly UnlockSiteOutcome[]> {
+  const outcomes: UnlockSiteOutcome[] = [];
+  for (const siteId of input.siteIds) {
+    const outcome = await unlockSite(deps, siteId, input).catch((e: unknown) => ({ kind: "error", message: messageOf(e) }) as const);
+    outcomes.push({ siteId, outcome });
+  }
+  return outcomes;
+}
+
+async function unlockSite(
+  deps: Deps,
+  siteId: string,
+  input: Readonly<{ env: Env; execId: string; assumeNotFoundEnded?: boolean }>,
+): Promise<UnlockSiteOutcome["outcome"]> {
+  const ref = lockRef(deps.db, siteId, input.env);
+  const lock = parseDoc(lockDocSchema, await ref.get());
+  if (lock === undefined) return { kind: "no_lock" };
+  const outcome = await cleanupRun(deps, { runId: lock.runId, execId: input.execId, steps: "all", assumeNotFoundEnded: input.assumeNotFoundEnded });
+  if (outcome.kind !== "missing") return outcome;
+  const deleted = await deps.db.runTransaction(async (tx) => {
+    const current = parseDoc(lockDocSchema, await tx.get(ref));
+    const orphan = current?.runId === lock.runId && !(await tx.get(runRef(deps.db, lock.runId))).exists;
+    if (orphan) tx.delete(ref);
+    return orphan;
+  });
+  return deleted ? { kind: "orphan_lock_deleted" } : { kind: "lock_changed" };
+}
+
+// ---- prepare: 対象の決定と、基準画像がある URL ----
+
+export type PrepareRequest = Readonly<{
+  kind: RunKind;
+  runId: string;
+  siteId?: string;
+  env: Env;
+  execId: string;
+  triggeredBy: string;
+  acceptShrink?: boolean;
+}>;
+
+export type Targets = Readonly<{ kind: "ok"; sites: readonly SiteConfig[] } | { kind: "rejected"; reason: "unknown_target" | "no_version_url" }>;
+
+export function resolveTargets(req: Pick<PrepareRequest, "kind" | "siteId" | "env">, sites: readonly SiteConfig[]): Targets {
+  if (req.siteId === undefined) {
+    if (req.kind !== "daily") return { kind: "rejected", reason: "unknown_target" };
+    const withEnv = sites.filter((s) => s.environments[req.env] !== undefined);
+    return withEnv.length === 0 ? { kind: "rejected", reason: "unknown_target" } : { kind: "ok", sites: withEnv };
+  }
+  const site = sites.find((s) => s.id === req.siteId);
+  const env = site?.environments[req.env];
+  if (site === undefined || env === undefined) return { kind: "rejected", reason: "unknown_target" };
+  if (req.kind.startsWith("release-")) {
+    if (site.kind !== "app") return { kind: "rejected", reason: "unknown_target" };
+    if (env.versionUrl === undefined) return { kind: "rejected", reason: "no_version_url" };
+  }
+  return { kind: "ok", sites: [site] };
+}
+
+// 画面と運用チームが見る値で、判定には使わない。runId の形は計画 3.1 の表で決まる
+export function idempotencyKeyOf(runId: string, siteId: string | undefined): string {
+  if (runId.startsWith("ui-")) return `ui-${runId.slice(-36)}`;
+  if (runId.startsWith("ops-")) return `ops-${runId.slice(`ops-${siteId ?? ALL_SITES}-`.length)}`;
+  return runId;
+}
+
+const baselineUrlDocSchema = z.object({ url: z.string(), retired: z.boolean().optional() });
+type BaselineUrlFits = Fits<Pick<Baseline, "url" | "retired">, z.output<typeof baselineUrlDocSchema>>;
+
+export async function readBaselineUrls(deps: Pick<Deps, "db" | "warn">, siteId: string, env: Env): Promise<readonly string[]> {
+  const db = deps.db;
+  const prefix = `${shardId(siteId, env)}_`;
+  const snap = await db
+    .collection("baselines")
+    .where(FieldPath.documentId(), ">=", prefix)
+    .where(FieldPath.documentId(), "<", `${shardId(siteId, env)}\``)
+    .get();
+  // retired を != で絞らないのは、欄の無い文書（普段の基準画像）を返さなくなるため
+  // 一覧は撮る URL の並べ方にしか使わないので、形の崩れた 1 件で全サイトの prepare を止めず、警告して飛ばす。
+  // 飛ばした URL は後ろに回り、maxPages を超えるサイトでは撮られなくなりうる（見つからなくなったページにもならない）。気付くのは baseline_unreadable の警告になる
+  const urls = snap.docs.flatMap((d) => {
+    const parsed = baselineUrlDocSchema.safeParse(d.data());
+    if (!parsed.success) deps.warn("baseline_unreadable", { baselineKey: d.id });
+    return parsed.success && parsed.data.retired !== true ? [parsed.data.url] : [];
+  });
+  return [...new Set(urls)].sort();
+}
+
+const CHUNK_MAX_BYTES = 900 * 1024;
+// Firestore は文字列を UTF-8 のバイト数 + 1 で数える。配列の要素ごとの重さは公式に無いので、余裕を見て 16 バイトを足す
+const urlWeight = (url: string): number => Buffer.byteLength(url, "utf8") + 16;
+
+export function chunkUrls(urls: readonly string[]): readonly (readonly string[])[] {
+  const chunks: string[][] = [];
+  let size = CHUNK_MAX_BYTES;
+  for (const url of urls) {
+    if (size + urlWeight(url) > CHUNK_MAX_BYTES) {
+      chunks.push([]);
+      size = 0;
+    }
+    chunks.at(-1)?.push(url);
+    size += urlWeight(url);
+  }
+  return chunks;
+}
+
+const urlsHash = (urls: readonly string[]): string => createHash("sha256").update(canonicalJson(urls)).digest("hex");
+
+// ---- ロックの取得 ----
+
+const shardRef = (db: Firestore, runId: string, shard: string) => runRef(db, runId).collection("shards").doc(shard);
+const LOCK_ATTEMPTS = 3;
+
+// 取れなかったことを Result にしないのは、busy・lock_check_failed も呼び出し側がシャードに記録する正規の結果で、失敗ではないため
+export type LockResult = Readonly<
+  | { kind: "acquired" }
+  | { kind: "busy" }
+  | { kind: "lock_check_failed"; reason: string }
+  | { kind: "not_active" }
+  | { kind: "recorded"; status: ShardStatus | undefined }
+>;
+// released は、ロックを取るために後始末した持ち主の run。終わりの状態を書いた側が拒否・失敗の投稿を送るため、呼び出し側に返す
+export type LockOutcome = LockResult & Readonly<{ released: readonly ReleasedOwner[] }>;
+export type ReleasedOwner = Readonly<{ runId: string; outcome: CleanupOutcome }>;
+
+type LockAttempt = LockResult | Readonly<{ kind: "held"; owner: string }>;
+
+export async function acquireShardLock(deps: Deps, runId: string, execId: string, shard: string): Promise<LockOutcome> {
+  const lock = lockRefById(deps.db, shard);
+  const released: ReleasedOwner[] = [];
+  for (let attempt = 0; ; attempt++) {
+    const tried = await deps.db.runTransaction(async (tx): Promise<LockAttempt> => {
+      const own = parseDoc(runDocSchema, await tx.get(runRef(deps.db, runId)));
+      if (own?.state !== "active") return { kind: "not_active" };
+      const recorded = await tx.get(shardRef(deps.db, runId, shard));
+      if (recorded.exists) return { kind: "recorded", status: shardDocSchema.parse(recorded.data()).status };
+      const current = parseDoc(lockDocSchema, await tx.get(lock));
+      if (current?.runId === runId) return { kind: "acquired" };
+      if (current !== undefined && (await tx.get(runRef(deps.db, current.runId))).exists) return { kind: "held", owner: current.runId };
+      tx.set(lock, { runId, workflowExecution: execId });
+      return { kind: "acquired" };
+    });
+    if (tried.kind !== "held") return { ...tried, released };
+    if (attempt >= LOCK_ATTEMPTS) return { kind: "busy", released };
+    const freed = await releaseStaleOwner(deps, tried.owner, execId).catch((e: unknown) => ({ kind: "lock_check_failed", reason: messageOf(e) }) as const);
+    if (freed.kind !== "released") return { ...freed, released };
+    released.push({ runId: tried.owner, outcome: freed.outcome });
+  }
+}
+
+async function releaseStaleOwner(
+  deps: Deps,
+  owner: string,
+  execId: string,
+): Promise<Readonly<{ kind: "released"; outcome: CleanupOutcome } | { kind: "busy" } | { kind: "lock_check_failed"; reason: string }>> {
+  const run = parseDoc(runDocSchema, await runRef(deps.db, owner).get());
+  if (run === undefined) return { kind: "released", outcome: { kind: "missing" } };
+  let failReason: FailReason = "error";
+  if (run.state === "active") {
+    const liveness = await checkWorkflowLiveness(deps.workflows, run.workflowExecution, run.startedAt.toDate(), deps.now(), false);
+    if (liveness.kind === "live") return { kind: "busy" };
+    if (liveness.kind === "unknown") return { kind: "lock_check_failed", reason: liveness.reason };
+    if (liveness.state === "CANCELLED") failReason = "cancelled";
+  }
+  const outcome = await cleanupRun(deps, { runId: owner, execId, steps: "all", skipLiveness: true, failReason });
+  return { kind: "released", outcome };
+}
+
+// ---- prepare ----
+
+export type PrepareResult = Readonly<{
+  runId: string;
+  outcome: "created" | "existing" | "rejected";
+  rejectReason?: RejectReason;
+  state?: RunState;
+  releasedOwners: readonly ReleasedOwner[];
+}>;
+
+type Decided = Readonly<{ outcome: PrepareOutcome["outcome"]; rejectReason?: RejectReason }>;
+
+export async function prepareRun(
+  deps: Deps,
+  req: PrepareRequest,
+  bundle: Pick<SitesBundle, "sites">,
+  imageDigest: string,
+): Promise<PrepareResult> {
+  if (req.kind === "release-after" || req.kind === "update-after") throw new Error(`${req.kind} の prepare は未対応です（組の条件と一緒に作る）`);
+  const targets = resolveTargets(req, bundle.sites);
+  const urls = new Map<string, readonly string[]>();
+  if (targets.kind === "ok") for (const site of targets.sites) urls.set(site.id, await readBaselineUrls(deps, site.id, req.env));
+
+  const decided = await deps.db.runTransaction(async (tx): Promise<Decided> => {
+    const outcomeRef = deps.db.collection("prepareOutcomes").doc(req.execId);
+    const existingOutcome = parseDoc(prepareOutcomeDocSchema, await tx.get(outcomeRef));
+    if (existingOutcome !== undefined) return existingOutcome;
+    const existingRun = parseDoc(runDocSchema, await tx.get(runRef(deps.db, req.runId)));
+    const deployLock = await tx.get(deps.db.doc(DEPLOY_LOCK_PATH));
+    const d: Decided =
+      existingRun !== undefined
+        ? existingRun.kind === req.kind && existingRun.env === req.env ? { outcome: "existing" } : { outcome: "rejected", rejectReason: "key_conflict" }
+        : deployLock.exists ? { outcome: "rejected", rejectReason: "deploying" }
+        : targets.kind === "rejected" ? { outcome: "rejected", rejectReason: targets.reason }
+        : { outcome: "created" };
+    tx.create(outcomeRef, { runId: req.runId, outcome: d.outcome, ...(d.rejectReason === undefined ? {} : { rejectReason: d.rejectReason }), createdAt: FieldValue.serverTimestamp() });
+    if (d.outcome === "created" && targets.kind === "ok") createRun(deps.db, tx, req, targets.sites, urls, imageDigest);
+    return d;
+  });
+
+  const releasedOwners = decided.outcome === "created" ? await lockAndWriteInputs(deps, req) : [];
+  const run = parseDoc(runDocSchema, await runRef(deps.db, req.runId).get());
+  return {
+    runId: req.runId,
+    outcome: decided.outcome,
+    ...(decided.rejectReason === undefined ? {} : { rejectReason: decided.rejectReason }),
+    ...(run === undefined || decided.outcome === "rejected" ? {} : { state: run.state, ...(run.rejectReason === undefined ? {} : { rejectReason: run.rejectReason }) }),
+    releasedOwners,
+  };
+}
+
+function createRun(
+  db: Firestore,
+  tx: Transaction,
+  req: PrepareRequest,
+  sites: readonly SiteConfig[],
+  urls: ReadonlyMap<string, readonly string[]>,
+  imageDigest: string,
+): void {
+  const ref = runRef(db, req.runId);
+  const urlsOf = (siteId: string) => urls.get(siteId) ?? [];
+  tx.create(ref, {
+    kind: req.kind,
+    env: req.env,
+    siteIds: sites.map((s) => s.id),
+    shards: sites.map((s) => shardId(s.id, req.env)),
+    workflowExecution: req.execId,
+    idempotencyKey: idempotencyKeyOf(req.runId, req.siteId),
+    imageDigest,
+    configHashes: Object.fromEntries(sites.map((s) => [s.id, configHash(s)])),
+    configSnapshot: Object.fromEntries(sites.map((s) => [s.id, s])),
+    baselineUrlCount: Object.fromEntries(sites.map((s) => [s.id, urlsOf(s.id).length])),
+    baselineUrlHash: Object.fromEntries(sites.map((s) => [s.id, urlsHash(urlsOf(s.id))])),
+    fixedTime: FIXED_TIME,
+    startedAt: FieldValue.serverTimestamp(),
+    triggeredBy: req.triggeredBy,
+    state: "active",
+    ...(req.acceptShrink === true ? { acceptShrink: true } : {}),
+  });
+  for (const s of sites) {
+    chunkUrls(urlsOf(s.id)).forEach((chunk, n) => tx.create(ref.collection("baselineUrlChunks").doc(baselineUrlChunkId(s.id, n)), { siteId: s.id, n, urls: chunk }));
+  }
+}
+
+async function lockAndWriteInputs(deps: Deps, req: PrepareRequest): Promise<readonly ReleasedOwner[]> {
+  const run = parseDoc(runDocSchema, await runRef(deps.db, req.runId).get());
+  if (run?.state !== "active") return [];
+  const released: ReleasedOwner[] = [];
+  for (const shard of run.shards) {
+    const locked = await acquireShardLock(deps, req.runId, req.execId, shard);
+    released.push(...locked.released);
+    if (locked.kind === "acquired" || locked.kind === "recorded" || locked.kind === "not_active") continue;
+    const status = locked.kind === "busy" ? "busy" : "lock_check_failed";
+    if (run.kind === "daily") await recordUnlockedShard(deps.db, req.runId, shard, status);
+    else await rejectForLock(deps.db, req.runId, shard, status === "busy" ? "running" : "lock_check_failed");
+  }
+  for (const siteId of run.siteIds) await writeCaptureInput(deps, req.runId, req.execId, siteId);
+  return released;
+}
+
+async function recordUnlockedShard(db: Firestore, runId: string, shard: string, status: "busy" | "lock_check_failed"): Promise<void> {
+  await db.runTransaction(async (tx) => {
+    const run = parseDoc(runDocSchema, await tx.get(runRef(db, runId)));
+    const lock = parseDoc(lockDocSchema, await tx.get(lockRefById(db, shard)));
+    const recorded = await tx.get(shardRef(db, runId, shard));
+    if (run?.state !== "active" || lock?.runId === runId || recorded.exists) return;
+    tx.create(shardRef(db, runId, shard), { status });
+  });
+}
+
+async function rejectForLock(db: Firestore, runId: string, shard: string, rejectReason: "running" | "lock_check_failed"): Promise<void> {
+  await db.runTransaction(async (tx) => {
+    const run = parseDoc(runDocSchema, await tx.get(runRef(db, runId)));
+    const lock = parseDoc(lockDocSchema, await tx.get(lockRefById(db, shard)));
+    // 自分のロックがあるのは、同じ execId の別の prepare が取ったとき。消すと、Workflows がそのロックを見て起動した撮影がロック無しで動く
+    if (run?.state !== "active" || lock?.runId === runId) return;
+    tx.update(runRef(db, runId), { state: "rejected", rejectReason, completedAt: FieldValue.serverTimestamp() });
+  });
+}
+
+const chunkDocSchema = z.object({ siteId: z.string(), n: z.number().int().min(0), urls: z.array(z.string()) });
+type ChunkFits = Fits<BaselineUrlChunk, z.output<typeof chunkDocSchema>>;
+
+async function readStoredBaselineUrls(db: Firestore, runId: string, siteId: string, run: RunDoc): Promise<readonly string[]> {
+  const snap = await runRef(db, runId).collection("baselineUrlChunks").where("siteId", "==", siteId).get();
+  const urls = snap.docs.map((d) => chunkDocSchema.parse(d.data())).sort((a, b) => a.n - b.n).flatMap((c) => c.urls);
+  if (urls.length !== run.baselineUrlCount[siteId] || urlsHash(urls) !== run.baselineUrlHash[siteId]) {
+    throw new Error(`runs/${runId} の基準画像の URL の一覧が、記録した件数とハッシュに合いません（${siteId}）`);
+  }
+  return urls;
+}
+
+async function writeCaptureInput(deps: Deps, runId: string, execId: string, siteId: string): Promise<void> {
+  const run = parseDoc(runDocSchema, await runRef(deps.db, runId).get());
+  if (run?.state !== "active") return;
+  const lock = parseDoc(lockDocSchema, await lockRef(deps.db, siteId, run.env).get());
+  if (lock?.runId !== runId || lock.workflowExecution !== execId) return;
+  const input: CaptureInput = {
+    runId,
+    kind: run.kind,
+    env: run.env,
+    imageDigest: run.imageDigest,
+    fixedTime: run.fixedTime,
+    site: siteSchema.parse(run.configSnapshot[siteId]),
+    baselineUrls: [...(await readStoredBaselineUrls(deps.db, runId, siteId, run))],
+  };
+  const bytes = captureInputBytes(input);
+  const created = await deps.capture.createOnce(captureConfigPath(siteId, runId), bytes);
+  if (created.kind === "exists" && !created.bytes.equals(bytes)) {
+    throw new Error(`${captureConfigPath(siteId, runId)} が既にあり、run から作った中身と違います`);
+  }
+  await deps.db.runTransaction(async (tx) => {
+    const current = parseDoc(runDocSchema, await tx.get(runRef(deps.db, runId)));
+    if (current?.state === "active") tx.update(runRef(deps.db, runId), new FieldPath("configGenerations", siteId), created.generation);
+  });
+}
+
+// ---- 取り込みのフェンシング ----
+
+export type IngestFence = Readonly<{ runId: string; execId: string; ingestExecution: string; shard: string }>;
+
+const INGEST_WAIT_POLL_MS = 5_000;
+const INGEST_WAIT_ATTEMPTS = 24;
+const ingestExecutionOnlySchema = z.object({ ingestExecution: z.string().optional() });
+
+export type IngestWaitError = Readonly<{ kind: "other_execution"; recorded: string } | { kind: "timeout" }>;
+
+export async function waitIngestExecution(deps: Pick<Deps, "db" | "sleep">, runId: string, myExecution: string): Result.ResultAsync<void, IngestWaitError> {
+  const mine = shortExecutionName(myExecution);
+  for (let i = 0; i <= INGEST_WAIT_ATTEMPTS; i++) {
+    if (i > 0) await deps.sleep(INGEST_WAIT_POLL_MS);
+    const recorded = parseDoc(ingestExecutionOnlySchema, await runRef(deps.db, runId).get())?.ingestExecution;
+    if (recorded === undefined) continue;
+    return shortExecutionName(recorded) === mine ? Result.succeed(undefined) : Result.fail({ kind: "other_execution", recorded });
+  }
+  return Result.fail({ kind: "timeout" });
+}
+
+async function fenceHolds(db: Firestore, tx: Transaction, fence: IngestFence): Promise<boolean> {
+  const run = parseDoc(runDocSchema, await tx.get(runRef(db, fence.runId)));
+  const lock = parseDoc(lockDocSchema, await tx.get(lockRefById(db, fence.shard)));
+  return (
+    run?.state === "active" &&
+    run.workflowExecution === fence.execId &&
+    run.ingestExecution !== undefined &&
+    shortExecutionName(run.ingestExecution) === shortExecutionName(fence.ingestExecution) &&
+    lock?.runId === fence.runId &&
+    lock.workflowExecution === fence.execId
+  );
+}
+
+export type FencedWriteError = Readonly<{ kind: "discarded" } | { kind: "conflict" } | { kind: "wrong_shard" }>;
+export type FenceDiscarded = Readonly<{ kind: "discarded" }>;
+// status と ingest を必須にするのは、途中で落ちたシャードが成功に見えないよう、2 つを同じ書き込みで書くため
+export type IngestedShard = Shard & Readonly<{ status: ShardStatus; ingest: "ok" | "failed" }>;
+
+// Firestore は undefined を書けず、読み戻した文書にはそのキーが無いので、書く前と比べる前に落とす
+function withoutUndefined(value: object): Record<string, unknown> {
+  const strip = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(strip);
+    if (v === null || typeof v !== "object" || Object.getPrototypeOf(v) !== Object.prototype) return v;
+    return Object.fromEntries(Object.entries(v).flatMap(([k, e]) => (e === undefined ? [] : [[k, strip(e)]])));
+  };
+  return Object.fromEntries(Object.entries(value).flatMap(([k, e]) => (e === undefined ? [] : [[k, strip(e)]])));
+}
+
+export async function fencedCreateResult(deps: Pick<Deps, "db">, fence: IngestFence, resultId: string, doc: ResultDoc): Result.ResultAsync<void, FencedWriteError> {
+  // 別のシャードの結果を自分のフェンスで書くと、そのシャードの集計に数えられてしまうので、境界でも確かめる
+  if (shardId(doc.siteId, doc.env) !== fence.shard) return Result.fail({ kind: "wrong_shard" });
+  const ref = runRef(deps.db, fence.runId).collection("results").doc(resultId);
+  return deps.db.runTransaction(async (tx): Result.ResultAsync<void, FencedWriteError> => {
+    if (!(await fenceHolds(deps.db, tx, fence))) return Result.fail({ kind: "discarded" });
+    const existing = await tx.get(ref);
+    const clean = withoutUndefined(doc);
+    if (!existing.exists) {
+      tx.create(ref, clean);
+      return Result.succeed(undefined);
+    }
+    return isDeepStrictEqual(existing.data(), clean) ? Result.succeed(undefined) : Result.fail({ kind: "conflict" });
+  });
+}
+
+export async function fencedWriteShard(deps: Pick<Deps, "db">, fence: IngestFence, data: IngestedShard): Result.ResultAsync<void, FenceDiscarded> {
+  return deps.db.runTransaction(async (tx): Result.ResultAsync<void, FenceDiscarded> => {
+    if (!(await fenceHolds(deps.db, tx, fence))) return Result.fail({ kind: "discarded" });
+    tx.set(shardRef(deps.db, fence.runId, fence.shard), withoutUndefined(data));
+    return Result.succeed(undefined);
+  });
+}
+
+// ---- finalize ----
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const RETENTION_DAYS = { public: 90, confidential: 30 } as const satisfies Record<SiteConfig["dataClass"], number>;
+const FINALIZE_ATTEMPTS = 3;
+
+// results の可変の配列の要素の型は contract が決めるので、集計に使う欄だけを読む
+const resultCountSchema = z.object({
+  siteId: z.string(),
+  env: envSchema,
+  status: resultStatusSchema,
+  healthIssues: z.array(z.unknown()),
+  healthIssuesTotal: z.number().int().min(0).optional(),
+  truncated: z.object({ healthIssues: z.literal(true).optional() }).optional(),
+  carriedFrom: z.string().optional(),
+});
+type ResultCount = Readonly<{
+  id: string;
+  siteId: string;
+  env: Env;
+  status: ResultStatus;
+  healthIssues: readonly unknown[];
+  healthIssuesTotal?: number;
+  truncated?: Readonly<{ healthIssues?: true }>;
+  carriedFrom?: string;
+}>;
+
+// 空の一覧だけで判定しないのは、取り込みが一覧を上限で空にしうるので、注意ありが判断の対象から漏れるため
+const hasAttention = (r: ResultCount): boolean => r.healthIssues.length > 0 || (r.healthIssuesTotal ?? 0) > 0 || r.truncated?.healthIssues === true;
+type ResultCountFits = Fits<ResultCount, Readonly<{ id: string } & z.output<typeof resultCountSchema>>>;
+const dataClassOnlySchema = z.object({ dataClass: z.enum(["public", "confidential"]) });
+
+export type ShardSnapshot = Readonly<Record<string, ShardDoc | undefined>>;
+
+const countable = (s: ShardDoc | undefined): boolean => s?.status === "ok" && s.ingest === "ok";
+const NOT_SHARD_FAILURES: ReadonlySet<ShardStatus | undefined> = new Set(["busy", "lock_check_failed", "sitemap_failed", "version_changed"]);
+
+export type RunSummaryDoc = Omit<RunSummary, "imagesExpireAt" | "notifiedAt" | "notifyAttempts" | "notifyFailed"> & Readonly<{ imagesExpireAt: Readonly<Record<string, Timestamp>> }>;
+
+export function summarize(run: RunDoc, shards: ShardSnapshot, results: readonly ResultCount[], now: Date): RunSummaryDoc {
+  const zero: Record<keyof ResultCounts, number> = { captured: 0, unchanged: 0, changed: 0, new: 0, missing: 0, unconfirmed: 0, carried: 0, attention: 0 };
+  const perSite: Record<string, Record<keyof ResultCounts, number>> = Object.fromEntries(run.siteIds.map((id) => [id, { ...zero }]));
+  const visual: string[] = [];
+  const health: string[] = [];
+  const unconfirmed: string[] = [];
+  for (const r of results) {
+    const counts = perSite[r.siteId] ?? { ...zero };
+    perSite[r.siteId] = counts;
+    counts[r.status]++;
+    if (r.carriedFrom !== undefined) counts.carried++;
+    if (hasAttention(r)) {
+      counts.attention++;
+      health.push(r.id);
+    }
+    if (r.status === "changed" || r.status === "new" || r.status === "missing") visual.push(r.id);
+    if (r.status === "unconfirmed") unconfirmed.push(r.id);
+  }
+  const ingestShards = new Set(run.ingestShards ?? []);
+  const failedShards = run.shards.filter((id) => {
+    const s = shards[id];
+    return s === undefined || s.status !== "ok" || (ingestShards.has(id) && s.ingest !== "ok");
+  });
+  const sum = (pick: (s: ShardDoc) => number | undefined) => Object.values(shards).reduce((n, s) => n + (s === undefined ? 0 : (pick(s) ?? 0)), 0);
+  return {
+    perSite,
+    offOriginUrlCount: sum((s) => s.offOriginUrlCount),
+    skippedUrlCount: sum((s) => s.skippedUrlCount),
+    needsDecision: { visual, health, unconfirmed },
+    imagesExpireAt: Object.fromEntries(
+      run.siteIds.map((id) => {
+        const days = RETENTION_DAYS[dataClassOnlySchema.parse(run.configSnapshot[id]).dataClass];
+        return [id, Timestamp.fromMillis(now.getTime() + (days - 1) * DAY_MS)];
+      }),
+    ),
+    failedShards,
+  };
+}
+
+export type FinalizeOutcome = Readonly<
+  | { kind: "finalized"; summary: RunSummaryDoc; shardFailed: readonly string[]; lockCheckFailed: readonly string[]; versionChanged: readonly string[] }
+  | { kind: "rejected"; rejectReason: "version_mismatch" | "bad_version" }
+  | { kind: "discarded"; state: RunState | undefined }
+>;
+
+
+async function readShards(db: Firestore, runId: string, ids: readonly string[], tx?: Transaction): Promise<ShardSnapshot> {
+  const read = (id: string) => (tx === undefined ? shardRef(db, runId, id).get() : tx.get(shardRef(db, runId, id)));
+  return Object.fromEntries(await Promise.all(ids.map(async (id) => [id, parseDoc(shardDocSchema, await read(id))] as const)));
+}
+
+// 集計しないシャードの results を読まないのは、形の崩れた文書 1 件で finalize 全体が失敗しないため
+async function readCountableResults(db: Firestore, runId: string, run: RunDoc, shards: ShardSnapshot): Promise<readonly ResultCount[]> {
+  const sites = run.siteIds.filter((siteId) => countable(shards[shardId(siteId, run.env)]));
+  const perSite = await Promise.all(sites.map((siteId) => runRef(db, runId).collection("results").where("siteId", "==", siteId).get()));
+  return perSite.flatMap((snap) => snap.docs.filter((d) => d.get("env") === run.env).map((d) => ({ id: d.id, ...resultCountSchema.parse(d.data()) })));
+}
+
+/**
+ * beforeCommit はテストで、集計の後・トランザクションの前に取り込みの書き込みを差し込むための口。
+ * トランザクションの中に置かないのは、読み取りのロックで外からの書き込みと互いに待ち合うため
+ */
+export async function finalizeRun(deps: Pick<Deps, "db" | "now">, runId: string, execId: string, beforeCommit?: (attempt: number) => Promise<void>): Promise<FinalizeOutcome> {
+  for (let attempt = 0; attempt < FINALIZE_ATTEMPTS; attempt++) {
+    const run = parseDoc(runDocSchema, await runRef(deps.db, runId).get());
+    if (run?.state !== "active" || run.workflowExecution !== execId) return { kind: "discarded", state: run?.state };
+    const shards = await readShards(deps.db, runId, run.shards);
+    const results = await readCountableResults(deps.db, runId, run, shards);
+    const summary = summarize(run, shards, results, deps.now());
+    await beforeCommit?.(attempt);
+
+    const committed = await deps.db.runTransaction(async (tx): Promise<FinalizeOutcome | "changed"> => {
+      const current = parseDoc(runDocSchema, await tx.get(runRef(deps.db, runId)));
+      if (current?.state !== "active" || current.workflowExecution !== execId) return { kind: "discarded", state: current?.state };
+      const locks = await Promise.all(current.shards.map(async (id) => ({ ref: lockRefById(deps.db, id), lock: parseDoc(lockDocSchema, await tx.get(lockRefById(deps.db, id))) })));
+      const own = locks.filter((l) => l.lock?.runId === runId);
+      if (own.some((l) => l.lock?.workflowExecution !== execId)) return { kind: "discarded", state: current.state };
+      const now = await readShards(deps.db, runId, current.shards, tx);
+      // status と ingest だけでなく、読む欄の全体を比べるのは、合計に使う件数も集計の後に書き換わりうるため
+      if (!isDeepStrictEqual(shards, now)) return "changed";
+      for (const l of own) tx.delete(l.ref);
+
+      const [only] = current.shards;
+      // 取り込みが検証で落とした出力の prereject は信じず、取り込みの失敗として集計する
+      const onlyShard = only === undefined ? undefined : now[only];
+      const pre = current.kind.startsWith("release-") && current.shards.length === 1 && onlyShard?.ingest !== "failed" ? prerejectShardSchema.safeParse(onlyShard) : undefined;
+      if (pre?.success === true) {
+        tx.update(runRef(deps.db, runId), { state: "rejected", rejectReason: pre.data.error, completedAt: FieldValue.serverTimestamp() });
+        return { kind: "rejected", rejectReason: pre.data.error };
+      }
+      tx.create(deps.db.collection("runSummaries").doc(runId), summary);
+      const stgVersionBefore = current.kind === "release-before" && only !== undefined ? now[only]?.stgVersionBefore : undefined;
+      tx.update(runRef(deps.db, runId), { state: "finalized", completedAt: FieldValue.serverTimestamp(), ...(stgVersionBefore === undefined ? {} : { stgVersionBefore }) });
+      const failedShardIds = current.shards.filter((id) => {
+        const s = now[id];
+        // 取り込みが失敗を書いたシャードは、status が何であれ取り込みの失敗として知らせる
+        return s === undefined || s.ingest === "failed" || (!NOT_SHARD_FAILURES.has(s.status) && !countable(s));
+      });
+      return {
+        kind: "finalized",
+        summary,
+        shardFailed: failedShardIds,
+        lockCheckFailed: current.shards.filter((id) => now[id]?.status === "lock_check_failed" && now[id]?.ingest !== "failed"),
+        versionChanged: current.shards.filter((id) => now[id]?.status === "version_changed" && now[id]?.ingest !== "failed"),
+      };
+    });
+    if (committed !== "changed") return committed;
+  }
+  throw new Error(`runs/${runId} の集計のあいだに、取り込みの書き込みが続きました`);
+}
+
+export async function markNotified(deps: Pick<Deps, "db">, runId: string): Promise<boolean> {
+  return deps.db.runTransaction(async (tx) => {
+    const run = parseDoc(runDocSchema, await tx.get(runRef(deps.db, runId)));
+    if (run?.state !== "finalized") return false;
+    tx.update(runRef(deps.db, runId), { state: "notified" });
+    tx.update(deps.db.collection("runSummaries").doc(runId), { notifiedAt: FieldValue.serverTimestamp() });
+    return true;
+  });
+}
+
+const NOTIFY_MAX_ATTEMPTS = 3;
+
+// 通知済みの run に数えないのは、重なった送り直しの片方が成功した後に、もう片方の失敗で notifyFailed が付かないようにするため
+export async function recordNotifyFailure(
+  deps: Pick<Deps, "db">,
+  runId: string,
+): Promise<Readonly<{ kind: "recorded"; attempts: number; notifyFailed: boolean } | { kind: "not_finalized" }>> {
+  return deps.db.runTransaction(async (tx) => {
+    const ref = deps.db.collection("runSummaries").doc(runId);
+    const run = parseDoc(runDocSchema, await tx.get(runRef(deps.db, runId)));
+    if (run?.state !== "finalized") return { kind: "not_finalized" };
+    const summary = parseDoc(runSummaryNotifyDocSchema, await tx.get(ref));
+    if (summary === undefined) throw new Error(`runSummaries/${runId} がありません`);
+    const attempts = (summary.notifyAttempts ?? 0) + 1;
+    const notifyFailed = attempts >= NOTIFY_MAX_ATTEMPTS;
+    tx.update(ref, { notifyAttempts: attempts, ...(notifyFailed ? { notifyFailed: true } : {}) });
+    return { kind: "recorded", attempts, notifyFailed };
+  });
+}
+
+// ---- 毎朝の完了確認（check-daily）の部品 ----
+
+const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
+
+/** JST の日の始まり（UTC の Date）。offsetDays で前後の日に動かす */
+export const jstDayStart = (now: Date, offsetDays = 0): Date =>
+  new Date(Math.floor((now.getTime() + JST_OFFSET_MS) / DAY_MS) * DAY_MS - JST_OFFSET_MS + offsetDays * DAY_MS);
+
+export type RunCleanupReport = Readonly<{ runId: string; outcome: CleanupOutcome } | { runId: string; error: string }>;
+
+export async function cleanupActiveRuns(deps: Deps, execId: string): Promise<readonly RunCleanupReport[]> {
+  const active = await deps.db.collection("runs").where("state", "==", "active").get();
+  const reports: RunCleanupReport[] = [];
+  for (const d of active.docs) {
+    const report = await cleanupRun(deps, { runId: d.id, execId, steps: "all" }).then(
+      (outcome) => ({ runId: d.id, outcome }),
+      (e: unknown) => ({ runId: d.id, error: messageOf(e) }),
+    );
+    reports.push(report);
+  }
+  return reports;
+}
+
+const NOTIFY_RESEND_AFTER_MS = 60 * 60 * 1000;
+
+export type ResendReport = Readonly<{ runId: string; result: "notified" | "failed" | "gave_up" | "skipped" | "error"; error?: string }>;
+
+
+// 1 つの run の記録の失敗で残りの run の送り直しを止めない。送れた後の記録の失敗を送信の失敗として数えないよう、送信と記録の try を分ける
+export async function resendNotifications(
+  deps: Pick<Deps, "db" | "now">,
+  send: (runId: string, run: RunDoc) => Promise<void>,
+): Promise<readonly ResendReport[]> {
+  const before = Timestamp.fromMillis(deps.now().getTime() - NOTIFY_RESEND_AFTER_MS);
+  const finalized = await deps.db.collection("runs").where("state", "==", "finalized").where("completedAt", "<=", before).get();
+  const reports: ResendReport[] = [];
+  for (const d of finalized.docs) {
+    const report = await resendOne(deps, d.id, d.data(), send).catch((e: unknown): ResendReport => ({ runId: d.id, result: "error", error: messageOf(e) }));
+    if (report !== undefined) reports.push(report);
+  }
+  return reports;
+}
+
+async function resendOne(
+  deps: Pick<Deps, "db">,
+  runId: string,
+  data: unknown,
+  send: (runId: string, run: RunDoc) => Promise<void>,
+): Promise<ResendReport | undefined> {
+  const summary = parseDoc(runSummaryNotifyDocSchema, await deps.db.collection("runSummaries").doc(runId).get());
+  // 集計の記録が無いと、送れても通知済みにも失敗の回数にも記録できず、毎回送り直すことになる
+  if (summary === undefined) return { runId, result: "error", error: `runSummaries/${runId} がありません` };
+  if (summary.notifyFailed === true) return undefined;
+  const run = runDocSchema.parse(data);
+  const sent = await send(runId, run).then(
+    () => undefined,
+    (e: unknown) => messageOf(e),
+  );
+  if (sent === undefined) return { runId, result: (await markNotified(deps, runId)) ? "notified" : "skipped" };
+  const failure = await recordNotifyFailure(deps, runId);
+  const result = failure.kind !== "recorded" ? "skipped" : failure.notifyFailed ? "gave_up" : "failed";
+  return { runId, result, error: sent };
+}
+
+const prodSiteIds = (sites: readonly SiteConfig[]): readonly string[] => sites.filter((s) => s.environments.prod !== undefined).map((s) => s.id);
+const isCompleted = (r: Pick<RunDoc, "state">): boolean => r.state === "finalized" || r.state === "notified";
+
+const dailyRunSummarySchema = z.object({ siteIds: z.array(z.string()), state: runStateSchema, startedAt: timestampSchema });
+type DailyRun = Readonly<{ id: string } & z.output<typeof dailyRunSummarySchema>>;
+
+// 1 件の不備で確認全体を止めないよう、読めない文書は数えずに警告する。今日の揃いの確認では揃っていない側（アラートが鳴る側）に倒れるが、
+// 3 日続きの確認では、その日の記録が無いものとして続いたとみなさない側（鳴らない側）に倒れる。気付くのは run_unreadable の警告になる
+async function dailyRunsSince(deps: Pick<Deps, "db" | "warn">, from: Date): Promise<readonly DailyRun[]> {
+  const snap = await deps.db.collection("runs").where("kind", "==", "daily").where("startedAt", ">=", Timestamp.fromDate(from)).get();
+  return snap.docs.flatMap((d) => {
+    const parsed = dailyRunSummarySchema.safeParse(d.data());
+    if (!parsed.success) deps.warn("run_unreadable", { runId: d.id });
+    return parsed.success ? [{ id: d.id, ...parsed.data }] : [];
+  });
+}
+
+export async function missingDailySites(deps: Pick<Deps, "db" | "now" | "warn">, sites: readonly SiteConfig[]): Promise<readonly string[]> {
+  const today = jstDayStart(deps.now());
+  const covered = new Set((await dailyRunsSince(deps, today)).filter(isCompleted).flatMap((r) => r.siteIds));
+  return prodSiteIds(sites).filter((id) => !covered.has(id));
+}
+
+const REPEAT_DAYS = 3;
+
+export type RepeatedFailures = Readonly<{ sitemapFailed: readonly string[]; loginFailed: readonly Readonly<{ siteId: string; roleId: string }>[] }>;
+
+export async function repeatedFailures(deps: Pick<Deps, "db" | "now" | "warn">, sites: readonly SiteConfig[]): Promise<RepeatedFailures> {
+  const now = deps.now();
+  const days = Array.from({ length: REPEAT_DAYS }, (_, i) => jstDayStart(now, -i).getTime());
+  const runs = (await dailyRunsSince(deps, jstDayStart(now, 1 - REPEAT_DAYS))).filter(isCompleted);
+  const sitemapFailed: string[] = [];
+  const loginFailed: { siteId: string; roleId: string }[] = [];
+  for (const siteId of prodSiteIds(sites)) {
+    const perDay = await Promise.all(
+      days.map(async (start) => {
+        const latest = runs
+          .filter((r) => r.siteIds.includes(siteId) && r.startedAt.toMillis() >= start && r.startedAt.toMillis() < start + DAY_MS)
+          .sort((a, b) => b.startedAt.toMillis() - a.startedAt.toMillis())[0];
+        return latest === undefined ? undefined : parseDoc(shardDocSchema, await shardRef(deps.db, latest.id, shardId(siteId, "prod")).get());
+      }),
+    );
+    // 集計済みの run が無い日やシャードの記録が無い日があれば、続いたとはみなさない
+    if (perDay.every((s) => s?.status === "sitemap_failed")) sitemapFailed.push(siteId);
+    const [first, ...rest] = perDay.map((s) => s?.loginFailedRoles ?? []);
+    for (const roleId of first ?? []) if (rest.every((roles) => roles.includes(roleId))) loginFailed.push({ siteId, roleId });
+  }
+  return { sitemapFailed, loginFailed };
+}
+
+// ---- 本物のアダプタ ----
+
+export type GcpLocation = Readonly<{ project: string; location: string }>;
+
+const WORKFLOW_STATES = ["STATE_UNSPECIFIED", "ACTIVE", "SUCCEEDED", "FAILED", "CANCELLED", "UNAVAILABLE", "QUEUED"] as const;
+const GRPC_NOT_FOUND = 5;
+
+export type ExecutionsClientLike = Readonly<{
+  executionPath(project: string, location: string, workflow: string, execution: string): string;
+  getExecution(request: { name: string }): Promise<readonly [{ state?: string | number | null }, ...unknown[]]>;
+}>;
+
+export function workflowsApi(where: GcpLocation & Readonly<{ workflow: string }>, client: ExecutionsClientLike): WorkflowsApi {
+  return {
+    executionState: async (execId) => {
+      try {
+        const [execution] = await client.getExecution({ name: client.executionPath(where.project, where.location, where.workflow, execId) });
+        const state = typeof execution.state === "number" ? (WORKFLOW_STATES[execution.state] ?? String(execution.state)) : String(execution.state ?? "STATE_UNSPECIFIED");
+        return { kind: "state", state };
+      } catch (e) {
+        if (z.object({ code: z.literal(GRPC_NOT_FOUND) }).safeParse(e).success) return { kind: "not_found" };
+        throw e;
+      }
+    },
+  };
+}
+
+export type HttpRequest = (opts: Readonly<{ url: string; method: "GET" | "POST"; data?: unknown }>) => Promise<Readonly<{ status: number; data: unknown }>>;
+
+/** GoogleAuth で認証した HTTP の要求。状態コードは呼び出し側で見るので、2xx 以外でも例外にしない */
+export type AuthorizedClient = Readonly<{
+  request(opts: { url: string; method: "GET" | "POST"; data?: unknown; validateStatus: (status: number) => boolean }): Promise<{ status: number; data: unknown }>;
+}>;
+
+export const googleAuthRequest = (auth: AuthorizedClient): HttpRequest => async (opts) => {
+  const res = await auth.request({ ...opts, validateStatus: () => true });
+  return { status: res.status, data: res.data };
+};
+
+const executionListSchema = z.object({ executions: z.array(jobExecutionSchema).optional(), nextPageToken: z.string().optional() });
+
+const httpError = (status: number, data: unknown, what: string): Error => new Error(`${what} が ${status} を返しました: ${JSON.stringify(data).slice(0, 500)}`);
+
+export function cloudRunJobsApi(where: GcpLocation, request: HttpRequest): JobsApi {
+  const base = (job: string) => `https://run.googleapis.com/v2/projects/${where.project}/locations/${where.location}/jobs/${job}/executions`;
+  return {
+    get: async (job, execution) => {
+      const res = await request({ url: `${base(job)}/${encodeURIComponent(execution)}`, method: "GET" });
+      if (res.status === 404) return { kind: "not_found" };
+      if (res.status !== 200) throw httpError(res.status, res.data, `executions.get ${job}/${execution}`);
+      return { kind: "found", execution: jobExecutionSchema.parse(res.data) };
+    },
+    list: async (job) => {
+      const executions: JobExecution[] = [];
+      let pageToken: string | undefined;
+      do {
+        const query = new URLSearchParams({ pageSize: "100", ...(pageToken === undefined ? {} : { pageToken }) });
+        const res = await request({ url: `${base(job)}?${query}`, method: "GET" });
+        if (res.status === 404) return { kind: "job_not_found" };
+        if (res.status !== 200) throw httpError(res.status, res.data, `executions.list ${job}`);
+        const page = executionListSchema.parse(res.data);
+        executions.push(...(page.executions ?? []));
+        pageToken = page.nextPageToken === "" ? undefined : page.nextPageToken;
+      } while (pageToken !== undefined);
+      return { kind: "found", executions };
+    },
+    cancel: async (job, execution) => {
+      const res = await request({ url: `${base(job)}/${encodeURIComponent(execution)}:cancel`, method: "POST", data: {} });
+      if (res.status !== 200) throw httpError(res.status, res.data, `executions.cancel ${job}/${execution}`);
+    },
+  };
+}
+
+const HTTP_PRECONDITION_FAILED = 412;
+const HTTP_NOT_FOUND = 404;
+const gcsErrorCode = (e: unknown): number | undefined => z.object({ code: z.number() }).safeParse(e).data?.code;
+
+type GcsMetadata = Readonly<{ generation?: string | number | null; size?: string | number | null; contentEncoding?: string | null }>;
+export type GcsFileLike = Readonly<{
+  metadata: GcsMetadata;
+  save(data: Buffer, options: { resumable: boolean; contentType: string; preconditionOpts: { ifGenerationMatch: number } }): Promise<unknown>;
+  getMetadata(): Promise<readonly [GcsMetadata, ...unknown[]]>;
+  download(options: { decompress: boolean }): Promise<readonly [Buffer, ...unknown[]]>;
+}>;
+export type GcsBucketLike = Readonly<{ file(name: string, options?: { generation?: string | number }): GcsFileLike }>;
+
+const generationOf = (m: GcsMetadata, path: string): string => {
+  const g = m.generation;
+  // 世代が取れないまま進むと、撮影ジョブに読めない世代を渡して全シャードが失敗するので、ここで止める
+  if (g === undefined || g === null || g === "") throw new Error(`${path} の generation が取れません`);
+  return String(g);
+};
+
+export function captureBucketApi(bucket: GcsBucketLike): CaptureBucket {
+  return {
+    createOnce: async (path, bytes) => {
+      const file = bucket.file(path);
+      try {
+        await file.save(bytes, { resumable: false, contentType: "application/json", preconditionOpts: { ifGenerationMatch: 0 } });
+        return { kind: "created", generation: generationOf(file.metadata, path) };
+      } catch (e) {
+        if (gcsErrorCode(e) !== HTTP_PRECONDITION_FAILED) throw e;
+        const [metadata] = await file.getMetadata();
+        const generation = generationOf(metadata, path);
+        const [existing] = await bucket.file(path, { generation }).download({ decompress: false });
+        return { kind: "exists", generation, bytes: existing };
+      }
+    },
+    read: async (path, maxBytes) => {
+      try {
+        const [metadata] = await bucket.file(path).getMetadata();
+        const size = Number(metadata.size);
+        // 撮影ジョブは gzip の Content-Encoding を付けて置ける。展開して読むと、小さく置いた中身でメモリが尽きるまで膨らむので、印の付いたものは読まない
+        const encoded = metadata.contentEncoding !== undefined && metadata.contentEncoding !== null && metadata.contentEncoding !== "" && metadata.contentEncoding !== "identity";
+        if (encoded || !Number.isFinite(size) || size > maxBytes) return { kind: "too_large" };
+        const [bytes] = await bucket.file(path, { generation: generationOf(metadata, path) }).download({ decompress: false });
+        return bytes.length > maxBytes ? { kind: "too_large" } : { kind: "found", bytes };
+      } catch (e) {
+        if (gcsErrorCode(e) === HTTP_NOT_FOUND) return { kind: "not_found" };
+        throw e;
+      }
+    },
+  };
+}
