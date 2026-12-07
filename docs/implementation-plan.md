@@ -456,7 +456,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
 
     `threshold` の既定値は `minRegionPx: 400`、`pixelThreshold: 0.1`、`shiftTolerancePx: 1`、`dilatePx: 8` です。撮影の上限のうち `threshold` に持つのは `maxHeightPx`（数値か `{ desktop, mobile, tablet }`。既定 desktop 27,000、mobile 60,000、tablet 48,000。正の整数。オブジェクトで一部の画面幅だけを書いたときは、残りに既定値を補う）だけで、画面幅 × `maxHeightPx` が `MAX_PIXELS` を超える値は弾きます。幅の倍率 `MAX_WIDTH_FACTOR`（4）と画素数の `MAX_PIXELS`（40,000,000）は `shared` の定数です（§4.1）。ingest は `maxHeightPx` を `config.json` から読みます。
   - `fixedClock`（既定 `true`）を受け付ける。`false` のサイトは、`shoot.ts` が時計を入れない（§4.1・§5.2-4）
-  - `notify`（既定 `true`）を受け付ける。`false` のサイトは、`notify.ts` が毎日の見守り・各チェックの投稿から除く（撮影ジョブ自体の失敗、迂回の記録、本人あての DM（2.3）は除かない。§4.1）
+  - `notify`（既定 `true`）を受け付ける。`false` のサイトは、`notify.ts` が毎日の見守り・各チェックの投稿から除く（撮影ジョブ自体の失敗と取り込みの失敗、迂回の記録、本人あての DM（2.3）は除かない。§4.1）
   - `config/sites/corphp.yaml`（公開の WP 1 サイト）
   - `config/mattermost-users.yaml`（メール → Mattermost の利用者 ID の対応表。zod の strict スキーマで検証する。空でもよい。2.3）
   - `mattermost-bot-token` のシークレットを、runbook の手順で手で作る。Terraform がこのシークレットに IAM を付けるので、`terraform apply` より前に作る
