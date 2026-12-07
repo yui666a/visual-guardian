@@ -165,23 +165,55 @@ resource "google_storage_bucket_iam_member" "buckets" {
 
 # 撮影ジョブは自サイトのフォルダだけ。in/ に作成を付けないのは、侵害された撮影ジョブが予測できる runId の config.json を先に置けないようにするため。
 # out/ に objectAdmin を付けないのは、上書き（objects.delete）をさせないため
-resource "google_storage_managed_folder_iam_member" "cap_in_viewer" {
+data "google_iam_policy" "cap_in" {
+  for_each = local.site_ids
+  binding {
+    role    = "roles/storage.objectViewer"
+    members = [google_service_account.cap[each.key].member]
+  }
+}
+
+data "google_iam_policy" "cap_out" {
+  for_each = local.site_ids
+  binding {
+    role    = "roles/storage.objectViewer"
+    members = [google_service_account.cap[each.key].member]
+  }
+  binding {
+    role    = "roles/storage.objectCreator"
+    members = [google_service_account.cap[each.key].member]
+  }
+}
+
+# _member にしないのは、managed folder は Policy Analyzer の分析の対象外で、Terraform の外の付与（別のサイトの in/ への objectCreator など）を apply で外すしかないため
+resource "google_storage_managed_folder_iam_policy" "cap_in" {
   for_each       = local.site_ids
   bucket         = google_storage_bucket.capture.name
   managed_folder = google_storage_managed_folder.capture_in[each.key].name
-  member         = google_service_account.cap[each.key].member
-  role           = "roles/storage.objectViewer"
+  policy_data    = data.google_iam_policy.cap_in[each.key].policy_data
 }
 
-resource "google_storage_managed_folder_iam_member" "cap_out" {
-  for_each = {
-    for pair in setproduct(local.site_ids, ["roles/storage.objectViewer", "roles/storage.objectCreator"]) :
-    "${pair[0]}/${pair[1]}" => { site = pair[0], role = pair[1] }
-  }
+resource "google_storage_managed_folder_iam_policy" "cap_out" {
+  for_each       = local.site_ids
   bucket         = google_storage_bucket.capture.name
-  managed_folder = google_storage_managed_folder.capture_out[each.value.site].name
-  member         = google_service_account.cap[each.value.site].member
-  role           = each.value.role
+  managed_folder = google_storage_managed_folder.capture_out[each.key].name
+  policy_data    = data.google_iam_policy.cap_out[each.key].policy_data
+}
+
+# 前の _member を destroy させないのは、作る _policy と依存が無く、削除が後に走るとポリシーから同じ付与を外して書き戻し、次の apply まで撮影できなくなるため。
+# state を持つ全ての環境で apply が通るまで、この 2 つを消さない（先に消すと、まだ apply していない環境で destroy が計画される）
+removed {
+  from = google_storage_managed_folder_iam_member.cap_in_viewer
+  lifecycle {
+    destroy = false
+  }
+}
+
+removed {
+  from = google_storage_managed_folder_iam_member.cap_out
+  lifecycle {
+    destroy = false
+  }
 }
 
 # --- Job と service の付与 ---
@@ -209,6 +241,20 @@ resource "google_cloud_run_v2_service_iam_member" "web_invoker_iap" {
   location = local.region
   member   = "serviceAccount:service-${local.project_number}@gcp-sa-iap.iam.gserviceaccount.com"
   role     = "roles/run.invoker"
+}
+
+data "google_iam_policy" "web_iap" {
+  binding {
+    role    = "roles/iap.httpsResourceAccessor"
+    members = [var.users_group, var.ops_group]
+  }
+}
+
+# _member・_binding にしないのは、IAP のポリシーは Policy Analyzer の分析の対象外で、Terraform の外の付与（条件付き・別のロール）を apply で外すしかないため
+resource "google_iap_web_cloud_run_service_iam_policy" "web" {
+  location               = local.region
+  cloud_run_service_name = google_cloud_run_v2_service.web.name
+  policy_data            = data.google_iam_policy.web_iap.policy_data
 }
 
 # --- デプロイ担当 ---

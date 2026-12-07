@@ -15,6 +15,7 @@ visual-guardian のコードを書く人とレビューする人に向けて、�
 ```sh
 pnpm install
 pnpm --filter @vg/capture exec playwright install chromium   # 初回だけ
+pnpm --filter @vg/web exec playwright install chromium       # 初回だけ（web の e2e。capture と同じ版なら何もしない）
 pnpm typecheck
 pnpm test                               # 全体で 1 分ほど。撮影のテストが Chromium を動かす
 node --test packages/shared/test/diff.test.ts   # 1 ファイルだけ
@@ -66,7 +67,11 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `capture/src/poc/notify.ts` | 通知の文と終了コード、Mattermost への投稿 | 通信する、標準出力 |
 | `capture/src/poc/cli.ts` | コマンドの入口（`run`・`adopt`・`config check`・`config build`） | ファイルを読み書きする、ブラウザ、通信する、標準出力 |
 | `stub/stub.js` | 最初の構築で Cloud Run の Job と service を作るためのスタブ（イメージだけで使う） | 通信を受ける、標準出力 |
-| `web/src/app.ts` | 画面の入口（P1 では `PORT` で 200 を返すだけと `--self-check`） | 通信を受ける、標準出力 |
+| `web/src/app.ts` | 画面の入口（IAP の検証の後に、トップ・チェック結果・比較の画面と画像の中継を返す。`--self-check`） | 通信を受ける、標準出力 |
+| `web/src/iap.ts` | IAP の JWT の検証と、公開鍵の取得・キャッシュ | 通信する |
+| `web/src/data.ts` | 画面が読む Firestore・GCS・サイト設定の口と、読む欄のスキーマ | Firestore、GCS |
+| `web/src/views.ts` | 画面の HTML と文言（`hono/html`。エスケープを外す書き方は使わない） | 無し |
+| `web/src/static.ts` | 画面の CSS と、比較の画面のスライダーのスクリプト | 無し |
 
 テストは各パッケージの `test/` に置く（`capture/test/poc/` は `src/poc/` のテスト）。
 
