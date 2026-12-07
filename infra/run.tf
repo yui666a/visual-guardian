@@ -5,6 +5,8 @@ locals {
   # イメージは ENTRYPOINT を持たず CMD だけなので、command を書かないと、起動時の args の上書きが CMD ごと置き換わる
   capture_command = ["node", "packages/capture/src/main.ts"]
 
+  web_name = "vg-web"
+
   common_env = {
     VG_IMAGE_DIGEST          = var.capture_digest
     TZ                       = "Asia/Tokyo"
@@ -55,6 +57,15 @@ resource "google_cloud_run_v2_job" "jobs" {
           }
         }
 
+        # URL を手で組み立てないのは、run.app の URL は 2 系統あり、IAP はどちらでも効くので、API が返す主の URL に任せるため
+        dynamic "env" {
+          for_each = each.key == "vg-ops" ? [1] : []
+          content {
+            name  = "VG_WEB_URL"
+            value = google_cloud_run_v2_service.web.uri
+          }
+        }
+
         # 値を環境変数に直接書かないのは、Job の定義と監査ログにトークンを残さないため
         dynamic "env" {
           for_each = each.value.token ? [1] : []
@@ -72,12 +83,13 @@ resource "google_cloud_run_v2_job" "jobs" {
     }
   }
 
-  # Cloud Run は作成のときに参照するシークレットへの権限を確かめる。付与は名前で指すので、依存を書かないと並行して作られる
-  depends_on = [google_secret_manager_secret_iam_member.token_ops, google_project_service.apis]
+  # Cloud Run は作成のときに参照するシークレットへの権限を確かめる。付与は名前で指すので、依存を書かないと並行して作られる。
+  # sink に依存させないと、承認・デプロイ記録を出す新しい版が sink より先に動き、その行が監査ログのバケットに入らない
+  depends_on = [google_secret_manager_secret_iam_member.token_ops, google_project_service.apis, google_logging_project_sink.audit]
 }
 
 resource "google_cloud_run_v2_service" "web" {
-  name     = "vg-web"
+  name     = local.web_name
   location = local.region
   ingress  = "INGRESS_TRAFFIC_ALL"
   # ロードバランサーを置かずに IAP を直接つなぐ
@@ -101,6 +113,12 @@ resource "google_cloud_run_v2_service" "web" {
         }
       }
 
+      # プロジェクト ID で書かないのは、IAP が aud をプロジェクト番号で入れ、ID では検証が一致しないため（https://docs.cloud.google.com/iap/docs/signed-headers-howto ）
+      env {
+        name  = "VG_IAP_AUDIENCE"
+        value = "/projects/${local.project_number}/locations/${local.region}/services/${local.web_name}"
+      }
+
       env {
         name = "VG_MATTERMOST_TOKEN"
         value_source {
@@ -113,5 +131,6 @@ resource "google_cloud_run_v2_service" "web" {
     }
   }
 
-  depends_on = [google_secret_manager_secret_iam_member.token_web, google_project_service.apis]
+  # sink に依存させないと、承認・デプロイ記録を出す新しい版が sink より先に動き、その行が監査ログのバケットに入らない
+  depends_on = [google_secret_manager_secret_iam_member.token_web, google_project_service.apis, google_logging_project_sink.audit]
 }
