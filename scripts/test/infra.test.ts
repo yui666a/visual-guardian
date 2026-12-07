@@ -146,6 +146,7 @@ test("利用者のグループは group:<メール> の形だけを受け付け�
   assert.ok(condition);
   const pattern = new RegExp(condition[1].replaceAll("\\\\", "\\"));
   assert.ok(pattern.test("group:vg-users@example.com"));
+  assert.ok(pattern.test("group:o'brien-team@example.com"));
   for (const value of ["group:", "group:vg-users", "group:vg-users@example.com ", "group:vg-users@example.com\u3000", "user:a@example.com", "vg-users@example.com"]) {
     assert.ok(!pattern.test(value), value);
   }
