@@ -596,7 +596,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
   - 既に動いている環境では、P3 のデプロイの前に、利用者のグループと運用チームのグループが招待でしか入れず、メンバーを変えられるのが運用チームか組織管理者だけで、メンバーのグループも同じ設定であることを、組織管理者に確かめてもらう。招待だけになっていなかったなら、今のメンバーを運用チームが把握している顔ぶれと突き合わせる
   - IAP を有効にした後、実際のヘッダの JWT をデコードすると、audience が設定と一致する
   - `gcloud logging read 'jsonPayload.event="approval"' --project=<p> --bucket=vg-audit --location=asia-northeast1 --view=_AllLogs --freshness=30d` に、承認の記録が出る
-  - `gcloud logging buckets describe vg-audit --location=asia-northeast1 --project=<p> --format='value(locked,retentionDays)'` が、次の apply の後に `True 400` を返す（最初の apply の後に `False` なら、作成の要求でロックが効かなかったので、次の apply の更新でロックされることを見る）
+  - `gcloud logging buckets describe vg-audit --location=asia-northeast1 --project=<p> --format='value(locked,retentionDays)'` が、次の apply の後に `True 400` を返す（最初の apply の後に `True` でなければ、作成の要求でロックが効かなかったので、次の apply の更新でロックされることを見る）
   - `vg-tf-admin` を借りた `gcloud` の操作の後、`vg-audit` に借りた人のメールが付いた `GenerateAccessToken` の記録が出る
   - runbook 段 D の Policy Analyzer の結果が期待の一覧と一致し、デプロイ担当・バケット・Job・シークレットへの付与が結果に出る。段 D の「Policy Analyzer で見えないもの」の確認を、P3 のデプロイの後に 1 回流す（既に動いている環境では段 D が済んでいるため。runbook 4 章「P3（IAP と監査ログ）を動いている環境に入れる」）。managed folder の一覧に入れ子の `<サイト>/in/` と `<サイト>/out/` が出る（段 D のこの確認が上のフォルダだけを見ていないこと）
   - スマホの実機で、比較画面を操作できる

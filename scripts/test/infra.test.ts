@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
-const tf = (name: string) => readFileSync(join(import.meta.dirname, "../../infra", name), "utf8");
+const infraDir = join(import.meta.dirname, "../../infra");
+const tf = (name: string) => readFileSync(join(infraDir, name), "utf8");
+const allTf = () =>
+  readdirSync(infraDir)
+    .filter((f) => f.endsWith(".tf"))
+    .map(tf)
+    .join("\n");
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const block = (src: string, header: string) => {
   const start = src.indexOf(header);
@@ -36,6 +42,7 @@ test("IAM API の Data Access 監査ログの DATA_READ を有効にする", () 
   assert.match(config, /log_type\s*=\s*"DATA_READ"/);
   assert.doesNotMatch(config, /exempted_members/);
   assert.equal([...config.matchAll(/audit_log_config \{/g)].length, 1);
+  assert.equal([...allTf().matchAll(/resource "google_project_iam_audit_config"/g)].length, 1);
 });
 
 test("撮影ジョブは自サイトの in/ を読むだけで、out/ には読み取りと作成だけを持つ", () => {
@@ -55,7 +62,7 @@ test("撮影ジョブは自サイトの in/ を読むだけで、out/ には読�
     assert.match(folder, new RegExp(`policy_data\\s*=\\s*data\\.google_iam_policy\\.${name}\\[each\\.key\\]\\.policy_data`));
     assert.match(folder, /bucket\s*=\s*google_storage_bucket\.capture\.name/);
   }
-  assert.doesNotMatch(iam, /resource "google_storage_managed_folder_iam_(member|binding)"/);
+  assert.doesNotMatch(allTf(), /resource "google_storage_managed_folder_iam_(member|binding)"/);
 });
 
 test("vg-web の IAP を通れるのは、利用者のグループと運用チームのグループだけ", () => {
@@ -64,7 +71,7 @@ test("vg-web の IAP を通れるのは、利用者のグループと運用チ�
   assert.match(policy, /role\s*=\s*"roles\/iap\.httpsResourceAccessor"\s*members\s*=\s*\[var\.users_group, var\.ops_group\]/);
   assert.equal([...policy.matchAll(/binding \{/g)].length, 1);
   assert.doesNotMatch(policy, /condition/);
-  assert.doesNotMatch(iam, /google_iap_web_cloud_run_service_iam_(member|binding)/);
+  assert.doesNotMatch(allTf(), /google_iap_web_cloud_run_service_iam_(member|binding)/);
   const web = block(iam, 'resource "google_iap_web_cloud_run_service_iam_policy" "web"');
   assert.match(web, /policy_data\s*=\s*data\.google_iam_policy\.web_iap\.policy_data/);
 });
@@ -78,7 +85,7 @@ test("監査ログのバケットを読めるのは、運用チームのグル�
   assert.match(view, /policy_data\s*=\s*data\.google_iam_policy\.audit_view\.policy_data/);
   assert.match(view, /name\s*=\s*"_AllLogs"/);
   assert.match(view, /bucket\s*=\s*google_logging_project_bucket_config\.audit\.bucket_id/);
-  assert.doesNotMatch(audit, /google_logging_log_view_iam_(member|binding)/);
+  assert.doesNotMatch(allTf(), /google_logging_log_view_iam_(member|binding)/);
 });
 
 test("結果画面の URL は vg-ops の Job にだけ、vg-web の uri を渡す", () => {
@@ -135,11 +142,11 @@ test("vg-web の IAP の JWT の audience は、プロジェクト番号・リ�
 
 test("利用者のグループは group:<メール> の形だけを受け付け、既定値を持たない", () => {
   const variable = block(tf("variables.tf"), 'variable "users_group"');
-  const condition = /condition\s*=\s*can\(regex\("(.*)", var\.users_group\)\)/.exec(variable);
+  const condition = /condition\s*=\s*can\(regex\("(.*)", var\.users_group\)\)$/m.exec(variable);
   assert.ok(condition);
   const pattern = new RegExp(condition[1].replaceAll("\\\\", "\\"));
   assert.ok(pattern.test("group:vg-users@example.com"));
-  for (const value of ["group:", "group:vg-users", "group:vg-users@example.com ", "user:a@example.com", "vg-users@example.com"]) {
+  for (const value of ["group:", "group:vg-users", "group:vg-users@example.com ", "group:vg-users@example.com\u3000", "user:a@example.com", "vg-users@example.com"]) {
     assert.ok(!pattern.test(value), value);
   }
   assert.doesNotMatch(variable, /^\s*default\s*=/m);

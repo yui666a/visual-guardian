@@ -89,7 +89,7 @@ variable "users_group" {
   type        = string
   validation {
     # 先頭だけを見ないのは、group: だけの値や空白の混じった値が plan を通り、apply の IAP の付与で止まるため
-    condition     = can(regex("^group:[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", var.users_group))
+    condition     = can(regex("^group:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]+$", var.users_group))
     error_message = "users_group は group:<グループのメール> の形にしてください。"
   }
 }
