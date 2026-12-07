@@ -172,6 +172,10 @@ emulatorTest("decide の入口は / を含む resultId・本文の by を malfor
   assert.deepEqual(err(await decide(deps, BY, { ...visual("r1", 1), by: BY })), { kind: "invalid_input", reason: "malformed" });
   await assert.rejects(decide(deps, { sub: "", email: "a@example.com" }, visual("r1", 1)));
   await assert.rejects(decideBatch(deps, { sub: "u", email: "" }, [visual("r1", 1)]));
+  // 監査 ID が入力の書式に合わなければ、何も書かずに例外（画面が expectedLatest として送り返せない ID を作らない）
+  const { gcs } = world(db);
+  await seed(db, gcs, "r1", { kind: "release-after", env: "stg", results: [{ n: 1, status: "changed", baselineVersion: 1 }] });
+  await assert.rejects(decide({ ...deps, artifacts: gcs.exists, newAuditId: () => "a/b" }, BY, visual("r1", 1, "approve", null, "stg")), /監査 ID/);
   assert.deepEqual(await approvalsOf(db, "r1"), []);
 });
 

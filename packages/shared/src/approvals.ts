@@ -479,7 +479,7 @@ const refs = (db: Firestore, input: DecisionInput) => {
     run,
     summary: db.collection("runSummaries").doc(input.runId),
     result: resultId === undefined ? undefined : run.collection("results").doc(resultId),
-    // baselineKey は resultId と同じ形（models.ts）。結果の baselineKey との照合は baselineOp で行う
+    // baselineKey は resultId と同じ形（models.ts）。結果の baselineKey と resultId の照合は planDecision で、URL から組み立てた鍵との照合は baselineOp で行う
     baseline: input.target.scope === "visual" ? db.collection("baselines").doc(input.target.resultId) : undefined,
     decisions: resultId === undefined ? approvals : approvals.where("resultId", "==", resultId),
   };
@@ -616,7 +616,9 @@ export async function decide(deps: ApprovalDeps, by: Decider, raw: unknown): Res
   const parsed = decisionInputSchema.safeParse(raw);
   if (!parsed.success) return Result.fail({ kind: "invalid_input", reason: "malformed" });
   const input = parsed.data;
+  // 画面は次の判断でこの ID を expectedLatest に入れて送り返すので、入力と同じ書式でなければ、その対象に二度と判断を記録できなくなる
   const auditId = deps.newAuditId();
+  if (!idSchema.safeParse(auditId).success) throw new Error(`監査 ID が入力の ID の書式に合いません: ${JSON.stringify(auditId)}`);
   let beforeStartedAt: Timestamp | undefined;
   let beforeRead = false;
   for (let restart = 0; restart < RESTARTS_MAX; restart++) {
