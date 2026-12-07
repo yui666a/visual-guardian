@@ -33,7 +33,14 @@ async function fakeMattermost(t: TestContext, route: Route): Promise<Readonly<{ 
   const readBody = async (req: IncomingMessage) => {
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(Buffer.from(c));
-    const text = Buffer.concat(chunks).toString("utf8");
+    const bytes = Buffer.concat(chunks);
+    const type = req.headers["content-type"] ?? "";
+    // multipart は届いた part を順に [名前, 値] で残す（ファイルは名前と型と中身）
+    if (type.startsWith("multipart/form-data")) {
+      const form = await new Response(bytes, { headers: { "content-type": type } }).formData();
+      return Promise.all([...form.entries()].map(async ([name, v]) => [name, typeof v === "string" ? v : { filename: v.name, type: v.type, bytes: Buffer.from(await v.arrayBuffer()) }]));
+    }
+    const text = bytes.toString("utf8");
     return text === "" ? undefined : JSON.parse(text);
   };
   const server = createServer((req, res) => {
@@ -453,4 +460,95 @@ test("VG_WEB_URL は https の URL のときだけ、末尾の / とパスを捨
   assert.equal(webOrigin({ VG_WEB_URL: "https://vg.example.com/" }), "https://vg.example.com");
   assert.equal(webOrigin({ VG_WEB_URL: "https://vg.example.com/app/?q=1#x" }), "https://vg.example.com");
   for (const bad of [undefined, "", "http://vg.example.com", "vg.example.com", "javascript:alert(1)"]) assert.equal(webOrigin({ VG_WEB_URL: bad }), undefined, String(bad));
+});
+
+// ---- 画像の添付 ----
+
+const PNG_A = Buffer.from("png-a");
+const PNG_B = Buffer.from("png-b");
+const FILE_A = "f".repeat(26);
+const FILE_B = "g".repeat(26);
+const uploaded = (ids: readonly string[]): Route => () => ({ status: 201, json: { file_infos: ids.map((id) => ({ id })), client_ids: [] } });
+const files = (received: readonly Received[]) => received.filter((r) => r.path === "/api/v4/files").map((r) => r.body);
+
+test("画像があれば、channel_id を先に置いた multipart で change-N.png を上げ、返った id を file_ids に付けて投稿する", async (t) => {
+  const mm = await fakeMattermost(t, routes({ "POST /api/v4/files": uploaded([FILE_A, FILE_B]) }));
+  const l = logged();
+  await client(mm.url, l.log).postChannel("本文", [PNG_A, PNG_B]);
+  assert.deepEqual(files(mm.received), [[
+    ["channel_id", "chan"],
+    ["files", { filename: "change-1.png", type: "image/png", bytes: PNG_A }],
+    ["files", { filename: "change-2.png", type: "image/png", bytes: PNG_B }],
+  ]]);
+  assert.equal(mm.received.find((r) => r.path === "/api/v4/files")?.auth, `Bearer ${TOKEN}`);
+  assert.deepEqual(posts(mm.received), [{ channel_id: "chan", message: "本文", file_ids: [FILE_A, FILE_B] }]);
+  assert.deepEqual(l.events, []);
+});
+
+test("画像が無ければ /files を呼ばず、file_ids なしで投稿する", async (t) => {
+  const mm = await fakeMattermost(t, routes());
+  await client(mm.url).postChannel("本文", []);
+  assert.deepEqual(files(mm.received), []);
+  assert.deepEqual(posts(mm.received), [{ channel_id: "chan", message: "本文" }]);
+});
+
+for (const [name, route, reason, timeoutMs] of [
+  ["413 を返す", () => ({ status: 413, json: { message: "too large" } }), "files_413", undefined],
+  ["201 でも file_infos が読めない", () => ({ status: 201, raw: "not json" }), "files_invalid_response", undefined],
+  ["201 でも file_infos の数が足りない", uploaded([FILE_A]), "files_invalid_response", undefined],
+  ["待ちの上限を超える", () => ({ status: 201, json: {} }), "request_failed", 50],
+] as const satisfies readonly (readonly [string, Route, string, number | undefined])[]) {
+  test(`/files が${name}と、image_upload_failed を出し、file_ids なしのテキストだけで投稿する。ログにトークンと URL を出さない`, async (t) => {
+    const mm = await fakeMattermost(t, routes({ "POST /api/v4/files": route }));
+    const l = logged();
+    const slow: typeof fetch = async (input, init) => {
+      if (String(input).endsWith("/files")) await new Promise((r) => setTimeout(r, 200));
+      return fetch(input, init);
+    };
+    await mattermost({ url: mm.url, channelId: "chan", token: TOKEN }, { log: l.log, loadUsers: async () => ({}), ...(timeoutMs === undefined ? {} : { fetch: slow, timeoutMs }) }).postChannel("本文", [PNG_A, PNG_B]);
+    assert.deepEqual(posts(mm.received), [{ channel_id: "chan", message: "本文" }]);
+    assert.deepEqual(l.events, [{ event: "image_upload_failed", fields: { severity: "WARNING", reason, count: 2 } }]);
+    assert.doesNotMatch(JSON.stringify(l.events), new RegExp(`${TOKEN}|127\\.0\\.0\\.1`));
+  });
+}
+
+test("file_ids 付きの投稿が 4xx なら、file_ids を外して 1 回だけ投稿し直す", async (t) => {
+  const mm = await fakeMattermost(t, routes({
+    "POST /api/v4/files": uploaded([FILE_A]),
+    "POST /api/v4/posts": (r) => ((r.body as { file_ids?: unknown }).file_ids === undefined ? { status: 201, json: { id: "p" } } : { status: 400, json: {} }),
+  }));
+  const l = logged();
+  await client(mm.url, l.log).postChannel("本文", [PNG_A]);
+  assert.deepEqual(posts(mm.received), [{ channel_id: "chan", message: "本文", file_ids: [FILE_A] }, { channel_id: "chan", message: "本文" }]);
+  assert.deepEqual(l.events, [{ event: "image_upload_failed", fields: { severity: "WARNING", reason: "posts_400", count: 1 } }]);
+});
+
+test("file_ids 付きの投稿が 5xx なら、届いたかもしれないので投稿し直さず、image_upload_failed も出さずに例外になる", async (t) => {
+  const mm = await fakeMattermost(t, routes({ "POST /api/v4/files": uploaded([FILE_A]), "POST /api/v4/posts": () => ({ status: 500 }) }));
+  const l = logged();
+  await assert.rejects(client(mm.url, l.log).postChannel("本文", [PNG_A]), (e: Error) => /500/.test(e.message) && !e.message.includes(TOKEN));
+  assert.equal(posts(mm.received).length, 1);
+  assert.deepEqual(l.events, []);
+});
+
+test("file_ids 付きの投稿が待ちの上限を超えたら、届いたかもしれないので投稿し直さず例外になる", async (t) => {
+  const mm = await fakeMattermost(t, routes({ "POST /api/v4/files": uploaded([FILE_A]) }));
+  let postCalls = 0;
+  const slowPosts: typeof fetch = async (input, init) => {
+    if (String(input).endsWith("/posts")) {
+      postCalls++;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    return fetch(input, init);
+  };
+  await assert.rejects(mattermost({ url: mm.url, channelId: "chan", token: TOKEN }, { log: logged().log, loadUsers: async () => ({}), fetch: slowPosts, timeoutMs: 50 }).postChannel("本文", [PNG_A]));
+  assert.equal(postCalls, 1);
+});
+
+test("/files も、テキストだけの投稿も失敗すると、テキストだけの投稿を試したうえで例外になる", async (t) => {
+  const mm = await fakeMattermost(t, routes({ "POST /api/v4/files": () => ({ status: 503 }), "POST /api/v4/posts": () => ({ status: 503 }) }));
+  const l = logged();
+  await assert.rejects(client(mm.url, l.log).postChannel("本文", [PNG_A]));
+  assert.deepEqual(posts(mm.received), [{ channel_id: "chan", message: "本文" }]);
+  assert.deepEqual(l.events, [{ event: "image_upload_failed", fields: { severity: "WARNING", reason: "files_503", count: 1 } }]);
 });

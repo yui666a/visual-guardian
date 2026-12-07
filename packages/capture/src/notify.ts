@@ -258,7 +258,8 @@ export function parseMattermostEnv(env: Readonly<Record<string, string | undefin
 }
 
 export type Notifier = Readonly<{
-  postChannel(message: string): Promise<void>;
+  /** images は添付する PNG。上げられなければテキストだけで投稿する（spec §5.7） */
+  postChannel(message: string, images?: readonly Uint8Array[]): Promise<void>;
   /** 起動した人（runs.triggeredBy）あて。人でなければ通知チャンネルに送る */
   postTo(triggeredBy: string, message: string): Promise<void>;
 }>;
@@ -276,6 +277,7 @@ const REQUEST_TIMEOUT_MS = 30_000;
 // 本文に書けるメールの文字。運用チームが入れる ops: の値に括弧や角括弧があると、退避の投稿の宛先にリンクを書けるため
 export const EMAIL_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$/;
 const idSchema = z.object({ id: z.string().min(1) });
+const uploadSchema = z.object({ file_infos: z.array(idSchema) });
 
 /**
  * ops: の接頭辞を外す。@ を含まなければ人ではない（system:scheduler など）。
@@ -310,6 +312,39 @@ export function mattermost(env: MattermostEnv, deps: MattermostDeps): Notifier {
   const post = async (channelId: string, message: string): Promise<void> => {
     idOf(await call("POST", "/posts", { channel_id: channelId, message }), 201, "posts");
   };
+  // 理由と枚数だけを出すのは、例外の文に Mattermost の URL が入りうるため
+  const imageFailed = (reason: string, count: number) => deps.log("image_upload_failed", { severity: "WARNING", reason, count });
+
+  /** 上げた画像の id。上げられなければ空 */
+  const upload = async (images: readonly Uint8Array[]): Promise<readonly string[]> => {
+    const form = new FormData();
+    // channel_id を files より前に置くのは、後に置くとサーバーが本文を全てメモリに溜める旧来の方式に落ちるため
+    form.append("channel_id", env.channelId);
+    // ファイル名を固定するのは、ページの URL やパスを投稿に出さないため（spec §5.7）
+    // new Blob([bytes]) にしないのは、SharedArrayBuffer を背にしうる Uint8Array は BlobPart の型に合わないため（画像は小さいので写す）
+    images.forEach((bytes, i) => form.append("files", new Blob([Uint8Array.from(bytes)], { type: "image/png" }), `change-${i + 1}.png`));
+    const res = await f(`${env.url}/api/v4/files`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${env.token}` },
+      body: form,
+      signal: AbortSignal.timeout(deps.timeoutMs ?? REQUEST_TIMEOUT_MS),
+    }).catch(() => undefined);
+    if (res === undefined) return (imageFailed("request_failed", images.length), []);
+    const parsed = uploadSchema.safeParse(await res.json().catch(() => undefined));
+    if (res.status !== 201) return (imageFailed(`files_${res.status}`, images.length), []);
+    if (!parsed.success || parsed.data.file_infos.length !== images.length) return (imageFailed("files_invalid_response", images.length), []);
+    return parsed.data.file_infos.map((i) => i.id);
+  };
+  const postChannel = async (message: string, images: readonly Uint8Array[] = []): Promise<void> => {
+    const fileIds = images.length === 0 ? [] : await upload(images);
+    if (fileIds.length > 0) {
+      const r = await call("POST", "/posts", { channel_id: env.channelId, message, file_ids: fileIds });
+      // 4xx は添付が原因の拒否で投稿は作られていないので、添付を外して 1 回だけ送り直す。5xx は作られた可能性があるので送り直さない
+      if (r.status < 400 || r.status >= 500) return void idOf(r, 201, "posts");
+      imageFailed(`posts_${r.status}`, images.length);
+    }
+    await post(env.channelId, message);
+  };
 
   const findUser = async (email: string): Promise<DmTarget> => {
     try {
@@ -324,7 +359,6 @@ export function mattermost(env: MattermostEnv, deps: MattermostDeps): Notifier {
     }
   };
 
-  const postChannel = (message: string) => post(env.channelId, message);
   return {
     postChannel,
     postTo: async (triggeredBy, message) => {

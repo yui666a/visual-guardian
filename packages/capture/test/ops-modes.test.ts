@@ -10,7 +10,8 @@ import { notifierFromEnv, type Notifier } from "../src/notify.ts";
 
 // ---- 偽物（承認された共通の部品は emulator.ts だけなので、store-fakes.ts は使わない） ----
 
-type Posted = Readonly<{ to: string; message: string }>;
+// images は添付があるときだけ枚数を残す（添付の無い投稿の期待値を { to, message } のまま書けるように）
+type Posted = Readonly<{ to: string; message: string; images?: number }>;
 type LogLine = Readonly<{ event: string; fields: Readonly<Record<string, unknown>> }>;
 
 const site = (input: Partial<SiteInput> & Pick<SiteInput, "id">): SiteConfig =>
@@ -44,9 +45,9 @@ function world(db: Firestore, over: Partial<ModeContext> & Readonly<{ failPosts?
   const posts: Posted[] = [];
   const logs: LogLine[] = [];
   const { failPosts, bundle, ...rest } = over;
-  const record = (to: string) => async (message: string) => {
+  const record = (to: string) => async (message: string, images: readonly Uint8Array[] = []) => {
     if (failPosts === true) throw new Error("Mattermost が 503 を返しました");
-    posts.push({ to, message });
+    posts.push({ to, message, ...(images.length === 0 ? {} : { images: images.length }) });
   };
   const notifier: Notifier = { postChannel: record("channel"), postTo: async (who, message) => record(who)(message) };
   return {
