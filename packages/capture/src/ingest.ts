@@ -1,7 +1,18 @@
-import { viewportSchema, type Env, type Viewport } from "@vg/shared/config";
+import type { Firestore } from "@google-cloud/firestore";
+import { Result } from "@praha/byethrow";
+import { siteSchema, viewportSchema, type Env, type Viewport } from "@vg/shared/config";
 import type { Image, Region } from "@vg/shared/diff";
-import { capList, pageHasImage, releaseVersion, type Manifest, type ManifestExpect, type ManifestPage } from "@vg/shared/manifest";
-import { pageKey, type ApprovalScope, type Decision, type ResultDoc, type RunKind, type ShardError, type UnconfirmedReason } from "@vg/shared/models";
+import {
+  capList, MANIFEST_MAX_BYTES, pageHasImage, parseManifest, releaseVersion, SHARD_IMAGES_MAX_BYTES, type Manifest, type ManifestExpect, type ManifestPage,
+} from "@vg/shared/manifest";
+import {
+  captureManifestPath, captureOutDir, pageKey, shardId, type ApprovalScope, type Decision, type ResultDoc, type RunKind, type Shard, type ShardError, type UnconfirmedReason,
+} from "@vg/shared/models";
+import {
+  captureBucketApi, fencedWriteShard, manifestExpect, runDocSchema, shortExecutionName, waitIngestExecution,
+  type CaptureBucket, type GcsBucketLike, type GcsFileLike, type IngestedShard, type IngestFence,
+} from "@vg/shared/store";
+import { z } from "zod";
 
 // ---- 純粋な部品 ----
 
@@ -203,4 +214,194 @@ export function notifyCrop(diff: Image, regions: readonly Region[]): Image | und
     }
   }
   return { width: ow, height: oh, data };
+}
+
+// ---- 入口と、Firestore・GCS を読み書きする流れ ----
+
+export type ArtifactsBucket = Pick<CaptureBucket, "read"> & Readonly<{ write(path: string, bytes: Uint8Array, contentType: string): Promise<void> }>;
+
+export type IngestDeps = Readonly<{
+  db: Firestore;
+  sleep: (ms: number) => Promise<void>;
+  capture: Pick<CaptureBucket, "read">;
+  artifacts: ArtifactsBucket;
+  baselines: Pick<CaptureBucket, "read">;
+  log: (event: string, fields: Readonly<Record<string, unknown>>) => void;
+}>;
+
+export type IngestLimits = Readonly<{ shardImagesMaxBytes: number }>;
+const DEFAULT_LIMITS: IngestLimits = { shardImagesMaxBytes: SHARD_IMAGES_MAX_BYTES };
+
+type WritableFile = Readonly<{ save(data: Buffer, options: { resumable: boolean; contentType: string }): Promise<unknown> }>;
+/** artifacts は上書きを許して書く。同じ task のやり直しで同じパスに同じ内容を書くため（パスは Workflows の実行 ID を含み、別の run とは重ならない） */
+export type ArtifactsGcsBucket = Readonly<{ file(name: string, options?: { generation?: string | number }): Omit<GcsFileLike, "save"> & WritableFile }>;
+
+export function artifactsBucketApi(bucket: ArtifactsGcsBucket): ArtifactsBucket {
+  // 読み取りは capture と同じ実装を借りる。File を { ...f } で写さないのは、getMetadata・download はクラスのメソッドで写らず、this も外れるため
+  const { read } = captureBucketApi({
+    file: (name, options) => {
+      const f = bucket.file(name, options);
+      return {
+        get metadata() { return f.metadata; },
+        getMetadata: () => f.getMetadata(),
+        download: (o) => f.download(o),
+        save: () => Promise.reject(new Error("artifacts の読み取り口からは書かない")),
+      };
+    },
+  });
+  return {
+    read,
+    write: async (path, bytes, contentType) => {
+      await bucket.file(path).save(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), { resumable: false, contentType });
+    },
+  };
+}
+
+export const readBucketApi = (bucket: GcsBucketLike): Pick<CaptureBucket, "read"> => ({ read: captureBucketApi(bucket).read });
+
+export type ShardFailure = Readonly<{ kind: "shard_failed"; error: ShardError; detail: string }>;
+const shardFailure = (error: ShardError, detail: string): Result.Result<never, ShardFailure> => Result.fail({ kind: "shard_failed", error, detail });
+
+/** 取り込んだシャードに書くもの。discarded はフェンスで捨てられた（何も書かずに終える） */
+type ShardOutcome = Readonly<{ kind: "write"; shard: IngestedShard } | { kind: "discarded" }>;
+
+const TASK_INDEX = /^(0|[1-9]\d*)$/;
+const inputSchema = z.object({
+  runId: z.string().min(1),
+  execId: z.string().min(1),
+  taskIndex: z.string().regex(TASK_INDEX).transform(Number),
+  execution: z.string().min(1),
+});
+
+const ingestRunSchema = runDocSchema.extend({ beforeRunId: z.string().optional() });
+type IngestRun = z.output<typeof ingestRunSchema>;
+
+const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+export const runIngest = (deps: IngestDeps, args: readonly string[], env: Readonly<Record<string, string | undefined>>): Promise<number> =>
+  ingestWith(deps, args, env, DEFAULT_LIMITS);
+
+/** limits はテストで上限を小さくするための口。ops は runIngest だけを使う */
+export async function ingestWith(deps: IngestDeps, args: readonly string[], env: Readonly<Record<string, string | undefined>>, limits: IngestLimits): Promise<number> {
+  try {
+    return await ingestTask(deps, args, env, limits);
+  } catch (e) {
+    deps.log("ingest_crashed", { severity: "ERROR", args, error: messageOf(e) });
+    return 1;
+  }
+}
+
+async function ingestTask(deps: IngestDeps, args: readonly string[], env: Readonly<Record<string, string | undefined>>, limits: IngestLimits): Promise<number> {
+  const input = inputSchema.safeParse({ runId: args[0], execId: args[1], taskIndex: env["CLOUD_RUN_TASK_INDEX"], execution: env["CLOUD_RUN_EXECUTION"] });
+  if (!input.success || args.length !== 2) {
+    deps.log("ingest_bad_input", { severity: "ERROR", args, error: input.success ? "引数の数が 2 でない" : z.prettifyError(input.error) });
+    return 1;
+  }
+  const { runId, execId, taskIndex, execution } = input.data;
+  const snap = await deps.db.collection("runs").doc(runId).get();
+  const run = snap.exists ? ingestRunSchema.safeParse(snap.data()) : undefined;
+  if (run === undefined || !run.success) {
+    deps.log("ingest_bad_run", { severity: "ERROR", runId, error: run === undefined ? "run がありません" : z.prettifyError(run.error) });
+    return 1;
+  }
+  if (run.data.state !== "active") return 0;
+  const ingestShards = run.data.ingestShards;
+  if (ingestShards === undefined) {
+    deps.log("ingest_bad_run", { severity: "ERROR", runId, error: "ingestShards がありません" });
+    return 1;
+  }
+  const shard = ingestShards[taskIndex];
+  if (shard === undefined) return 0;
+  const siteId = shard.endsWith(`_${run.data.env}`) ? shard.slice(0, -`_${run.data.env}`.length) : undefined;
+  if (siteId === undefined || !run.data.shards.includes(shard) || !run.data.siteIds.includes(siteId) || shardId(siteId, run.data.env) !== shard) {
+    deps.log("ingest_bad_run", { severity: "ERROR", runId, shard, error: "シャードが run の shards・siteIds と合いません" });
+    return 1;
+  }
+  const waited = await waitIngestExecution(deps, runId, execution);
+  if (Result.isFailure(waited)) {
+    deps.log("ingest_not_mine", { severity: waited.error.kind === "timeout" ? "ERROR" : "INFO", runId, shard, ...waited.error });
+    return waited.error.kind === "timeout" ? 1 : 0;
+  }
+  const fence: IngestFence = { runId, execId, ingestExecution: execution, shard };
+
+  let outcome: Result.Result<ShardOutcome, ShardFailure>;
+  try {
+    outcome = await ingestShard(deps, { runId, run: run.data, siteId, fence, limits });
+  } catch (e) {
+    outcome = shardFailure("ingest_failed", messageOf(e));
+  }
+  let failure: ShardFailure;
+  if (Result.isSuccess(outcome)) {
+    if (outcome.value.kind === "discarded") return 0;
+    try {
+      return await writeShard(deps, fence, outcome.value.shard, undefined);
+    } catch (e) {
+      // 成功を書けなかったシャードを書かないまま終えると、finalize が理由の無い取り込みの失敗として数えるので、理由を付けて 1 回だけ書き直す。
+      // コミットが済んだ後に例外が返った場合も書き直すので、ok を失敗で上書きしうるが、変化を見逃す側には倒れないので確かめ直さない
+      failure = { kind: "shard_failed", error: "ingest_failed", detail: `取り込んだシャードを書けません: ${messageOf(e)}` };
+    }
+  } else {
+    failure = outcome.error;
+  }
+  return writeShard(deps, fence, { status: "failed", ingest: "failed", error: failure.error, workflowExecution: execId }, failure);
+}
+
+/** shard_failed は書けたときだけ出す（フェンスで捨てられたときは、先に後始末が run を終えているので、アラートにしない） */
+async function writeShard(deps: IngestDeps, fence: IngestFence, data: IngestedShard, failure: ShardFailure | undefined): Promise<number> {
+  const written = await fencedWriteShard(deps, fence, data);
+  const at = { runId: fence.runId, shard: fence.shard };
+  if (Result.isFailure(written)) {
+    deps.log("ingest_discarded", { severity: "INFO", ...at, ...(failure === undefined ? {} : { error: failure.error, detail: failure.detail }) });
+    return 0;
+  }
+  if (failure !== undefined) deps.log("shard_failed", { severity: "ERROR", ...at, error: failure.error, detail: failure.detail });
+  return 0;
+}
+
+type ShardContext = Readonly<{ runId: string; run: IngestRun; siteId: string; fence: IngestFence; limits: IngestLimits }>;
+
+async function ingestShard(deps: IngestDeps, ctx: ShardContext): Promise<Result.Result<ShardOutcome, ShardFailure>> {
+  const { runId, run, siteId } = ctx;
+  const site = siteSchema.safeParse(run.configSnapshot[siteId]);
+  if (!site.success) return shardFailure("ingest_failed", `configSnapshot.${siteId} を読めません`);
+  const expect = manifestExpect(runId, run, siteId);
+  if (expect === undefined) return shardFailure("ingest_failed", `${siteId} の設定に ${run.env} がありません`);
+  const jobExecution = run.jobExecutions?.[siteId];
+  if (jobExecution === undefined) return shardFailure("no_manifest", `jobExecutions.${siteId} がありません`);
+  const outDir = captureOutDir(siteId, runId, shortExecutionName(jobExecution), run.env);
+  const manifestPath = captureManifestPath(outDir);
+  const read = await deps.capture.read(manifestPath, MANIFEST_MAX_BYTES);
+  if (read.kind === "not_found") return shardFailure("no_manifest", `${manifestPath} がありません`);
+  if (read.kind === "too_large") return shardFailure("invalid_manifest", `${manifestPath} が ${MANIFEST_MAX_BYTES} バイトを超えています`);
+  const raw = Result.try({ try: (): unknown => JSON.parse(read.bytes.toString("utf8")), catch: (e) => messageOf(e) });
+  if (Result.isFailure(raw)) return shardFailure("invalid_manifest", `JSON ではありません: ${raw.error}`);
+  const parsed = parseManifest(raw.value, expect);
+  if (Result.isFailure(parsed)) return shardFailure("invalid_manifest", parsed.error.issues.join("; "));
+  const m = parsed.value;
+  const common = { ingest: "ok", manifestPath, workflowExecution: ctx.fence.execId } as const;
+  switch (m.status) {
+    case "sitemap_failed":
+      return Result.succeed({ kind: "write", shard: { ...common, status: "sitemap_failed", error: m.error, ...(m.error === "too_many_urls" ? { urlCount: m.urlCount } : {}) } });
+    case "prereject":
+      return Result.succeed({ kind: "write", shard: { ...common, status: "prereject", error: m.error, ...(m.error === "version_mismatch" ? { observedVersion: verifiedVersion(m.observedVersion) } : {}) } });
+    case "version_changed":
+      return Result.succeed({ kind: "write", shard: { ...common, ...shotShardFields(m, expect), status: "version_changed", versionAtClose: verifiedVersion(m.versionAtClose) } });
+    case "ok":
+      throw new Error("status: ok の取り込みはまだ作っていません");
+  }
+}
+
+type ShotManifestFields = Pick<Shard, "urlCount" | "offOriginUrlCount" | "skippedUrlCount" | "blockedCount" | "loginFailedRoles" | "pageSeconds" | "stgVersionBefore">;
+
+function shotShardFields(m: ShotManifest, expect: ManifestExpect): ShotManifestFields {
+  const counts = shardCounts(m, expect.roles);
+  return {
+    urlCount: m.urlCount,
+    offOriginUrlCount: m.offOriginUrlCount,
+    skippedUrlCount: m.skippedUrlCount,
+    blockedCount: counts.blockedCount,
+    loginFailedRoles: counts.loginFailedRoles,
+    ...(counts.pageSeconds === undefined ? {} : { pageSeconds: counts.pageSeconds }),
+    ...(m.stgVersionBefore === undefined ? {} : { stgVersionBefore: m.stgVersionBefore }),
+  };
 }
