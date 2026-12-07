@@ -375,7 +375,7 @@ node packages/capture/src/ops.ts dev-adopt --project vg-example-123456 \
 | `notify_resend_error` | 通知の送り直しで、run か集計の記録を読めなかった。直すまで完了確認のたびに出る |
 | `orphan_capture_cancel_failed`・`orphan_capture_check_failed` | ロックを外した後も、撮影ジョブが本番を撮り続けているかもしれない。`gcloud run jobs executions list --job=vg-cap-<サイト> --region=asia-northeast1 --project=vg-example-123456` で終わっていない実行を確かめ、あればデプロイ担当が `gcloud run jobs executions cancel <実行名> --region=asia-northeast1 --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で取り消す（運用チームの権限では取り消せない）。prepare で出たときは vg-ops を 1 で終えない（新しい run を失敗にしないため）ので Workflows の失敗にならず、ログの検索でだけ見つかる（アラートは issue #100） |
 | `check_daily_step_failed` | 毎朝の完了確認の手順の 1 つが失敗した（`step` の番号と `error`）。番号は計画 2.4 の手順と同じで、1 は止まった run の後始末、2 は通知の送り直し、3 は今日の結果の揃い、4 は 3 日続きの失敗、5 は監査ログの出し直し（5 は同じ時刻の `audit_resend_failed` を見る） |
-| `audit_resend_failed` | 監査ログの出し直しで、1 件を出せなかった（`collection`、`docId`、`error` は理由のコード）。印（`auditPending`）は残り、次の完了確認でもう一度試す。対処は下の「監査ログの出し直しの失敗」 |
+| `audit_resend_failed` | 監査ログの出し直しで、1 件を出せなかった（`collection`、`docId`、`error` は理由のコード。`query_failed` では `docId` が `*` で、`detail` に例外の文）。印（`auditPending`）は残り、次の完了確認でもう一度試す。対処は下の「監査ログの出し直しの失敗」 |
 | `finished_post_failed` | 後始末で終わらせた run を読めず、「撮影が途中で止まりました」（または拒否）を投稿できなかった（`runId` 付き）。run が `failed` のときは `run_failed` は出ている（読めないので `failReason` は付かない）。`rejected` のときは拒否の投稿が落ちている。`runs/<runId>` の `state` と `failReason` を見る。prepare で出たときは Workflows の失敗にならないので、ログの検索でだけ見つかる |
 
 次の event は WARNING で、アラートを持ちません。どちらも投稿は続け、欠けるのは画像かリンクだけです（投稿そのものが失敗したときは、別に `mattermost_post_failed` が出ます）。通知の画像やリンクが無いと言われたときに、ログの検索で探します。`image_upload_failed` が出ていないのに画像が無ければ、添付する新しい変化が無かった（変化が持ち越しだけ、または `notify: false` のサイトだけ）か、結果に通知用の画像が作られていない（その run の取り込みのログを見ます）。毎日の見守り以外の種類と、本人あての投稿には、もともと画像を付けません。
@@ -389,7 +389,7 @@ node packages/capture/src/ops.ts dev-adopt --project vg-example-123456 \
 
 `audit_resend_failed` の `error` で分けます。
 
-- `write_failed`: ログの出力か印の更新の一時的な失敗。次の完了確認に任せます。同じ文書で 2 回続けて出たら、vg-ops の `approvals`・`deployments` への権限（`datastore.user`）と Firestore の状態を確かめます。
+- `write_failed`: ログの出力か印の更新の一時的な失敗。次の完了確認に任せます。同じ文書で 2 回続けて出たら、vg-ops の `datastore.user`（プロジェクトの IAM）と Firestore の状態を確かめます。
 - `query_failed`（`docId` は `*`）: コレクションの問い合わせそのものが失敗した。`detail` の例外の文で、権限（PERMISSION_DENIED）か一時的な障害（UNAVAILABLE など）かを見分けます。
 
 形の崩れた文書が残っているあいだは、完了確認が毎回 1 で終わり、Workflows の失敗が届き続けます。直すまでは、Workflows の失敗を受けるたびに `check_daily_step_failed` の `step` が 5 だけか（ほかの手順の新しい失敗が混ざっていないか）を確かめます。
@@ -400,12 +400,12 @@ node packages/capture/src/ops.ts dev-adopt --project vg-example-123456 \
 
 ```sh
 TOKEN=$(gcloud auth print-access-token --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com)
-curl -sS --fail-with-body -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl -sS --fail -o /dev/null -w '%{http_code}\n' -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   "https://firestore.googleapis.com/v1/projects/vg-example-123456/databases/(default)/documents/<approvals か deployments>/<docId>?updateMask.fieldPaths=auditPending&currentDocument.exists=true" \
   -d '{"fields":{"auditPending":{"booleanValue":false}}}'
 ```
 
-issue に残すのは、コレクションと理由のコードと `audit_resend_failed` のログの時刻だけです。文書 ID と承認の中身（メール、コメント、サイト）は書きません。リポジトリは公開で、デプロイ記録の文書 ID にはサイト id が入るためです。文書 ID はログの行からたどります。文書そのものは削除も更新もされない（`auditPending` を除く）ので、中身は Firestore に残ります。
+issue に残すのは、コレクションと理由のコードと `audit_resend_failed` のログの時刻だけです。文書 ID と承認の中身（メール、コメント、サイト）は書きません。リポジトリは公開で、デプロイ記録の文書 ID にはサイト id が入るためです。文書 ID はログの行からたどります。PATCH の応答の本文は文書の中身（メール、コメント）を含むので、上のコマンドは状態コードだけを出します。文書そのものは削除も更新もされない（`auditPending` を除く）ので、中身は Firestore に残ります。
 
 #### vg-web のログの event
 
@@ -413,7 +413,7 @@ issue に残すのは、コレクションと理由のコードと `audit_resend
 
 | event | 意味 | 最初に見るもの |
 |---|---|---|
-| `baseline_orphans_exhausted` | 承認で基準画像の次の版のファイルを作ろうとして、既にあるファイル（前に落ちた承認の孤児）に 5 つ続けて当たった（`baselineKey`、`skipped` に飛ばしたファイルのパスと作成時刻）。同じ結果の承認が何度押しても失敗する、という問い合わせで見つかる | 同じ鍵の承認が 6 件以上同時に進んでいたのでなければ、承認し直しても直らない。`skipped` のファイルのうち、作ってから 1 時間を過ぎたものを、デプロイ担当が `gcloud storage rm gs://vg-example-123456-baselines/<パス> --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で消してから承認し直す。1 時間を過ぎていないものがあれば、過ぎるまで待つ（待つ間に承認し直しても直らない）。承認は、ファイルを作ってから 10 分を超えた試行では書かないので、1 時間を過ぎたファイルを指す版が後からコミットされることはない。消すのは `skipped` に出たパスだけ。消す前に Console で `baselines/<baselineKey>` の `version`・`object` を確かめ、`object` と同じパスと、`version` 以下の番号のパスは除く（`skipped` を記録した後に、同時に進んでいた承認がそのファイルを現行の版にしていることがあるため）。作成時刻が `unknown` のパスは既に消えているので触らない。`dev-adopt` を動かしているあいだは消さない（412 の既存のファイルを採ることがあるため） |
+| `baseline_orphans_exhausted` | 承認で基準画像の次の版のファイルを作ろうとして、既にあるファイル（前に落ちた承認の孤児）に 5 つ続けて当たった（`baselineKey`、`skipped` に飛ばしたファイルのパスと作成時刻）。同じ結果の承認が何度押しても失敗する、という問い合わせで見つかる | 同じ鍵の承認が 6 件以上同時に進んでいたのでなければ、承認し直しても直らない。`skipped` のファイルのうち、作ってから 1 時間を過ぎたものを、デプロイ担当が `gcloud storage rm gs://vg-example-123456-baselines/<パス> --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で消してから承認し直す。1 時間を過ぎていないものがあれば、過ぎるまで待つ（待つ間に承認し直しても直らない）。承認は、ファイルを作ってから 10 分を超えた試行では書かないので、1 時間を過ぎたファイルを指す版が後からコミットされることはない。消すのは `skipped` に出たパスだけ。消す前に Console で `baselines/<baselineKey>` の `version`・`object` を確かめ、`object` と同じパスと、`version` 以下の番号のパスは除く（`skipped` を記録した後に、同時に進んでいた承認がそのファイルを現行の版にしていることがあるため）。作成時刻が `unknown` のパスは既に消えているので触らない。`skipped` には、写しの応答が失われてクライアントがやり直したときの、承認自身が作ったファイルが入ることもある（それも孤児なので同じ条件で消してよい）。`dev-adopt` を動かしているあいだは消さない（412 の既存のファイルを採ることがあるため） |
 | `audit_emit_failed`（WARNING） | 承認は記録できたが、直後の監査ログの 1 行を出せなかったか、出した後に印（`auditPending`）を外せなかった（`auditId` 付き）。印が残る（出した後なら、出し直しで同じ承認がもう 1 行出る） | 対処は要らない。次の完了確認が `reemitted: true` 付きで出し直す（P4 までは手で起動した完了確認だけ）。同じ日に何件も出ていれば、vg-web の `approvals` への権限と、vg-web と vg-ops の版のずれを疑う（その間の承認は `reemitted` の行だけで監査ログに入る） |
 
 「本番の更新前後チェックで承認したのに、翌朝また変化ありになった」という問い合わせは、その結果の `approvals` の `baselineKept`（監査ログの `approval` の行にもある）を見ます。`before_mismatch` は「前」が基準の画像と違っていた、`advanced` は「前」を撮った後に基準が動いていた、`exists` は既に基準があった、`missing_after` は「後」に無いページで、どれも基準を更新していません。

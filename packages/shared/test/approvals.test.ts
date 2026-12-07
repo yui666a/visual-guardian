@@ -256,6 +256,9 @@ emulatorTest("missing の承認で retired になり版が上がって baselineV
   assert.equal(b?.["object"], baselineObjectPath(ref(2), 7));
   assert.equal(b?.["generation"], "1");
   assert.equal(b?.["url"], URL(2));
+  assert.equal(b?.["approvedBy"], "alice@example.com");
+  assert.equal(b?.["sourceResultPath"], `runs/d1/results/${id(2)}`);
+  assert.ok((b?.["updatedAt"] as Timestamp).toMillis() > Date.now() - 60_000);
   assert.deepEqual(gcs.copies, []);
   assert.equal((await approvalsOf(db, "d1"))[0]?.["baselineVersionTo"], 8);
 });
@@ -269,6 +272,27 @@ emulatorTest("同じ結果に承認と差し戻しを同時に送ると、releas
   assert.deepEqual(outs.flatMap((o) => (Result.isFailure(o) ? [o.error] : [])), [{ kind: "stale", reason: "latest_changed" }]);
   assert.equal((await approvalsOf(db, "ra")).length, 1);
   assert.deepEqual(err(await decide(deps, BY, visual("ra", 1, "approve", null, "stg"))), { kind: "stale", reason: "latest_changed" });
+});
+
+emulatorTest("daily の new を retired の基準画像の上で承認すると、retired の次の版で作り直して retired を外す", async (db) => {
+  const { deps, gcs } = world(db);
+  await seedBaseline(db, gcs, 1, 5, { retired: true });
+  await seed(db, gcs, "d1", { results: [{ n: 1, status: "new", baselineVersion: 5 }] });
+  assert.deepEqual(ok(await decide(deps, BY, visual("d1", 1))).baseline, { kind: "updated", from: 5, to: 6 });
+  const b = await baselineDoc(db, 1);
+  assert.equal(b?.["retired"], false);
+  assert.equal(b?.["object"], baselineObjectPath(ref(1), 6));
+});
+
+emulatorTest("画面に出した最新の判断との照合は health・unconfirmed・run にもかかる", async (db) => {
+  const { deps, gcs } = world(db);
+  await seed(db, gcs, "ra", { kind: "release-after", env: "stg", results: [{ n: 1, status: "unconfirmed" }], health: [1], unconfirmed: [1] });
+  const target = (scope: "health" | "unconfirmed") => ({ runId: "ra", target: { scope, resultId: id(1, "stg") }, decision: "waive", comment: "既知", expectedLatest: null });
+  const run = { runId: "ra", target: { scope: "run" }, decision: "waive", comment: "C で修正済み", expectedLatest: null };
+  for (const input of [target("health"), target("unconfirmed"), run]) {
+    ok(await decide(deps, BY, input));
+    assert.deepEqual(err(await decide(deps, BY, input)), { kind: "stale", reason: "latest_changed" });
+  }
 });
 
 // ---- update-after ----
@@ -291,6 +315,13 @@ emulatorTest("本番の update-after は「前」の版を期待値にした CAS
   assert.equal((await db.collection("approvals").doc(kept.auditId).get()).get("baselineKept"), "before_mismatch");
   assert.equal(logs.find((l) => l.fields["auditId"] === kept.auditId)?.fields["baselineKept"], "before_mismatch");
   ok(await decide(deps, BY, visual("ua", 2, "reject", kept.auditId)));
+});
+
+emulatorTest("「前」の run の startedAt が崩れていても、update-after の health の判断は記録できる", async (db) => {
+  const { deps, gcs } = world(db);
+  await db.collection("runs").doc("ub").set({ ...runSeed({ kind: "update-before", state: "notified" }), startedAt: "壊れた値" });
+  await seed(db, gcs, "ua", { kind: "update-after", beforeRunId: "ub", results: [{ n: 1, status: "changed", baselineVersion: 1, beforeMatchesBaseline: true }], health: [1] });
+  ok(await decide(deps, BY, { runId: "ua", target: { scope: "health", resultId: id(1) }, decision: "approve", comment: "", expectedLatest: null }));
 });
 
 emulatorTest("本番の update-after で版が進んでいれば kept: advanced、missing は外さず、STG は基準に触れない", async (db) => {
@@ -603,6 +634,12 @@ emulatorTest("出し直しで形の崩れた承認は、中身を出さない un
     assert.equal(JSON.stringify(l.fields).includes("alice@example.com"), false);
   }
   assert.equal((await db.collection("approvals").doc("a-fake").get()).get("auditPending"), true);
+  await db.collection("deployments").doc("s1_broken").set({ ...pendingDeployment, recordedAt: "昨日" });
+  const withDeployment = await resendAuditLogs(deps);
+  assert.ok(withDeployment.some((i) => i.collection === "deployments" && i.docId === "s1_broken" && i.result === "failed" && i.reason === "schema_mismatch"));
+  assert.ok(logs.some((l) => l.event === "deployment" && l.fields["deploymentId"] === "s1_broken" && l.fields["unreadable"] === true));
+  assert.equal((await db.collection("deployments").doc("s1_broken").get()).get("auditPending"), true);
+  await db.collection("deployments").doc("s1_broken").delete();
   await db.collection("approvals").doc("a-later").set(pendingApproval("a-later"));
   const throwing = await resendAuditLogs({ db, log: () => { throw new Error("stdout が閉じています"); } });
   assert.equal(throwing.length, 3);

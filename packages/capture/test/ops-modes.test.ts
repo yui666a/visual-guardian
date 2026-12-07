@@ -320,6 +320,22 @@ emulatorTest("check-daily は、auditPending の承認とデプロイ記録を�
   assert.equal((await db.doc("deployments/corp_uuid").get()).get("auditPending"), false);
 });
 
+emulatorTest("check-daily は、承認の問い合わせが失敗すれば query_failed と例外の文を audit_resend_failed に出し、手順 5 の失敗にする", async (db) => {
+  const failing = new Proxy(db, {
+    get(target, prop) {
+      if (prop !== "collection") {
+        const v: unknown = Reflect.get(target, prop, target);
+        return typeof v === "function" ? v.bind(target) : v;
+      }
+      return (name: string) => (name === "approvals" ? { where: () => ({ get: async () => { throw new Error("7 PERMISSION_DENIED: 権限がありません"); } }) } : target.collection(name));
+    },
+  });
+  const w = world(failing);
+  assert.equal(await runMode(w.ctx, checkDaily), 1);
+  assert.deepEqual(w.logs.find((l) => l.event === "audit_resend_failed")?.fields, { severity: "ERROR", collection: "approvals", docId: "*", error: "query_failed", detail: "7 PERMISSION_DENIED: 権限がありません" });
+  assert.deepEqual(w.logs.filter((l) => l.event === "check_daily_step_failed").map((l) => l.fields["step"]), [5]);
+});
+
 emulatorTest("check-daily は、1 時間以上 finalized の run の集計を送り直して notified にする", async (db) => {
   await seedRun(db, "daily-20261207-1", { state: "finalized", completedAt: Timestamp.fromDate(new Date("2026-12-07T04:00:00Z")) });
   await db.doc("runSummaries/daily-20261207-1").set({ perSite: { corp: { captured: 0, unchanged: 3, changed: 0, new: 0, missing: 0, unconfirmed: 0, carried: 0, attention: 0 } }, failedShards: [], offOriginUrlCount: 0, skippedUrlCount: 0, needsDecision: { visual: [], health: [], unconfirmed: [] }, imagesExpireAt: {} });
