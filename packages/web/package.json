@@ -4,7 +4,12 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "@google-cloud/firestore": "9.4.1",
+    "@google-cloud/storage": "9.0.0",
+    "@praha/byethrow": "0.13.0",
     "@vg/shared": "workspace:*",
+    "google-auth-library": "11.3.4",
+    "hono": "4.13.23",
     "zod": "4.6.7"
   }
 }
