@@ -102,6 +102,7 @@ export type ResultDoc = Readonly<{
   heightDelta?: number;
   widthDelta?: number;
   baselineKey: string;
+  /** 比較に使った基準画像の版。retired の基準画像の上に出た new では、その retired の版（承認の CAS の期待値） */
   baselineVersion?: number;
   beforeMatchesBaseline?: boolean;
   images: Readonly<{ shot?: string; base?: string; diff?: string; notify?: string }>;

@@ -555,10 +555,11 @@ emulatorTest("毎日の見守りは、基準画像と比べて unchanged・chang
   await seedBaseline(db, "s1", "/c", { retired: true });
   putBase(h, same, solidPng(100, 100));
   putBase(h, diff, solidPng(100, 100), 2);
-  putJson(h.capture, manifestPathOf("s1"), okManifest("s1", ["/", "/b", "/c"]));
+  putJson(h.capture, manifestPathOf("s1"), okManifest("s1", ["/", "/b", "/c", "/n0"]));
   putShot(h, "s1", "/", solidPng(100, 100));
   putShot(h, "s1", "/b", markedPng(100, 120));
   putShot(h, "s1", "/c", solidPng(100, 100));
+  putShot(h, "s1", "/n0", solidPng(100, 100));
   h.capture.objects.set(captureRequestsPath(outDirOf("s1")), { bytes: Buffer.from('{"method":"GET"}\n') });
 
   assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
@@ -573,16 +574,19 @@ emulatorTest("毎日の見守りは、基準画像と比べて unchanged・chang
   assert.deepEqual(changed?.["images"], { shot: artifact("s1", "/b", "shot"), base: artifact("s1", "/b", "base"), diff: artifact("s1", "/b", "diff"), notify: artifact("s1", "/b", "notify") });
   assert.equal(changed?.["firstSeenAt"]?.toMillis(), STARTED_AT.toMillis());
   assert.equal((await result(db, idOf("s1", "/c")))?.["status"], "new");
+  // retired の基準画像（版 1）の上に出た new は、その版を持つ
+  assert.equal((await result(db, idOf("s1", "/c")))?.["baselineVersion"], 1);
+  assert.equal("baselineVersion" in ((await result(db, idOf("s1", "/n0"))) ?? {}), false);
   assert.equal((await result(db, idOf("s1", "/gone")))?.["status"], "missing");
   assert.equal((await result(db, idOf("s1", "/gone")))?.["baselineVersion"], 3);
   assert.equal((await result(db, idOf("s1", "/", { viewport: "tablet" })))?.["status"], "missing");
-  assert.equal(await resultCount(db), 5);
+  assert.equal(await resultCount(db), 6);
   for (const [path, o] of h.artifacts.objects) assert.equal(o.contentType, path.endsWith(".ndjson") ? "application/x-ndjson" : "image/png", path);
   assert.equal(h.capture.reads.get(captureImagePath(outDirOf("s1"), refOf("s1", "/b"))), IMAGE_MAX_BYTES);
   const shard = await shardDoc(db, "s1_prod");
   assert.equal(shard?.["status"], "ok");
   assert.equal(shard?.["ingest"], "ok");
-  assert.equal(shard?.["urlCount"], 3);
+  assert.equal(shard?.["urlCount"], 4);
   assert.equal(shard?.["requestLogPath"], artifactRequestsPath("public", RUN, EXEC, "s1", "prod"));
   assert.equal("urls" in (shard ?? {}), false);
   const finalized = await finalizeRun({ db, now: () => new Date("2026-01-02T00:00:00Z") }, RUN, EXEC);

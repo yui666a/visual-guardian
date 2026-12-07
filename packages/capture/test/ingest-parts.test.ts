@@ -124,7 +124,7 @@ test("missingFromBefore は、今回の urls に無い「前」のページと�
 test("planPage: 毎日の見守りは、retired でない基準画像があれば比べ、無いか retired だけなら new にする", () => {
   assert.deepEqual(planPage("daily", undefined, { kind: "baseline", baseline: baseline("/a", { version: 0 }) }), { kind: "compare_baseline", baselineVersion: 0 });
   assert.deepEqual(planPage("daily", undefined, { kind: "baseline", baseline: baseline("/a", { version: 3 }) }), { kind: "compare_baseline", baselineVersion: 3 });
-  assert.deepEqual(planPage("daily", undefined, { kind: "baseline", baseline: baseline("/a", { retired: true }) }), { kind: "new" });
+  assert.deepEqual(planPage("daily", undefined, { kind: "baseline", baseline: baseline("/a", { retired: true, version: 5 }) }), { kind: "new", baselineVersion: 5 });
   assert.deepEqual(planPage("daily", undefined, { kind: "baseline", baseline: undefined }), { kind: "new" });
 });
 

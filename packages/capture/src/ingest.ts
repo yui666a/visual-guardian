@@ -110,7 +110,7 @@ export const missingFromBefore = (before: readonly BeforeResult[], urlKeys: Read
 export type PagePlan = Readonly<
   | { kind: "unconfirmed"; reason: UnconfirmedReason }
   | { kind: "captured"; baselineVersion?: number }
-  | { kind: "new" }
+  | { kind: "new"; baselineVersion?: number }
   | { kind: "compare_baseline"; baselineVersion: number }
   | { kind: "compare_before"; shot: string; baselineVersion?: number }
 >;
@@ -128,7 +128,10 @@ export function planPage(kind: RunKind, reason: UnconfirmedReason | undefined, s
     const version = liveVersion(source.baseline);
     if (reason !== undefined) return { kind: "unconfirmed", reason };
     if (kind === "release-before" || kind === "update-before") return { kind: "captured", ...(version === undefined ? {} : { baselineVersion: version }) };
-    return version === undefined ? { kind: "new" } : { kind: "compare_baseline", baselineVersion: version };
+    if (version !== undefined) return { kind: "compare_baseline", baselineVersion: version };
+    // retired の基準画像の上に出た new は、その版を持たせる。results は書き換えられないので、承認の CAS が
+    // 「この結果を作った後に基準画像が作り直された」古い承認を見分ける期待値は、ここで書くしかないため
+    return source.baseline === undefined ? { kind: "new" } : { kind: "new", baselineVersion: source.baseline.version };
   }
   if (reason !== undefined) return { kind: "unconfirmed", reason };
   const b = source.before;
