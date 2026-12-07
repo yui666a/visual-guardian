@@ -1,15 +1,16 @@
-import type { Firestore } from "@google-cloud/firestore";
+import { FieldPath, Timestamp, type Firestore } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
-import { siteSchema, viewportSchema, type Env, type Viewport } from "@vg/shared/config";
-import type { Image, Region } from "@vg/shared/diff";
+import { siteSchema, viewportSchema, type Env, type SiteConfig, type Viewport } from "@vg/shared/config";
+import { compare, decodePng, drawRegions, encodePng, type DiffResult, type Image, type Region } from "@vg/shared/diff";
 import {
-  capList, MANIFEST_MAX_BYTES, pageHasImage, parseManifest, releaseVersion, SHARD_IMAGES_MAX_BYTES, type Manifest, type ManifestExpect, type ManifestPage,
+  capList, fitsImageLimits, IMAGE_MAX_BYTES, MANIFEST_MAX_BYTES, pageHasImage, parseManifest, releaseVersion, SHARD_IMAGES_MAX_BYTES, type Manifest, type ManifestExpect, type ManifestPage,
 } from "@vg/shared/manifest";
 import {
-  captureManifestPath, captureOutDir, pageKey, shardId, type ApprovalScope, type Decision, type ResultDoc, type RunKind, type Shard, type ShardError, type UnconfirmedReason,
+  artifactImagePath, artifactRequestsPath, baselineObjectPath, captureImagePath, captureManifestPath, captureOutDir, captureRequestsPath, pageKey, resultId, shardId,
+  type ApprovalScope, type ArtifactImage, type PageRef, type Decision, type ResultDoc, type RunKind, type Shard, type ShardError, type UnconfirmedReason,
 } from "@vg/shared/models";
 import {
-  captureBucketApi, fencedWriteShard, manifestExpect, runDocSchema, shortExecutionName, waitIngestExecution,
+  captureBucketApi, fencedCreateResult, fencedWriteShard, manifestExpect, runDocSchema, shortExecutionName, waitIngestExecution,
   type CaptureBucket, type GcsBucketLike, type GcsFileLike, type IngestedShard, type IngestFence,
 } from "@vg/shared/store";
 import { z } from "zod";
@@ -387,8 +388,274 @@ async function ingestShard(deps: IngestDeps, ctx: ShardContext): Promise<Result.
     case "version_changed":
       return Result.succeed({ kind: "write", shard: { ...common, ...shotShardFields(m, expect), status: "version_changed", versionAtClose: verifiedVersion(m.versionAtClose) } });
     case "ok":
-      throw new Error("status: ok の取り込みはまだ作っていません");
+      return ingestShot(deps, { ...ctx, site: site.data, expect, m, outDir, common });
   }
+}
+
+// ---- status: ok の取り込み ----
+
+type ShotContext = ShardContext & Readonly<{
+  site: SiteConfig;
+  expect: ManifestExpect;
+  m: Extract<Manifest, { status: "ok" }>;
+  outDir: string;
+  common: Readonly<{ ingest: "ok"; manifestPath: string; workflowExecution: string }>;
+}>;
+
+// 版の番号の始まりは基準画像を書く承認（P3）が決めるので、0 も受け付ける
+const baselineDocSchema = z.object({ url: z.string(), version: z.number().int().nonnegative(), retired: z.boolean().optional() });
+
+/** 本システムが書いた文書の崩れは、撮影の出力の不備（Result）と分けて例外にする（ingest_failed になる） */
+async function readBaselines(db: Firestore, siteId: string, env: Env): Promise<readonly BaselineEntry[]> {
+  const prefix = `${shardId(siteId, env)}_`;
+  // 文書 ID の範囲で引くのは store の readBaselineUrls と同じ（retired を != で絞ると、欄の無い文書を返さなくなる）
+  const snap = await db.collection("baselines").where(FieldPath.documentId(), ">=", prefix).where(FieldPath.documentId(), "<", `${shardId(siteId, env)}\``).get();
+  const entries: BaselineEntry[] = [];
+  for (const d of snap.docs) {
+    const axis = parseBaselineId(d.id, siteId, env);
+    const doc = baselineDocSchema.safeParse(d.data());
+    if (axis === undefined || !doc.success) throw new Error(`baselines/${d.id} の形が崩れています`);
+    entries.push({ id: d.id, ...axis, url: doc.data.url, version: doc.data.version, retired: doc.data.retired === true });
+  }
+  return entries;
+}
+
+const axisKey = (p: PageAxis): string => `${p.role} ${p.viewport} ${p.pageKey}`;
+
+const resultStatusSchema = z.enum(["captured", "unchanged", "changed", "new", "missing", "unconfirmed"] as const satisfies readonly ResultDoc["status"][]);
+const approvalScopeSchema = z.enum(["visual", "health", "unconfirmed", "run"] as const satisfies readonly ApprovalScope[]);
+const decisionSchema = z.enum(["approve", "reject", "waive"] as const satisfies readonly Decision[]);
+// satisfies は要素が型に含まれるかしか見ないので、models.ts の列挙に値が足されたときの漏れはこの向きの制約で捕まえる
+type EnumsCovered = [
+  Covers<z.output<typeof resultStatusSchema>, ResultDoc["status"]>,
+  Covers<z.output<typeof approvalScopeSchema>, ApprovalScope>,
+  Covers<z.output<typeof decisionSchema>, Decision>,
+];
+
+const prevResultSchema = z.object({
+  status: resultStatusSchema,
+  images: z.object({ shot: z.string().optional() }),
+  firstSeenAt: z.instanceof(Timestamp),
+});
+const approvalDocSchema = z.object({
+  resultId: z.string().optional(),
+  scope: approvalScopeSchema,
+  decision: decisionSchema,
+  at: z.instanceof(Timestamp),
+});
+const prevShardSchema = z.object({ status: z.string().optional(), ingest: z.string().optional() });
+const PREV_RUNS_SCAN = 10;
+
+type CarrySource = Readonly<{ runId: string; decisions: readonly VisualDecision[] }>;
+
+/** 持ち越しの比べる相手の run。今回より前に始まった、集計を終えた最新の毎日の見守りで、そのシャードを取り込めたもの */
+async function findCarrySource(db: Firestore, run: IngestRun, siteId: string): Promise<CarrySource | undefined> {
+  const snap = await db.collection("runs")
+    .where("kind", "==", "daily").where("siteIds", "array-contains", siteId).where("startedAt", "<", run.startedAt)
+    .orderBy("startedAt", "desc").limit(PREV_RUNS_SCAN).get();
+  const prev = snap.docs.find((d) => d.get("state") === "finalized" || d.get("state") === "notified");
+  if (prev === undefined) return undefined;
+  const shard = await prev.ref.collection("shards").doc(shardId(siteId, run.env)).get();
+  const s = prevShardSchema.parse(shard.data() ?? {});
+  if (s.status !== "ok" || s.ingest !== "ok") return undefined;
+  const approvals = await db.collection("approvals").where("runId", "==", prev.id).get();
+  const decisions = approvals.docs.flatMap((d) => {
+    const a = approvalDocSchema.parse(d.data());
+    return a.resultId === undefined ? [] : [{ resultId: a.resultId, scope: a.scope, decision: a.decision, atMillis: a.at.toMillis() }];
+  });
+  return { runId: prev.id, decisions };
+}
+
+/** 2 枚の PNG を比べる。デコードした画像はこの関数の中だけで持つ */
+function comparePng(before: Buffer, after: Buffer, threshold: SiteConfig["threshold"]): DiffResult {
+  return compare(decodePng(before), decodePng(after), threshold);
+}
+
+/** 差分画像と、通知用の切り出し画像を作る。デコードした画像はこの関数の中だけで持つ */
+function renderDiff(after: Buffer, regions: readonly Region[], withNotify: boolean): Readonly<{ diff: Buffer; notify?: Buffer }> {
+  const drawn = drawRegions(decodePng(after), [...regions]);
+  const crop = withNotify ? notifyCrop(drawn, regions) : undefined;
+  return { diff: encodePng(drawn), ...(crop === undefined ? {} : { notify: encodePng(crop) }) };
+}
+
+const PNG = "image/png";
+const NDJSON = "application/x-ndjson";
+/** 撮影ジョブの requestLog と同じ上限（行を足す前に確かめるので、ファイルはこれを超えない） */
+const REQUEST_LOG_MAX_BYTES = 5 * 1024 * 1024;
+
+const requirePng = (bytes: Buffer, path: string): Readonly<{ width: number; height: number }> => {
+  const size = pngSize(bytes);
+  if (size === undefined) throw new Error(`${path} は PNG ではありません`);
+  return size;
+};
+
+async function readRequired(bucket: Pick<CaptureBucket, "read">, path: string): Promise<Buffer> {
+  const got = await bucket.read(path, IMAGE_MAX_BYTES);
+  if (got.kind !== "found") throw new Error(`${path} を読めません（${got.kind}）`);
+  requirePng(got.bytes, path);
+  return got.bytes;
+}
+
+const emptyResultLists = {
+  healthIssues: [], blockedRequests: [], ignoreCandidates: [],
+} as const;
+
+async function ingestShot(deps: IngestDeps, ctx: ShotContext): Promise<Result.Result<ShardOutcome, ShardFailure>> {
+  const { run, runId, siteId, site, expect, m, outDir, fence } = ctx;
+  if (run.kind !== "daily") throw new Error(`${run.kind} の取り込みはまだ作っていません`);
+  const baselines = await readBaselines(deps.db, siteId, run.env);
+  const urlKeys = new Set(m.urls.map(pageKey));
+  const gone = missingFromBaselines(baselines, urlKeys, expect);
+  const shotFields = shotShardFields(m, expect);
+  if (shrunk(gone) && run.acceptShrink !== true) {
+    return Result.succeed({ kind: "write", shard: { ...ctx.common, ...shotFields, status: "sitemap_failed", error: "sitemap_shrunk" } });
+  }
+  const byAxis = new Map(baselines.map((b) => [axisKey(b), b]));
+  // ページの処理を let と後から足す images の命令的な形で書くのは、写す順（shot → base → diff → notify → result の作成）と、
+  // 画像のバイト列を手放す位置を 1 か所で読めるようにするため（docs/development.md「規範から外すとき」）
+  let carry: CarrySource | undefined | "unread" = "unread";
+  let readBytes = 0;
+  const artifactPath = (ref: PageRef, image: ArtifactImage) => artifactImagePath(site.dataClass, runId, fence.execId, ref, image);
+
+  for (const page of m.pages) {
+    const ref: PageRef = { siteId, env: run.env, role: page.role, viewport: page.viewport, pageKey: pageKey(page.url) };
+    const id = resultId(ref);
+    let reason = page.unconfirmedReason;
+    let shot: Buffer | undefined;
+    if (pageHasImage(reason)) {
+      const path = captureImagePath(outDir, ref);
+      const got = await deps.capture.read(path, IMAGE_MAX_BYTES);
+      if (got.kind === "not_found") throw new Error(`${path} がありません`);
+      if (got.kind === "too_large") reason = "too_large";
+      else {
+        readBytes += got.bytes.length;
+        if (readBytes > ctx.limits.shardImagesMaxBytes) throw new Error(`シャードの画像が ${ctx.limits.shardImagesMaxBytes} バイトを超えました`);
+        if (fitsImageLimits(requirePng(got.bytes, path), page.viewport, site.threshold.maxHeightPx[page.viewport])) shot = got.bytes;
+        else reason = "too_large";
+      }
+    }
+    const plan = planPage(run.kind, reason, { kind: "baseline", baseline: byAxis.get(axisKey(ref)) });
+    const images: { shot?: string; base?: string; diff?: string; notify?: string } = {};
+    const putShot = async () => {
+      if (shot === undefined) return;
+      images.shot = artifactPath(ref, "shot");
+      await deps.artifacts.write(images.shot, shot, PNG);
+    };
+    let status: ResultDoc["status"];
+    let compared: Readonly<{ regions: ReturnType<typeof capRegions>; heightDelta: number; widthDelta: number }> | undefined;
+    let carried: Readonly<{ runId: string; firstSeenAt: Timestamp }> | undefined;
+    switch (plan.kind) {
+      case "unconfirmed":
+      case "captured":
+      case "new":
+        status = plan.kind;
+        await putShot();
+        break;
+      case "compare_before":
+        throw new Error("「前」との比較はまだ作っていません");
+      case "compare_baseline": {
+        if (shot === undefined) throw new Error(`${id} の画像がありません`);
+        const basePath = baselineObjectPath(ref, plan.baselineVersion);
+        const base = await readRequired(deps.baselines, basePath);
+        const result = comparePng(base, shot, site.threshold);
+        if (!result.changed) {
+          status = "unchanged";
+          if (site.keepAllImages) await putShot();
+          break;
+        }
+        status = "changed";
+        const bs = requirePng(base, basePath);
+        const shotSize = requirePng(shot, id);
+        compared = { regions: capRegions(result.regions), heightDelta: shotSize.height - bs.height, widthDelta: shotSize.width - bs.width };
+        if (carry === "unread") carry = await findCarrySource(deps.db, run, siteId);
+        carried = await carriedChange(deps, carry, id, shot, site.threshold);
+        const rendered = renderDiff(shot, result.regions, site.notify && carried === undefined);
+        await putShot();
+        images.base = artifactPath(ref, "base");
+        await deps.artifacts.write(images.base, base, PNG);
+        images.diff = artifactPath(ref, "diff");
+        await deps.artifacts.write(images.diff, rendered.diff, PNG);
+        if (rendered.notify !== undefined) {
+          images.notify = artifactPath(ref, "notify");
+          await deps.artifacts.write(images.notify, rendered.notify, PNG);
+        }
+        break;
+      }
+    }
+    const lists = toResultLists(page);
+    const truncated = { ...lists.truncated, ...(compared?.regions.truncated === true ? { regions: true as const } : {}) };
+    const doc: ResultDoc = {
+      url: page.url, siteId, env: run.env, role: page.role, viewport: page.viewport, status,
+      ...(plan.kind === "unconfirmed" ? { unconfirmedReason: plan.reason } : {}),
+      healthIssues: lists.healthIssues, healthIssuesTotal: lists.healthIssuesTotal,
+      blockedRequests: lists.blockedRequests, blockedRequestsTotal: lists.blockedRequestsTotal,
+      ignoreCandidates: lists.ignoreCandidates, ignoreCandidatesTotal: lists.ignoreCandidatesTotal,
+      consoleTotal: lists.consoleTotal, failedResourcesTotal: lists.failedResourcesTotal,
+      regions: compared?.regions.regions ?? [],
+      ...(compared === undefined ? {} : { regionsTotal: compared.regions.regionsTotal, heightDelta: compared.heightDelta, widthDelta: compared.widthDelta }),
+      baselineKey: id,
+      ...("baselineVersion" in plan && plan.baselineVersion !== undefined ? { baselineVersion: plan.baselineVersion } : {}),
+      images,
+      errors: {
+        ...(page.httpStatus === undefined ? {} : { httpStatus: page.httpStatus }),
+        ...(page.error === undefined ? {} : { pageError: page.error }),
+        console: lists.console, failedResources: lists.failedResources,
+      },
+      firstSeenAt: carried?.firstSeenAt ?? run.startedAt,
+      ...(carried === undefined ? {} : { carriedFrom: carried.runId }),
+      ...(Object.keys(truncated).length === 0 ? {} : { truncated }),
+    };
+    const created = await createResult(deps, fence, id, doc);
+    if (created === "discarded") return Result.succeed({ kind: "discarded" });
+  }
+
+  for (const b of gone.missing) {
+    const doc: ResultDoc = {
+      url: b.url, siteId, env: run.env, role: b.role, viewport: b.viewport, status: "missing",
+      ...emptyResultLists, regions: [], baselineKey: b.id, baselineVersion: b.version, images: {},
+      errors: { console: [], failedResources: [] }, firstSeenAt: run.startedAt,
+    };
+    const created = await createResult(deps, fence, b.id, doc);
+    if (created === "discarded") return Result.succeed({ kind: "discarded" });
+  }
+
+  const requestLogPath = await copyRequestLog(deps, ctx);
+  return Result.succeed({ kind: "write", shard: { ...ctx.common, ...shotFields, status: "ok", ...(requestLogPath === undefined ? {} : { requestLogPath }) } });
+}
+
+async function createResult(deps: IngestDeps, fence: IngestFence, id: string, doc: ResultDoc): Promise<"created" | "discarded"> {
+  const created = await fencedCreateResult(deps, fence, id, doc);
+  if (Result.isSuccess(created)) return "created";
+  if (created.error.kind === "discarded") return "discarded";
+  throw new Error(`runs/${fence.runId}/results/${id} を作れません（${created.error.kind}）`);
+}
+
+/** 前回の同じ結果が未承認の changed で、今回の画像が前回の画像と同じなら、前回の変化を持ち越す */
+async function carriedChange(
+  deps: IngestDeps, source: CarrySource | undefined, id: string, shot: Buffer, threshold: SiteConfig["threshold"],
+): Promise<Readonly<{ runId: string; firstSeenAt: Timestamp }> | undefined> {
+  if (source === undefined) return undefined;
+  const snap = await deps.db.collection("runs").doc(source.runId).collection("results").doc(id).get();
+  const prev = snap.exists ? prevResultSchema.parse(snap.data()) : undefined;
+  if (prev === undefined || !shouldCompareCarry(prev.status, id, source.decisions) || prev.images.shot === undefined) return undefined;
+  // GCS の例外は「読めない」に含めず、シャードの取り込みの失敗にする（失敗の側に倒れ、変化は見逃さない）
+  const got = await deps.artifacts.read(prev.images.shot, IMAGE_MAX_BYTES);
+  // 前回の画像が期限で消えたなどで読めなければ、新しい変化として知らせる（見逃す側に倒さない）
+  if (got.kind !== "found" || pngSize(got.bytes) === undefined) return undefined;
+  return comparePng(got.bytes, shot, threshold).changed ? undefined : { runId: source.runId, firstSeenAt: prev.firstSeenAt };
+}
+
+async function copyRequestLog(deps: IngestDeps, ctx: ShotContext): Promise<string | undefined> {
+  const from = captureRequestsPath(ctx.outDir);
+  // GCS の例外は「無い」に含めず、シャードの取り込みの失敗にする（通信の一覧を黙って欠かさない）
+  const got = await deps.capture.read(from, REQUEST_LOG_MAX_BYTES);
+  if (got.kind !== "found") {
+    deps.log("requests_log_skipped", { severity: "WARNING", runId: ctx.runId, shard: ctx.fence.shard, reason: got.kind });
+    return undefined;
+  }
+  const to = artifactRequestsPath(ctx.site.dataClass, ctx.runId, ctx.fence.execId, ctx.siteId, ctx.run.env);
+  await deps.artifacts.write(to, got.bytes, NDJSON);
+  return to;
 }
 
 type ShotManifestFields = Pick<Shard, "urlCount" | "offOriginUrlCount" | "skippedUrlCount" | "blockedCount" | "loginFailedRoles" | "pageSeconds" | "stgVersionBefore">;

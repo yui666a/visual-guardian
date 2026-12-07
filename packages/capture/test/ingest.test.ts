@@ -2,11 +2,15 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Timestamp, type Firestore } from "@google-cloud/firestore";
 import { siteSchema, type SiteInput } from "@vg/shared/config";
-import { MANIFEST_MAX_BYTES, type Manifest, type ManifestPage } from "@vg/shared/manifest";
-import { captureManifestPath, captureOutDir, type RunKind } from "@vg/shared/models";
+import { encodePng } from "@vg/shared/diff";
+import { IMAGE_MAX_BYTES, MANIFEST_MAX_BYTES, type Manifest, type ManifestPage } from "@vg/shared/manifest";
+import {
+  artifactImagePath, artifactRequestsPath, baselineObjectPath, captureImagePath, captureManifestPath, captureOutDir, captureRequestsPath, pageKey, resultId,
+  type ArtifactImage, type PageRef, type RunKind,
+} from "@vg/shared/models";
 import { finalizeRun } from "@vg/shared/store";
 import type { Bucket } from "@google-cloud/storage";
-import { artifactsBucketApi, readBucketApi, runIngest, type ArtifactsBucket, type IngestDeps } from "../src/ingest.ts";
+import { artifactsBucketApi, ingestWith, readBucketApi, runIngest, type ArtifactsBucket, type IngestDeps } from "../src/ingest.ts";
 import { emulatorTest } from "../../shared/test/emulator.ts";
 
 // ---- 偽物と種 ----
@@ -111,7 +115,7 @@ const mPage = (siteId: string, path: string, over: Partial<ManifestPage> = {}): 
   ...over,
 });
 
-function okManifest(siteId: string, paths: readonly string[], over: Partial<Extract<Manifest, { status: "ok" }>> & Readonly<{ runId?: string; env?: string }> = {}): Manifest {
+function okManifest(siteId: string, paths: readonly string[], over: Partial<Extract<Manifest, { status: "ok" }>> & Readonly<{ runId?: string; env?: string }> = {}): Extract<Manifest, { status: "ok" }> {
   const { env, ...rest } = over;
   return {
     status: "ok", runId: RUN, shardId: `${siteId}_${env ?? "prod"}`, imageDigest: DIGEST,
@@ -270,15 +274,15 @@ const invalidCases: readonly { name: string; issue: RegExp; manifest: (siteId: s
   { name: "version_changed がページの一覧を持たない", issue: /(^|; )urls: /, manifest: (s) => ({ status: "version_changed", runId: RUN, shardId: `${s}_stg`, imageDigest: DIGEST, versionAtClose: SHA_A }), kind: "release-after", env: "stg", siteOver: { kind: "app" } },
 ];
 
-// invalidCases が別の理由で落ちていないことの対照。ok の取り込みを作るまでは、検証を通った ok は未実装の例外（ingest_failed）になる
+// invalidCases が別の理由で落ちていないことの対照。種の manifest は検証を通る（invalid_manifest にならない）
 for (const c of [{ kind: "daily", env: "prod" }, { kind: "release-before", env: "stg", siteOver: { kind: "app" }, stgVersionBefore: SHA_A }] as const) {
   emulatorTest(`種の manifest は検証を通る（${c.kind}）`, async (db) => {
     await seed(db, { kind: c.kind, env: c.env, ...("siteOver" in c ? { siteOver: c.siteOver } : {}) });
     const h = harness(db);
     putJson(h.capture, manifestPathOf("s1", RUN, c.env), { ...okManifest("s1", ["/"], { env: c.env }), ...("stgVersionBefore" in c ? { stgVersionBefore: c.stgVersionBefore } : {}) });
     await runIngest(h.deps, [RUN, EXEC], taskEnv());
-    assert.equal(failedEvents(h)[0]?.fields["error"], "ingest_failed");
-    assert.match(String(failedEvents(h)[0]?.fields["detail"]), /まだ作っていません/);
+    assert.notEqual((await shardDoc(db, `s1_${c.env}`))?.["error"], "invalid_manifest");
+    assert.ok(failedEvents(h).every((l) => l.fields["error"] !== "invalid_manifest"));
   });
 }
 
@@ -470,3 +474,419 @@ test("readBucketApi と artifactsBucketApi の読み取りは、メソッドが�
 
 // 本物の Bucket を渡せることを型で確かめる（ops が main.ts で配線するときの形）
 const _realBuckets = [(b: Bucket) => artifactsBucketApi(b), (b: Bucket) => readBucketApi(b)];
+
+// ---- status: ok の取り込み（毎日の見守り） ----
+
+const solidPng = (width: number, height: number, v = 255): Buffer => encodePng({ width, height, data: new Uint8Array(width * height * 4).fill(v) });
+/** 左上に黒い正方形を置いた画像（白地との差は minRegionPx を超える） */
+const markedPng = (width: number, height: number, size = 40, at = 0): Buffer => {
+  const data = new Uint8Array(width * height * 4).fill(255);
+  for (let y = at; y < at + size; y++) for (let x = at; x < at + size; x++) data.set([0, 0, 0, 255], (y * width + x) * 4);
+  return encodePng({ width, height, data });
+};
+/** IHDR だけの PNG（デコードできないので、デコードの前に止めたことを確かめられる） */
+const headerOnlyPng = (width: number, height: number): Buffer => {
+  const b = Buffer.alloc(33);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]).copy(b);
+  b.writeUInt32BE(width, 16);
+  b.writeUInt32BE(height, 20);
+  return b;
+};
+
+const refOf = (siteId: string, path: string, over: Partial<PageRef> = {}): PageRef =>
+  ({ siteId, env: "prod", role: "anon", viewport: "desktop", pageKey: pageKey(`${baseUrlOf(siteId)}${path}`), ...over });
+const idOf = (siteId: string, path: string, over: Partial<PageRef> = {}) => resultId(refOf(siteId, path, over));
+const putShot = (h: Harness, siteId: string, path: string, png: Buffer, runId = RUN) =>
+  void h.capture.objects.set(captureImagePath(outDirOf(siteId, runId), refOf(siteId, path)), { bytes: png });
+
+async function seedBaseline(db: Firestore, siteId: string, path: string, over: Readonly<{ version?: number; retired?: boolean; viewport?: "desktop" | "mobile" | "tablet"; role?: string }> = {}) {
+  const ref = refOf(siteId, path, { ...(over.viewport === undefined ? {} : { viewport: over.viewport }), ...(over.role === undefined ? {} : { role: over.role }) });
+  const version = over.version ?? 1;
+  await db.collection("baselines").doc(resultId(ref)).set({
+    url: `${baseUrlOf(siteId)}${path}`, version, object: baselineObjectPath(ref, version), generation: "1", sourceResultPath: "x", approvedBy: "u", updatedAt: STARTED_AT,
+    ...(over.retired === undefined ? {} : { retired: over.retired }),
+  });
+  return ref;
+}
+const putBase = (h: Harness, ref: PageRef, png: Buffer, version = 1) => void h.baselines.objects.set(baselineObjectPath(ref, version), { bytes: png });
+
+async function result(db: Firestore, id: string, runId = RUN) {
+  const s = await db.collection("runs").doc(runId).collection("results").doc(id).get();
+  return s.exists ? s.data() : undefined;
+}
+const resultCount = async (db: Firestore, runId = RUN) => (await db.collection("runs").doc(runId).collection("results").get()).size;
+const artifact = (siteId: string, path: string, image: ArtifactImage, runId = RUN) => artifactImagePath("public", runId, EXEC, refOf(siteId, path), image);
+
+emulatorTest("毎日の見守りは、基準画像と比べて unchanged・changed・new を作り、集めた URL に無い基準画像と設定から外した画面幅の基準画像を missing にする", async (db) => {
+  await seed(db);
+  const h = harness(db);
+  const same = await seedBaseline(db, "s1", "/");
+  const diff = await seedBaseline(db, "s1", "/b", { version: 2 });
+  await seedBaseline(db, "s1", "/gone", { version: 3 });
+  await seedBaseline(db, "s1", "/", { viewport: "tablet" });
+  await seedBaseline(db, "s1", "/c", { retired: true });
+  putBase(h, same, solidPng(100, 100));
+  putBase(h, diff, solidPng(100, 100), 2);
+  putJson(h.capture, manifestPathOf("s1"), okManifest("s1", ["/", "/b", "/c"]));
+  putShot(h, "s1", "/", solidPng(100, 100));
+  putShot(h, "s1", "/b", markedPng(100, 120));
+  putShot(h, "s1", "/c", solidPng(100, 100));
+  h.capture.objects.set(captureRequestsPath(outDirOf("s1")), { bytes: Buffer.from('{"method":"GET"}\n') });
+
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  assert.equal((await result(db, idOf("s1", "/")))?.["status"], "unchanged");
+  assert.deepEqual((await result(db, idOf("s1", "/")))?.["images"], {});
+  const changed = await result(db, idOf("s1", "/b"));
+  assert.equal(changed?.["status"], "changed");
+  assert.equal(changed?.["baselineVersion"], 2);
+  assert.equal(changed?.["heightDelta"], 20);
+  assert.equal(changed?.["widthDelta"], 0);
+  assert.ok(Array.isArray(changed?.["regions"]) && changed["regions"].length > 0);
+  assert.deepEqual(changed?.["images"], { shot: artifact("s1", "/b", "shot"), base: artifact("s1", "/b", "base"), diff: artifact("s1", "/b", "diff"), notify: artifact("s1", "/b", "notify") });
+  assert.equal(changed?.["firstSeenAt"]?.toMillis(), STARTED_AT.toMillis());
+  assert.equal((await result(db, idOf("s1", "/c")))?.["status"], "new");
+  assert.equal((await result(db, idOf("s1", "/gone")))?.["status"], "missing");
+  assert.equal((await result(db, idOf("s1", "/gone")))?.["baselineVersion"], 3);
+  assert.equal((await result(db, idOf("s1", "/", { viewport: "tablet" })))?.["status"], "missing");
+  assert.equal(await resultCount(db), 5);
+  for (const [path, o] of h.artifacts.objects) assert.equal(o.contentType, path.endsWith(".ndjson") ? "application/x-ndjson" : "image/png", path);
+  assert.equal(h.capture.reads.get(captureImagePath(outDirOf("s1"), refOf("s1", "/b"))), IMAGE_MAX_BYTES);
+  const shard = await shardDoc(db, "s1_prod");
+  assert.equal(shard?.["status"], "ok");
+  assert.equal(shard?.["ingest"], "ok");
+  assert.equal(shard?.["urlCount"], 3);
+  assert.equal(shard?.["requestLogPath"], artifactRequestsPath("public", RUN, EXEC, "s1", "prod"));
+  assert.equal("urls" in (shard ?? {}), false);
+  const finalized = await finalizeRun({ db, now: () => new Date("2026-01-02T00:00:00Z") }, RUN, EXEC);
+  assert.ok(finalized.kind === "finalized" && finalized.summary.failedShards.length === 0);
+});
+
+emulatorTest("集めた URL に無い基準画像が 50% を超えると、results を作らずに sitemap_shrunk にし、ちょうど 50% なら missing を作る", async (db) => {
+  await seed(db, { runId: "r-over" });
+  await seedBaseline(db, "s1", "/");
+  await seedBaseline(db, "s1", "/x");
+  await seedBaseline(db, "s1", "/y");
+  const h = harness(db);
+  putJson(h.capture, manifestPathOf("s1", "r-over"), okManifest("s1", ["/"], { runId: "r-over" }));
+  putShot(h, "s1", "/", solidPng(10, 10), "r-over");
+  h.baselines.objects.set(baselineObjectPath(refOf("s1", "/"), 1), { bytes: solidPng(10, 10) });
+  assert.equal(await runIngest(h.deps, ["r-over", EXEC], taskEnv()), 0);
+  const shard = await shardDoc(db, "s1_prod", "r-over");
+  assert.equal(shard?.["status"], "sitemap_failed");
+  assert.equal(shard?.["error"], "sitemap_shrunk");
+  assert.equal(await resultCount(db, "r-over"), 0);
+
+  await db.collection("baselines").doc(idOf("s1", "/y")).delete();
+  await seed(db, { runId: "r-half" });
+  putJson(h.capture, manifestPathOf("s1", "r-half"), okManifest("s1", ["/"], { runId: "r-half" }));
+  putShot(h, "s1", "/", solidPng(10, 10), "r-half");
+  assert.equal(await runIngest(h.deps, ["r-half", EXEC], taskEnv()), 0);
+  assert.equal((await shardDoc(db, "s1_prod", "r-half"))?.["status"], "ok");
+  assert.equal((await result(db, idOf("s1", "/x"), "r-half"))?.["status"], "missing");
+});
+
+emulatorTest("acceptShrink の run では、50% を超えても missing を作る", async (db) => {
+  await seed(db, { extra: { acceptShrink: true } });
+  await seedBaseline(db, "s1", "/x");
+  await seedBaseline(db, "s1", "/y");
+  const h = harness(db);
+  putJson(h.capture, manifestPathOf("s1"), okManifest("s1", ["/"]));
+  putShot(h, "s1", "/", solidPng(10, 10));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  assert.equal((await shardDoc(db, "s1_prod"))?.["status"], "ok");
+  assert.equal((await result(db, idOf("s1", "/x")))?.["status"], "missing");
+  assert.equal((await result(db, idOf("s1", "/y")))?.["status"], "missing");
+});
+
+emulatorTest("50MB を超える画像・IHDR の幅や高さや画素数が上限を超える画像は、デコードせずにそのページだけを too_large にし、シャードは取り込む", async (db) => {
+  await seed(db);
+  const h = harness(db);
+  const m = okManifest("s1", ["/big", "/wide", "/tall", "/pixels", "/unstable", "/ok"]);
+  putJson(h.capture, manifestPathOf("s1"), { ...m, pages: m.pages.map((p) => (p.url.endsWith("/unstable") ? { ...p, unconfirmedReason: "unstable" } : p)) });
+  putShot(h, "s1", "/big", Buffer.concat([headerOnlyPng(10, 10), Buffer.alloc(IMAGE_MAX_BYTES)]));
+  putShot(h, "s1", "/wide", headerOnlyPng(4 * 1440 + 1, 10));
+  putShot(h, "s1", "/tall", headerOnlyPng(1440, 27_001));
+  putShot(h, "s1", "/pixels", headerOnlyPng(5_000, 8_001));
+  putShot(h, "s1", "/unstable", headerOnlyPng(5_000, 8_001));
+  putShot(h, "s1", "/ok", solidPng(10, 10));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  for (const path of ["/big", "/wide", "/tall", "/pixels", "/unstable"]) {
+    const r = await result(db, idOf("s1", path));
+    assert.equal(r?.["status"], "unconfirmed", path);
+    assert.equal(r?.["unconfirmedReason"], "too_large", path);
+    assert.deepEqual(r?.["images"], {}, path);
+  }
+  assert.equal((await result(db, idOf("s1", "/ok")))?.["status"], "new");
+  assert.equal((await shardDoc(db, "s1_prod"))?.["status"], "ok");
+});
+
+emulatorTest("壊れた PNG のシャードは ingest_failed になり、同じ run の他のシャードは取り込まれる", async (db) => {
+  await seed(db, { sites: ["s1", "s2"] });
+  const h = harness(db);
+  putJson(h.capture, manifestPathOf("s1"), okManifest("s1", ["/"]));
+  putShot(h, "s1", "/", Buffer.from("not a png at all, really not"));
+  putJson(h.capture, manifestPathOf("s2"), okManifest("s2", ["/"]));
+  putShot(h, "s2", "/", solidPng(10, 10));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv(0)), 0);
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv(1)), 0);
+  assert.equal((await shardDoc(db, "s1_prod"))?.["error"], "ingest_failed");
+  assert.equal((await shardDoc(db, "s2_prod"))?.["status"], "ok");
+  assert.equal((await result(db, idOf("s2", "/")))?.["status"], "new");
+});
+
+emulatorTest("撮影画像の合計が上限ちょうどなら取り込み、1 バイト超えると ingest_failed にし、比較元の画像は数えない", async (db) => {
+  const shotA = solidPng(10, 10);
+  const shotB = markedPng(50, 50);
+  const limit = shotA.length + shotB.length;
+  for (const [runId, max, want] of [["r-eq", limit, "ok"], ["r-over", limit - 1, "failed"]] as const) {
+    await seed(db, { runId });
+    const ref = await seedBaseline(db, "s1", "/b");
+    const h = harness(db);
+    putBase(h, ref, solidPng(2_000, 2_000));
+    putJson(h.capture, manifestPathOf("s1", runId), okManifest("s1", ["/a", "/b"], { runId }));
+    putShot(h, "s1", "/a", shotA, runId);
+    putShot(h, "s1", "/b", shotB, runId);
+    assert.equal(await ingestWith(h.deps, [runId, EXEC], taskEnv(), { shardImagesMaxBytes: max }), 0);
+    assert.equal((await shardDoc(db, "s1_prod", runId))?.["status"], want, runId);
+    await db.collection("baselines").doc(resultId(ref)).delete();
+  }
+});
+
+emulatorTest("形の崩れた基準画像の文書と、文書 ID が分けられない基準画像の文書は ingest_failed にする", async (db) => {
+  for (const [runId, docId, data] of [
+    ["r-shape", idOf("s1", "/"), { url: `${baseUrlOf("s1")}/`, version: "1" }],
+    ["r-id", "s1_prod_broken", { url: `${baseUrlOf("s1")}/`, version: 1 }],
+  ] as const) {
+    await seed(db, { runId });
+    await db.collection("baselines").doc(docId).set(data);
+    const h = harness(db);
+    putJson(h.capture, manifestPathOf("s1", runId), okManifest("s1", ["/"], { runId }));
+    putShot(h, "s1", "/", solidPng(10, 10), runId);
+    assert.equal(await runIngest(h.deps, [runId, EXEC], taskEnv()), 0);
+    assert.equal((await shardDoc(db, "s1_prod", runId))?.["error"], "ingest_failed", runId);
+    await db.collection("baselines").doc(docId).delete();
+  }
+});
+
+emulatorTest("基準画像の文書があるのに画像が読めなければ、new にせず ingest_failed にする", async (db) => {
+  await seed(db);
+  await seedBaseline(db, "s1", "/");
+  const h = harness(db);
+  putJson(h.capture, manifestPathOf("s1"), okManifest("s1", ["/"]));
+  putShot(h, "s1", "/", solidPng(10, 10));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  assert.equal((await shardDoc(db, "s1_prod"))?.["error"], "ingest_failed");
+});
+
+const PREV = "daily-20251231-1";
+async function seedPrev(db: Firestore, h: Harness, prevPng: Buffer | undefined, over: Readonly<{ shardStatus?: string; state?: string; status?: string }> = {}) {
+  await seed(db, { runId: PREV, state: over.state ?? "notified", extra: { startedAt: Timestamp.fromDate(new Date("2025-12-31T00:00:00Z")) } });
+  await db.collection("locks").doc("s1_prod").delete();
+  await db.collection("runs").doc(PREV).collection("shards").doc("s1_prod").set({ status: over.shardStatus ?? "ok", ingest: "ok" });
+  const shot = artifactImagePath("public", PREV, EXEC, refOf("s1", "/b"), "shot");
+  await db.collection("runs").doc(PREV).collection("results").doc(idOf("s1", "/b")).set({
+    status: over.status ?? "changed", images: { shot }, firstSeenAt: Timestamp.fromDate(new Date("2025-12-30T00:00:00Z")),
+  });
+  if (prevPng !== undefined) h.artifacts.objects.set(shot, { bytes: prevPng });
+}
+async function seedChangedToday(db: Firestore, h: Harness, todayPng: Buffer) {
+  await seed(db);
+  const ref = await seedBaseline(db, "s1", "/b");
+  putBase(h, ref, solidPng(100, 100));
+  putJson(h.capture, manifestPathOf("s1"), okManifest("s1", ["/b"]));
+  putShot(h, "s1", "/b", todayPng);
+}
+
+emulatorTest("前回も未承認の changed で、今回の画像が前回と同じなら持ち越し、前回の firstSeenAt と carriedFrom を付け、通知用の画像を作らず、領域は基準画像との差にする", async (db) => {
+  const h = harness(db);
+  await seedPrev(db, h, markedPng(100, 100));
+  await seedChangedToday(db, h, markedPng(100, 100));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  const r = await result(db, idOf("s1", "/b"));
+  assert.equal(r?.["status"], "changed");
+  assert.equal(r?.["carriedFrom"], PREV);
+  assert.equal(r?.["firstSeenAt"]?.toMillis(), Date.parse("2025-12-30T00:00:00Z"));
+  assert.equal("notify" in (r?.["images"] ?? {}), false);
+  assert.ok(Array.isArray(r?.["regions"]) && r["regions"].length > 0);
+});
+
+const notCarried = async (db: Firestore, h: Harness) => {
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  const r = await result(db, idOf("s1", "/b"));
+  assert.equal(r?.["status"], "changed");
+  assert.equal("carriedFrom" in (r ?? {}), false);
+  assert.equal(r?.["firstSeenAt"]?.toMillis(), STARTED_AT.toMillis());
+  assert.ok("notify" in (r?.["images"] ?? {}));
+};
+
+emulatorTest("今回の画像が前回の画像と違えば、新しい変化として通知用の画像を作る", async (db) => {
+  const h = harness(db);
+  await seedPrev(db, h, markedPng(100, 100, 40, 0));
+  await seedChangedToday(db, h, markedPng(100, 100, 40, 50));
+  await notCarried(db, h);
+});
+
+emulatorTest("前回の見た目の最新の判断が承認なら、持ち越さない（差し戻しなら持ち越す）", async (db) => {
+  const h = harness(db);
+  await seedPrev(db, h, markedPng(100, 100));
+  await db.collection("approvals").doc("a1").set({ runId: PREV, resultId: idOf("s1", "/b"), scope: "visual", decision: "reject", at: Timestamp.fromMillis(1) });
+  await db.collection("approvals").doc("a2").set({ runId: PREV, resultId: idOf("s1", "/b"), scope: "visual", decision: "approve", at: Timestamp.fromMillis(2) });
+  await seedChangedToday(db, h, markedPng(100, 100));
+  await notCarried(db, h);
+});
+
+emulatorTest("前回の見た目の最新の判断が差し戻しなら、同じ変化を持ち越す", async (db) => {
+  const h = harness(db);
+  await seedPrev(db, h, markedPng(100, 100));
+  await db.collection("approvals").doc("a1").set({ runId: PREV, resultId: idOf("s1", "/b"), scope: "visual", decision: "approve", at: Timestamp.fromMillis(1) });
+  await db.collection("approvals").doc("a2").set({ runId: PREV, resultId: idOf("s1", "/b"), scope: "visual", decision: "reject", at: Timestamp.fromMillis(2) });
+  await seedChangedToday(db, h, markedPng(100, 100));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  assert.equal((await result(db, idOf("s1", "/b")))?.["carriedFrom"], PREV);
+});
+
+for (const [name, over, png] of [
+  ["前回のシャードが ok でない", { shardStatus: "failed" }, markedPng(100, 100)],
+  ["前回の run が集計を終えていない", { state: "active" }, markedPng(100, 100)],
+  ["前回の画像が読めない", {}, undefined],
+] as const) {
+  emulatorTest(`${name}ときは、新しい変化として扱う`, async (db) => {
+    const h = harness(db);
+    await seedPrev(db, h, png, over);
+    await seedChangedToday(db, h, markedPng(100, 100));
+    await notCarried(db, h);
+  });
+}
+
+emulatorTest("notify: false のサイトには通知用の画像を作らず、keepAllImages のサイトは unchanged の撮影画像も残す", async (db) => {
+  await seed(db, { siteOver: { notify: false, keepAllImages: true } });
+  const h = harness(db);
+  const same = await seedBaseline(db, "s1", "/");
+  const diff = await seedBaseline(db, "s1", "/b");
+  putBase(h, same, solidPng(100, 100));
+  putBase(h, diff, solidPng(100, 100));
+  putJson(h.capture, manifestPathOf("s1"), okManifest("s1", ["/", "/b"]));
+  putShot(h, "s1", "/", solidPng(100, 100));
+  putShot(h, "s1", "/b", markedPng(100, 100));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  assert.deepEqual((await result(db, idOf("s1", "/")))?.["images"], { shot: artifact("s1", "/", "shot") });
+  assert.equal("notify" in ((await result(db, idOf("s1", "/b")))?.["images"] ?? {}), false);
+});
+
+emulatorTest("一覧が上限で切られたページは総件数と truncated を持ち、healthIssues が空でも総件数があれば finalize の needsDecision.health に入り、result は 1 MiB を超えない", async (db) => {
+  await seed(db);
+  const h = harness(db);
+  const big = "x".repeat(500);
+  const m = okManifest("s1", ["/"]);
+  putJson(h.capture, manifestPathOf("s1"), { ...m, pages: [mPage("s1", "/", {
+    healthIssues: { items: [], total: 3 },
+    console: { items: Array.from({ length: 50 }, () => big), total: 80 },
+    httpStatus: 200,
+    error: "TimeoutError",
+  })] });
+  putShot(h, "s1", "/", solidPng(10, 10));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  const r = await result(db, idOf("s1", "/"));
+  assert.equal(r?.["healthIssuesTotal"], 3);
+  assert.equal(r?.["consoleTotal"], 80);
+  assert.deepEqual(r?.["truncated"], { healthIssues: true, console: true });
+  assert.deepEqual(r?.["errors"]?.["httpStatus"], 200);
+  assert.deepEqual(r?.["errors"]?.["pageError"], "TimeoutError");
+  assert.ok(Buffer.byteLength(JSON.stringify(r)) < 1024 * 1024);
+  const finalized = await finalizeRun({ db, now: () => new Date("2026-01-02T00:00:00Z") }, RUN, EXEC);
+  assert.ok(finalized.kind === "finalized" && finalized.summary.needsDecision.health.includes(idOf("s1", "/")));
+});
+
+emulatorTest("requests.ndjson が無い・5MiB を超えるときは写さずに警告し、シャードは ok のまま requestLogPath を持たない", async (db) => {
+  for (const [runId, bytes] of [["r-none", undefined], ["r-big", Buffer.alloc(5 * 1024 * 1024 + 1, 0x41)]] as const) {
+    await seed(db, { runId });
+    const h = harness(db);
+    putJson(h.capture, manifestPathOf("s1", runId), okManifest("s1", ["/"], { runId }));
+    putShot(h, "s1", "/", solidPng(10, 10), runId);
+    if (bytes !== undefined) h.capture.objects.set(captureRequestsPath(outDirOf("s1", runId)), { bytes });
+    assert.equal(await runIngest(h.deps, [runId, EXEC], taskEnv()), 0);
+    const shard = await shardDoc(db, "s1_prod", runId);
+    assert.equal(shard?.["status"], "ok", runId);
+    assert.equal("requestLogPath" in (shard ?? {}), false, runId);
+    assert.ok(h.logs.some((l) => l.event === "requests_log_skipped"), runId);
+  }
+});
+
+emulatorTest("同じ task をやり直しても、同じ内容の results に当たって成功する", async (db) => {
+  await seed(db);
+  const h = harness(db);
+  putJson(h.capture, manifestPathOf("s1"), okManifest("s1", ["/"]));
+  putShot(h, "s1", "/", solidPng(10, 10));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  assert.equal((await shardDoc(db, "s1_prod"))?.["status"], "ok");
+  assert.equal(failedEvents(h).length, 0);
+});
+
+emulatorTest("同じ ID の違う内容の result が既にあれば、ingest_failed にする", async (db) => {
+  await seed(db);
+  await db.collection("runs").doc(RUN).collection("results").doc(idOf("s1", "/")).set({ status: "unchanged" });
+  const h = harness(db);
+  putJson(h.capture, manifestPathOf("s1"), okManifest("s1", ["/"]));
+  putShot(h, "s1", "/", solidPng(10, 10));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  assert.equal((await shardDoc(db, "s1_prod"))?.["error"], "ingest_failed");
+});
+
+emulatorTest("results を作る途中でフェンスが外れたら、残りもシャードも書かずに 0 で終わる", async (db) => {
+  await seed(db);
+  const h = harness(db);
+  let writes = 0;
+  const artifacts: ArtifactsBucket = {
+    read: h.artifacts.read,
+    write: async (path, bytes, contentType) => {
+      writes++;
+      if (writes === 2) await db.collection("locks").doc("s1_prod").set({ runId: "other", workflowExecution: "exec-other" });
+      await h.artifacts.write(path, bytes, contentType);
+    },
+  };
+  putJson(h.capture, manifestPathOf("s1"), okManifest("s1", ["/a", "/b"]));
+  putShot(h, "s1", "/a", solidPng(10, 10));
+  putShot(h, "s1", "/b", solidPng(10, 10));
+  assert.equal(await runIngest({ ...h.deps, artifacts }, [RUN, EXEC], taskEnv()), 0);
+  assert.equal((await result(db, idOf("s1", "/a")))?.["status"], "new");
+  assert.equal(await result(db, idOf("s1", "/b")), undefined);
+  assert.equal(await shardDoc(db, "s1_prod"), undefined);
+});
+
+emulatorTest("上限内の画像を持つ unstable・too_tall のページは、理由のまま unconfirmed にし、撮影画像を残す", async (db) => {
+  await seed(db);
+  const h = harness(db);
+  const m = okManifest("s1", ["/u", "/t"]);
+  putJson(h.capture, manifestPathOf("s1"), { ...m, pages: [mPage("s1", "/u", { unconfirmedReason: "unstable" }), mPage("s1", "/t", { unconfirmedReason: "too_tall" })] });
+  putShot(h, "s1", "/u", solidPng(10, 10));
+  putShot(h, "s1", "/t", solidPng(10, 10));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  for (const [path, reason] of [["/u", "unstable"], ["/t", "too_tall"]] as const) {
+    const r = await result(db, idOf("s1", path));
+    assert.equal(r?.["unconfirmedReason"], reason);
+    assert.deepEqual(r?.["images"], { shot: artifact("s1", path, "shot") });
+  }
+});
+
+emulatorTest("前回の候補の先頭が集計を終えていなければ、その前の集計済みの毎日の見守りから持ち越す", async (db) => {
+  const h = harness(db);
+  await seedPrev(db, h, markedPng(100, 100));
+  await seed(db, { runId: "daily-20251231-2", state: "active", extra: { startedAt: Timestamp.fromDate(new Date("2025-12-31T12:00:00Z")) } });
+  await db.collection("locks").doc("s1_prod").delete();
+  await seedChangedToday(db, h, markedPng(100, 100));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  assert.equal((await result(db, idOf("s1", "/b")))?.["carriedFrom"], PREV);
+});
+
+emulatorTest("持ち越した changed のページも、同じ task のやり直しで同じ内容になって成功する", async (db) => {
+  const h = harness(db);
+  await seedPrev(db, h, markedPng(100, 100));
+  await seedChangedToday(db, h, markedPng(100, 100));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  const first = await result(db, idOf("s1", "/b"));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  assert.deepEqual(await result(db, idOf("s1", "/b")), first);
+  assert.equal(failedEvents(h).length, 0);
+  assert.equal((await shardDoc(db, "s1_prod"))?.["status"], "ok");
+});
