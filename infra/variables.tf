@@ -88,8 +88,9 @@ variable "users_group" {
   description = "画面を使う利用者のグループ（group:<メール>）。招待でしか入れない組織のグループにする"
   type        = string
   validation {
-    condition     = startswith(var.users_group, "group:")
-    error_message = "users_group は group: で始めてください。"
+    # 先頭だけを見ないのは、group: だけの値や空白の混じった値が plan を通り、apply の IAP の付与で止まるため
+    condition     = can(regex("^group:[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", var.users_group))
+    error_message = "users_group は group:<グループのメール> の形にしてください。"
   }
 }
 

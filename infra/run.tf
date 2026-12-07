@@ -57,7 +57,7 @@ resource "google_cloud_run_v2_job" "jobs" {
           }
         }
 
-        # URL を手で組み立てないのは、run.app の URL の形式は決まっておらず、IAP はどちらの run.app の URL でも効くため
+        # URL を手で組み立てないのは、run.app の URL は 2 系統あり、IAP はどちらでも効くので、API が返す主の URL に任せるため
         dynamic "env" {
           for_each = each.key == "vg-ops" ? [1] : []
           content {
