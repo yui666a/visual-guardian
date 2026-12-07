@@ -447,8 +447,9 @@ export function resultPage(input: Readonly<{
     { key: "after", tab: shotName, label: shotName, url: after },
     { key: "diff", tab: "違い", label: "違い（赤枠）", url: diff },
   ].filter((v) => v.url !== undefined);
-  // 画像をもともと持たない結果は、期限の後も「保存していません」（期限切れは保存した画像にだけ言う）
-  const imgs = (expired && stored) || (shown.length === 0 && input.beforeExpired === true)
+  // 期限の後に消えるのは artifacts の画像だけで、基準の画像（baselines）は run の期限では消えない
+  const expiredImages = expired && Object.values(input.images).some((i) => i?.bucket === "artifacts");
+  const imgs = expiredImages || (shown.length === 0 && input.beforeExpired === true)
     ? html`<p class="box warn">画像の保存期間が過ぎています</p>`
     : shown.length === 0
       ? html`<p class="note">${stored ? "画像を表示できません" : "このページの画像は保存していません"}</p>`

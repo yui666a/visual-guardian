@@ -61,6 +61,12 @@ describe("runPage", () => {
     assert.match(bizSection, /撮影できなかったため確認していません/);
     assert.doesNotMatch(bizSection, /確認待ち/);
     assert.match(out.slice(out.indexOf("<h2>会社 HP</h2>"), out.indexOf("<h2>業務システム</h2>")), /確認待ち 0 件/);
+    // busy のシャード（取り込みに回さない）と、シャードの文書が無いサイトも同じ
+    const cases: Record<string, Record<string, unknown>>[] = [{ corp_prod: shardDoc(), biz_prod: { status: "busy" } }, { corp_prod: shardDoc() }];
+    for (const shards of cases) {
+      const other = await render(runPage({ page: page({ run: { siteIds: ["corp", "biz"], shards: ["corp_prod", "biz_prod"], ingestShards: ["corp_prod"] }, shards }), results: [], approvals: [], sites: [site, biz] }));
+      assert.match(other.slice(other.indexOf("<h2>業務システム</h2>")), /撮影できなかったため確認していません/, JSON.stringify(shards));
+    }
   });
 
   test("afterDeployment があれば「リリース（SHA）の後の最初のチェック」を出す", async () => {
@@ -275,6 +281,18 @@ describe("resultPage", () => {
     const out = await view(row(ID.quiet), { now: LATER.toMillis() });
     assert.match(out, /このページの画像は保存していません/);
     assert.doesNotMatch(out, /保存期間が過ぎています/);
+  });
+
+  test("基準の画像（baselines）だけの結果は、run の期限の後も基準の画像を出す", async () => {
+    const out = await view(row(ID.missing, { status: "missing" }), { now: LATER.toMillis(), images: { before: { bucket: "baselines", path: "corp/prod/anon/desktop/k/v2.png" } } });
+    assert.match(out, /src="\/files\/baselines\/corp\/prod\/anon\/desktop\/k\/v2\.png"/);
+    assert.doesNotMatch(out, /保存期間が過ぎています/);
+  });
+
+  test("保存した画像のパスが弾かれたとき、期限の前は「表示できません」、後は「保存期間が過ぎています」", async () => {
+    const images = { after: { bucket: "artifacts" as const, path: "a/../b.png" } };
+    assert.match(await view(row(ID.changed, { status: "changed" }), { images, now: LATER.toMillis() - 1 }), /画像を表示できません/);
+    assert.match(await view(row(ID.changed, { status: "changed" }), { images, now: LATER.toMillis() }), /画像の保存期間が過ぎています/);
   });
 
   test("画像の期限ちょうどから「画像の保存期間が過ぎています」を出し、画像を出さない", async () => {
