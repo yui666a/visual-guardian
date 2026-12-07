@@ -47,6 +47,10 @@ const PAGES = {
   "/e599": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(599); r.end(); },
   "/e600": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(600); r.end(); },
   "/odd-status.html": (_q: IncomingMessage, r: ServerResponse) => html(r, `<img src="/odd.png"><script>fetch("/e599"); fetch("/e600")</script>`),
+  // 別の origin（127.0.0.1）から開かれ、自分の大域を親に知らせる
+  "/report-globals.html": (_q: IncomingMessage, r: ServerResponse) => html(r, `<script>
+    parent.postMessage(["WebTransport", "WebSocketStream", "Worker", "SharedWorker"].map((k) => k + ":" + typeof window[k]).join(" "), "*");
+  </script>`),
   "/self-abort.html": (_q: IncomingMessage, r: ServerResponse) => html(r, `<h1>abort</h1><script>
     const c = new AbortController(); fetch("/hang", { signal: c.signal }).catch(() => {}); setTimeout(() => c.abort(), 100);
   </script>`),
@@ -294,4 +298,30 @@ test("ページの JS が WebSocketStream で接続しようとしても、サ�
     await context.close();
   }
   assert.deepEqual(fx.hits.slice(from).filter((h) => h.method === "UPGRADE"), []);
+});
+
+test("スクリプトを許さない sandbox の iframe と、別の origin の iframe でも、WebTransport・WebSocketStream・Worker・SharedWorker は使えない", async () => {
+  const { context } = await newContext(browser, site(), "desktop");
+  try {
+    const page = await context.newPage();
+    await page.goto(fx.baseUrl);
+    const crossUrl = new URL("/report-globals.html", fx.baseUrl.replace("localhost", "127.0.0.1")).href;
+    const found = await page.evaluate(async (cross) => {
+      const kinds = (w: Window) => ["WebTransport", "WebSocketStream", "Worker", "SharedWorker"].map((k) => `${k}:${typeof (w as unknown as Record<string, unknown>)[k]}`).join(" ");
+      // 親から中の大域を取り出す攻撃を見込み、スクリプトの動かない iframe も作った直後に読む
+      const sandboxed = document.createElement("iframe");
+      sandboxed.setAttribute("sandbox", "allow-same-origin");
+      document.body.append(sandboxed);
+      const sandboxSync = kinds(sandboxed.contentWindow!);
+      const fromCross = new Promise<string>((r) => addEventListener("message", (e) => r(String(e.data)), { once: true }));
+      const other = document.createElement("iframe");
+      other.src = cross;
+      document.body.append(other);
+      return { sandboxSync, cross: await fromCross };
+    }, crossUrl);
+    const none = "WebTransport:undefined WebSocketStream:undefined Worker:undefined SharedWorker:undefined";
+    assert.deepEqual(found, { sandboxSync: none, cross: none });
+  } finally {
+    await context.close();
+  }
 });
