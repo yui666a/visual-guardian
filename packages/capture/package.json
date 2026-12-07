@@ -8,6 +8,7 @@
     "@google-cloud/storage": "9.0.0",
     "@praha/byethrow": "0.13.0",
     "@vg/shared": "workspace:*",
+    "graphql": "17.1.0",
     "playwright": "1.64.1",
     "zod": "4.6.7"
   }

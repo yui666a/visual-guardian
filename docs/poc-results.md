@@ -65,6 +65,7 @@
 | Dedicated Worker の中の fetch | 止まる | — |
 | SharedWorker の中の fetch | **届いた** | 初期化スクリプトで `SharedWorker` を消す |
 | Dedicated Worker の中の WebSocket | **接続が届いた**（`routeWebSocket` はページの中だけ） | 初期化スクリプトで `Worker` を消す |
+| ページの `WebSocketStream`（Chromium 156） | **接続と送信が届いた**（`routeWebSocket` が差し替えるのは `WebSocket` だけ） | 初期化スクリプトで `WebSocketStream` を消す（同じく route を通らない HTTP/3 の `WebTransport` も消す） |
 | ページを離れるとき（開き直し・閉じる）の `sendBeacon` と keepalive の fetch | **届いた**（`about:blank` に移ってから閉じても同じ） | 初期化スクリプトで `sendBeacon` を捨て、keepalive の書き込みを拒否し、`fetchLater` を消す |
 | JS で作った iframe からの SharedWorker | 届かない | — |
 | CSP の `report-uri`・`report-to`（75 秒待った） | 届かない | — |
