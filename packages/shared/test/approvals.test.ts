@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { Timestamp, type DocumentSnapshot, type Firestore, type Transaction } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import {
-  artifactsExistsApi, baselineFilesApi, decide, decideBatch, type ApprovalDeps, type CopyBucketLike, type CopyFileLike, type CopyResult, type Decider,
+  artifactsExistsApi, baselineFilesApi, decide, decideBatch, resendAuditLogs, type ApprovalDeps, type CopyBucketLike, type CopyFileLike, type CopyResult, type Decider,
 } from "../src/approvals.ts";
 import { baselineKey, baselineObjectPath, pageKey, type PageRef } from "../src/models.ts";
 import { emulatorTest } from "./emulator.ts";
@@ -547,4 +547,70 @@ test("artifactsExistsApi はオブジェクトがあるかを返す", async () =
   const api = artifactsExistsApi(fakeBucket(new Map([["x.png", { generation: 1, timeCreated: "t" }]]), { copies: [] }));
   assert.equal(await api.exists("x.png"), true);
   assert.equal(await api.exists("y.png"), false);
+});
+
+// ---- 監査ログの出し直し ----
+
+const pendingApproval = (auditId: string) => ({
+  auditId, auditPending: true, runId: "r1", resultId: id(1), siteId: "s1", env: "prod", kind: "daily", scope: "visual", decision: "approve",
+  comment: "ok", userSub: "u-1", userEmail: "alice@example.com", at: Timestamp.now(),
+});
+const pendingDeployment = { auditId: "d-audit", auditPending: true, notifyPending: true, notifyAttempts: 1, siteId: "s1", sha: "a".repeat(40), recordedAt: Timestamp.now(), recordedBy: { sub: "u-1", email: "alice@example.com" } };
+
+emulatorTest("出し直しは、auditPending の承認とデプロイ記録を reemitted 付きで出して印だけを外し、ログの前に止めた承認も拾う", async (db) => {
+  const { deps, gcs, logs } = world(db);
+  await seed(db, gcs, "ra", { kind: "release-after", env: "stg", results: [{ n: 1, status: "changed", baselineVersion: 1 }] });
+  const stopped = ok(await decide({ ...deps, log: (event) => { if (event === "approval") throw new Error("落ちた"); } }, BY, visual("ra", 1, "approve", null, "stg")));
+  await db.collection("deployments").doc("s1_uuid").set(pendingDeployment);
+  const items = await resendAuditLogs(deps);
+  assert.deepEqual(items, [
+    { collection: "approvals", docId: stopped.auditId, result: "emitted" },
+    { collection: "deployments", docId: "s1_uuid", result: "emitted" },
+  ]);
+  assert.equal(logs.find((l) => l.event === "approval")?.fields["reemitted"], true);
+  assert.equal(logs.find((l) => l.event === "deployment")?.fields["deploymentId"], "s1_uuid");
+  assert.equal((await db.collection("approvals").doc(stopped.auditId).get()).get("auditPending"), false);
+  const dep = (await db.collection("deployments").doc("s1_uuid").get()).data();
+  assert.equal(dep?.["auditPending"], false);
+  assert.equal(dep?.["notifyPending"], true);
+  assert.equal(dep?.["notifyAttempts"], 1);
+});
+
+emulatorTest("出し直しで形の崩れた承認は、中身を出さない unreadable の行を出して印を残し、残りは出し直す。出力の例外は write_failed", async (db) => {
+  const { deps, logs } = world(db);
+  await db.collection("approvals").doc("a-ok").set(pendingApproval("a-ok"));
+  await db.collection("approvals").doc("a-fake").set(pendingApproval("a-ok"));
+  await db.collection("approvals").doc("a-broken").set({ ...pendingApproval("a-broken"), at: "昨日" });
+  const items = await resendAuditLogs(deps);
+  assert.deepEqual(new Set(items.map((i) => JSON.stringify(i))), new Set([
+    JSON.stringify({ collection: "approvals", docId: "a-ok", result: "emitted" }),
+    JSON.stringify({ collection: "approvals", docId: "a-fake", result: "failed", reason: "audit_id_mismatch" }),
+    JSON.stringify({ collection: "approvals", docId: "a-broken", result: "failed", reason: "schema_mismatch" }),
+  ]));
+  const unreadable = logs.filter((l) => l.fields["unreadable"] === true);
+  assert.equal(unreadable.length, 2);
+  for (const l of unreadable) {
+    assert.deepEqual(Object.keys(l.fields).sort(), ["auditId", "reason", "reemitted", "severity", "unreadable"]);
+    assert.equal(JSON.stringify(l.fields).includes("alice@example.com"), false);
+  }
+  assert.equal((await db.collection("approvals").doc("a-fake").get()).get("auditPending"), true);
+  await db.collection("approvals").doc("a-later").set(pendingApproval("a-later"));
+  const throwing = await resendAuditLogs({ db, log: () => { throw new Error("stdout が閉じています"); } });
+  assert.equal(throwing.length, 3);
+  assert.ok(throwing.every((i) => i.result === "failed" && i.reason === "write_failed"));
+  // 出力に失敗した承認の印は外さない（出力してから外す順）
+  assert.equal((await db.collection("approvals").doc("a-later").get()).get("auditPending"), true);
+
+  const queryFails = withTx(db, async () => undefined);
+  const brokenDb = new Proxy(queryFails, {
+    get(target, prop) {
+      if (prop !== "collection") return Reflect.get(target, prop, target);
+      return (name: string) => (name === "approvals" ? { where: () => ({ get: async () => { throw new Error("UNAVAILABLE"); } }) } : db.collection(name));
+    },
+  });
+  await db.collection("deployments").doc("s1_uuid").set(pendingDeployment);
+  assert.deepEqual(await resendAuditLogs({ db: brokenDb, log: () => {} }), [
+    { collection: "approvals", docId: "*", result: "failed", reason: "write_failed" },
+    { collection: "deployments", docId: "s1_uuid", result: "emitted" },
+  ]);
 });

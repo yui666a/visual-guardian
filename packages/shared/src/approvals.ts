@@ -712,3 +712,60 @@ export function baselineFilesApi(artifacts: CopyBucketLike, baselines: CopyBucke
 export const artifactsExistsApi = (bucket: CopyBucketLike): ArtifactsExists => ({
   exists: async (path) => (await bucket.file(path).exists())[0],
 });
+
+// ---- 監査ログの出し直し（check-daily の手順 5） ----
+
+export type ResendItem = Readonly<
+  | { collection: "approvals" | "deployments"; docId: string; result: "emitted" }
+  | { collection: "approvals" | "deployments"; docId: string; result: "failed"; reason: UnreadableReason | "write_failed" }
+>;
+
+const RESEND_TARGETS = [
+  { collection: "approvals", event: "approval", lineOf: approvalAuditLine },
+  { collection: "deployments", event: "deployment", lineOf: deploymentAuditLine },
+] as const;
+
+/**
+ * auditPending が残った承認とデプロイ記録を、reemitted: true の 1 行で出し直して印を外す。1 件の失敗で残りを止めない。
+ * 形の崩れた文書は中身を出さずに unreadable の 1 行だけを出し、印は外さない（印が外れるまで毎回出る）
+ */
+export async function resendAuditLogs(deps: Pick<ApprovalDeps, "db" | "log">): Promise<readonly ResendItem[]> {
+  const items: ResendItem[] = [];
+  for (const { collection, event, lineOf } of RESEND_TARGETS) {
+    // 問い合わせの失敗も 1 件の失敗として返して次のコレクションへ進む。片方の一時的な失敗で、もう片方の出し直しと失敗の報告を落とさないため
+    const pending = await deps.db.collection(collection).where("auditPending", "==", true).get().catch(() => undefined);
+    if (pending === undefined) {
+      items.push({ collection, docId: "*", result: "failed", reason: "write_failed" });
+      continue;
+    }
+    for (const d of pending.docs) {
+      const item = await resendOne(deps, collection, event, d.id, () => lineOf(d.id, d.data(), true), () => d.ref.update({ auditPending: false }));
+      items.push(item);
+    }
+  }
+  return items;
+}
+
+async function resendOne(
+  deps: Pick<ApprovalDeps, "log">,
+  collection: ResendItem["collection"],
+  event: AuditLine["event"],
+  docId: string,
+  lineOf: () => Result.Result<AuditLine, UnreadableReason>,
+  clear: () => Promise<unknown>,
+): Promise<ResendItem> {
+  try {
+    const line = lineOf();
+    if (Result.isFailure(line)) {
+      const u = unreadableAuditLine(event, docId, line.error);
+      deps.log(u.event, u.fields);
+      return { collection, docId, result: "failed", reason: line.error };
+    }
+    deps.log(line.value.event, line.value.fields);
+    // update で印の欄だけを書くのは、デプロイ記録の通知の欄を同時に更新する送り直しを上書きしないため
+    await clear();
+    return { collection, docId, result: "emitted" };
+  } catch {
+    return { collection, docId, result: "failed", reason: "write_failed" };
+  }
+}
