@@ -362,6 +362,7 @@ emulatorTest("finalize は、新しい変化の画像を id の順に読み、�
     images: 3,
   }]);
   assert.ok(!events(w).includes("web_url_unset"));
+  assert.ok(!events(w).includes("image_upload_failed"), "1 枚でも読めれば no_image_found を出さない");
 });
 
 emulatorTest("finalize は、artifacts の読み取りが例外なら image_upload_failed を出し、画像なしで投稿して notified にする", async (db) => {
@@ -395,6 +396,16 @@ emulatorTest("check-daily の送り直しでも、新しい変化の画像を添
   await runMode(w.ctx, checkDaily);
   assert.deepEqual(w.posts[0], { to: "channel", message: "昨夜のチェック：1 件で見た目が変わりました\n結果: https://vg.example.com/runs/daily-20261207-1\nrun: daily-20261207-1", images: 1 });
   assert.equal(await stateOf(db, "daily-20261207-1"), "notified");
+});
+
+emulatorTest("本人あての集計（「前」）は results を読まず、問い合わせが失敗する状態でも投稿される", async (db) => {
+  await seedFinalizable(db, "ui-c", { kind: "update-before", env: "stg", shards: ["corp_stg"], ingestShards: ["corp_stg"], triggeredBy: "dev@example.com" });
+  await db.doc("locks/corp_stg").set({ runId: "ui-c", workflowExecution: "exec-run" });
+  await db.doc("runs/ui-c/shards/corp_stg").set({ status: "ok", ingest: "ok" });
+  const w = world(failChangeQuery(db));
+  assert.equal(await runMode(w.ctx, finalize("ui-c")), 0);
+  assert.deepEqual(w.posts.map((p) => p.to), ["dev@example.com"]);
+  assert.equal(await stateOf(db, "ui-c"), "notified");
 });
 
 emulatorTest("本人あての集計（「前」）には画像を付けず、artifacts を読まない", async (db) => {

@@ -475,7 +475,7 @@ async function realContext(): Promise<ModeContext & Readonly<{ close: () => Prom
     log: jsonLog,
     loadBundle,
     notifier: notifierFromEnv(process.env, { log: jsonLog, loadUsers: async () => parseBundle(await loadBundle()).mattermostUsers }),
-    // 撮影ジョブと同じ待ちの上限を付けた別の Storage で読むのは、応答の無い読み取りで集計の投稿と check-daily の残りの手順を止めないため
+    // 要求ごとの待ちの上限（撮影ジョブと同じ値）を付けた別の Storage で読むのは、応答の無い読み取りで集計の投稿と check-daily の残りの手順を止めないため
     artifacts: readBucketApi(new Storage({ projectId: project, timeout: GCS_REQUEST_TIMEOUT_MS, retryOptions: { maxRetries: 3, totalTimeout: GCS_PUT_LIMIT_MS / 1000 } }).bucket(`${project}-artifacts`)),
     webOrigin: webOrigin(process.env),
     imageDigest: process.env["VG_IMAGE_DIGEST"] || undefined,

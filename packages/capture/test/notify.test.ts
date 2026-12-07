@@ -399,6 +399,8 @@ test("取り込みの失敗は撮影ジョブの失敗と文言を分け、notif
   // 取り込みに回したのに文書が無いシャードは、取り込みが書かずに落ちたもの。回していないものは撮影ジョブの失敗
   const gone = { summary: summary({}, ["corp_prod"]), shards: {} };
   assert.match(msg({ ...gone, run: run({ ingestShards: ["corp_prod"] }) }) ?? "", /^会社HP：取り込みに失敗しました$/m);
+  const trialOnly = run({ siteIds: ["trial"], configSnapshot: { trial: site("試験", false) }, ingestShards: ["trial_prod"] });
+  assert.match(msg({ run: trialOnly, summary: summary({}, ["trial_prod"]), shards: {} }) ?? "", /^試験：取り込みに失敗しました$/m, "notify: false のサイトでもチャンネルに出す");
   // 文書はあっても ingest が無ければ同じ（finalize の集計と同じ条件）
   assert.match(msg({ ...gone, shards: { corp_prod: { status: "ok" } }, run: run({ ingestShards: ["corp_prod"] }) }) ?? "", /^会社HP：取り込みに失敗しました$/m);
   assert.match(msg({ ...gone, run: run({ ingestShards: [] }) }) ?? "", /会社HP：撮影ジョブが失敗しました/);
