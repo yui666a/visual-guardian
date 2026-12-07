@@ -130,6 +130,7 @@ export type WebData = Readonly<{
   summary(runId: string): Promise<SummaryView | undefined>;
   /** 集計に数えるシャード（#96）の、run と同じ環境の results */
   results(page: RunPage): Promise<readonly ResultRow[]>;
+  /** 無いか形が崩れていれば undefined（崩れていれば警告を出す。一覧の欄だけが正しい文書で比較の画面を 500 にしないため） */
   result(runId: string, resultId: string): Promise<ResultView | undefined>;
   /** `at` の新しい順 */
   approvals(runId: string): Promise<readonly ApprovalRow[]>;
@@ -194,7 +195,7 @@ export function firestoreData(db: Firestore, sites: () => Promise<readonly SiteC
     },
     async result(runId, resultId) {
       const snap = await runs.doc(runId).collection("results").doc(resultId).get();
-      return snap.exists ? resultViewSchema.parse(snap.data()) : undefined;
+      return snap.exists ? parseOrWarn(resultViewSchema, snap, warn) : undefined;
     },
     async approvals(runId) {
       const snap = await db.collection("approvals").where("runId", "==", runId).orderBy("at", "desc").get();

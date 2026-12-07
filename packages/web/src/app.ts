@@ -10,7 +10,7 @@ import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
   cachedSites, firestoreData, gcsBlobs, isCountableResult, loadActiveSites,
-  type Blobs, type BucketName, type ResultView, type RunPage, type SummaryView, type WebData, type Warn,
+  type Blobs, type ResultView, type RunPage, type SummaryView, type WebData, type Warn,
 } from "./data.ts";
 import { AUDIENCE_PATTERN, IAP_JWT_HEADER, keyStoreFromEnv, verifyIap, type IapError, type IapUser } from "./iap.ts";
 import { APP_CSS, APP_JS } from "./static.ts";
@@ -36,7 +36,6 @@ const relayType = (name: string) => {
   const ext = /\.([a-z]+)$/.exec(name)?.[1];
   return ext === undefined ? undefined : RELAY_TYPES.get(ext);
 };
-const RELAY_BUCKETS: ReadonlySet<string> = new Set<BucketName>(["artifacts", "baselines"]);
 const RELAY_COMMON = { "x-content-type-options": "nosniff", "content-security-policy": "sandbox" } as const;
 
 /**
@@ -81,7 +80,6 @@ async function topStatus(data: WebData, siteId: string, summaryOf: (runId: strin
 }
 
 /** 「前」の画像。missing は「前」の run の撮影画像か、撮った時点の基準の画像（今の baselines 文書は読まない） */
-/** 「前」の run の画像の期限を過ぎていれば "expired"（画面は「保存期間が過ぎています」と出す） */
 async function beforeImage(data: WebData, warn: Warn, now: number, page: RunPage, id: string, r: ResultView): Promise<ImageRef | "expired" | undefined> {
   if (r.images.base !== undefined) return { bucket: "artifacts", path: r.images.base };
   if (r.status !== "missing") return undefined;
@@ -105,19 +103,19 @@ async function beforeImage(data: WebData, warn: Warn, now: number, page: RunPage
 }
 
 /** 拒否の案内に並べる版（計画 3.1）。version_mismatch は STG が返した版、no_valid_before は「前」の版 */
-async function rejectVersions(data: WebData, p: RunPage): Promise<RejectVersions> {
+async function rejectVersions(data: WebData, warn: Warn, p: RunPage): Promise<RejectVersions> {
   if (p.run.state !== "rejected") return {};
   const observed = p.run.shards.map((id) => p.shards[id]?.observedVersion).find((v) => v !== undefined);
   const before = p.run.rejectReason === "no_valid_before" && p.run.beforeRunId !== undefined && ID_PATTERN.test(p.run.beforeRunId)
-    ? (await data.run(p.run.beforeRunId).catch(() => undefined))?.run.stgVersionBefore
+    ? (await data.run(p.run.beforeRunId).catch((e: unknown) => {
+        warn("web_before_unreadable", { severity: "WARNING", beforeRunId: p.run.beforeRunId, message: e instanceof Error ? e.message : String(e) });
+        return undefined;
+      }))?.run.stgVersionBefore
     : undefined;
   return { ...(observed === undefined ? {} : { observed }), ...(before === undefined ? {} : { before }) };
 }
 
-/**
- * Readable.toWeb を使わないのは、node:stream/web の型が Response の受ける global の ReadableStream と合わないため。
- * 利用者が離れて取り消されたら元のストリームを壊し、GCS の要求も止める
- */
+/** Readable.toWeb を使わないのは、node:stream/web の型が Response の受ける global の ReadableStream と合わないため */
 function webStream(stream: Readable): ReadableStream<Uint8Array> {
   const chunks = stream[Symbol.asyncIterator]();
   return new ReadableStream<Uint8Array>({
@@ -153,18 +151,18 @@ export function createApp(deps: AppDeps): Hono<Env> {
 
   app.get("/files/:bucket/*", async (c) => {
     const bucket = c.req.param("bucket");
-    const name = RELAY_BUCKETS.has(bucket) ? objectName(c.req.url, `/files/${bucket}/`) : undefined;
+    if (bucket !== "artifacts" && bucket !== "baselines") return plain(c, 404, "見つかりません");
+    const name = objectName(c.req.url, `/files/${bucket}/`);
     const kind = name === undefined ? undefined : relayType(name);
-    const notFound = () => c.body("見つかりません", 404, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...RELAY_COMMON });
-    if (name === undefined || kind === undefined || (bucket !== "artifacts" && bucket !== "baselines")) return notFound();
+    if (name === undefined || kind === undefined) return plain(c, 404, "見つかりません");
     let stream: Readable | undefined;
     try {
       stream = await blobs.open(bucket, name);
     } catch (e) {
       deps.warn("relay_failed", { severity: "WARNING", bucket, message: e instanceof Error ? e.message : String(e) });
-      return c.body("読み込めませんでした", 502, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...RELAY_COMMON });
+      return plain(c, 502, "読み込めませんでした");
     }
-    if (stream === undefined) return notFound();
+    if (stream === undefined) return plain(c, 404, "見つかりません");
     const file = name.slice(name.lastIndexOf("/") + 1);
     // hono は HEAD を GET の処理に回して本文を捨てるので、読まない本文の GCS の要求をここで止める
     if (c.req.method === "HEAD") stream.destroy();
@@ -208,7 +206,7 @@ export function createApp(deps: AppDeps): Hono<Env> {
     if (!ID_PATTERN.test(runId)) return page(c, notFoundPage(), 404);
     const p = await data.run(runId);
     if (p === undefined) return page(c, notFoundPage(), 404);
-    const [results, approvals, sites, versions] = await Promise.all([isDone(p) ? data.results(p) : [], data.approvals(runId), data.sites(), rejectVersions(data, p)]);
+    const [results, approvals, sites, versions] = await Promise.all([isDone(p) ? data.results(p) : [], data.approvals(runId), data.sites(), rejectVersions(data, deps.warn, p)]);
     return page(c, runPage({ page: p, results, approvals, sites, versions }));
   });
 

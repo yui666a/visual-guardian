@@ -167,6 +167,8 @@ const RUN = "daily-20261201-1";
 const seed = async (db: Firestore, docs: Readonly<Record<string, Record<string, unknown>>>) => {
   for (const [path, data] of Object.entries(docs)) await db.doc(path).set(data);
 };
+/** scope: run の判断は resultId を持たない（Firestore は undefined の値を書けないので、キーごと落とす） */
+const withoutResultId = (doc: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(doc).filter(([k]) => k !== "resultId"));
 const data = (db: Firestore, warn: Warn = () => {}) => firestoreData(db, async () => [site], warn);
 
 emulatorTest("run は run・集計・シャードをまとめて読み、無い run は undefined", async (db) => {
@@ -241,8 +243,38 @@ emulatorTest("approvals は run の判断を at の新しい順に返し、形�
   assert.deepEqual(w.seen, ["web_malformed_doc"]);
 });
 
-emulatorTest("result は 1 件の結果を返し、無ければ undefined", async (db) => {
-  await seed(db, { [`runs/${RUN}/results/${rid()}`]: resultDoc({ errors: { console: ["<script>x</script>"], failedResources: [] } }) });
-  assert.deepEqual((await data(db).result(RUN, rid()))?.errors.console, ["<script>x</script>"]);
-  assert.equal(await data(db).result(RUN, rid("corp", "ffffffffffffffff")), undefined);
+emulatorTest("result は 1 件の結果を返し、無ければ undefined、形が崩れていれば警告を出して undefined", async (db) => {
+  const w = warnings();
+  await seed(db, {
+    [`runs/${RUN}/results/${rid()}`]: resultDoc({ errors: { console: ["<script>x</script>"], failedResources: [] } }),
+    [`runs/${RUN}/results/${rid("corp", "eeeeeeeeeeeeeeee")}`]: resultDoc({ healthIssues: [{ cause: "new_kind", method: "GET", url: "" }] }),
+  });
+  const d = data(db, w.warn);
+  assert.deepEqual((await d.result(RUN, rid()))?.errors.console, ["<script>x</script>"]);
+  assert.equal(await d.result(RUN, rid("corp", "ffffffffffffffff")), undefined);
+  assert.equal(await d.result(RUN, rid("corp", "eeeeeeeeeeeeeeee")), undefined);
+  assert.deepEqual(w.seen, ["web_malformed_doc"]);
+});
+
+emulatorTest("取り込みが書く missing の結果（一覧の Total が無い形）、busy だけのシャード、resultId の無い run の判断を受け付ける", async (db) => {
+  const missingId = rid("corp", "dddddddddddddddd");
+  await seed(db, {
+    [`runs/${RUN}`]: runDoc({ siteIds: ["corp", "biz"], shards: ["corp_prod", "biz_prod"], ingestShards: ["corp_prod"] }),
+    [`runs/${RUN}/shards/corp_prod`]: shardDoc(),
+    [`runs/${RUN}/shards/biz_prod`]: { status: "busy" },
+    // ingest.ts の missing の書き方（emptyResultLists と images: {}。Total の欄は書かない）
+    [`runs/${RUN}/results/${missingId}`]: {
+      url: "https://www.example.com/gone", siteId: "corp", env: "prod", role: "anon", viewport: "desktop", status: "missing",
+      healthIssues: [], blockedRequests: [], ignoreCandidates: [], regions: [], baselineKey: missingId, baselineVersion: 2, images: {},
+      errors: { console: [], failedResources: [] }, firstSeenAt: T0,
+    },
+    "approvals/r1": withoutResultId(approvalDoc({ auditId: "r1", scope: "run", decision: "waive", comment: "C で修正済み" })),
+  });
+  const d = data(db);
+  const page = await d.run(RUN);
+  assert.ok(page !== undefined);
+  assert.equal(page.shards["biz_prod"]?.status, "busy");
+  assert.deepEqual((await d.results(page)).map((r) => r.id), [missingId]);
+  assert.equal((await d.result(RUN, missingId))?.status, "missing");
+  assert.deepEqual((await d.approvals(RUN)).map((a) => [a.auditId, a.scope, a.resultId]), [["r1", "run", undefined]]);
 });

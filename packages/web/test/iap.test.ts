@@ -156,7 +156,7 @@ describe("cachedKeys", () => {
     assert.deepEqual(await b, keys);
   });
 
-  test("取得に失敗して鍵が 1 つも無ければ undefined を返し、失敗を覚えない（60 秒後に取り直す）", async () => {
+  test("取得に失敗して鍵が 1 つも無ければ undefined を返し、取り直しは最後の試みから 60 秒あける", async () => {
     const h = harness();
     const first = h.store.forKid(KID);
     await flush();

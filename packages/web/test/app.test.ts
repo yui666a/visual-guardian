@@ -169,7 +169,7 @@ const baseDocs: Docs = {
 function harness(docs: Docs = baseDocs, over: Partial<AppDeps> = {}, dataOpts: Parameters<typeof fakeData>[1] = {}) {
   const warned: string[] = [];
   const data = fakeData(docs, dataOpts);
-  const blobs = fakeBlobs({ "artifacts/public/a.png": "PNG", "artifacts/public/requests/corp_prod.ndjson": "{}\n", "artifacts/public/a b.png": "SP" }, new Set(["artifacts/public/down.png"]));
+  const blobs = fakeBlobs({ "artifacts/public/a.png": "PNG", "artifacts/public/requests/corp_prod.ndjson": "{}\n", "artifacts/public/a b.png": "SP", "artifacts/public/a%20b.png": "PCT" }, new Set(["artifacts/public/down.png"]));
   const deps: AppDeps = { data, blobs, verify, now: () => T1.toMillis(), warn: (e) => void warned.push(e), ...over };
   const a = createApp(deps);
   const get = (path: string, token: string | null = "ok", method = "GET") => a.request(path, { method, headers: token === null ? {} : { [IAP_JWT_HEADER]: token } });
@@ -398,10 +398,20 @@ describe("画像の中継", () => {
     assert.equal(h.blobs.streams[0]?.destroyed, true, "開いた GCS の読み出しを止める");
   });
 
-  test("オブジェクト名は区切りごとにデコードする", async () => {
+  test("オブジェクト名は区切りごとに 1 回だけデコードし、クエリは名前にも型にも使わない", async () => {
     const h = harness();
     assert.equal(await (await h.get("/files/artifacts/public/a%20b.png")).text(), "SP");
-    assert.deepEqual(h.blobs.opened, ["artifacts/public/a b.png"]);
+    assert.equal(await (await h.get("/files/artifacts/public/a%2520b.png")).text(), "PCT", "%25 を 2 回デコードしない");
+    const q = await h.get("/files/artifacts/public/a.png?x=.html");
+    assert.equal(q.headers.get("content-type"), "image/png");
+    assert.deepEqual(h.blobs.opened, ["artifacts/public/a b.png", "artifacts/public/a%20b.png", "artifacts/public/a.png"]);
+  });
+
+  test("応答の本文を読まずに取り消すと、GCS の読み出しも止める", async () => {
+    const h = harness();
+    const res = await h.get("/files/artifacts/public/a.png");
+    await res.body?.cancel();
+    assert.equal(h.blobs.streams[0]?.destroyed, true);
   });
 
   test("中継の読み出しの例外は 502、処理の例外の 500 にも nosniff と sandbox を付ける", async () => {
@@ -424,5 +434,6 @@ describe("画像の中継", () => {
     const down = await h.get("/files/artifacts/public/down.png");
     assert.equal(down.status, 502);
     assert.equal(down.headers.get("cache-control"), "no-store");
+    assert.deepEqual(relayHeaders(down), { nosniff: "nosniff", csp: "sandbox" });
   });
 });

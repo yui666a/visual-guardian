@@ -61,7 +61,7 @@ async function seed(db: Firestore): Promise<void> {
     [`runs/${RUN}`]: runDoc({ siteIds: ["corp", "biz"], shards: ["corp_prod", "biz_prod"], ingestShards: ["corp_prod", "biz_prod"] }),
     [`runSummaries/${RUN}`]: summaryDoc({ needsDecision: { visual: [CHANGED, JS_URL], health: [XSS], unconfirmed: [] }, failedShards: ["biz_prod"] }),
     [`runs/${RUN}/shards/corp_prod`]: shardDoc({ requestLogPath: "public/runs/r/e/requests/corp_prod.ndjson" }),
-    [`runs/${RUN}/shards/biz_prod`]: shardDoc({ ingest: "failed", error: "ingest_failed" }),
+    [`runs/${RUN}/shards/biz_prod`]: shardDoc({ status: "failed", ingest: "failed", error: "ingest_failed" }),
     [`runs/${RUN}/results/${CHANGED}`]: resultDoc({
       status: "changed", url: "https://www.example.com/changed",
       images: { shot: "public/runs/r/e/shot.png", base: "public/runs/r/e/base.png", diff: "public/runs/r/e/diff.png" },
@@ -135,7 +135,7 @@ emulatorTest("トップ・チェック結果・比較の画面を開け、集計
     const slider = page.locator("[data-slider]");
     await slider.waitFor({ state: "visible" });
     await page.locator('input[type="range"]').fill("30");
-    assert.equal(await page.locator(".slider-top").evaluate((e) => (e instanceof HTMLElement ? e.style.clipPath : "")), "inset(0px 70% 0px 0px)", "CSP の下でもスライダーのスクリプトが動く");
+    assert.match(await page.locator(".slider-top").evaluate((e) => (e instanceof HTMLElement ? e.style.clipPath : "")), /^inset\(0(px)? 70% 0(px)? 0(px)?\)$/, "CSP の下でもスライダーのスクリプトが動く");
     await page.waitForFunction(() => [...document.querySelectorAll(".views img")].every((i) => i instanceof HTMLImageElement && i.complete && i.naturalWidth > 0), undefined, { timeout: 10_000 });
     assert.equal((await page.request.get(`${base}/runs/${RUN}/results/${HIDDEN}`)).status(), 404);
   });

@@ -143,10 +143,13 @@ describe("runPage", () => {
 });
 
 describe("shardReasonText", () => {
-  test("文書が無い・ingest が failed・ingestShards にあり ingest が無いときは、status に関わらず取り込みの失敗", () => {
-    assert.equal(shardReasonText(undefined, true), "撮影の結果を取り込めませんでした");
-    assert.equal(shardReasonText(shardViewSchema.parse({ status: "busy", ingest: "failed" }), false), "撮影の結果を取り込めませんでした");
+  test("通知と同じ順で見分け、取り込みの失敗は ingest が無いか ingest_failed のときだけ、撮影ジョブの失敗は「撮影できませんでした」", () => {
+    assert.equal(shardReasonText(undefined, true), "撮影の結果を取り込めませんでした", "取り込みに回して書かれずに落ちた");
     assert.equal(shardReasonText(shardViewSchema.parse({ status: "ok" }), true), "撮影の結果を取り込めませんでした");
+    assert.equal(shardReasonText(shardViewSchema.parse({ status: "failed", ingest: "failed", error: "ingest_failed" }), true), "撮影の結果を取り込めませんでした");
+    assert.equal(shardReasonText(shardViewSchema.parse({ status: "failed", ingest: "failed", error: "no_manifest" }), true), "撮影できませんでした", "撮影ジョブが manifest を書かずに落ちた");
+    assert.equal(shardReasonText(shardViewSchema.parse({ status: "failed", ingest: "failed", error: "invalid_manifest" }), true), "撮影できませんでした");
+    assert.equal(shardReasonText(undefined, false), "撮影できませんでした", "取り込みに回していない");
     assert.equal(shardReasonText(shardViewSchema.parse({ status: "busy" }), false), "別のチェックが実行中でした");
     assert.equal(shardReasonText(shardViewSchema.parse({ status: "lock_check_failed" }), false), "実行中のチェックの状態を確かめられませんでした");
     assert.equal(shardReasonText(shardViewSchema.parse({ status: "version_changed" }), false), "撮影の途中で版が変わりました");
@@ -295,10 +298,14 @@ describe("resultPage", () => {
     assert.match(await view(row(ID.quiet), { images: { after: { bucket: "artifacts", path: "a/../b.png" } } }), /画像を表示できません/);
   });
 
-  test("「前」として撮った結果（撮影済み）の画像は「後」でなく「撮影した画像」と出す", async () => {
-    const out = await view(row(ID.captured, { status: "captured" }), { images: { after: { bucket: "artifacts", path: "a.png" } } });
-    assert.match(out, /<label for="v-after">撮影した画像<\/label>/);
-    assert.doesNotMatch(out, />後</);
+  test("「前」の run の画像（撮影済み・確認できなかった）は「後」でなく「撮影した画像」と出す", async () => {
+    for (const over of [{ status: "captured" }, { status: "unconfirmed", unconfirmedReason: "unstable" }]) {
+      const r = row(ID.captured, over);
+      const out = await render(resultPage({ page: page({ run: { kind: "release-before", env: "stg", shards: ["corp_stg"] } }), id: r.id, result: r.result, images: { after: { bucket: "artifacts", path: "a.png" } }, approvals: [], sites: [site], now: T1.toMillis() }));
+      assert.match(out, /<label for="v-after">撮影した画像<\/label>/, over.status);
+      assert.doesNotMatch(out, />後</, over.status);
+    }
+    assert.match(await view(row(ID.changed, { status: "changed" }), { images: { after: { bucket: "artifacts", path: "a.png" } } }), /<label for="v-after">後<\/label>/);
   });
 
   test("撮影時のエラーが無ければ「ありません」と出す", async () => {

@@ -39,6 +39,7 @@ export const parsePublicKeys = (raw: unknown): PublicKeys | undefined => {
 
 export type FetchKeys = () => Promise<PublicKeys>;
 
+// 予想される失敗（5xx・形の違い）も Result にしないのは、fetch 自体の reject を受ける catch が cachedKeys にどのみち要り、分岐が増えるだけのため
 export const fetchIapKeys = (fetchFn: typeof fetch = fetch): FetchKeys => async () => {
   const signal = AbortSignal.timeout(KEYS_FETCH_TIMEOUT_MS);
   const res = await fetchFn(IAP_KEYS_URL, { signal });

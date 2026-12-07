@@ -90,9 +90,11 @@ const SHARD_ERROR_TEXT = {
 
 const INGEST_FAILED = "撮影の結果を取り込めませんでした";
 
-/** finalize が failedShards に入れる理由と同じ見分けで、シャードの文言を決める */
+/** 通知（capture/src/notify.ts の failureReason）と同じ順で見分ける。取り込みに回して ingest が無いか、取り込みが ingest_failed を書いたときだけが取り込みの失敗 */
 export function shardReasonText(shard: ShardView | undefined, ingested: boolean): string {
-  if (shard === undefined || shard.ingest === "failed" || (ingested && shard.ingest === undefined)) return INGEST_FAILED;
+  if (ingested && shard?.ingest === undefined) return INGEST_FAILED;
+  if (shard === undefined) return "撮影できませんでした";
+  if (shard.ingest === "failed") return shard.error === "ingest_failed" ? INGEST_FAILED : "撮影できませんでした";
   switch (shard.status) {
     case "busy": return "別のチェックが実行中でした";
     case "lock_check_failed": return "実行中のチェックの状態を確かめられませんでした";
@@ -433,13 +435,14 @@ export function resultPage(input: Readonly<{
   const attention = summary?.needsDecision.health.includes(id) === true;
   const scopes = (["visual", "health", "unconfirmed"] as const).filter((s) => summary?.needsDecision[s].includes(id) === true);
   const stored = Object.values(input.images).some((i) => i !== undefined);
+  const shotName = page.run.kind.endsWith("-before") ? "撮影した画像" : "後";
   const before = imageUrl(input.images.before);
   const after = imageUrl(input.images.after);
   const diff = imageUrl(input.images.diff);
   const shown = [
     { key: "before", tab: "前", label: "前", url: before },
-    // 「前」として撮った結果（撮影済み）の画像は「後」ではない
-    { key: "after", tab: r.status === "captured" ? "撮影した画像" : "後", label: r.status === "captured" ? "撮影した画像" : "後", url: after },
+    // 「前」の run（撮影済み・確認できなかった）で撮った画像は「後」ではない
+    { key: "after", tab: shotName, label: shotName, url: after },
     { key: "diff", tab: "違い", label: "違い（赤枠）", url: diff },
   ].filter((v) => v.url !== undefined);
   const imgs = expired || (shown.length === 0 && input.beforeExpired === true)
