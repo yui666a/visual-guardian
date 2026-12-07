@@ -5,6 +5,7 @@ import { once } from "node:events";
 import { Readable } from "node:stream";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { Timestamp } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { decisionInputSchema, type BatchReport, type DecisionError } from "@vg/shared/approvals";
 import { createApp, type AppDeps, type Decide, type DecideBatch, type Verify } from "../src/app.ts";
@@ -13,7 +14,7 @@ import {
   type Blobs, type ResultView, type RunPage, type WebData,
 } from "../src/data.ts";
 import { IAP_ISSUER, IAP_JWT_HEADER } from "../src/iap.ts";
-import { approvalDoc, biz, PAGE_KEY, resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1 } from "./fixtures.ts";
+import { approvalDoc, biz, counts, PAGE_KEY, resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1 } from "./fixtures.ts";
 
 const app = fileURLToPath(new URL("../src/app.ts", import.meta.url));
 const AUDIENCE = "/projects/123/locations/asia-northeast1/services/vg-web";
@@ -127,7 +128,8 @@ function fakeData(docs: Docs, opts: Readonly<{ failSite?: string; sites?: readon
     summary: async (id) => (reads.push(`summary ${id}`), pageOf(id)?.summary),
     results: async (p) => Object.entries(docs.runs[p.id]?.results ?? {}).map(([id, r]) => ({ id, result: resultViewSchema.parse(r) })),
     result: async (runId, id) => (reads.push(`result ${runId} ${id}`), resultOf(runId, id)),
-    approvals: async () => [{ ...approvalViewSchema.parse(approvalDoc({ resultId: ID, at: T1 })), auditId: "a1" }],
+    // 差し戻しにするのは、確認待ちに残る判断の行で、画面の数え方を変えずに履歴を出すため
+    approvals: async (runId) => (reads.push(`approvals ${runId}`), [{ ...approvalViewSchema.parse(approvalDoc({ resultId: ID, at: T1, decision: "reject" })), auditId: "a1" }]),
     sites: async () => (opts.sites === null ? undefined : (opts.sites ?? [site])),
   };
 }
@@ -237,7 +239,7 @@ describe("画面", () => {
   test("トップ・チェック結果・比較の画面を出す", async () => {
     const h = harness();
     assert.match(await (await h.get("/")).text(), /会社 HP<\/strong>：<a href="\/runs\/daily-20261201-1">確認待ち 1 件/);
-    assert.match(await (await h.get(`/runs/${RUN}`)).text(), /<h3>変化あり（1 件）<\/h3>/);
+    assert.match(await (await h.get(`/runs/${RUN}`)).text(), /<h3>変化あり（1 件）/);
     const compare = await (await h.get(`/runs/${RUN}/results/${ID}`)).text();
     assert.match(compare, /src="\/files\/artifacts\/public\/runs\/r\/e\/base\.png"/);
     assert.match(compare, /src="\/files\/artifacts\/public\/runs\/r\/e\/diff\.png"/);
@@ -281,6 +283,29 @@ describe("画面", () => {
     const h = harness(docs);
     assert.match(await (await h.get("/runs/rej")).text(), new RegExp(`「前」の版：<code>${"f".repeat(40)}</code>／入力した SHA：<code>${"d".repeat(40)}</code>`));
     assert.match(await (await h.get("/runs/mis")).text(), new RegExp(`STG が返した版：<code>${"e".repeat(40)}</code>`));
+  });
+
+  test("トップは、複数のサイトが同じ毎日の見守りの run を指しても、その run の集計と approvals を 1 回ずつだけ読む", async () => {
+    const BIZ = rid("biz");
+    const docs: Docs = {
+      runs: {
+        [RUN]: {
+          run: runDoc({ siteIds: ["corp", "biz"], shards: ["corp_prod", "biz_prod"], ingestShards: ["corp_prod", "biz_prod"] }),
+          summary: summaryDoc({ perSite: { corp: counts(), biz: counts() }, needsDecision: { visual: [ID, BIZ], health: [], unconfirmed: [] } }),
+          shards: { corp_prod: shardDoc(), biz_prod: shardDoc() },
+          results: {},
+        },
+      },
+    };
+    const approved = { ...approvalViewSchema.parse(approvalDoc({ resultId: ID, at: Timestamp.fromMillis(T1.toMillis() + 1) })), auditId: "a-ok" };
+    const h = harness(docs, {}, { sites: [site, biz] });
+    const data = h.data;
+    const approvals = data.approvals;
+    Object.assign(data, { approvals: async (runId: string) => [...(await approvals(runId)), approved] });
+    const out = await (await h.get("/")).text();
+    assert.match(out, /会社 HP<\/strong>：<a href="\/runs\/daily-20261201-1">異常なし/, "承認した結果は確認待ちに数えない");
+    assert.match(out, /業務システム<\/strong>：<a href="\/runs\/daily-20261201-1">確認待ち 1 件/);
+    assert.deepEqual(h.data.reads.filter((r) => r.startsWith("summary") || r.startsWith("approvals")), [`summary ${RUN}`, `approvals ${RUN}`]);
   });
 
   test("サイト設定を読めなければ、最近のチェックの run のサイトで行を作る", async () => {
@@ -622,8 +647,8 @@ describe("一括承認（JSON）", () => {
         { index: 0, kind: "recorded", text: "更新前の時点で基準の画像と違っていたため、基準は更新しません（次の毎日の見守りで確認してください）" },
         { index: 1, kind: "recorded", text: "「前」を撮った後に基準の画像が更新されていたため、基準は更新しません（次の毎日の見守りで確認してください）" },
         { index: 2, kind: "recorded", text: "" },
-        { index: 3, kind: "failed", text: "この結果は古くなりました。先に別の判断が記録されています。開き直して最新の判断（した人と時刻）を確かめてから、もう一度操作してください" },
-        { index: 4, kind: "unknown", text: "記録できたか確かめられませんでした。開き直して判断の記録を確かめてください" },
+        { index: 3, kind: "failed", text: "この結果は古くなりました。先に別の判断が記録されています。最新の判断（した人と時刻）を確かめてから、もう一度操作してください" },
+        { index: 4, kind: "unknown", text: "記録できたか確かめられませんでした。判断の記録を確かめてください" },
       ],
     });
     assert.deepEqual(h.logs.find((l) => l.event === "decision_failed")?.fields, { severity: "ERROR", runId: RUN, index: 4, message: "deadline exceeded" });

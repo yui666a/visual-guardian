@@ -1,13 +1,13 @@
 import type { Timestamp } from "@google-cloud/firestore";
 import type { Env, SiteConfig, Viewport } from "@vg/shared/config";
 import {
-  RUN_KIND_NAMES, shardId, type FailedCondition, type FailReason, type RejectReason, type RunState, type ShardError, type UnconfirmedReason,
+  RUN_KIND_NAMES, shardId, type ApprovalScope, type Decision, type FailedCondition, type FailReason, type RejectReason, type RunState, type ShardError, type UnconfirmedReason,
 } from "@vg/shared/models";
-import type { BaselineKeptReason } from "@vg/shared/approvals";
+import { decisionTargetKey, latestDecisions, touchesBaseline, WAIVABLE_RUN_KINDS, WAIVABLE_RUN_STATES, type BaselineKeptReason } from "@vg/shared/approvals";
 import { isCandidateSelector } from "@vg/shared/manifest";
 import { countable } from "@vg/shared/store";
 import { html } from "hono/html";
-import type { ApprovalRow, BucketName, ResultRow, ResultView, RunPage, RunRow, ShardView } from "./data.ts";
+import { expiresAtOf, type ApprovalRow, type BucketName, type ResultRow, type ResultView, type RunPage, type RunRow, type ShardView } from "./data.ts";
 
 type Html = ReturnType<typeof html>;
 
@@ -139,18 +139,18 @@ export const EXPIRED_TEXT = "画像の保存期間が過ぎています。撮り
 /** 判断を送った後に画面に出す文（spec §5.5、計画 3.2） */
 export const NOTICE_TEXT = {
   recorded: "記録しました",
-  stale_latest: "この結果は古くなりました。先に別の判断が記録されています。開き直して最新の判断（した人と時刻）を確かめてから、もう一度操作してください",
+  stale_latest: "この結果は古くなりました。先に別の判断が記録されています。最新の判断（した人と時刻）を確かめてから、もう一度操作してください",
   stale_baseline: "この結果は古くなりました。より新しい結果で基準が更新されています。開き直しても承認できません。次の毎日の見守りが今の基準と比べます。崩れと判断したら差し戻してください",
   expired: EXPIRED_TEXT,
   baselined: BASELINED_TEXT,
   retired: RETIRED_TEXT,
-  not_found: "この結果は見つかりません。開き直してください",
+  not_found: "この結果は見つかりません",
   not_decidable: "この結果には、この判断を記録できません",
-  malformed: "送った内容を読めませんでした。開き直してください",
+  malformed: "送った内容を読めませんでした。もう一度操作してください",
   comment_required: "確認不要には理由を書いてください",
   comment_too_long: "コメントは 1,000 文字までです",
   decision_scope: "この判断はできません",
-  unknown: "記録できたか確かめられませんでした。開き直して判断の記録を確かめてください",
+  unknown: "記録できたか確かめられませんでした。判断の記録を確かめてください",
 } as const;
 export type NoticeCode = keyof typeof NOTICE_TEXT;
 // クエリから来た値で引くので、Map で引く（Object.prototype の名前を文にしないため）
@@ -237,9 +237,24 @@ export type TopSite = Readonly<{ id: string; rows: readonly RunRow[]; summary?: 
 /** 集計済み（結果を一覧に出せる）run か */
 export const isDone = (r: RunRow): boolean => r.run.state === "finalized" || r.run.state === "notified";
 
-/** 確認待ちは、needsDecision の visual と health のうち、そのサイトの結果の重複を除いた数 */
-export const pendingFor = (siteId: string, needs: Readonly<{ visual: readonly string[]; health: readonly string[] }>): number =>
-  new Set([...needs.visual, ...needs.health].filter((id) => id.startsWith(`${siteId}_`))).size;
+export type LatestDecisions = ReadonlyMap<string, ApprovalRow>;
+const latestFor = (latest: LatestDecisions, scope: ApprovalScope, resultId: string): ApprovalRow | undefined => latest.get(decisionTargetKey({ scope, resultId }));
+
+/**
+ * 片付いたとするのは、見た目は最新の判断が承認、注意ありは承認か確認不要のときだけ。差し戻しを確認待ちに残すのは、
+ * 通知の持ち越し（最新の見た目の判断が承認でないもの）と本番デプロイの判定（差し戻しは残っている）と同じ数え方にするため
+ */
+const settled = (latest: LatestDecisions, scope: "visual" | "health", resultId: string): boolean => {
+  const d = latestFor(latest, scope, resultId)?.decision;
+  return scope === "visual" ? d === "approve" : d === "approve" || d === "waive";
+};
+
+/** 確認待ちは、needsDecision の visual と health のうち、そのサイトの結果で、入っている scope のどれかが片付いていないものの数（重複を除く） */
+export const pendingFor = (siteId: string, needs: Readonly<{ visual: readonly string[]; health: readonly string[] }>, latest: LatestDecisions): number =>
+  new Set([
+    ...needs.visual.filter((id) => !settled(latest, "visual", id)),
+    ...needs.health.filter((id) => !settled(latest, "health", id)),
+  ].filter((id) => id.startsWith(`${siteId}_`))).size;
 
 /** rows は新しい順。summaryOf は集計済みの run の集計から、そのサイトの数を返す */
 export function siteStatus(rows: readonly RunRow[], summaryOf: (run: RunRow) => Readonly<{ pending: number; unconfirmed: number; failedShards: boolean }> | undefined): SiteStatus {
@@ -311,10 +326,24 @@ export function sections(rows: readonly ResultRow[], attention: ReadonlySet<stri
   ];
 }
 
-function resultLine(runId: string, row: ResultRow, sites: readonly SiteConfig[] | undefined, attention: ReadonlySet<string>): Html {
+/** 一括承認で選べる結果か（見た目の判断が要り、最新の見た目の判断が承認でなく、画像の期限の内） */
+export type Pickable = (row: ResultRow) => boolean;
+
+function visualBadge(a: ApprovalRow | undefined): Html | string {
+  if (a?.decision !== "approve" && a?.decision !== "reject") return "";
+  return html`<span class="badge">${a.decision === "approve" ? "承認済み" : "差し戻し"}（${a.userEmail === "" ? "—" : a.userEmail}・${when(a.at)}）</span>`;
+}
+
+function resultLine(runId: string, row: ResultRow, sites: readonly SiteConfig[] | undefined, attention: ReadonlySet<string>, latest: LatestDecisions, pick: Readonly<{ section: string; pickable: Pickable }> | undefined): Html {
   const r = row.result;
+  const expected = latestFor(latest, "visual", row.id)?.auditId;
+  const name = `${r.url}（${roleLabel(sites, r)}・${VIEWPORT_TEXT[r.viewport]}）`;
   return html`<li>
+${pick !== undefined && pick.pickable(row)
+  ? html`<input type="checkbox" data-js hidden data-pick data-section="${pick.section}" value="${row.id}" data-name="${name}"${expected === undefined ? "" : html` data-expected="${expected}"`} aria-label="選ぶ：${name}">`
+  : ""}
 <a href="${resultPath(runId, row.id)}">${STATUS_TEXT[r.status]}</a>
+${visualBadge(latestFor(latest, "visual", row.id))}
 ${attention.has(row.id) ? html`<span class="badge warn">注意あり</span>` : ""}
 ${r.carriedFrom !== undefined ? html`<span class="badge">前回から続いている違い</span>` : ""}
 <span class="url">${r.url}</span>
@@ -330,6 +359,41 @@ function decisionLine(a: ApprovalRow, status: ResultView["status"] | undefined):
   return html`<li><strong>${a.decision === undefined ? "判断（種類を読めません）" : DECISION_TEXT[a.decision]}</strong> <span class="note">${a.userEmail === "" ? "—" : a.userEmail}・${when(a.at)}</span>
 ${effect === "" ? "" : html`<p class="note">${effect}</p>`}
 ${a.comment === "" ? "" : html`<p class="comment">${a.comment}</p>`}</li>`;
+}
+
+const BUTTON_TEXT = { approve: "承認する", reject: "差し戻す", waive: "確認不要にする" } as const satisfies Record<Decision, string>;
+
+/**
+ * 判断を送るフォーム。expectedLatest は画面に出したこの対象の最新の判断（無ければ空）。labelledBy はフォームの名前にする見出しの id
+ * （見た目と注意ありのフォームが同じボタンを持つので、読み上げで区別するため）
+ */
+function decisionForm(runId: string, target: Readonly<{ scope: ApprovalScope; resultId?: string }>, expected: string | undefined, decisions: readonly Decision[], labelledBy: string): Html {
+  const reasonOnly = decisions.length === 1 && decisions[0] === "waive";
+  const label = reasonOnly ? "理由（必須）" : decisions.includes("waive") ? "コメント（確認不要にするときは必須）" : "コメント";
+  return html`<form method="post" action="${runPath(runId)}/decisions" class="decide" data-decide aria-labelledby="${labelledBy}">
+<input type="hidden" name="scope" value="${target.scope}">
+${target.resultId === undefined ? "" : html`<input type="hidden" name="resultId" value="${target.resultId}">`}
+<input type="hidden" name="expectedLatest" value="${expected ?? ""}">
+<label>${label}<br><textarea name="comment" maxlength="1000" rows="2"${reasonOnly ? html` required` : ""}></textarea></label>
+<p class="buttons">${decisions.map((d) => html`<button type="submit" name="decision" value="${d}">${BUTTON_TEXT[d]}</button>`)}</p>
+</form>`;
+}
+
+const noticeBlock = (done: string | undefined): Html | string => {
+  const text = noticeText(done);
+  return text === undefined ? "" : html`<p class="${done === "recorded" ? "box" : "box warn"}" role="status" data-notice="${done}">${text}</p>`;
+};
+
+/** 承認で基準の画像に起きること（押す前に出す）。基準を変えるのは毎日の見守りと本番の更新前後チェックだけ（§5.5） */
+function approveEffectText(run: RunRow["run"], status: ResultView["status"] | "batch"): string {
+  if (!touchesBaseline(run.kind, run.env)) return "承認しても基準の画像は変えません";
+  if (run.kind === "daily") {
+    if (status === "batch") return "承認すると、選んだ画像を基準の画像にします（見つからなくなったページは基準の画像を外します）。戻せません";
+    return status === "missing" ? "承認すると、基準の画像を外します（戻せません）" : "承認すると、この画像を基準の画像にします（戻せません）";
+  }
+  // 本番の update-after は、「前」が基準と同じだったなどの条件を満たすときだけ作り、missing は外さない
+  if (status === "batch") return "承認すると、条件を満たせば選んだ画像を基準の画像にします（見つからなくなったページは外しません）。戻せません";
+  return status === "missing" ? "承認しても基準の画像は外しません" : "承認すると、条件を満たせばこの画像を基準の画像にします（戻せません）";
 }
 
 /** 更新前後チェックの「後」で「前」が期限切れのときは、WP は更新済みで「前」を撮り直せない（§5.1） */
@@ -366,16 +430,49 @@ const shardLabel = (run: RunRow["run"], id: string, sites: readonly SiteConfig[]
 
 const logUrl = (shard: ShardView | undefined): string | undefined => (shard?.requestLogPath === undefined ? undefined : fileUrl("artifacts", shard.requestLogPath));
 
-export function runPage(input: Readonly<{ page: RunPage; results: readonly ResultRow[]; approvals: readonly ApprovalRow[]; sites: readonly SiteConfig[] | undefined; versions?: RejectVersions }>): Html {
+/** 実行全体の確認不要を付けられる run か（decide の scope: run の条件と同じ） */
+const runWaivable = (run: RunRow["run"]): boolean => WAIVABLE_RUN_KINDS.has(run.kind) && WAIVABLE_RUN_STATES.has(run.state) && run.siteIds.length === 1;
+
+const PICK_SECTIONS: ReadonlySet<string> = new Set(["changed", "new", "missing"]);
+
+export function runPage(input: Readonly<{
+  page: RunPage;
+  results: readonly ResultRow[];
+  approvals: readonly ApprovalRow[];
+  sites: readonly SiteConfig[] | undefined;
+  versions?: RejectVersions;
+  now: number;
+  done?: string;
+}>): Html {
   const { page, sites } = input;
   const run = page.run;
   const summary = page.summary;
   const attention = new Set(summary?.needsDecision.health ?? []);
   const ingestShards = new Set(run.ingestShards ?? []);
+  const latest: LatestDecisions = latestDecisions(input.approvals);
   const runDecisions = input.approvals.filter((a) => a.scope === "run");
   // 失敗した「後」も実行ごとの確認不要で片付けるので（§5.6）、失敗の run にも出す
-  const runDecisionBlock = runDecisions.length === 0 ? "" : html`<section><h2>実行全体の確認不要</h2><ul class="decisions">${runDecisions.map((a) => decisionLine(a, undefined))}</ul></section>`;
+  const runDecisionBlock = runDecisions.length === 0 && !runWaivable(run)
+    ? ""
+    : html`<section><h2 id="h-run">実行全体の確認不要</h2>${runDecisions.length === 0 ? "" : html`<ul class="decisions">${runDecisions.map((a) => decisionLine(a, undefined))}</ul>`}
+${runWaivable(run) ? decisionForm(page.id, { scope: "run" }, latest.get(decisionTargetKey({ scope: "run" }))?.auditId, ["waive"], "h-run") : ""}</section>`;
+  const needsVisual = new Set(summary?.needsDecision.visual ?? []);
+  const pickable: Pickable = (row) => {
+    const expiresAt = expiresAtOf(summary, row.result.siteId);
+    return needsVisual.has(row.id) && latestFor(latest, "visual", row.id)?.decision !== "approve" && expiresAt !== undefined && input.now < expiresAt.toMillis();
+  };
+  const anyPickable = input.results.some((r) => PICK_SECTIONS.has(r.result.status) && pickable(r));
+  const batchBlock = !anyPickable
+    ? ""
+    : html`<section class="box" data-js hidden data-batch="${runPath(page.id)}/decisions/batch">
+<h2>選んだ結果をまとめて承認する</h2>
+<p class="note">${approveEffectText(run, "batch")}</p>
+<p class="buttons"><button type="button" data-batch-start>選んだ結果を承認する</button></p>
+<p role="status" data-batch-status></p>
+<ul data-batch-items></ul>
+</section>`;
   const head = html`<h1>${RUN_KIND_NAMES[run.kind]}</h1>
+${noticeBlock(input.done)}
 <dl class="meta">
 <dt>サイト</dt><dd>${run.siteIds.map((id) => siteName(sites, id)).join("、")}</dd>
 <dt>環境</dt><dd>${ENV_TEXT[run.env]}</dd>
@@ -399,28 +496,34 @@ ${runDecisionBlock}`;
         break;
     }
     const needs = summary?.needsDecision ?? { visual: [], health: [] };
+    const sectionsOf = (siteId: string, rows: readonly ResultRow[]) => sections(rows, attention).map((s) => {
+      if (s.rows.length === 0) return "";
+      const pick = PICK_SECTIONS.has(s.key) ? { section: `${siteId}:${s.key}`, pickable } : undefined;
+      const list = html`<ul class="results">${s.rows.map((r) => resultLine(page.id, r, sites, attention, latest, pick))}</ul>`;
+      const selectAll = pick !== undefined && s.rows.some(pickable)
+        ? html`<p data-js hidden><label><input type="checkbox" data-select-all="${pick.section}" aria-label="${s.title}（${siteName(sites, siteId)}）を全て選ぶ"> 全て選ぶ</label></p>`
+        : "";
+      return s.folded === true
+        ? html`<details><summary>${s.title}（${s.rows.length} 件）</summary>${list}</details>`
+        : html`<h3>${s.title}（${s.rows.length} 件）</h3>${selectAll}${list}`;
+    });
     return html`${(summary?.failedShards ?? []).length === 0 ? "" : html`<section class="box warn"><h2>撮影できなかった部分</h2><ul>
 ${(summary?.failedShards ?? []).map((id) => html`<li>${shardLabel(run, id, sites)}：${shardReasonText(page.shards[id], ingestShards.has(id))}</li>`)}
 </ul></section>`}
 ${runDecisionBlock}
+${batchBlock}
 ${run.siteIds.map((siteId) => {
   const rows = input.results.filter((r) => r.result.siteId === siteId);
   const shard = page.shards[shardId(siteId, run.env)];
   // 集計に数えないシャードは結果を確かめていないので、「確認待ち 0 件」と出して判断の要るものが無いように見せない
   return html`<section class="site"><h2>${siteName(sites, siteId)}</h2>
-${countable(shard) ? html`<p>確認待ち ${pendingFor(siteId, needs)} 件</p>` : html`<p class="warn">撮影できなかったため確認していません</p>`}
+${countable(shard) ? html`<p>確認待ち ${pendingFor(siteId, needs, latest)} 件</p>` : html`<p class="warn">撮影できなかったため確認していません</p>`}
 ${logUrl(shard) === undefined ? "" : html`<p><a href="${logUrl(shard)}">通信の一覧をダウンロード</a></p>`}
-${sections(rows, attention).map((s) => {
-  if (s.rows.length === 0) return "";
-  const list = html`<ul class="results">${s.rows.map((r) => resultLine(page.id, r, sites, attention))}</ul>`;
-  return s.folded === true
-    ? html`<details><summary>${s.title}（${s.rows.length} 件）</summary>${list}</details>`
-    : html`<h3>${s.title}（${s.rows.length} 件）</h3>${list}`;
-})}
+${sectionsOf(siteId, rows)}
 </section>`;
 })}`;
   })();
-  return layout(RUN_KIND_NAMES[run.kind], html`${head}${body}`);
+  return layout(RUN_KIND_NAMES[run.kind], html`${head}${body}`, { script: true });
 }
 
 // ---- 比較 ----
@@ -462,10 +565,11 @@ export function resultPage(input: Readonly<{
   approvals: readonly ApprovalRow[];
   sites: readonly SiteConfig[] | undefined;
   now: number;
+  done?: string;
 }>): Html {
   const { page, id, result: r } = input;
   const summary = page.summary;
-  const expiresAt = summary?.imagesExpireAt[r.siteId];
+  const expiresAt = expiresAtOf(summary, r.siteId);
   const expired = expiresAt !== undefined && input.now >= expiresAt.toMillis();
   const attention = summary?.needsDecision.health.includes(id) === true;
   const scopes = (["visual", "health", "unconfirmed"] as const).filter((s) => summary?.needsDecision[s].includes(id) === true);
@@ -516,13 +620,30 @@ ${r.heightDelta === undefined && r.widthDelta === undefined ? "" : html`<p>高�
 <ul>${r.ignoreCandidates.map((c) => html`<li><code>${c.selector}</code> <span class="note">元にした違いの領域：x ${c.region.x}・y ${c.region.y}・幅 ${c.region.w}・高さ ${c.region.h}</span>
 ${isBroadSelector(c.selector) ? html`<p class="warn">class も id も無いか、撮影ジョブが作らない形のセレクタです。ページの広い範囲を隠すおそれがあるので、ignore に書く前に開発者ツールで当たる範囲を確かめてください</p>` : ""}</li>`)}</ul>${more(r.ignoreCandidates.length, r.ignoreCandidatesTotal, r.truncated?.["ignoreCandidates"] === true)}`;
 
+  const latest: LatestDecisions = latestDecisions(input.approvals);
+  const formOf = (scope: "visual" | "health" | "unconfirmed", rows: readonly ApprovalRow[]): Html | string => {
+    const expected = latestFor(latest, scope, id)?.auditId;
+    switch (scope) {
+      case "visual":
+        // decide は baselineVersionTo の有無だけで「既に基準にした」を決めるので、表示も同じ条件にする
+        if (rows.some((a) => a.baselineVersionTo !== undefined)) return html`<p class="box">${r.status === "missing" ? RETIRED_TEXT : BASELINED_TEXT}</p>`;
+        if (expired) return html`<p class="box warn">${EXPIRED_TEXT}</p>`;
+        return html`<p class="note">${approveEffectText(page.run, r.status)}</p>${decisionForm(page.id, { scope, resultId: id }, expected, ["approve", "reject"], `h-${scope}`)}`;
+      case "health":
+        return decisionForm(page.id, { scope, resultId: id }, expected, ["approve", "reject", "waive"], `h-${scope}`);
+      case "unconfirmed":
+        return decisionForm(page.id, { scope, resultId: id }, expected, ["waive"], `h-${scope}`);
+    }
+  };
   const decisions = scopes.map((scope) => {
     const rows = input.approvals.filter((a) => a.scope === scope && a.resultId === id);
-    return html`<h3>${SCOPE_HEADING[scope]}</h3>${rows.length === 0 ? html`<p>まだ判断されていません</p>` : html`<ul class="decisions">${rows.map((a) => decisionLine(a, r.status))}</ul>`}`;
+    return html`<h3 id="h-${scope}">${SCOPE_HEADING[scope]}</h3>${rows.length === 0 ? html`<p>まだ判断されていません</p>` : html`<ul class="decisions">${rows.map((a) => decisionLine(a, r.status))}</ul>`}
+${formOf(scope, rows)}`;
   });
 
   return layout(`${STATUS_TEXT[r.status]} | ${r.url}`, html`<p><a href="${runPath(page.id)}">← ${RUN_KIND_NAMES[page.run.kind]}（${when(page.run.startedAt)}）</a></p>
 <h1>${STATUS_TEXT[r.status]}${attention ? html` <span class="badge warn">注意あり</span>` : ""}</h1>
+${noticeBlock(input.done)}
 <p>${pageUrl(r)}</p>
 <p class="note">${siteName(input.sites, r.siteId)}・${ENV_TEXT[r.env]}・${roleLabel(input.sites, r)}・${VIEWPORT_TEXT[r.viewport]}</p>
 ${imgs}

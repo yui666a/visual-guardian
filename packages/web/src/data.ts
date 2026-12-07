@@ -51,6 +51,10 @@ export const summaryViewSchema = z.object({
 });
 export type SummaryView = z.output<typeof summaryViewSchema>;
 
+/** サイトの画像の期限。hasOwn で引くのは、サイト id が constructor などのときに Object.prototype の値を期限として読まないため */
+export const expiresAtOf = (summary: SummaryView | undefined, siteId: string): Timestamp | undefined =>
+  summary !== undefined && Object.hasOwn(summary.imagesExpireAt, siteId) ? summary.imagesExpireAt[siteId] : undefined;
+
 const text = z.string();
 const listUrl = z.object({ method: text, url: text });
 const healthIssueView = z.discriminatedUnion("cause", [

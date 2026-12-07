@@ -148,8 +148,8 @@ const ALLOWED: Readonly<Record<ApprovalScope, readonly Decision[]>> = {
   unconfirmed: ["waive"],
   run: ["waive"],
 };
-const WAIVABLE_RUN_KINDS: ReadonlySet<RunKind> = new Set(["release-after", "update-after"]);
-const WAIVABLE_RUN_STATES: ReadonlySet<RunState> = new Set(["finalized", "notified", "failed"]);
+export const WAIVABLE_RUN_KINDS: ReadonlySet<RunKind> = new Set(["release-after", "update-after"]);
+export const WAIVABLE_RUN_STATES: ReadonlySet<RunState> = new Set(["finalized", "notified", "failed"]);
 
 const fail = (e: DecisionError): Result.Result<never, DecisionError> => Result.fail(e);
 const stale = (reason: "latest_changed" | "baseline_advanced") => fail({ kind: "stale", reason });
@@ -213,10 +213,12 @@ export function planDecision(state: DecisionState, input: DecisionInput, by: Dec
   return Result.isFailure(op) ? op : Result.succeed({ approval, baseline: op.value });
 }
 
+/** 承認で基準画像に触れる種類（計画 3.1・§5.5）。画面が押す前の説明に使う */
+export const touchesBaseline = (kind: RunKind, env: Env): boolean => kind === "daily" || (kind === "update-after" && env === "prod");
+
 /** 基準画像を更新する承認（計画 3.1・§5.5） */
 function baselineOp(kind: RunKind, env: Env, r: ResultView, cur: BaselineView | undefined, beforeStartedAt: Timestamp | undefined): Result.Result<BaselineOp, DecisionError> {
-  const touchesBaseline = kind === "daily" || (kind === "update-after" && env === "prod");
-  if (!touchesBaseline) return Result.succeed({ kind: "none" });
+  if (!touchesBaseline(kind, env)) return Result.succeed({ kind: "none" });
   const ref = refOf(r);
   // 取り込みとずれた鍵で基準画像を作ると、次の毎日の見守りで見つけられない
   if (baselineKey(ref) !== r.baselineKey) throw new Error(`結果の baselineKey（${r.baselineKey}）が URL から組み立てた鍵と違います`);

@@ -5,7 +5,7 @@ import { Storage } from "@google-cloud/storage";
 import { serve } from "@hono/node-server";
 import { Result } from "@praha/byethrow";
 import {
-  artifactsExistsApi, BATCH_MAX, baselineFilesApi, decide, decideBatch,
+  artifactsExistsApi, BATCH_MAX, baselineFilesApi, decide, decideBatch, latestDecisions,
   type ApprovalDeps, type BatchItem, type BatchReport, type Decider, type DecisionError, type DecisionOutcome,
 } from "@vg/shared/approvals";
 import { VIEWPORTS } from "@vg/shared/config";
@@ -14,14 +14,14 @@ import { GoogleAuth } from "google-auth-library";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
-  cachedSites, firestoreData, gcsBlobs, isCountableResult, loadActiveSites,
+  cachedSites, expiresAtOf, firestoreData, gcsBlobs, isCountableResult, loadActiveSites,
   type Blobs, type ResultView, type RunPage, type SummaryView, type WebData, type Warn,
 } from "./data.ts";
 import { AUDIENCE_PATTERN, IAP_JWT_HEADER, keyStoreFromEnv, verifyIap, type IapError, type IapUser } from "./iap.ts";
 import { APP_CSS, APP_JS } from "./static.ts";
 import {
   isDone, keptText, NOTICE_TEXT, notFoundPage, pendingFor, resultPage, runPage, siteStatus, topPage,
-  type ImageRef, type NoticeCode, type RejectVersions, type SiteStatus,
+  type ImageRef, type LatestDecisions, type NoticeCode, type RejectVersions, type SiteStatus,
 } from "./views.ts";
 
 export type Verify = (token: string | undefined) => Result.ResultAsync<IapUser, IapError>;
@@ -88,18 +88,31 @@ function objectName(url: string, prefix: string): string | undefined {
   }
 }
 
-const siteCounts = (siteId: string, s: SummaryView) => ({
-  pending: pendingFor(siteId, s.needsDecision),
+const siteCounts = (siteId: string, s: SummaryView, latest: LatestDecisions) => ({
+  pending: pendingFor(siteId, s.needsDecision, latest),
   unconfirmed: s.perSite[siteId]?.unconfirmed ?? 0,
   failedShards: s.failedShards.some((id) => id.startsWith(`${siteId}_`)),
 });
 
-/** summaryOf は 1 回の要求の中で覚える（毎日の見守りの run は複数のサイトで同じなので、サイトごとに読み直さない） */
-async function topStatus(data: WebData, siteId: string, summaryOf: (runId: string) => Promise<SummaryView | undefined>): Promise<SiteStatus | undefined> {
+type PerRun = Readonly<{ summaryOf: (runId: string) => Promise<SummaryView | undefined>; latestOf: (runId: string) => Promise<LatestDecisions> }>;
+
+/** PerRun は 1 回の要求の中で覚える（毎日の見守りの run は複数のサイトで同じなので、サイトごとに読み直さない） */
+async function topStatus(data: WebData, siteId: string, perRun: PerRun): Promise<SiteStatus | undefined> {
   const rows = await data.latestDailyRuns(siteId, 5);
   const done = rows.find(isDone);
-  const summary = done === undefined ? undefined : await summaryOf(done.id);
-  return siteStatus(rows, (r) => (r.id === done?.id && summary !== undefined ? siteCounts(siteId, summary) : undefined));
+  const [summary, latest] = done === undefined ? [undefined, undefined] : await Promise.all([perRun.summaryOf(done.id), perRun.latestOf(done.id)]);
+  return siteStatus(rows, (r) => (r.id === done?.id && summary !== undefined && latest !== undefined ? siteCounts(siteId, summary, latest) : undefined));
+}
+
+function oncePerRun<T>(read: (runId: string) => Promise<T>): (runId: string) => Promise<T> {
+  const seen = new Map<string, Promise<T>>();
+  return (runId) => {
+    const hit = seen.get(runId);
+    if (hit !== undefined) return hit;
+    const p = read(runId);
+    seen.set(runId, p);
+    return p;
+  };
 }
 
 /** 「前」の画像。missing は「前」の run の撮影画像か、撮った時点の基準の画像（今の baselines 文書は読まない） */
@@ -115,7 +128,7 @@ async function beforeImage(data: WebData, warn: Warn, now: number, page: RunPage
       return [undefined, undefined] as const;
     });
     // 「前」の run の画像は「後」より先に消えるので、「前」の run の期限も見る
-    const expiresAt = beforePage?.summary?.imagesExpireAt[r.siteId];
+    const expiresAt = expiresAtOf(beforePage?.summary, r.siteId);
     const expired = expiresAt !== undefined && now >= expiresAt.toMillis();
     if (beforePage === undefined || before?.images.shot === undefined || !isCountableResult(beforePage, before)) return undefined;
     return expired ? "expired" : { bucket: "artifacts", path: before.images.shot };
@@ -239,18 +252,11 @@ export function createApp(deps: AppDeps): Hono<Env> {
   app.get("/", async (c) => {
     const [sites, recent] = await Promise.all([data.sites(), data.recentRuns(30)]);
     const siteIds = sites?.map((s) => s.id) ?? [...new Set(recent.flatMap((r) => r.run.siteIds))];
-    const summaries = new Map<string, Promise<SummaryView | undefined>>();
-    const summaryOf = (runId: string): Promise<SummaryView | undefined> => {
-      const hit = summaries.get(runId);
-      if (hit !== undefined) return hit;
-      const read = data.summary(runId);
-      summaries.set(runId, read);
-      return read;
-    };
+    const perRun: PerRun = { summaryOf: oncePerRun(data.summary), latestOf: oncePerRun(async (runId) => latestDecisions(await data.approvals(runId))) };
     const statuses = await Promise.all(
       siteIds.map(async (siteId) => {
         try {
-          return { siteId, status: await topStatus(data, siteId, summaryOf) };
+          return { siteId, status: await topStatus(data, siteId, perRun) };
         } catch (e) {
           deps.warn("web_site_status_failed", { severity: "WARNING", siteId, message: e instanceof Error ? e.message : String(e) });
           return { siteId, status: undefined };
@@ -266,7 +272,7 @@ export function createApp(deps: AppDeps): Hono<Env> {
     const p = await data.run(runId);
     if (p === undefined) return page(c, notFoundPage(), 404);
     const [results, approvals, sites, versions] = await Promise.all([isDone(p) ? data.results(p) : [], data.approvals(runId), data.sites(), rejectVersions(data, deps.warn, p)]);
-    return page(c, runPage({ page: p, results, approvals, sites, versions }));
+    return page(c, runPage({ page: p, results, approvals, sites, versions, now: deps.now(), done: c.req.query("done") }));
   });
 
   app.get("/runs/:runId/results/:resultId", async (c) => {
@@ -281,7 +287,7 @@ export function createApp(deps: AppDeps): Hono<Env> {
       ...(r.images.shot === undefined ? {} : { after: { bucket: "artifacts" as const, path: r.images.shot } }),
       ...(r.images.diff === undefined ? {} : { diff: { bucket: "artifacts" as const, path: r.images.diff } }),
     };
-    return page(c, resultPage({ page: p, id, result: r, images, beforeExpired: before === "expired", approvals, sites, now: deps.now() }));
+    return page(c, resultPage({ page: p, id, result: r, images, beforeExpired: before === "expired", approvals, sites, now: deps.now(), done: c.req.query("done") }));
   });
 
   // 欄をここで検証しないのは、decide の strict スキーマと同じ検証を 2 か所に持たないため。応答を 303 にするのは、再読み込みで送り直さないため
