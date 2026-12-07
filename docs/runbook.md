@@ -299,6 +299,82 @@ gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-1234
 
 実行の一覧で「失敗」と表示されたときは、まず実行のエラー（`gcloud workflows executions describe`）を見ます。撮影の種類で、エラーが入力の検証の拒否（`invalid_input`。何も起動していません）でなければ、後始末が済んでいない（撮影のロックが残りうる）ので、上と同じく `kind: unlock` で外します。`check-daily` と `unlock` の種類は、入力の検証で拒んだときと、vg-ops の起動・実行や結果の読み取りが失敗したときに失敗と表示されます。エラーが `ops_failed` なら vg-ops の実行（Cloud Run Jobs の `vg-ops`）のログで理由を見ます。
 
+### P2 の手動の操作
+
+以下の例のプロジェクト ID（`vg-example-123456`）は、自分の環境の値に置き換えます。`--project` を省くと、gcloud の既定のプロジェクト（別の組織を向いていることがある）を見て、一覧が空に見えます。
+
+#### unlock の結果を読む
+
+`runId` を指定したときは、戻り値の `locks` に、指定した `runId` が残っていなければ解放済みです（解放の後に別の run がロックを取ると、そこには別の `runId` が入ります）。`siteIds` と `env` で指定したときは、`locks` を見ても、どの run を後始末したかは分かりません。vg-ops のログの `event="unlock_site"` の `runId` と `outcome`（`done`・`no_lock`・`live`・`unknown`・`error` など）をサイトごとに見ます。
+
+解放されていなければ、vg-ops のログの `event="unlock_skipped"` の `liveness` と `reason` を見ます。vg-ops が例外で落ちたときは戻り値が無く、vg-ops のログに `event="mode_failed"`（`error` に理由）が出ます。
+
+- `liveness: live`（持ち主の Workflows の実行が動作中）: 取り消して押し直してよいのは、次の 3 つを全て満たすときだけです。満たさなければ、撮影中の毎日の見守りや開発者のチェックを止めてしまうので、取り消さずに待ちます。
+  1. run の開始（`runs/<runId>.startedAt`。Firestore のコンソールで見る）から 7 時間（撮影の待ち 4 時間と取り込みの待ち 2 時間に余裕を足したもの）を超えても、その実行が `ACTIVE` のまま
+  2. `vg-ops`・`vg-ingest` に、その run の実行が動いていない（下のコマンドの一覧で終わっていない実行の引数に、その `runId` が無い）
+  3. その run の `triggeredBy`（Scheduler の毎日の見守りなら運用チームの中）に確かめた
+
+  ```sh
+  # 持ち主の実行 ID は runs/<runId>.workflowExecution（Firestore のコンソールで見る）
+  gcloud workflows executions describe <実行 ID> --workflow=vg-run --location=asia-northeast1 --project=vg-example-123456 --format='value(state,startTime)'
+  # 終わっていない実行の名前と引数（CONDITION_SUCCEEDED・CONDITION_FAILED でないもの）
+  gcloud run jobs executions list --job=vg-ops --region=asia-northeast1 --project=vg-example-123456
+  gcloud run jobs executions list --job=vg-ingest --region=asia-northeast1 --project=vg-example-123456
+  gcloud run jobs executions describe <実行名> --region=asia-northeast1 --project=vg-example-123456 --format=yaml   # コンテナの args に runId があるかを見る
+  # 3 つを満たしたら取り消して、unlock を押し直す
+  gcloud workflows executions cancel <実行 ID> --workflow=vg-run --location=asia-northeast1 --project=vg-example-123456
+  ```
+
+- `liveness: unknown` で `reason` が `NOT_FOUND within 90 days`: Workflows の実行が見つかりません。Workflows を削除して作り直したときに起きます。上の `describe` が NOT_FOUND を返し、`gcloud workflows executions list vg-run --location=asia-northeast1 --project=vg-example-123456 --filter='state=ACTIVE'` にその run の実行が無いことを確かめてから、入力に `"assumeNotFoundEnded": true` を足して押し直します。
+- `liveness: unknown` でほかの `reason`（`UNAVAILABLE` などの状態か、Workflows API の呼び出しのエラーの文）: Workflows の状態を確かめられなかっただけです。時間をおいて押し直します。続くときは、Workflows API の障害か、vg-ops の `workflows.viewer` の権限を疑います。
+
+#### 毎朝の完了確認を手で起動する
+
+`vg-check-daily` が動く P4 までは、手で起動します。止まった run の失敗の記録とロックの解放、送れなかった通知の送り直し、今日の結果が揃っているかの確認を行います。
+
+```sh
+gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-123456 \
+  --data='{"kind":"check-daily","env":"prod"}'
+```
+
+その日の毎日の見守りが集計済みになる前（`vg-daily` を動かす前を含む）に起動すると、通知チャンネルに「今朝のチェックが完了していません」が投稿されます。P2 の完了条件の確認で起動するときは、チャンネルに先に断っておきます。
+
+#### 最初の撮影の結果を基準画像にする（`dev-adopt`。P3 の画面ができるまで）
+
+初回の毎日の見守りでは全ページが「新しいページ」になります。採用する run は、通知チャンネルの集計の投稿の最後の行 `run: <runId>` で分かります。その投稿に「撮影ジョブが失敗しました」などの失敗の行が無いことを確かめてから、デプロイ担当が手元で次を実行し、その run の新しいページの画像を基準画像の 1 版目にします。人のアカウントは Firestore に書けないので、`vg-tf-admin` を借ります。2 回実行しても、既にある基準画像は飛ばすので同じ結果になります。途中で止まったら、同じ `--run` で実行し直します（写しだけが残った画像を、別の run の結果として記録しないため）。
+
+```sh
+node packages/capture/src/ops.ts dev-adopt --project vg-example-123456 \
+  --impersonate vg-tf-admin@vg-example-123456.iam.gserviceaccount.com \
+  --by <実行者のメール> --run <runId（例: daily-20261207-1）>
+```
+
+#### vg-ops のログの event
+
+計画 4 章のアラートのうち、vg-ops とその周りで受けるものと、最初に見るものです。
+
+| アラート（event） | 意味 | 最初に見るもの |
+|---|---|---|
+| `run_failed` | 後始末が run を失敗にした（撮影が途中で止まった） | 同じ時刻の Workflows の ERROR のログ（上の「`vg-run` の失敗を見る」） |
+| `shard_failed` | 撮影ジョブが落ちたか、出力を取り込めなかったシャードがある（取り込みも出す） | 結果画面とそのシャードの取り込みのログ |
+| `lock_check_failed` | ロックの持ち主の Workflows の実行の状態を確かめられなかった。check-daily・unlock では後始末をしなかった run（`runId` 付き）、prepare では拒否した要求、finalize では撮らなかったシャード（`shard` 付き） | `reason` を、上の「unlock の結果を読む」の `unknown` と同じく読む。prepare・finalize のものは、時間をおいて撮り直す（`ops-` のキー）か、続くなら Workflows API の障害を疑う |
+| `daily_overdue` | 今日の毎日の見守りが揃っていない | その日の `vg-run` の実行と、上の「`vg-run` の失敗を見る」 |
+| `mattermost_post_failed` | Mattermost への投稿に失敗した。集計は 1 時間後から完了確認が 3 回まで送り直す（`vg-check-daily` が動く P4 までは、手で起動した完了確認だけが送り直す） | Mattermost の状態と `VG_MATTERMOST_*`（3 章）。`error` に理由 |
+| `dm_unresolved` | 本人あての DM を送れず、通知チャンネルに宛先を書いて送った | `reason` が `not_found` なら `config/mattermost-users.yaml` にその人が無い。`lookup_error` なら Mattermost の状態と、設定の世代（`sites/active`）を読めるか。`dm_failed` なら Mattermost の状態と、対応表の ID が古くないか |
+| `sitemap_failed_repeated`・`login_failed_repeated` | 同じサイト（・ロール）の失敗が 3 日続いた | サイトマップの URL と、撮影用アカウントのパスワード |
+| `check_daily_alive` の途絶（13 時間） | 毎朝の完了確認が動いていない | `gcloud scheduler jobs describe vg-check-daily --location=asia-northeast1 --project=vg-example-123456` の `state`、check-daily の `vg-run` の実行の一覧、vg-ops のログの `mode_failed` |
+
+次の event は独自のアラートを持たず、vg-ops を 1 で終えて Workflows の実行の失敗として届きます。Workflows の実行の失敗を受けたら、同じ時刻の vg-ops のログでこれらを探します。
+
+| event | 意味 |
+|---|---|
+| `mode_failed` | モードが例外で落ちた（`mode` と `error` に理由）。prepare・finalize なら Workflows は後始末に回る |
+| `cleanup_failed` | run の後始末（撮影ジョブの取り消しとロックの解放）が失敗した。unlock を押し直す |
+| `notify_resend_error` | 通知の送り直しで、run か集計の記録を読めなかった。直すまで完了確認のたびに出る |
+| `orphan_capture_cancel_failed`・`orphan_capture_check_failed` | ロックを外した後も、撮影ジョブが本番を撮り続けているかもしれない。`gcloud run jobs executions list --job=vg-cap-<サイト> --region=asia-northeast1 --project=vg-example-123456` で終わっていない実行を確かめ、あればデプロイ担当が `gcloud run jobs executions cancel <実行名> --region=asia-northeast1 --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で取り消す（運用チームの権限では取り消せない） |
+| `check_daily_step_failed` | 毎朝の完了確認の手順の 1 つが失敗した（`step` の番号と `error`） |
+| `finished_post_failed` | 後始末で終わらせた run を読めず、「撮影が途中で止まりました」と `run_failed` を出せなかった（`runId` 付き）。`runs/<runId>` の `state` を見る。prepare で出たときは Workflows の失敗にならないので、ログの検索でだけ見つかる |
+
 ### デプロイ担当を替える
 
 1. 2 名とも、手元の `infra/terraform.tfvars` の `deployers` を新しい顔ぶれに替えます。片方だけ替えると、もう 1 人のデプロイで外した人の権限が付け直されます。
