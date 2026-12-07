@@ -69,9 +69,13 @@ const BEFORE_KINDS: ReadonlySet<RunKind> = new Set(["release-before", "update-be
 export const audienceOf = (kind: RunKind): Audience => (BEFORE_KINDS.has(kind) ? "person" : "channel");
 
 const JOB_FAILED = "撮影ジョブが失敗しました";
+const INGEST_FAILED = "取り込みに失敗しました（撮った画像を結果にできませんでした）";
+/** notify: false のサイトでもチャンネルに出す失敗。本システムの失敗で結果が 1 件も届かないため */
+const ALWAYS_POSTED: ReadonlySet<string> = new Set([JOB_FAILED, INGEST_FAILED]);
 
 function failureReason(s: ShardView | undefined): string {
-  if (s === undefined || s.ingest === "failed") return JOB_FAILED;
+  if (s === undefined) return JOB_FAILED;
+  if (s.ingest === "failed") return s.error === "ingest_failed" ? INGEST_FAILED : JOB_FAILED;
   switch (s.status) {
     case "busy":
       return "別のチェックが実行中のため確認できませんでした";
@@ -91,6 +95,45 @@ function failureReason(s: ShardView | undefined): string {
 const headingOf = (runId: string, kind: RunKind): string =>
   kind !== "daily" ? KIND_NAMES[kind] : runId.startsWith("ops-") ? "毎日の見守りの撮り直し" : "昨夜のチェック";
 
+/** runs/{runId}/results の status: changed のうち、投稿に使う欄 */
+export type ChangeView = Readonly<{ id: string; siteId: string; env: Env; carriedFrom?: string; firstSeenAt: Date; notifyImage?: string }>;
+
+type ChangeInput = Readonly<{ run: RunView; shards: Readonly<Record<string, ShardView | undefined>>; audience: Audience; changes: readonly ChangeView[] }>;
+
+const countedSites = (run: RunView, audience: Audience): readonly SiteView[] => (audience === "channel" ? siteViews(run).filter((s) => s.notify) : siteViews(run));
+// finalize の readCountableResults と同じ条件。落ちたシャードにも results は残るが、件数に入らないので画像にも日数にも使わない
+const countable = (s: ShardView | undefined): boolean => s?.status === "ok" && s.ingest === "ok";
+
+/** 件数に数えた results（件数に数えるサイト、集計に数えたシャード、run の環境）。持ち越しの日数と画像の候補の両方がここを通る */
+export function countedChanges(input: ChangeInput): readonly ChangeView[] {
+  const { run, shards, audience, changes } = input;
+  const sites = new Set(countedSites(run, audience).map((s) => s.id));
+  return changes.filter((c) => c.env === run.env && sites.has(c.siteId) && countable(shards[shardId(c.siteId, run.env)]));
+}
+
+/** 添付する画像の候補のパス。id の昇順にするのは、同じ run の送り直しで同じ画像にするため */
+export const notifyImages = (input: ChangeInput): readonly string[] =>
+  countedChanges(input)
+    .filter((c) => c.carriedFrom === undefined)
+    .toSorted((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    .flatMap((c) => (c.notifyImage === undefined ? [] : [c.notifyImage]));
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const jstDay = (d: Date): number => Math.floor((d.getTime() + 9 * 60 * 60 * 1000) / DAY_MS);
+
+function carriedSince(carried: readonly ChangeView[], startedAt: Date): string {
+  if (carried.length === 0) return "（前回からの持ち越し）";
+  const oldest = carried.reduce((t, c) => Math.min(t, c.firstSeenAt.getTime()), Infinity);
+  const days = jstDay(startedAt) - jstDay(new Date(oldest));
+  return days > 0 ? `（${days} 日前から）` : "（今日から）";
+}
+
+/** VG_WEB_URL を https の URL として読み、origin だけを返す（末尾の / やパスは捨てる）。無い・不正なら undefined */
+export function webOrigin(env: Readonly<Record<string, string | undefined>>): string | undefined {
+  const url = z.url({ protocol: /^https$/ }).safeParse(env["VG_WEB_URL"]);
+  return url.success ? new URL(url.data).origin : undefined;
+}
+
 const total = (c: Counts): number => c.captured + c.unchanged + c.changed + c.new + c.missing + c.unconfirmed;
 const countLine = (label: string, n: number, suffix = ""): readonly string[] => (n > 0 ? [`${label} ${n} 件${suffix}`] : []);
 
@@ -101,10 +144,13 @@ export function summaryMessage(input: Readonly<{
   summary: SummaryView;
   shards: Readonly<Record<string, ShardView | undefined>>;
   audience: Audience;
+  changes: readonly ChangeView[];
+  startedAt: Date;
+  webOrigin: string | undefined;
 }>): string | undefined {
   const { runId, run, summary, shards, audience } = input;
   const sites = siteViews(run);
-  const counted = audience === "channel" ? sites.filter((s) => s.notify) : sites;
+  const counted = countedSites(run, audience);
   const sum: Counts = { captured: 0, unchanged: 0, changed: 0, new: 0, missing: 0, unconfirmed: 0, carried: 0, attention: 0 };
   for (const s of counted) {
     const c = summary.perSite[s.id];
@@ -120,7 +166,7 @@ export function summaryMessage(input: Readonly<{
   const failureLines = summary.failedShards.flatMap((id) => {
     const site = sites.find((s) => shardId(s.id, run.env) === id);
     const reason = failureReason(shards[id]);
-    if (site === undefined || (audience === "channel" && !site.notify && reason !== JOB_FAILED)) return [];
+    if (site === undefined || (audience === "channel" && !site.notify && !ALWAYS_POSTED.has(reason))) return [];
     return [`${site.name}：${reason}`];
   });
   const infoLines = [
@@ -128,7 +174,7 @@ export function summaryMessage(input: Readonly<{
     ...countLine("origin が違うため除外した URL", sumShards((s) => s.offOriginUrlCount)),
   ];
   const heading = headingOf(runId, run.kind);
-  const footer = `run: ${runId}`;
+  const footer = [...(input.webOrigin === undefined ? [] : [`結果: ${input.webOrigin}/runs/${runId}`]), `run: ${runId}`].join("\n");
 
   if (BEFORE_KINDS.has(run.kind)) {
     return [`${heading}：撮り終えました`, ...countLine("確認できなかったページ", sum.unconfirmed), ...loginLines, ...failureLines, ...infoLines, footer].join("\n");
@@ -138,7 +184,7 @@ export function summaryMessage(input: Readonly<{
     ...countLine("見つからなくなったページ", sum.missing),
     ...countLine("確認できなかったページ", sum.unconfirmed),
     ...countLine("注意あり", sum.attention),
-    ...countLine("確認待ち", sum.carried, "（前回からの持ち越し）"),
+    ...countLine("確認待ち", sum.carried, carriedSince(countedChanges(input).filter((c) => c.carriedFrom !== undefined), input.startedAt)),
   ];
   const quiet = decisionLines.length === 0 && loginLines.length === 0 && failureLines.length === 0;
   if (counted.length === 0 && quiet) return undefined;

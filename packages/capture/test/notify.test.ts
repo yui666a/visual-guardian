@@ -4,7 +4,7 @@ import { test, type TestContext } from "node:test";
 import { Result } from "@praha/byethrow";
 import {
   checkUnconfirmedMessage, mattermost, notifierFromEnv, overdueMessage, parseMattermostEnv, recipientOf, rejectedMessage, stoppedMessage, summaryMessage,
-  versionChangedMessage, type RunView, type ShardView, type SummaryView,
+  notifyImages, versionChangedMessage, webOrigin, type ChangeView, type RunView, type ShardView, type SummaryView,
 } from "../src/notify.ts";
 
 // ---- 偽の Mattermost ----
@@ -207,8 +207,10 @@ const run = (over: Partial<RunView> = {}): RunView => ({
 const counts = (over: Partial<SummaryView["perSite"][string]> = {}) => ({ captured: 0, unchanged: 0, changed: 0, new: 0, missing: 0, unconfirmed: 0, carried: 0, attention: 0, ...over });
 const summary = (perSite: SummaryView["perSite"], failedShards: readonly string[] = []): SummaryView => ({ perSite, failedShards: [...failedShards] });
 const ok: ShardView = { status: "ok", ingest: "ok" };
+// JST の 2026-12-07 02:00
+const STARTED = new Date("2026-12-06T17:00:00Z");
 const msg = (input: Partial<Parameters<typeof summaryMessage>[0]> = {}) =>
-  summaryMessage({ runId: "daily-20261207-1", run: run(), summary: summary({ corp: counts({ unchanged: 120 }) }), shards: { corp_prod: ok }, audience: "channel", ...input });
+  summaryMessage({ runId: "daily-20261207-1", run: run(), summary: summary({ corp: counts({ unchanged: 120 }) }), shards: { corp_prod: ok }, audience: "channel", changes: [], startedAt: STARTED, webOrigin: undefined, ...input });
 
 test("異常なしは、1 サイトなら「ほか」を付けず、全件の数と ✅ を出す", () => {
   assert.equal(msg(), "昨夜のチェック：会社HP、全 120 件異常なし ✅\nrun: daily-20261207-1");
@@ -368,4 +370,87 @@ test("版の不一致の拒否は、40 桁の 16 進の版だけを出し、そ�
   assert.match(m(v), new RegExp(`STG が返した版: ${v}）`));
   for (const bad of ["unreadable", "@all https://evil.example.com", `${v}0`, undefined]) assert.match(m(bad), /STG が返した版: 読めない値）/, String(bad));
   assert.match(m(v), /^リリース前チェック（デプロイ後）を始められませんでした：STG の版が入力した版になりませんでした（10 分待ちました。/);
+});
+
+// ---- 画像・持ち越しの日数・リンク ----
+
+const change = (id: string, over: Partial<ChangeView> = {}): ChangeView => ({ id, siteId: "corp", env: "prod", firstSeenAt: STARTED, notifyImage: `public/runs/r/e/corp/prod/${id}/notify.png`, ...over });
+
+test("取り込みの失敗は撮影ジョブの失敗と文言を分け、notify: false のサイトでもチャンネルに出す", () => {
+  const r = run({ siteIds: ["corp", "trial"], configSnapshot: { corp: site("会社HP"), trial: site("試験", false) } });
+  const shards: Record<string, ShardView> = {
+    corp_prod: { status: "failed", ingest: "failed", error: "ingest_failed" },
+    trial_prod: { status: "failed", ingest: "failed", error: "ingest_failed" },
+  };
+  assert.equal(
+    msg({ run: r, summary: summary({}, ["corp_prod", "trial_prod"]), shards }),
+    "昨夜のチェック：見た目の変化はありません\n会社HP：取り込みに失敗しました（撮った画像を結果にできませんでした）\n試験：取り込みに失敗しました（撮った画像を結果にできませんでした）\nrun: daily-20261207-1",
+  );
+  for (const error of ["no_manifest", "invalid_manifest", undefined]) {
+    const text = msg({ summary: summary({}, ["corp_prod"]), shards: { corp_prod: { status: "failed", ingest: "failed", ...(error === undefined ? {} : { error }) } } }) ?? "";
+    assert.match(text, /会社HP：撮影ジョブが失敗しました/, String(error));
+  }
+});
+
+test("持ち越しの行は、件数に数えた持ち越しの最も古い firstSeenAt と run の開始の JST の日付の差を出し、同じ日なら今日から、読めた持ち越しが無ければ前回からの持ち越しとする", () => {
+  const s = summary({ corp: counts({ changed: 3, carried: 3 }) });
+  const carried = (id: string, iso: string) => change(id, { carriedFrom: "daily-old", firstSeenAt: new Date(iso), notifyImage: undefined });
+  // JST の 12-05 23:59 と 12-06 00:00。最も古い 12-05 から数えて 2 日
+  const changes = [carried("a", "2026-12-05T14:59:00Z"), carried("b", "2026-12-05T15:00:00Z"), carried("c", "2026-12-06T15:30:00Z")];
+  assert.match(msg({ summary: s, changes }) ?? "", /^確認待ち 3 件（2 日前から）$/m);
+  // JST の 0:00 ちょうどは、その日に数える
+  assert.match(msg({ summary: s, changes: [carried("b", "2026-12-05T15:00:00Z")] }) ?? "", /^確認待ち 3 件（1 日前から）$/m);
+  // 同じ JST の日の撮り直しの持ち越し
+  assert.match(msg({ summary: s, changes: [carried("c", "2026-12-06T15:30:00Z")] }) ?? "", /^確認待ち 3 件（今日から）$/m);
+  // 持ち越しの result を 1 件も読めなかったとき
+  assert.match(msg({ summary: s, changes: [] }) ?? "", /^確認待ち 3 件（前回からの持ち越し）$/m);
+});
+
+test("notify: false のサイト・集計に数えないシャード・別の環境の持ち越しは、日数に使わない", () => {
+  const r = run({ siteIds: ["corp", "trial", "half"], configSnapshot: { corp: site("会社HP"), trial: site("試験", false), half: site("半分") } });
+  const s = summary({ corp: counts({ changed: 1, carried: 1 }) });
+  const old = new Date("2026-11-01T00:00:00Z");
+  const changes = [
+    change("corp1", { carriedFrom: "d", firstSeenAt: new Date("2026-12-05T00:00:00Z") }),
+    change("trial1", { siteId: "trial", carriedFrom: "d", firstSeenAt: old }),
+    change("half1", { siteId: "half", carriedFrom: "d", firstSeenAt: old }),
+    change("stg1", { env: "stg", carriedFrom: "d", firstSeenAt: old }),
+  ];
+  const shards = { corp_prod: ok, trial_prod: ok, half_prod: { status: "ok", ingest: "failed" } };
+  assert.match(msg({ run: r, summary: s, shards, changes }) ?? "", /^確認待ち 1 件（2 日前から）$/m);
+});
+
+test("画像の候補は、件数に数えた持ち越しでない変化のうち notify の画像があるものを、id の昇順で全て返す", () => {
+  const r = run({ siteIds: ["corp", "trial", "half"], configSnapshot: { corp: site("会社HP"), trial: site("試験", false), half: site("半分") } });
+  const shards = { corp_prod: ok, trial_prod: ok, half_prod: { status: "failed", ingest: "failed", error: "ingest_failed" } };
+  const changes = [
+    change("e"), change("b"), change("d"), change("a"),
+    change("carried", { carriedFrom: "daily-old" }),
+    change("noimage", { notifyImage: undefined }),
+    change("trial", { siteId: "trial" }),
+    change("half", { siteId: "half" }),
+    change("stg", { env: "stg" }),
+  ];
+  assert.deepEqual(
+    notifyImages({ run: r, shards, audience: "channel", changes }),
+    ["a", "b", "d", "e"].map((id) => `public/runs/r/e/corp/prod/${id}/notify.png`),
+  );
+  // 本人あてでは notify: false のサイトも数える
+  assert.ok(notifyImages({ run: r, shards, audience: "person", changes }).includes("public/runs/r/e/corp/prod/trial/notify.png"));
+});
+
+test("結果画面の origin があれば run の行の前にリンクを足し、無ければ付けない。画像のパスは本文に入れない", () => {
+  const changes = [change("a")];
+  const s = summary({ corp: counts({ changed: 1 }) });
+  assert.equal(msg({ summary: s, changes, webOrigin: "https://vg.example.com" }), "昨夜のチェック：1 件で見た目が変わりました\n結果: https://vg.example.com/runs/daily-20261207-1\nrun: daily-20261207-1");
+  assert.equal(msg({ summary: s, changes }), "昨夜のチェック：1 件で見た目が変わりました\nrun: daily-20261207-1");
+  const before = run({ kind: "release-before", env: "stg" });
+  assert.match(msg({ runId: "ui-x", run: before, shards: { corp_stg: ok }, audience: "person", webOrigin: "https://vg.example.com" }) ?? "", /\n結果: https:\/\/vg\.example\.com\/runs\/ui-x\nrun: ui-x$/);
+});
+
+test("VG_WEB_URL は https の URL のときだけ、末尾の / とパスを捨てた origin にする", () => {
+  assert.equal(webOrigin({ VG_WEB_URL: "https://vg.example.com" }), "https://vg.example.com");
+  assert.equal(webOrigin({ VG_WEB_URL: "https://vg.example.com/" }), "https://vg.example.com");
+  assert.equal(webOrigin({ VG_WEB_URL: "https://vg.example.com/app/?q=1#x" }), "https://vg.example.com");
+  for (const bad of [undefined, "", "http://vg.example.com", "vg.example.com", "javascript:alert(1)"]) assert.equal(webOrigin({ VG_WEB_URL: bad }), undefined, String(bad));
 });

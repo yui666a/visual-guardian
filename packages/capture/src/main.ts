@@ -216,7 +216,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
     // 読み取りの誤りに印を付けるのは、送り直しの記録では投稿の失敗と同じ mattermost_post_failed になり、Mattermost を疑わせないため
     const message = await (async () => {
       const summary = summaryViewSchema.parse((await db.collection("runSummaries").doc(runId).get()).data());
-      return summaryMessage({ runId, run: viewOf(run), summary, shards: await readShards(runId, run.shards), audience });
+      return summaryMessage({ runId, run: viewOf(run), summary, shards: await readShards(runId, run.shards), audience, changes: [], startedAt: run.startedAt.toDate(), webOrigin: undefined });
     })().catch((e: unknown) => {
       throw new Error(`集計の文書を読めません: ${messageOf(e)}`);
     });
