@@ -7,11 +7,11 @@ import { buildMessage, exitCode, notify, notifyEnvErrorText, parseNotifyEnv } fr
 import { RunId, runIdErrorText } from "./run-id.ts";
 import { runSite } from "./run.ts";
 import { noProdText, pocSite } from "./site.ts";
-import { adopt, adoptErrorText, runDir } from "./store.ts";
+import { adopt, adoptErrorText, latestRunId, noRunsText, runDir } from "./store.ts";
 
 const USAGE = `使い方:
   pnpm vg run --site <id>                   撮って比べ、report.html を作り、通知する
-  pnpm vg adopt --site <id> --run <runId>   その実行の新しいページと変化ありを基準画像にする
+  pnpm vg adopt --site <id> [--run <runId>] その実行の新しいページと変化ありを基準画像にする（--run を省くと最新の run）
   pnpm vg config check [--sites <dir>] [--users <path>]
                                             サイト設定と Mattermost の対応表を検証する
   pnpm vg config build --out <path> [--sites <dir>] [--users <path>]
@@ -48,13 +48,23 @@ async function main(): Promise<void> {
     const posted = await notify(buildMessage(result), notifyEnv.value);
     console.log(`結果の画面: ${join(runDir(site.id, result.runId), "report.html")}`);
     process.exitCode = exitCode(result, posted);
-  } else if (command === "adopt" && values.site && values.run && !configOptionGiven) {
+  } else if (command === "adopt" && values.site && !configOptionGiven) {
     const loaded = await loadSiteById(SITES_DIR, values.site);
     if (Result.isFailure(loaded)) return stop(siteErrorText(loaded.error));
     const site = loaded.value;
-    const runId = RunId.parse(values.run);
-    if (Result.isFailure(runId)) return stop(runIdErrorText(runId.error));
-    const r = await adopt(site.id, runId.value);
+    // 最新の run が途中で止まっていても、1 つ前の run に回さないのは、古い run を採用すると基準画像が古い画像に戻るため
+    let runId: RunId;
+    if (values.run === undefined) {
+      const latest = await latestRunId(site.id);
+      if (Result.isFailure(latest)) return stop(noRunsText(latest.error));
+      runId = latest.value;
+      console.log(`最新の run（${runId}）を採用します。`);
+    } else {
+      const parsed = RunId.parse(values.run);
+      if (Result.isFailure(parsed)) return stop(runIdErrorText(parsed.error));
+      runId = parsed.value;
+    }
+    const r = await adopt(site.id, runId);
     if (Result.isFailure(r)) return stop(adoptErrorText(r.error));
     console.log(`基準画像を ${r.value.adopted} 件採用し、${r.value.removed} 件外しました。この adopt を始める直前の状態は ${r.value.backup} にあります。`);
   } else if (command === "config" && positionals.length === 2 && subcommand === "check") {

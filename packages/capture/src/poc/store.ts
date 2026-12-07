@@ -1,4 +1,4 @@
-import { copyFile, cp, mkdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
@@ -95,6 +95,25 @@ export async function createRunDir(siteId: string, runId: RunId): Promise<string
 }
 
 export type RunNotFound = Readonly<{ kind: "run_not_found"; runId: RunId }>;
+export type NoRuns = Readonly<{ kind: "no_runs" }>;
+
+/** run のフォルダのうち、名前が最も新しいもの。runId は日本時間の時刻なので、名前の順が撮った順になる。 */
+export async function latestRunId(siteId: string): Result.ResultAsync<RunId, NoRuns> {
+  let entries;
+  try {
+    entries = await readdir(join(siteDir(siteId), "runs"), { withFileTypes: true });
+  } catch (e) {
+    if (isMissingFile(e)) return Result.fail({ kind: "no_runs" });
+    throw e;
+  }
+  const ids = entries.filter((d) => d.isDirectory()).map((d) => RunId.schema.safeParse(d.name)).flatMap((r) => (r.success ? [r.data] : []));
+  const latest = ids.toSorted().at(-1);
+  return latest === undefined ? Result.fail({ kind: "no_runs" }) : Result.succeed(latest);
+}
+
+export function noRunsText(_: NoRuns): string {
+  return "採用できる run がありません。先に run してください";
+}
 
 export async function readResult(siteId: string, runId: RunId): Result.ResultAsync<AdoptableRun, RunNotFound> {
   const path = join(runDir(siteId, runId), "result.json");

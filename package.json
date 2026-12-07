@@ -9,7 +9,9 @@
     "test": "node --test 'packages/*/test/**/*.test.ts' 'scripts/test/**/*.test.ts'",
     "typecheck": "tsc --noEmit",
     "check:config": "node packages/capture/src/poc/cli.ts config check",
-    "vg": "node packages/capture/src/poc/cli.ts"
+    "vg": "node packages/capture/src/poc/cli.ts",
+    "shoot": "sh -c 'if command -v caffeinate >/dev/null; then exec caffeinate -i node packages/capture/src/poc/cli.ts run \"$@\"; else exec node packages/capture/src/poc/cli.ts run \"$@\"; fi' shoot",
+    "adopt": "node packages/capture/src/poc/cli.ts adopt"
   },
   "devDependencies": {
     "@types/node": "24.19.2",
