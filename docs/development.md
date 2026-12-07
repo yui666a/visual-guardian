@@ -15,6 +15,7 @@ visual-guardian のコードを書く人とレビューする人に向けて、�
 ```sh
 pnpm install
 pnpm --filter @vg/capture exec playwright install chromium   # 初回だけ
+pnpm --filter @vg/web exec playwright install chromium       # 初回だけ（web の e2e。capture と同じ版なら何もしない）
 pnpm typecheck
 pnpm test                               # 全体で 1 分ほど。撮影のテストが Chromium を動かす
 node --test packages/shared/test/diff.test.ts   # 1 ファイルだけ
