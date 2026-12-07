@@ -19,7 +19,7 @@ test("pngSize は、pngjs が書いた PNG の IHDR から幅と高さを読む"
   assert.deepEqual(pngSize(encodePng(solid(37, 11))), { width: 37, height: 11 });
 });
 
-test("pngSize は、24 バイト未満・署名の違い・IHDR が先頭に無い・幅か高さが 0 のとき undefined を返す", () => {
+test("pngSize は、33 バイト未満・署名の違い・IHDR が先頭に無い・幅か高さが 0 のとき undefined を返す", () => {
   const png = encodePng(solid(2, 2));
   assert.equal(pngSize(png.subarray(0, 23)), undefined);
   const badSig = Buffer.from(png);
@@ -67,6 +67,8 @@ test("pngSize は、IHDR が先頭に 1 つだけで、8bit でインターレ�
   assert.equal(pngSize(pngChunks(["IHDR", ihdr(10, 20)], ["IDAT", Buffer.alloc(5)])), undefined);
   assert.equal(pngSize(pngChunks(["IHDR", ihdr(10, 20)], ["IDAT", Buffer.alloc(5)]).subarray(0, 40)), undefined);
   assert.equal(pngSize(pngChunks(["IHDR", Buffer.alloc(12)], ["IEND", Buffer.alloc(0)])), undefined);
+  // IEND の後ろにバイトがあると pngjs は例外にする
+  assert.equal(pngSize(Buffer.concat([pngChunks(["IHDR", ihdr(10, 20)], ["IEND", Buffer.alloc(0)]), Buffer.from([0])])), undefined);
 });
 
 test("parseBaselineId は、{siteId}_{env}_{role}_{viewport}_{pageKey} を分け、形が違えば undefined を返す", () => {
@@ -120,6 +122,7 @@ test("missingFromBefore は、今回の urls に無い「前」のページと�
 });
 
 test("planPage: 毎日の見守りは、retired でない基準画像があれば比べ、無いか retired だけなら new にする", () => {
+  assert.deepEqual(planPage("daily", undefined, { kind: "baseline", baseline: baseline("/a", { version: 0 }) }), { kind: "compare_baseline", baselineVersion: 0 });
   assert.deepEqual(planPage("daily", undefined, { kind: "baseline", baseline: baseline("/a", { version: 3 }) }), { kind: "compare_baseline", baselineVersion: 3 });
   assert.deepEqual(planPage("daily", undefined, { kind: "baseline", baseline: baseline("/a", { retired: true }) }), { kind: "new" });
   assert.deepEqual(planPage("daily", undefined, { kind: "baseline", baseline: undefined }), { kind: "new" });

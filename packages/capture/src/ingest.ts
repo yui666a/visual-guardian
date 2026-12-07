@@ -48,7 +48,8 @@ export function pngSize(bytes: Uint8Array): Readonly<{ width: number; height: nu
     const length = view.getUint32(off);
     const type = typeAt(off);
     if (type === "IHDR") return undefined;
-    if (type === "IEND") return { width, height };
+    // IEND の後ろにバイトがあると pngjs は例外にするので、ちょうどファイルの終わりで閉じるものだけを通す
+    if (type === "IEND") return length === 0 && off + 12 === bytes.length ? { width, height } : undefined;
     off += 12 + length;
   }
 }
@@ -299,7 +300,8 @@ export function artifactsBucketApi(bucket: ArtifactsGcsBucket, sleep: (ms: numbe
 
 export const readBucketApi = (bucket: GcsBucketLike): Pick<CaptureBucket, "read"> => ({ read: captureBucketApi(bucket).read });
 
-export type ShardFailure = Readonly<{ kind: "shard_failed"; error: ShardError; detail: string }>;
+/** stack は予想していない例外のときだけ付け、ログにだけ出す */
+export type ShardFailure = Readonly<{ kind: "shard_failed"; error: ShardError; detail: string; stack?: string }>;
 const shardFailure = (error: ShardError, detail: string): Result.Result<never, ShardFailure> => Result.fail({ kind: "shard_failed", error, detail });
 
 /** 取り込んだシャードに書くもの。discarded はフェンスで捨てられた（何も書かずに終える） */
@@ -344,7 +346,10 @@ async function ingestTask(deps: IngestDeps, args: readonly string[], env: Readon
     deps.log("ingest_bad_run", { severity: "ERROR", runId, error: run === undefined ? "run がありません" : z.prettifyError(run.error) });
     return 1;
   }
-  if (run.data.state !== "active") return 0;
+  if (run.data.state !== "active") {
+    deps.log("ingest_run_not_active", { severity: "INFO", runId, state: run.data.state });
+    return 0;
+  }
   const ingestShards = run.data.ingestShards;
   if (ingestShards === undefined) {
     deps.log("ingest_bad_run", { severity: "ERROR", runId, error: "ingestShards がありません" });
@@ -359,7 +364,7 @@ async function ingestTask(deps: IngestDeps, args: readonly string[], env: Readon
   }
   const waited = await waitIngestExecution(deps, runId, execution);
   if (Result.isFailure(waited)) {
-    deps.log("ingest_not_mine", { severity: waited.error.kind === "timeout" ? "ERROR" : "INFO", runId, shard, ...waited.error });
+    deps.log(waited.error.kind === "timeout" ? "ingest_wait_timeout" : "ingest_not_mine", { severity: waited.error.kind === "timeout" ? "ERROR" : "INFO", runId, shard, ...waited.error });
     return waited.error.kind === "timeout" ? 1 : 0;
   }
   const fence: IngestFence = { runId, execId, ingestExecution: execution, shard };
@@ -368,7 +373,7 @@ async function ingestTask(deps: IngestDeps, args: readonly string[], env: Readon
   try {
     outcome = await ingestShard(deps, { runId, run: run.data, siteId, fence, limits });
   } catch (e) {
-    outcome = shardFailure("ingest_failed", messageOf(e));
+    outcome = Result.fail({ kind: "shard_failed", error: "ingest_failed", detail: messageOf(e), ...(e instanceof Error && e.stack !== undefined ? { stack: e.stack } : {}) });
   }
   let failure: ShardFailure;
   if (Result.isSuccess(outcome)) {
@@ -377,7 +382,8 @@ async function ingestTask(deps: IngestDeps, args: readonly string[], env: Readon
       return 0;
     }
     try {
-      return await writeShard(deps, fence, outcome.value.shard, undefined);
+      await writeShard(deps, fence, outcome.value.shard, undefined);
+      return 0;
     } catch (e) {
       // 成功を書けなかったシャードを書かないまま終えると、finalize が理由の無い取り込みの失敗として数えるので、理由を付けて 1 回だけ書き直す。
       // コミットが済んだ後に例外が返った場合も書き直すので、ok を失敗で上書きしうるが、変化を見逃す側には倒れないので確かめ直さない
@@ -386,19 +392,21 @@ async function ingestTask(deps: IngestDeps, args: readonly string[], env: Readon
   } else {
     failure = outcome.error;
   }
-  return writeShard(deps, fence, { status: "failed", ingest: "failed", error: failure.error, workflowExecution: execId }, failure);
+  await writeShard(deps, fence, { status: "failed", ingest: "failed", error: failure.error, workflowExecution: execId }, failure);
+  return 0;
 }
 
 /** shard_failed は書けたときだけ出す（フェンスで捨てられたときは、先に後始末が run を終えているので、アラートにしない） */
-async function writeShard(deps: IngestDeps, fence: IngestFence, data: IngestedShard, failure: ShardFailure | undefined): Promise<number> {
+async function writeShard(deps: IngestDeps, fence: IngestFence, data: IngestedShard, failure: ShardFailure | undefined): Promise<void> {
   const written = await fencedWriteShard(deps, fence, data);
   const at = { runId: fence.runId, shard: fence.shard };
   if (Result.isFailure(written)) {
     deps.log("ingest_discarded", { severity: "INFO", ...at, ...(failure === undefined ? {} : { error: failure.error, detail: failure.detail }) });
-    return 0;
+    return;
   }
-  if (failure !== undefined) deps.log("shard_failed", { severity: "ERROR", ...at, error: failure.error, detail: failure.detail });
-  return 0;
+  if (failure !== undefined) {
+    deps.log("shard_failed", { severity: "ERROR", ...at, error: failure.error, detail: failure.detail, ...(failure.stack === undefined ? {} : { stack: failure.stack }) });
+  }
 }
 
 type ShardContext = Readonly<{ runId: string; run: IngestRun; siteId: string; fence: IngestFence; limits: IngestLimits }>;
@@ -476,6 +484,7 @@ type EnumsCovered = [
 
 const prevResultSchema = z.object({
   status: resultStatusSchema,
+  baselineVersion: z.number().int().optional(),
   images: z.object({ shot: z.string().optional() }),
   firstSeenAt: z.instanceof(Timestamp),
 });
@@ -490,7 +499,7 @@ const PREV_RUNS_SCAN = 10;
 
 type CarrySource = Readonly<{ runId: string; decisions: readonly VisualDecision[] }>;
 
-/** 持ち越しの比べる相手の run。今回より前に始まった、集計を終えた最新の毎日の見守りで、そのシャードを取り込めたもの */
+/** 持ち越しの比べる相手の run。今回より前に始まった、集計を終えた最新の毎日の見守り。そのシャードを取り込めていなければ、さかのぼらずに持ち越さない */
 async function findCarrySource(db: Firestore, run: IngestRun, siteId: string): Promise<CarrySource | undefined> {
   const snap = await db.collection("runs")
     .where("kind", "==", "daily").where("siteIds", "array-contains", siteId).where("startedAt", "<", run.startedAt)
@@ -500,12 +509,22 @@ async function findCarrySource(db: Firestore, run: IngestRun, siteId: string): P
   const shard = await prev.ref.collection("shards").doc(shardId(siteId, run.env)).get();
   const s = prevShardSchema.parse(shard.data() ?? {});
   if (s.status !== "ok" || s.ingest !== "ok") return undefined;
-  const approvals = await db.collection("approvals").where("runId", "==", prev.id).get();
+  // siteId でも絞るのは、別のサイトの承認の文書の崩れで、このシャードを取り込めなくしないため（等価の条件だけなので複合インデックスは要らない）
+  const approvals = await db.collection("approvals").where("runId", "==", prev.id).where("siteId", "==", siteId).get();
   const decisions = approvals.docs.flatMap((d) => {
     const a = approvalDocSchema.parse(d.data());
     return a.resultId === undefined ? [] : [{ resultId: a.resultId, scope: a.scope, decision: a.decision, atMillis: a.at.toMillis() }];
   });
   return { runId: prev.id, decisions };
+}
+
+/** デコードできることを確かめる。デコードした画像はこの関数の中だけで持つ */
+function assertDecodes(png: Buffer, id: string): void {
+  try {
+    decodePng(png);
+  } catch (e) {
+    throw new Error(`${id} の画像をデコードできません: ${messageOf(e)}`);
+  }
 }
 
 /** 2 枚の PNG を比べる。デコードした画像はこの関数の中だけで持つ */
@@ -608,6 +627,8 @@ async function ingestShot(deps: IngestDeps, ctx: ShotContext): Promise<Result.Re
       case "captured":
       case "new":
         status = plan.kind;
+        // new は承認で基準画像に、captured は「後」の比較元になるので、デコードできない画像を写さない（後の取り込みが毎回落ちるため）
+        if (shot !== undefined && plan.kind !== "unconfirmed") assertDecodes(shot, id);
         await putShot();
         break;
       case "compare_before":
@@ -628,7 +649,7 @@ async function ingestShot(deps: IngestDeps, ctx: ShotContext): Promise<Result.Re
         compared = { regions: capRegions(result.regions), heightDelta: shotSize.height - bs.height, widthDelta: shotSize.width - bs.width };
         if (run.kind === "daily") {
           if (carry === "unread") carry = await findCarrySource(deps.db, run, siteId);
-          carried = await carriedChange(deps, carry, id, shot, site.threshold, fits);
+          carried = await carriedChange(deps, carry, id, plan.kind === "compare_baseline" ? plan.baselineVersion : undefined, shot, site.threshold, fits);
         }
         // 画像を添付するのは毎日の見守りの通知だけ（spec §5.7）
         const rendered = renderDiff(shot, result.regions, run.kind === "daily" && site.notify && carried === undefined);
@@ -747,14 +768,17 @@ async function createResult(deps: IngestDeps, fence: IngestFence, id: string, do
   throw new Error(`runs/${fence.runId}/results/${id} を作れません（${created.error.kind}）`);
 }
 
-/** 前回の同じ結果が未承認の changed で、今回の画像が前回の画像と同じなら、前回の変化を持ち越す */
+/**
+ * 前回の同じ結果が、同じ版の基準画像に対する未承認の changed で、今回の画像が前回の画像と同じなら、前回の変化を持ち越す。
+ * 版も同じことを求めるのは、あいだの承認で基準画像が変わった後に同じ崩れが戻ったときを、新しい変化として知らせるため
+ */
 async function carriedChange(
-  deps: IngestDeps, source: CarrySource | undefined, id: string, shot: Buffer, threshold: SiteConfig["threshold"], fits: FitsLimits,
+  deps: IngestDeps, source: CarrySource | undefined, id: string, baselineVersion: number | undefined, shot: Buffer, threshold: SiteConfig["threshold"], fits: FitsLimits,
 ): Promise<Readonly<{ runId: string; firstSeenAt: Timestamp }> | undefined> {
   if (source === undefined) return undefined;
   const snap = await deps.db.collection("runs").doc(source.runId).collection("results").doc(id).get();
   const prev = snap.exists ? prevResultSchema.parse(snap.data()) : undefined;
-  if (prev === undefined || !shouldCompareCarry(prev.status, id, source.decisions) || prev.images.shot === undefined) return undefined;
+  if (prev === undefined || prev.baselineVersion !== baselineVersion || !shouldCompareCarry(prev.status, id, source.decisions) || prev.images.shot === undefined) return undefined;
   // GCS の例外は「読めない」に含めず、シャードの取り込みの失敗にする（失敗の側に倒れ、変化は見逃さない）
   const got = await deps.artifacts.read(prev.images.shot, IMAGE_MAX_BYTES);
   // 前回の画像が期限で消えたなどで読めなければ、新しい変化として知らせる（見逃す側に倒さない）

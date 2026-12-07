@@ -707,13 +707,13 @@ emulatorTest("基準画像の文書があるのに画像が読めなければ、
 });
 
 const PREV = "daily-20251231-1";
-async function seedPrev(db: Firestore, h: Harness, prevPng: Buffer | undefined, over: Readonly<{ shardStatus?: string; state?: string; status?: string }> = {}) {
+async function seedPrev(db: Firestore, h: Harness, prevPng: Buffer | undefined, over: Readonly<{ shardStatus?: string; state?: string; status?: string; baselineVersion?: number }> = {}) {
   await seed(db, { runId: PREV, state: over.state ?? "notified", extra: { startedAt: Timestamp.fromDate(new Date("2025-12-31T00:00:00Z")) } });
   await db.collection("locks").doc("s1_prod").delete();
   await db.collection("runs").doc(PREV).collection("shards").doc("s1_prod").set({ status: over.shardStatus ?? "ok", ingest: "ok" });
   const shot = artifactImagePath("public", PREV, EXEC, refOf("s1", "/b"), "shot");
   await db.collection("runs").doc(PREV).collection("results").doc(idOf("s1", "/b")).set({
-    status: over.status ?? "changed", images: { shot }, firstSeenAt: Timestamp.fromDate(new Date("2025-12-30T00:00:00Z")),
+    status: over.status ?? "changed", images: { shot }, baselineVersion: over.baselineVersion ?? 1, firstSeenAt: Timestamp.fromDate(new Date("2025-12-30T00:00:00Z")),
   });
   if (prevPng !== undefined) h.artifacts.objects.set(shot, { bytes: prevPng });
 }
@@ -754,11 +754,11 @@ emulatorTest("今回の画像が前回の画像と違えば、新しい変化と
   await notCarried(db, h);
 });
 
-emulatorTest("前回の見た目の最新の判断が承認なら、持ち越さない（差し戻しなら持ち越す）", async (db) => {
+emulatorTest("前回の見た目の最新の判断が承認なら、持ち越さない", async (db) => {
   const h = harness(db);
   await seedPrev(db, h, markedPng(100, 100));
-  await db.collection("approvals").doc("a1").set({ runId: PREV, resultId: idOf("s1", "/b"), scope: "visual", decision: "reject", at: Timestamp.fromMillis(1) });
-  await db.collection("approvals").doc("a2").set({ runId: PREV, resultId: idOf("s1", "/b"), scope: "visual", decision: "approve", at: Timestamp.fromMillis(2) });
+  await db.collection("approvals").doc("a1").set({ runId: PREV, siteId: "s1", resultId: idOf("s1", "/b"), scope: "visual", decision: "reject", at: Timestamp.fromMillis(1) });
+  await db.collection("approvals").doc("a2").set({ runId: PREV, siteId: "s1", resultId: idOf("s1", "/b"), scope: "visual", decision: "approve", at: Timestamp.fromMillis(2) });
   await seedChangedToday(db, h, markedPng(100, 100));
   await notCarried(db, h);
 });
@@ -766,14 +766,15 @@ emulatorTest("前回の見た目の最新の判断が承認なら、持ち越さ
 emulatorTest("前回の見た目の最新の判断が差し戻しなら、同じ変化を持ち越す", async (db) => {
   const h = harness(db);
   await seedPrev(db, h, markedPng(100, 100));
-  await db.collection("approvals").doc("a1").set({ runId: PREV, resultId: idOf("s1", "/b"), scope: "visual", decision: "approve", at: Timestamp.fromMillis(1) });
-  await db.collection("approvals").doc("a2").set({ runId: PREV, resultId: idOf("s1", "/b"), scope: "visual", decision: "reject", at: Timestamp.fromMillis(2) });
+  await db.collection("approvals").doc("a1").set({ runId: PREV, siteId: "s1", resultId: idOf("s1", "/b"), scope: "visual", decision: "approve", at: Timestamp.fromMillis(1) });
+  await db.collection("approvals").doc("a2").set({ runId: PREV, siteId: "s1", resultId: idOf("s1", "/b"), scope: "visual", decision: "reject", at: Timestamp.fromMillis(2) });
   await seedChangedToday(db, h, markedPng(100, 100));
   assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
   assert.equal((await result(db, idOf("s1", "/b")))?.["carriedFrom"], PREV);
 });
 
 for (const [name, over, png] of [
+  ["前回の変化が別の版の基準画像に対するものだった（あいだの承認で基準画像が変わった）", { baselineVersion: 2 }, markedPng(100, 100)],
   ["前回のシャードが ok でない", { shardStatus: "failed" }, markedPng(100, 100)],
   ["前回の run が集計を終えていない", { state: "active" }, markedPng(100, 100)],
   ["前回の画像が読めない", {}, undefined],
@@ -1070,7 +1071,7 @@ for (const [name, setup] of [
   });
 }
 
-// ---- 全体レビューで足したもの ----
+// ---- 細工した画像と、失敗の経路 ----
 
 emulatorTest("2 つ目の IHDR やインターレースを持つ撮影画像は、デコードせずにシャードを ingest_failed にする", async (db) => {
   for (const [runId, png] of [["r-2ihdr", headerOnlyPng(10, 10, { extraIhdr: true })], ["r-interlace", headerOnlyPng(10, 10, { interlace: 1 })]] as const) {
@@ -1175,4 +1176,35 @@ emulatorTest("比較元は設定の高さの上限では確かめず、設定を
   const r = await result(db, idOf("s1", "/"));
   assert.equal(r?.["status"], "changed");
   assert.equal(r?.["heightDelta"], -1_500);
+});
+
+emulatorTest("形は通るがデコードできない画像は、new として写さず ingest_failed にする（承認で基準画像にさせない）", async (db) => {
+  await seed(db);
+  const h = harness(db);
+  const broken = Buffer.from(solidPng(10, 10));
+  broken[broken.length - 20] ^= 0xff;
+  putJson(h.capture, manifestPathOf("s1"), okManifest("s1", ["/"]));
+  putShot(h, "s1", "/", broken);
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  assert.equal((await shardDoc(db, "s1_prod"))?.["error"], "ingest_failed");
+  assert.equal(h.artifacts.objects.size, 0);
+  assert.ok(typeof failedEvents(h)[0]?.fields["stack"] === "string");
+});
+
+emulatorTest("待っている途中で別の実行名が書かれたら、何も書かずに 0 で終わる", async (db) => {
+  await seed(db, { ingestExecution: null });
+  const h = harness(db, {
+    sleep: async () => { await db.collection("runs").doc(RUN).update({ ingestExecution: "vg-ingest-other" }); },
+  });
+  putJson(h.capture, manifestPathOf("s1"), okManifest("s1", ["/"]));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  assert.equal(h.capture.reads.size, 0);
+  assert.equal(await shardDoc(db, "s1_prod"), undefined);
+});
+
+emulatorTest("task の番号が巨大でも、件数以上として何もせずに 0 で終わる", async (db) => {
+  await seed(db);
+  const h = harness(db);
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv("99999999999999999999")), 0);
+  assert.equal(h.capture.reads.size, 0);
 });

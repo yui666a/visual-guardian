@@ -30,7 +30,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 テスト用の共通部品（Firestore emulator の接続を作る `packages/shared/test/emulator.ts`）は、ほかのパッケージのテストから相対パスで import してよい。`exports` に出すと、本番のコードからも import できてしまうためである。
 
 - `packages/shared`：撮影ジョブ・取り込み・画面で共通に使うもの
-- `packages/capture`：ブラウザを動かす撮影。`src/poc/` は POC のコマンド（`pnpm vg`）だけが使うもの
+- `packages/capture`：ブラウザを動かす撮影と、その出力の取り込み（`ingest.ts`。ブラウザは使わず Firestore と GCS を読み書きする）。`src/poc/` は POC のコマンド（`pnpm vg`）だけが使うもの
 - `packages/web`：画面
 - ルートの `scripts/`：デプロイ担当が手元で使う道具（`deploy.sh`・`build-base.sh` と、それが呼ぶ `deploy-firestore.ts`）。テストは `scripts/test/` に置く。パッケージではないので、道具は実行時に `@vg/shared` を import しない（型と、テストでの値の照合だけに使う）。パッケージの中の道具（計測など）は `packages/<名前>/scripts/` に置く
 

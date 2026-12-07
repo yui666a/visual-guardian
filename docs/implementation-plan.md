@@ -158,7 +158,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
      - `missing` と 50% の確認（§5.2-1）も、ここで行います。毎日の見守りで、集めた URL に無い基準画像（`retired` を除く）が、そのサイト・環境の基準画像の 50% を超えるシャードは、`status: sitemap_failed`（`error: sitemap_shrunk`）にして `missing` を作りません。`acceptShrink: true` の run では、この確認を飛ばして `missing` を作ります。
      - 確認待ちの持ち越し（3.1）も、ここで判定します。
      - 保存する画像（3.2）を capture バケットから artifacts に写し、results を `create()` します。写すときは `contentType` を明示します（png は `image/png`、ndjson は `application/x-ndjson`）。GCS は本文を指定せずに写すと元のメタデータを引き継ぐので、撮影ジョブが付けた型（`text/html` など）をそのまま使わないためです（https://docs.cloud.google.com/storage/docs/json_api/v1/objects/rewrite ）。
-     - 通知に添付する画像（赤枠の周りを切り出して縮小したもの。§5.7）も、ここで作って artifacts に `notify.png`（結果ごとに 1 枚）として置き、results の `images.notify` にパスを書きます。finalize は画像を扱わず、通知のときはこれを添付するだけです。
+     - 通知に添付する画像（赤枠の周りを切り出して縮小したもの。§5.7）も、ここで作って artifacts に `notify.png`（毎日の見守りで、`notify: true` のサイトの、持ち越していない `changed` の結果ごとに 1 枚）として置き、results の `images.notify` にパスを書きます。finalize は画像を扱わず、通知のときはこれを添付するだけです。
    - シャードが `status: prereject` のとき（リリース前チェックの版の確認で、撮らずに終わった。記録した実行名のフォルダの `manifest.json` だけで判断する）は、run が `release-before`・`release-after` でシャードが 1 つの場合に限り、集計の代わりに、run を `state: rejected`・`rejectReason` をそのシャードの `error` にする書き込みと、自分のロックの削除を、同じトランザクションで行って終わります。撮影していないので、判定の対象にはなりません（§5.6-2）。
    - 撮影ジョブが落ちたシャード（`manifest.json` が無い、検証で取り込まなかった、`ingestShards` に入っていて `ingest` が書かれていない）があれば、`event="shard_failed"` のログを出します。`busy`・`sitemap_failed`・`version_changed` では出しません（§7）。`version_changed` のシャードは、押した本人あてに投稿します（開発者どうしの操作の重なりで起きるため）。`lock_check_failed` のシャードは `event="lock_check_failed"` を出します。
    - `status: ok` ではないシャード（`manifest.json` が無いシャードを含む）は、results を作らず、shards から「確認できなかった」（撮影ジョブの失敗・別のチェックが実行中・ロックの状態を確かめられなかった・サイトマップを取得できなかった）として集計します。
@@ -574,7 +574,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
   - 承認・差し戻しは 3.1「承認と監査ログ」の手順で書く。トランザクションの後に `{"severity":"NOTICE","event":"approval","auditId":...}` を stdout に出し、`auditPending` を外す。check-daily の出し直し（2.4）もここで作る
   - 状態を変える POST は、`Origin` ヘッダーが画面自身の origin と一致しなければ 403 を返す。自分の origin は `https://` と `Host` ヘッダーから組み立てる（`run.app` の URL が 2 系統あるため。§5.8）
   - Terraform: IAP、監査ログのバケットと sink
-  - `notify.ts`: 新しい変化の画像を最大 3 枚添付する（`POST /api/v4/files` → `POST /api/v4/posts`）。添付する画像は、ingest が作った切り出し画像（赤枠の領域の外接矩形（帯でない領域があれば、画像の高さ全体を覆いうる帯を除く）に 100px の余白を付け、差分画像の範囲に詰めてから切り出し、長辺 2,000px 以下に縮小したもの。`pngjs` で切り出し、縮小は最近傍の間引き。2.1-5）を使う。全画面は結果画面で見せる（§5.7）。`/files` が失敗したら、画像なしのテキストだけで投稿する。それも失敗したら `mattermost_post_failed` を出す。結果画面へのリンクを付ける。持ち越した確認待ちは 1 行にまとめる
+  - `notify.ts`: 新しい変化の画像を最大 3 枚添付する（`POST /api/v4/files` → `POST /api/v4/posts`）。添付する画像は、ingest が作った切り出し画像（赤枠の領域の外接矩形（帯でない領域があれば帯を除く。右の帯は画像の高さ全体を覆いうるため）に 100px の余白を付け、差分画像の範囲に詰めてから切り出し、長辺 2,000px 以下に縮小したもの。`pngjs` で切り出し、縮小は最近傍の間引き。2.1-5）を使う。全画面は結果画面で見せる（§5.7）。`/files` が失敗したら、画像なしのテキストだけで投稿する。それも失敗したら `mattermost_post_failed` を出す。結果画面へのリンクを付ける。持ち越した確認待ちは 1 行にまとめる
   - `web/test/e2e.test.ts`: Firestore emulator に固定のデータを入れ、web をローカルで起動して、Playwright で操作する。IAP の JWT は、テスト用の鍵で署名したものを使う（検証に使う公開鍵を環境変数で差し替える）。確かめることは次のとおり
     - 承認すると、基準の版が上がる
     - 2 つのタブから同じ結果を承認すると、片方が「古くなりました」になる
