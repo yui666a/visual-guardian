@@ -132,7 +132,7 @@ data/<siteId>/
 
 - `pageKey` は、直列化した URL の SHA-256 の先頭 32 桁（16 進）とする。
 - `runId` は JST の開始時刻 `YYYYMMDD-HHmmss` とする。同じ秒に 2 回起動したときは、後の実行がフォルダの作成で失敗して終わる。
-- 基準画像は、`adopt` のコマンドで実行を指定して採用する。`new` と `changed` の画像を基準画像にし、`missing` の基準画像を外す。`unchanged` と `unconfirmed` は変えない。サイトマップを取得できなかった実行は採用できない。採用の直前に、その時点の `baselines/` と `baselines.json` を `baselines.bak-<採用の時刻>/` に写す。同じ run を 2 回採用しても基準画像は同じ結果になり、退避も別の名前になるので、二度押しは拒まない。POC は 1 人が手元で使うので、ページごとの承認や、採用の取り消しのコマンドは作らない（戻すときは `baselines.bak-<時刻>/` を手で戻す。手順は README に書く）。
+- 基準画像は、`adopt` のコマンドで実行を指定して採用する。実行を省くと名前が最も新しい実行を採り、それが途中で止まっていれば 1 つ前に回さずに止まる（古い実行を採用すると基準画像が古い画像に戻るため）。`new` と `changed` の画像を基準画像にし、`missing` の基準画像を外す。`unchanged` と `unconfirmed` は変えない。サイトマップを取得できなかった実行は採用できない。採用の直前に、その時点の `baselines/` と `baselines.json` を `baselines.bak-<採用の時刻>/` に写す。同じ run を 2 回採用しても基準画像は同じ結果になり、退避も別の名前になるので、二度押しは拒まない。POC は 1 人が手元で使うので、ページごとの承認や、採用の取り消しのコマンドは作らない（戻すときは `baselines.bak-<時刻>/` を手で戻す。手順は README に書く）。
 
 ### 3.6 結果の画面と通知
 
@@ -153,13 +153,13 @@ data/<siteId>/
 
 ```
 pnpm --filter @vg/capture exec playwright install chromium   # 初回だけ
-pnpm vg run --site corphp               # 撮って比べ、report.html を作り、通知する
-pnpm vg adopt --site corphp --run 20261103-090000
+pnpm shoot --site corphp                # 撮って比べ、report.html を作り、通知する（pnpm vg run の短い書き方）
+pnpm adopt --site corphp                # 最新の run を基準画像にする（--run <runId> で指定もできる）
 pnpm check:config                       # config/sites の *.yaml と、あれば config/mattermost-users.yaml を検証する（v1 の pnpm vg config check と同じ）
 ```
 
 - Node は 24.12 以上（`engines` に書く。型ストリップと `path.matchesGlob` が stable になった版）。パッケージ管理は pnpm で、`pnpm-workspace.yaml` の `minimumReleaseAge` で公開から 1 週間経っていない版を入れない。
-- 1 回の run は数十分かかる。Mac では `caffeinate -i pnpm vg run --site corphp` でスリープを止める。
+- 1 回の run は数十分かかる。`pnpm shoot` は、`caffeinate` があれば（macOS）それでスリープを止めて撮る。
 - 導入の手順、`baselines.bak-<時刻>/` からの戻し方、退避が adopt のたびに基準画像の全体を写すので容量が増えることは `README.md` に書く。
 
 ## 4. 技術の選択

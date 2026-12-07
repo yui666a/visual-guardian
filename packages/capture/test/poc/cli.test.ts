@@ -72,6 +72,31 @@ test("採用できたら、件数と、採用を始める直前の状態の場�
   assert.equal(r.status, 0);
 });
 
+test("--run を省くと、名前が最も新しい run を採用し、どの run かを出す", async (t) => {
+  const cwd = await siteWithRun(t, completed);
+  // 古い run と、run ではないもの（runId の形でない名前、ファイル）は選ばない
+  await mkdir(join(cwd, "data/fx/runs/20261102-235959"), { recursive: true });
+  await mkdir(join(cwd, "data/fx/runs/backup-tmp-1"), { recursive: true });
+  await writeFile(join(cwd, "data/fx/runs/20991231-235959"), "");
+  const r = start(cwd, ["adopt", "--site", "fx"]);
+  assert.match(r.stdout, /^最新の run（20261103-090000）を採用します。\n基準画像を 1 件採用し、0 件外しました。/);
+  assert.equal(r.status, 0);
+});
+
+test("--run を省いて、最新の run が途中で止まっていれば、1 つ前の run を採用せずに止まる", async (t) => {
+  const cwd = await siteWithRun(t, completed);
+  await mkdir(join(cwd, "data/fx/runs/20261104-090000"), { recursive: true });
+  const r = start(cwd, ["adopt", "--site", "fx"]);
+  assert.match(r.stderr, /^止まりました: run が無いか、途中で止まっています（result\.json がありません）: 20261104-090000\n$/);
+  assert.equal(r.status, 1);
+});
+
+test("--run を省いて、run が 1 つも無ければ、理由だけを出す", async (t) => {
+  const cwd = await siteWithRun(t);
+  await rm(join(cwd, "data"), { recursive: true });
+  assertRefused(start(cwd, ["adopt", "--site", "fx"]), /^止まりました: 採用できる run がありません。先に run してください\n$/);
+});
+
 test("採用する runId の形が違えば、理由だけを出す", async (t) => {
   assertRefused(start(await siteWithRun(t, completed), ["adopt", "--site", "fx", "--run", "r"]), /^止まりました: runId が不正です: r\n$/);
 });
@@ -157,7 +182,7 @@ test("run と adopt に config のオプション（--sites・--users・--out）
 });
 
 test("コマンドや引数が足りなければ、使い方を出して終了コード 2", async (t) => {
-  const r = start(await workDir(t), ["adopt", "--site", "fx"]);
+  const r = start(await workDir(t), ["adopt"]);
   assert.match(r.stderr, /^使い方:/);
   assert.equal(r.status, 2);
 });
