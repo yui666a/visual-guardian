@@ -169,7 +169,7 @@ done
 
 3 つ目と 4 つ目の組に届く主体は、`vg-tf-admin`（owner）、サービスエージェント、組織管理者として認められた主体だけであることを確かめます。ロールの名前（`roles/iap.admin`・`roles/iam.securityAdmin` など）では判断せず、この組の権限に届くほかの主体が出たら、組織管理者に確かめます。
 - 3 つ目の組: IAP・ログビュー・managed folder のポリシーを書き換える権限。この 3 つは分析の対象外で、Terraform が次の apply で戻すまでのあいだ、書き換えた付与が効くためです。`run.services.setIamPolicy`・`run.services.update` は `vg-web` を IAP の外に開けられる（invoker の付与、`iap_enabled` の切り替え）ため、`logging.sinks.delete` は監査ログの sink を消せる（次の apply まで行が `vg-audit` に入らない）ためです
-- 4 つ目の組: IAP の設定を変える権限。OAuth のクライアントや外部 ID に替えると、組織外のアカウントを画面に通せるためです。IAP の設定は Terraform で決めていないので、変えられた設定は apply でも戻りません（今の値は「Policy Analyzer で見えないもの」で見ます）。組織・フォルダの段の設定を変える権限（`iap.organizations.updateSettings`・`iap.folders.updateSettings`）はこの問いに出ないので、フォルダの `setIamPolicy` と同じく組織管理者の信頼の範囲として扱います
+- 4 つ目の組: IAP の設定を変える権限。OAuth のクライアント、外部 ID、Workforce Identity Federation に替えると、組織外のアカウントを画面に通せるためです。IAP の設定は Terraform で決めていないので、変えられた設定は apply でも戻りません（今の値は「Policy Analyzer で見えないもの」で見ます）。組織・フォルダの段の設定を変える権限（`iap.organizations.updateSettings`・`iap.folders.updateSettings`）はこの問いに出ないので、フォルダの `setIamPolicy` と同じく組織管理者の信頼の範囲として扱います
 
 運用チームは、2 つ目の組の最後の 4 つと 3 つ目・4 つ目の組のどの権限にも出ません（`logging.viewer` は `logging.views.access` を含まず、`vg-audit` のビューと IAP への付与は分析の対象外で、運用チームのロールは `setIamPolicy`・`updateSettings`・`run.services.update`・`logging.sinks.delete` を含まないため）。出たら、付与を確かめます。
 
@@ -191,7 +191,7 @@ for r in iap_web iap_web/cloud_run-asia-northeast1; do
   printf 'Authorization: Bearer %s\n' "$T" | curl -sS --fail-with-body -X POST -H @- -H 'Content-Type: application/json' -d '{}' \
     "https://iap.googleapis.com/v1/projects/$N/$r:getIamPolicy"
 done
-for r in projects/$N projects/$N/iap_web projects/$N/iap_web/cloud_run-asia-northeast1 projects/$N/iap_web/cloud_run-asia-northeast1/services/vg-web; do
+for r in projects/vg-example-123456 projects/$N/iap_web projects/$N/iap_web/cloud_run-asia-northeast1 projects/$N/iap_web/cloud_run-asia-northeast1/services/vg-web; do
   echo "== settings $r"
   printf 'Authorization: Bearer %s\n' "$T" | curl -sS --fail-with-body -H @- \
     "https://iap.googleapis.com/v1/$r:iapSettings"
@@ -205,7 +205,7 @@ gcloud projects get-iam-policy vg-example-123456 --format='json(auditConfigs)' $
 ```
 
 - IAP: 2 つの応答とも `etag` があり、`bindings` と `error` が無いこと（curl がエラーで止まったら、確認できていません）。プロジェクトの全てのウェブサービスと、リージョンの全ての Cloud Run の段の付与は、下の `vg-web` に継承されるためです。この段は、プロジェクトの IAM のポリシーとは別物です（https://docs.cloud.google.com/iap/docs/managing-access ）
-- IAP の設定（`== settings` の 4 つ。上の段の設定は下の段に継承されるため、プロジェクトの段から読みます。組織・フォルダの段は、4 つ目の組と同じく組織管理者の信頼の範囲として読みません）: `accessSettings` に、組織外の利用者を通す設定（OAuth のクライアントの `oauthSettings`、外部 ID の `gcipSettings`、Workforce Identity Federation の `workforceIdentitySettings`・`identitySources`）が無いこと（Google 管理の OAuth クライアントのまま、組織のアカウントだけを通すため。https://docs.cloud.google.com/iap/docs/reference/rest/v1/IapSettings ）。curl がエラーで止まったら、確認できていません。プロジェクトの段がプロジェクト番号の形を受け付けないときは、そこだけ `projects/vg-example-123456` に替えます
+- IAP の設定（`== settings` の 4 つ。上の段の設定は下の段に継承されるため、プロジェクトの段から読みます。組織・フォルダの段は、4 つ目の組と同じく組織管理者の信頼の範囲として読みません）: `accessSettings` に、組織外の利用者を通す設定（OAuth のクライアントの `oauthSettings`、外部 ID の `gcipSettings`、Workforce Identity Federation の `workforceIdentitySettings`・`identitySources`）が無いこと（Google 管理の OAuth クライアントのまま、組織のアカウントだけを通すため。https://docs.cloud.google.com/iap/docs/reference/rest/v1/IapSettings ）。あわせて、`corsSettings.allowHttpOptions` が true でないこと（true だと、認証を通らない OPTIONS のリクエストが `vg-web` に届くため）。curl がエラーで止まったら、確認できていません（プロジェクトの段は公式の例に合わせてプロジェクト ID で読みます。https://docs.cloud.google.com/iap/docs/customizing ）
 - managed folder: capture のバケットに `<サイト>/in/` と `<サイト>/out/` だけがあり、ほかのバケットには無いこと（どのバケットも UBLA なので、managed folder の付与が効き、Terraform も Policy Analyzer も見ないため）。ほかのフォルダがあれば、`gcloud storage managed-folders get-iam-policy gs://<バケット>/<フォルダ> $I` で付与を見て、組織管理者に確かめます（上のフォルダのポリシーは、名前の接頭辞が一致するオブジェクトに効くため）
 - ログビュー: `_AllLogs` だけであること
 - 監査の設定: `iam.googleapis.com` の `DATA_READ` だけで、`exemptedMembers` が無いこと。監査の設定はプロジェクト・祖先・`allServices` の和集合で決まり、Terraform が決めるのは `iam.googleapis.com` だけなので、`allServices` に除外を足されても apply で戻らないためです。このコマンドで見えるのはプロジェクトの設定だけです。組織とフォルダの設定の除外は、組織管理者の信頼の範囲として扱います
