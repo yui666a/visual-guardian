@@ -84,6 +84,16 @@ variable "ops_group" {
   }
 }
 
+variable "users_group" {
+  description = "画面を使う利用者のグループ（group:<メール>）。招待でしか入れない組織のグループにする"
+  type        = string
+  validation {
+    # 先頭だけを見ないのは、group: だけの値や空白の混じった値が plan を通り、apply の IAP の付与で止まるため
+    condition     = can(regex("^group:[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\\.[A-Za-z]+$", var.users_group))
+    error_message = "users_group は group:<グループのメール> の形にしてください。"
+  }
+}
+
 variable "deployers" {
   description = "vg-tf-admin を借りられるデプロイ担当（user:<メール>）"
   type        = list(string)

@@ -17,7 +17,7 @@
 - 依存: リポジトリのルートで `pnpm install --frozen-lockfile`
 - 認証: `gcloud auth login` と `gcloud auth application-default login`。Terraform は後者の認証情報で `vg-tf-admin` を借ります
 - git 管理外のファイル（公開リポジトリに置けないため、デプロイ担当が手元に持ちます）
-  - `infra/terraform.tfvars`: `infra/terraform.tfvars.example` を写して値を入れます
+  - `infra/terraform.tfvars`: `infra/terraform.tfvars.example` を写して値を入れます。`users_group`（画面を使う利用者のグループ）は必須で、2 名とも同じ値を書きます。書いていないと `scripts/deploy.sh` の plan が通りません（手で流す段 A・C では入力を求められます）。グループの作り方は 2 章の前提のとおりです
   - `config/sites/*.yaml`: サイト設定（`example.yaml` は書式の見本で、撮影しません）
   - `config/mattermost-users.yaml`: メールから Mattermost の利用者 ID への対応表。空でも `users: {}` と書いたファイルを置きます（`vg config build` はファイルが無いと失敗します）。メールは小文字で書きます
 
@@ -34,6 +34,11 @@
 - 段 A を行う人に、組織かフォルダの `roles/resourcemanager.projectCreator` と、請求先アカウントの `roles/billing.user` を一時的に付けること（プロジェクトを作り、請求先アカウントにつなぐため）
 - P4 の前までに、請求先アカウントの `roles/billing.costsManager` を `vg-tf-admin` に付けること（請求先アカウント単位の予算を Terraform で作るため。P1 の構築には要らない。P4 で予算をこのプロジェクトだけに限るなら、プロジェクトの owner で作れるので要らない）
 - 組織ポリシーの確認（`gcp.resourceLocations`、`iam.allowedPolicyMemberDomains`、`run.allowedIngress`）。あわせて `iam.disableServiceAccountKeyCreation` を有効にしてもらいます（`vg-tf-admin` は owner なので、鍵を作れると、借りる権限を外した人も鍵で使い続けられるため）
+
+あわせて、利用者のグループ（`users_group`）と運用チームのグループ（`ops_group`）を作ってあること。利用者のグループが無いと、段 C の apply が IAP の付与で失敗します。
+
+- メンバーは組織のアカウントだけにします。IAP は Google 管理の OAuth クライアントを使い、組織外のアカウントは通さないためです
+- 2 つとも、招待でしか入れない設定（組織の内外を問わず自分で参加できない）にし、メンバーを変えられるのは運用チームか組織管理者に限ります。メンバーにグループを入れません（入れるなら、そのグループも同じ設定にします）。画面に入れる人（両方）と、`vg-run` を起動して Secret に届く人（`ops_group`。計画 4.1）が、グループのメンバーで決まるためです
 
 ### 段 A: プロジェクトと土台（組織管理者から借りた権限、手元の state）
 
@@ -103,7 +108,9 @@ terraform -chdir=infra apply -var capture_digest=$S -var web_digest=$S
 unset GOOGLE_IMPERSONATE_SERVICE_ACCOUNT
 ```
 
-手で `terraform apply` するのは、この 1 回だけです。以後は `scripts/deploy.sh` から行います（ダイジェストの変数を取り違えないため）。シークレットや IAM の反映を待たずに Job を作ろうとして失敗したときは、もう一度実行します。
+`google_logging_project_bucket_config.audit`（`vg-audit`）の作成が `locked` を理由に拒まれたときは、何度流しても同じ所で止まります。作成の要求でロックを受け付けないためなので（環境が 1 つで、ロック済みの環境が無い前提の手順です）、`infra/audit.tf` の `locked = true` を外す PR（`scripts/test/infra.test.ts` の `locked` の確認も一緒に外す）をマージし、この段の apply を流し直して作ります。`locked = true` を戻す PR は、段 E の手順 2 より前にマージし、段 E のデプロイで反映します。
+
+手で `terraform apply` するのは、この段の apply だけです。以後は `scripts/deploy.sh` から行います（ダイジェストの変数を取り違えないため）。シークレットや IAM の反映を待たずに Job を作ろうとして失敗したときは、もう一度実行します。
 
 ### 段 D: 作った人の owner を外す
 
@@ -129,19 +136,21 @@ gcloud projects get-iam-policy vg-example-123456 \
 
 Terraform が付けたもの（`infra/iam.tf`。`vg-cap-*` のシークレットの付与は条件付き）と Google のサービスエージェントだけであることを確かめます。
 
-フォルダや組織から継承した権限は、`vg-tf-admin` の権限では読めません。組織の `roles/cloudasset.viewer` と `roles/iam.roleViewer`（カスタムロールの中身を読むため）を持ち、Cloud Asset API を有効にしたプロジェクトで `serviceusage.serviceUsageConsumer` を持つ組織管理者に、次の 2 つのコマンドを自分の権限で実行してもらい、結果を受け取ります（1 回に問える権限は 10 個までなので 2 回に分けます）。ロールの名前ではなく権限で問うのは、同じ結果に届くロール（カスタムロールを含む）を一覧で取りこぼさないためです。
+フォルダや組織から継承した権限と、プロジェクトの中の個々のリソース（SA、バケット、Job、シークレット）への付与は、Policy Analyzer で確かめます。`--expand-resources` を付けてプロジェクトを問うと、プロジェクトとその下のリソースで権限を持つ主体が全て結果に入ります（https://docs.cloud.google.com/asset-inventory/docs/reference/rest/v1/savedQueries の `expandResources`）。範囲は組織なので、祖先のポリシーも入ります。祖先のポリシーは、`vg-tf-admin` の権限では読めません。組織の `roles/cloudasset.viewer` と `roles/iam.roleViewer`（カスタムロールの中身を読むため）を持ち、Cloud Asset API を有効にしたプロジェクトで `serviceusage.serviceUsageConsumer` を持つ組織管理者に、次のコマンドを自分の権限で実行してもらい、結果を受け取ります（1 回に問える権限は 10 個までで、確かめる理由ごとに組を分けて 4 回にします）。ロールの名前ではなく権限で問うのは、同じ結果に届くロール（カスタムロールを含む）を一覧で取りこぼさないためです。
 
 ```sh
 for P in \
   'resourcemanager.projects.setIamPolicy,iam.serviceAccounts.getAccessToken,iam.serviceAccounts.setIamPolicy,iam.serviceAccounts.actAs,iam.serviceAccountKeys.create,iam.roles.update' \
-  'run.jobs.runWithOverrides,run.jobs.update,workflows.workflows.update,secretmanager.versions.access,datastore.entities.update,storage.objects.create'; do
+  'run.jobs.runWithOverrides,run.jobs.update,workflows.workflows.update,secretmanager.versions.access,datastore.entities.update,storage.objects.create,logging.logEntries.create,logging.sinks.update,logging.views.access,iap.webServiceVersions.accessViaIAP' \
+  'iap.web.setIamPolicy,iap.webTypes.setIamPolicy,iap.webServices.setIamPolicy,iap.webServiceVersions.setIamPolicy,logging.views.setIamPolicy,storage.managedFolders.setIamPolicy,run.services.setIamPolicy,run.services.update,logging.sinks.delete' \
+  'iap.web.updateSettings,iap.webTypes.updateSettings,iap.webServices.updateSettings,iap.webServiceVersions.updateSettings,iap.projects.updateSettings'; do
   gcloud asset analyze-iam-policy --organization=<組織 ID> --billing-project=<Cloud Asset API を有効にしたプロジェクト> \
     --full-resource-name=//cloudresourcemanager.googleapis.com/projects/vg-example-123456 \
     --permissions="$P" --expand-groups --expand-resources
 done
 ```
 
-両方の結果で、どれかの権限に届く主体が、次のものだけであることを確かめます。
+どの結果も `fullyExplored: true` であること（時間切れで途中までの結果になっていないこと）を確かめます。そのうえで、1 つ目と 2 つ目の組のどれかの権限に届く主体が、次のものだけであることを確かめます。
 
 - 組織管理者
 - `vg-tf-admin`（owner）
@@ -149,7 +158,58 @@ done
 - `infra/iam.tf` が付けたサービスアカウント（`vg-ops`・`vg-web`・`vg-launcher` の `datastore.user`、`vg-launcher` の `run.jobsExecutorWithOverrides`、`vg-cap-*` の条件付きの `secretmanager.secretAccessor`、`mattermost-bot-token` の `vg-ops`・`vg-web` の `secretmanager.secretAccessor`、`vg-ops` などのバケットの付与）
 - Google のサービスエージェント
 
+ただし、2 つ目の組の最後の 4 つの権限に届く主体は、上の一覧ではなく、権限ごとに次のものだけであることを確かめます。上の一覧には、運用チームのように、ほかの権限に届いてはならない主体を入れていないためです。
+
+| 権限 | 届いてよい主体 | 確かめる理由 |
+|---|---|---|
+| `logging.logEntries.create` | `vg-launcher`、`vg-tf-admin`（owner）、サービスエージェント、組織管理者の付与の分 | 監査ログの sink（計画 4 章）は送り元のリソースで絞るので、任意のリソースを名乗ってログを書ける主体を限る |
+| `logging.sinks.update` | `vg-tf-admin`（owner）、サービスエージェント、組織管理者の付与の分 | 監査ログの sink を変えられる |
+| `logging.views.access` | `vg-tf-admin`（owner）、サービスエージェント、組織管理者の付与の分 | 全てのログビューを読める（監査ログを含む） |
+| `iap.webServiceVersions.accessViaIAP` | 組織管理者の付与の分だけ（owner は含まない。`vg-tf-admin` が出たら付与を確かめる） | プロジェクト・フォルダ・組織の段で画面に入れる |
+
+3 つ目と 4 つ目の組に届く主体は、`vg-tf-admin`（owner）、サービスエージェント、組織管理者として認められた主体だけであることを確かめます。ロールの名前（`roles/iap.admin`・`roles/iam.securityAdmin` など）では判断せず、この組の権限に届くほかの主体が出たら、組織管理者に確かめます。
+- 3 つ目の組: IAP・ログビュー・managed folder のポリシーを書き換える権限。この 3 つは分析の対象外で、Terraform が次の apply で戻すまでのあいだ、書き換えた付与が効くためです。`run.services.setIamPolicy`・`run.services.update` は `vg-web` を IAP の外に開けられる（invoker の付与、`iap_enabled` の切り替え）ため、`logging.sinks.delete` は監査ログの sink を消せる（次の apply まで行が `vg-audit` に入らない）ためです
+- 4 つ目の組: IAP の設定を変える権限。OAuth のクライアント、外部 ID、Workforce Identity Federation に替えると、組織外のアカウントを画面に通せるためです。IAP の設定は Terraform で決めていないので、変えられた設定は apply でも戻りません（今の値は「Policy Analyzer で見えないもの」で見ます）。組織・フォルダの段の設定を変える権限（`iap.organizations.updateSettings`・`iap.folders.updateSettings`）はこの問いに出ないので、フォルダの `setIamPolicy` と同じく組織管理者の信頼の範囲として扱います
+
+運用チームは、2 つ目の組の最後の 4 つと 3 つ目・4 つ目の組のどの権限にも出ません（`logging.viewer` は `logging.views.access` を含まず、`vg-audit` のビューと IAP への付与は分析の対象外で、運用チームのロールは `setIamPolicy`・`updateSettings`・`run.services.update`・`logging.sinks.delete` を含まないため）。出たら、付与を確かめます。
+
 これ以外の主体がいると、上書き付きの起動で環境変数を差し込んで Secret を読めるか、`vg-run` や撮影ジョブの定義を書き換えられるか、Firestore や設定・tfstate のバケットに書けるか、自分に権限を付け直せます（計画 4.1）。見つけたら、組織管理者に外してもらいます。
+
+- 結果が合わないとき: シークレットと Workflows は、Policy Analyzer の元のデータへの同期が 7 時間ごとです（https://docs.cloud.google.com/asset-inventory/docs/supported-asset-types ）。apply の直後に問うと、付与がまだ出ないことがあります。7 時間ほど置いて問い直します。IAM のポリシーの変更は最大で 36 時間ほど遅れることがある（https://docs.cloud.google.com/asset-inventory/docs/asset-types ）ので、それでも合わなければ、apply から 36 時間を過ぎてから問い直します。Job への付与（`vg-launcher` の `run.jobsExecutorWithOverrides`）が結果に出なければ、デプロイ担当が `gcloud run jobs get-iam-policy <Job> --region=asia-northeast1 --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` を Job ごとに流して確かめます。
+- フォルダの下にプロジェクトを置くときは、フォルダの `setIamPolicy` を持つ主体を、組織管理者と同じ信頼の範囲として扱います。自分にプロジェクトの権限を付けられますが、付けるまではこの問いに出ないためです。
+
+#### Policy Analyzer で見えないもの
+
+デプロイ担当が `vg-tf-admin` を借りて確かめます。IAP、`vg-audit` のビュー、capture の managed folder のポリシーは分析の対象外です。この 3 つの末端のポリシーは Terraform がポリシー全体を決めるので、Terraform の外の付与は次の apply で外れます。ただし、その上の置き場と、IAM の付与ではない鍵と監査の設定は、次のコマンドで見ます。
+
+```sh
+I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+N=$(gcloud projects describe vg-example-123456 --format='value(projectNumber)' $I)
+T=$(gcloud auth print-access-token $I)
+for r in iap_web iap_web/cloud_run-asia-northeast1; do
+  echo "== $r"
+  printf 'Authorization: Bearer %s\n' "$T" | curl -sS --fail-with-body -X POST -H @- -H 'Content-Type: application/json' -d '{}' \
+    "https://iap.googleapis.com/v1/projects/$N/$r:getIamPolicy"
+done
+for r in projects/vg-example-123456 projects/$N/iap_web projects/$N/iap_web/cloud_run-asia-northeast1 projects/$N/iap_web/cloud_run-asia-northeast1/services/vg-web; do
+  echo "== settings $r"
+  printf 'Authorization: Bearer %s\n' "$T" | curl -sS --fail-with-body -H @- \
+    "https://iap.googleapis.com/v1/$r:iapSettings"
+done
+unset T
+for b in $(gcloud storage buckets list --project=vg-example-123456 --format='value(name)' $I); do
+  echo "== $b"; gcloud storage managed-folders list "gs://$b/" $I
+done
+gcloud logging views list --bucket=vg-audit --location=asia-northeast1 --project=vg-example-123456 --page-size=100 $I
+gcloud projects get-iam-policy vg-example-123456 --format='json(auditConfigs)' $I
+```
+
+- IAP: 2 つの応答とも `etag` があり、`bindings` と `error` が無いこと（curl がエラーで止まったら、確認できていません）。プロジェクトの全てのウェブサービスと、リージョンの全ての Cloud Run の段の付与は、下の `vg-web` に継承されるためです。この段は、プロジェクトの IAM のポリシーとは別物です（https://docs.cloud.google.com/iap/docs/managing-access ）
+- IAP の設定（`== settings` の 4 つ。上の段の設定は下の段に継承されるため、プロジェクトの段から読みます。組織・フォルダの段は、4 つ目の組と同じく組織管理者の信頼の範囲として読みません）: `accessSettings` に、組織外の利用者を通す設定（OAuth のクライアントの `oauthSettings`、外部 ID の `gcipSettings`、Workforce Identity Federation の `workforceIdentitySettings`・`identitySources`）が無いこと（Google 管理の OAuth クライアントのまま、組織のアカウントだけを通すため。https://docs.cloud.google.com/iap/docs/reference/rest/v1/IapSettings ）。あわせて、`corsSettings.allowHttpOptions` が true でないこと（true だと、認証を通らない OPTIONS のリクエストが `vg-web` に届くため）。curl がエラーで止まったら、確認できていません（プロジェクトの段は公式の例に合わせてプロジェクト ID で読みます。https://docs.cloud.google.com/iap/docs/customizing ）
+- managed folder: capture のバケットに `<サイト>/in/` と `<サイト>/out/` だけがあり、ほかのバケットには無いこと（どのバケットも UBLA なので、managed folder の付与が効き、Terraform も Policy Analyzer も見ないため）。ほかのフォルダがあれば、`gcloud storage managed-folders get-iam-policy gs://<バケット>/<フォルダ> $I` で付与を見て、組織管理者に確かめます（上のフォルダのポリシーは、名前の接頭辞が一致するオブジェクトに効くため）
+- ログビュー: `_AllLogs` だけであること
+- 監査の設定: `iam.googleapis.com` の `DATA_READ` だけで、`exemptedMembers` が無いこと。監査の設定はプロジェクト・祖先・`allServices` の和集合で決まり、Terraform が決めるのは `iam.googleapis.com` だけなので、`allServices` に除外を足されても apply で戻らないためです。このコマンドで見えるのはプロジェクトの設定だけです。組織とフォルダの設定の除外は、組織管理者の信頼の範囲として扱います
+- SA の鍵と SA ごとの付与: 4 章「デプロイ担当を替える」の 3 のコマンドを流します（「デプロイ担当を替える」の 4 から流しているときは、3 で流したので飛ばします）
 
 あわせて、段 A のために借りた `projectCreator` と `billing.user` を、組織管理者に外してもらいます。
 
@@ -192,8 +252,15 @@ unset T
 ### 段 E: ベースイメージと最初のデプロイ
 
 1. `scripts/build-base.sh` でベースイメージを作ります。出力された `ARG BASE_DIGEST=...` の行で `packages/capture/Dockerfile` の同じ行を置き換える PR を出し、レビューを経てマージします。
-2. main を取り、4 章の手順で `scripts/deploy.sh` を実行します。
-3. `vg-run` がリポジトリの本物に戻ったことを確かめます。出力が 1 以上なら本物です（スタブの間の確認で入れたスタブには `validate_input` がありません）。
+2. main を取り、4 章の手順で `scripts/deploy.sh` を実行します。段 C の作成でロックが効かなかったときと、PR を 2 回に分けたとき（段 C。`locked = true` を戻す PR はこの手順の前にマージします）は、plan に `vg-audit` の `locked` の変更が出ます（知らない変更ではありません）。
+3. 監査ログのバケットがロックされたことを確かめます。
+
+   ```sh
+   gcloud logging buckets describe vg-audit --location=asia-northeast1 --project=vg-example-123456 --format='value(locked,retentionDays)'
+   ```
+
+   `True 400` であること（API は `false` を省くので、ロックされていなければ `locked` の列が空か `False` になります）。`True 400` でなければ、main の `infra/audit.tf` が `locked = true` であることを確かめてから `scripts/deploy.sh --infra-only` を流し、確かめ直します。
+4. `vg-run` がリポジトリの本物に戻ったことを確かめます。出力が 1 以上なら本物です（スタブの間の確認で入れたスタブには `validate_input` がありません）。
 
    ```sh
    gcloud workflows describe vg-run --location=asia-northeast1 --project=vg-example-123456 \
@@ -253,6 +320,15 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
 1. main の最新を取り、CI が通っていることを GitHub で確かめます。
 2. スクリプトを実行します。スクリプトは `vg-tf-admin` を借りて動きます。
 3. 設定の差（`--infra-only` ではサイトの差）と `terraform plan` が出たら、知らない追加・変更・削除が無いことを確かめて `yes` を入力します。
+   - tfvars と `infra/iam.tf`・`infra/audit.tf` を変えていないのに、`google_iap_web_cloud_run_service_iam_policy`・`google_logging_log_view_iam_policy`・`google_storage_managed_folder_iam_policy` の更新が出たら、Terraform の外で足された付与を外す差分です。plan の出力を保存してから `yes` で外し、誰がいつ足したかを Admin Activity 監査ログで確かめます（外すまでのあいだ、足された付与が効き続けるため、止めずに外します。記録は `_Required` に 400 日残ります）。
+
+     ```sh
+     gcloud logging read 'logName:"cloudaudit.googleapis.com%2Factivity" AND protoPayload.methodName:("SetIamPolicy" OR "setIamPermissions")' \
+       --project=vg-example-123456 --freshness=400d \
+       --format='table(timestamp,protoPayload.authenticationInfo.principalEmail,protoPayload.resourceName)'
+     ```
+
+     足したのが Terraform でも知っている人でもなければ、組織管理者に知らせ、段 D の確認を流します。同じ差分がデプロイのたびに出るなら、Google が自動で足す付与なので、issue にして Terraform のポリシーに取り込むかを決めます。
 
 ### 止まったとき
 
@@ -265,8 +341,8 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
 | 実行中の run と「前」を確かめられない | `--force` でも続けません。時間をおいて実行し直します。最初の構築の直後は、Firestore の複合インデックスの作成が終わるまで（数分）この表示で止まることがあります |
 | 実行中の run が終わらない（`--infra-only`） | 60 分待っても終わらない run を確かめます（運用チームの `vg-run` の `unlock`） |
 | `--config-only` で、今のイメージの `vg-ops` が `--self-check` に失敗した | イメージは変えていません。今動いている版そのものが壊れているので、直した版をマージして `scripts/deploy.sh` を実行します |
-| vg-web が Ready にならない（または `terraform apply` が vg-web の更新で失敗した）。vg-web のリビジョンのログに `VG_IAP_AUDIENCE は … の形で指定してください` | vg-web の Cloud Run に IAP の audience（`/projects/<番号>/locations/asia-northeast1/services/vg-web`）が渡っていません。Terraform の vg-web の `VG_IAP_AUDIENCE`（`infra/run.tf`）を確かめます。ログは `gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="vg-web"' --limit=20 --freshness=1d --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で見ます。Job はもう新しいイメージです。次の毎日の見守り（3:00）までに直した版をマージして `scripts/deploy.sh` を実行し直します。間に合わなければ下の行に従います |
-| vg-web が Ready でない、`vg-ops --self-check` が失敗した（通常のデプロイ） | apply は済んでいて、Job と service はもう新しいイメージで動いています（`sites/active` だけが前の世代のままです）。次の毎日の見守り（3:00）までに、main でその変更を revert するか直した版をマージして、`scripts/deploy.sh` を実行し直します（`--infra-only` は今のイメージ、つまり失敗した版のまま apply するので、戻すのには使えません） |
+| vg-web が Ready にならない（または `terraform apply` が vg-web の更新で失敗した）。vg-web のリビジョンのログに `VG_IAP_AUDIENCE は … の形で指定してください` | vg-web の Cloud Run に IAP の audience（`/projects/<番号>/locations/asia-northeast1/services/vg-web`）が渡っていません。Terraform の vg-web の `VG_IAP_AUDIENCE`（`infra/run.tf`）を確かめます。ログは `gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="vg-web"' --limit=20 --freshness=1d --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で見ます。Job（`infra/run.tf` の `google_cloud_run_v2_job.jobs`）は vg-ops に渡す vg-web の URL（`VG_WEB_URL`）を参照するので、全ての Job が vg-web の後に更新され、vg-web の更新が失敗したこの場合は前のイメージのまま残ります。vg-web は前のリビジョンが応答を続け、`sites/active` も前の世代のままです。直した版をマージして `scripts/deploy.sh` を実行し直します。直せなければ下の行に従います |
+| vg-web が Ready でない、`vg-ops --self-check` が失敗した（通常のデプロイ） | `vg-ops --self-check` が失敗したときは、apply は済んでいて、Job と service はもう新しいイメージで動いています。vg-web が Ready でないとき（apply が vg-web の更新で失敗したときを含む）は、全ての Job が vg-web の後に更新される（上の行）ので前のイメージのまま残ります。どちらも `sites/active` は前の世代のままです。次の毎日の見守り（3:00）までに、main でその変更を revert するか直した版をマージして、`scripts/deploy.sh` を実行し直します（`--infra-only` は今のイメージ、つまり失敗した版のまま apply するので、戻すのには使えません）。P3 の変更を戻すときは、表の下の「P3 の Terraform は戻さない」に従います |
 | ロックが残りました | 下の「ロックを外す」 |
 | デプロイのロックが外されています・別の人が取り直しています | 誰かが `--unlock` しました。`sites/active` は前の世代のままです（通常のデプロイで apply の後なら、Job と service はもう新しいイメージです）。ロックの持ち主に確かめてから、`scripts/deploy.sh` を流し直します |
 | 切り替えは済んでいます。ロックが自分のものと確かめられないので、古い世代の削除だけを飛ばしました | デプロイは終わっています（終了コードは 0）。残った世代は次のデプロイが消します |
@@ -274,6 +350,41 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
 | 環境変数 `TF_...` があります | シェルに Terraform の環境変数が残っています。`unset` してから実行し直します。`TF_CLI_CONFIG_FILE` の中身（provider の mirror など）が要るなら、`~/.terraformrc` に移します |
 | `Error acquiring the state lock`（Terraform） | apply の途中で端末が落ちると、Terraform の state のロックが残ります。表示された Lock ID を、ほかのデプロイ担当が動かしていないことを確かめてから、`GOOGLE_IMPERSONATE_SERVICE_ACCOUNT=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com terraform -chdir=infra force-unlock <Lock ID>` で外します（デプロイのロックとは別のものです） |
 | 古い設定の世代を消せませんでした | デプロイは終わっています。残った世代は次のデプロイが消します |
+| `terraform apply` が途中で失敗した（`Error:` の後にリソース名） | apply が済んだリソースはそのまま残り、Job と service が新しいイメージになっていることがあります（`sites/active` は前の世代のままです）。表示された理由を直してから流し直します。IAP の付与（`google_iap_web_cloud_run_service_iam_policy`）で利用者のグループが見つからないときは、グループを作り（2 章の前提）、2 名の `users_group` を確かめてから流し直します。`vg-audit` の作成が `locked` を理由に拒まれたときは、2 章の段 C のとおり PR を 2 回に分けます。P3 の変更を戻すときは、表の下の「P3 の Terraform は戻さない」に従います |
+
+P3 の Terraform は戻さない: どの行から戻すときも、P3 の Terraform（`infra/audit.tf`、IAP の付与、capture の managed folder の付与と `removed`）は revert で戻さず、直す側で進めます。戻すと、ロックした `vg-audit` の削除で apply が止まり続け、managed folder の付与が次の apply まで消え、IAP のポリシーが消えて画面に誰も入れなくなるためです。画面や vg-ops の不具合で戻すときは、そのコードだけを戻します。
+
+### P3（IAP と監査ログ）を動いている環境に入れる
+
+P1・P2 を apply 済みの環境に、P3 の Terraform（IAP の付与、監査ログのバケット `vg-audit` と sink、借用の記録）を入れるときは、次の順に行います。Terraform は、監査ログの sink を作ってから `vg-web` と Job を新しい版にするので、承認・デプロイ記録の行を出すコードと同じデプロイに入ってもかまいません（`vg-audit` の作成が拒まれたときは、新しい版にする前に apply が止まります）。ただし sink がログを送り始めるまで数分かかる（https://docs.cloud.google.com/logging/docs/export/configure_export_v2 ）ので、P3 のデプロイの後の最初の承認とデプロイ記録の行が `vg-audit` に出ることを「監査ログを見る」で確かめます。出なければ、その行は出し直されない（`auditPending` が外れている）ので、`_Default` から読み出して保存し、issue にします。IAP の JWT を検証する画面（`VG_IAP_AUDIENCE` を読む版）は、この Terraform と同じかそれより後にマージします（先に main に入ると、`VG_IAP_AUDIENCE` が無いので vg-web が起動しないため）。
+
+1〜3 は、P3 の PR をマージする前に済ませます。`scripts/deploy.sh` は main の最新しかデプロイしないので、マージした後は、どちらのデプロイ担当が流すデプロイでも P3 の導入になり、準備が済むまで Terraform を動かすデプロイ（`--config-only` 以外）が plan（`users_group` が無い）か IAP の付与で止まるためです。マージした後の最初の Terraform を動かすデプロイを、モードを問わず P3 の導入として扱い、5 を流します。
+
+1. 組織管理者に、2 章の前提の 2 つのグループを用意してもらいます。利用者のグループを作り、運用チームのグループの参加の設定を確かめてもらいます。既にあるグループを利用者のグループに使うなら、そのグループも同じく設定を確かめてもらいます。2 つのグループのどちらかが招待だけになっていなかったなら、今のメンバーを運用チームが把握している顔ぶれと突き合わせます（自分で入った人は、設定を直しても残るため）。
+2. 2 名とも、手元の `infra/terraform.tfvars` に `users_group` を書きます。
+3. デプロイ担当が、今の capture の managed folder のポリシーに Terraform の付与（自サイトの撮影ジョブの SA の `in/` の `objectViewer`、`out/` の `objectViewer`・`objectCreator`）以外が無いことと、`vg-web` の IAP のポリシーに `bindings` が無いこと（P3 より前は IAP の付与を作っていないため）を確かめます。この Terraform はこれらのポリシーを「作成」として上書きするので、それまでに Terraform の外で足された付与は plan に出ずに消えるためです。
+
+   ```sh
+   I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+   gcloud storage managed-folders list gs://vg-example-123456-capture/ $I
+   gcloud storage managed-folders get-iam-policy gs://vg-example-123456-capture/<フォルダ> $I   # 一覧の全てのフォルダについて
+   N=$(gcloud projects describe vg-example-123456 --format='value(projectNumber)' $I)
+   T=$(gcloud auth print-access-token $I)
+   printf 'Authorization: Bearer %s\n' "$T" | curl -sS --fail-with-body -X POST -H @- -H 'Content-Type: application/json' -d '{}' \
+     "https://iap.googleapis.com/v1/projects/$N/iap_web/cloud_run-asia-northeast1/services/vg-web:getIamPolicy"
+   unset T
+   ```
+
+   知らない付与があれば、外す前に組織管理者に知らせ、Admin Activity 監査ログ（上の「実行する」の 3）で誰が足したかを確かめます。
+4. `scripts/deploy.sh` を実行します。`terraform plan` には、次のものが出ます。
+   - capture の managed folder の前の付与（`google_storage_managed_folder_iam_member`）を、消さずに Terraform の管理から外す表示と、同じ付与を決める `google_storage_managed_folder_iam_policy` の作成
+   - `vg-audit` の作成（ロックするので、作った後は消せません）、sink、`_AllLogs` のビューの付与、`iam.googleapis.com` の監査の設定
+   - `vg-web` の IAP の付与（`google_iap_web_cloud_run_service_iam_policy`）の作成
+   - `vg-web` の `VG_IAP_AUDIENCE` と、`vg-ops` の Job の `VG_WEB_URL` の追加
+5. 終わったら、次を確かめます。
+   - `gcloud logging buckets describe vg-audit --location=asia-northeast1 --project=vg-example-123456 --format='value(locked,retentionDays)'` が `True 400`。`True 400` でなければ（`locked` の列が空か `False`）作成の要求でロックが効かなかったので、同じデプロイ担当がすぐに `scripts/deploy.sh --infra-only` を流し、`True 400` になることを確かめます（plan に `vg-audit` の `locked` の変更が出ます）。作成が拒まれて PR を 2 回に分けた（2 章の段 C）ときは、続けて `locked = true` を戻す PR をマージし、`scripts/deploy.sh --infra-only` で反映してから `True 400` を確かめます
+   - 次の箇条の段 D の確認より先に、デプロイから 1 時間以上置いてから（gcloud が借りたトークンを使い回すと、新しい借用の記録が出ないため）、`gcloud projects describe vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` を 1 回流し、「監査ログを見る」で、デプロイの完了より後の時刻の `vg-tf-admin` への `GenerateAccessToken` の行が 1 件以上あること（監査の設定と sink は同じ apply で作られるので、デプロイそのものの借用は記録されないことがあるため）
+   - 2 章の段 D の Policy Analyzer の問い（組織管理者に依頼）と「Policy Analyzer で見えないもの」を 1 回流すこと（段 D は P3 より前に済んでいるため）。managed folder の一覧に入れ子の `<サイト>/in/` と `<サイト>/out/` が出ることも見ます（出なければ、段 D のこの確認は上のフォルダしか見ていないことになります）
 
 ### 毎日の見守り（`vg-daily`）を動かす
 
@@ -344,7 +455,7 @@ gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-1234
 
 初回の毎日の見守りでは全ページが「新しいページ」になります。採用する run は、通知チャンネルの集計の投稿の最後の行 `run: <runId>` で分かります。その投稿に「撮影ジョブが失敗しました」などの失敗の行があるサイトのページは採用されない（件数だけが出る）ので、そのサイトは下の撮り直しの後に採用します。それ以外のサイトは、デプロイ担当が手元で次を実行し、その run の新しいページの画像を基準画像の 1 版目にします。人のアカウントは Firestore に書けないので、`vg-tf-admin` を借ります。2 回実行しても、既にある基準画像は飛ばすので同じ結果になります。途中で止まったら、同じ `--run` で実行し直します（写しだけが残った画像を、別の run の結果として記録しないため）。同じ理由で、2 人で別の run を同時に採用しません。初回に確認できなかったページ（`unconfirmed`）は、翌朝に新しいページとして出るので、その run でもう一度実行します。`baselineKey` か `images.shot` で止まったときは、取り込みの不具合として報告し、実行し直しません（何度実行しても同じ所で止まります）。「既にあり、中身が違います」で止まったときは、別の run の dev-adopt が写した後に止まって画像だけが残っています。その run を同じ `--run` で実行し直すか、分からなければそのページは P3 の承認に回します。取り込みに失敗したシャードの新しいページは採用しない（件数だけを出す）ので、計画 9 章のとおり、そのサイトを `ops-` のキーで撮り直し（`siteId` を指定した `daily`）、撮り直した run で実行します。
 
-実行する前に、main の最新を取り、CI が通っていることを確かめ、`pnpm install --frozen-lockfile` で依存を揃えます（`vg-tf-admin` の権限で動くので、レビューを経たコードだけを動かすため。`scripts/deploy.sh` と同じ前提）。`approvedBy` に残るのは `--by` に書いた値（本人の申告）で、ほかに誰が実行したかの記録は残りません（`vg-tf-admin` を借りる呼び出しと Firestore・GCS への書き込みは Data Access の監査ログで、このプロジェクトでは有効にしていないため）。`--by` には必ず自分のメールを書きます。
+実行する前に、main の最新を取り、CI が通っていることを確かめ、`pnpm install --frozen-lockfile` で依存を揃えます（`vg-tf-admin` の権限で動くので、レビューを経たコードだけを動かすため。`scripts/deploy.sh` と同じ前提）。`approvedBy` に残るのは `--by` に書いた値（本人の申告）です。P3 の Terraform を入れた後は、誰がいつ `vg-tf-admin` を借りたかが監査ログに残ります（下の「監査ログを見る」）が、借りた後に Firestore・GCS に何を書いたかは残りません（Firestore・GCS の Data Access の監査ログは有効にしていないため）。`--by` には必ず自分のメールを書きます。
 
 ```sh
 node packages/capture/src/ops.ts dev-adopt --project vg-example-123456 \
@@ -385,6 +496,27 @@ node packages/capture/src/ops.ts dev-adopt --project vg-example-123456 \
 | `image_upload_failed` | 集計の投稿に画像を付けられず、テキストだけで投稿しようとした。`count` は添付しようとした画像の枚数（多くて 3。`artifacts_read_failed`・`no_image_found` では、画像の候補の数（多くて 3）） | `reason` で分ける。`files_403` は、Mattermost のファイルの添付が無効（`FileSettings.EnableFileAttachments`）か、bot が通知チャンネルのメンバーでない。`files_413` は要求がサーバーの `FileSettings.MaxFileSize`（または Mattermost の前段のプロキシの上限）を超えた。`files_<そのほかの番号>`・`files_invalid_response`・`request_failed` は Mattermost の状態。`posts_<4xx の番号>` は画像を付けた投稿が拒まれた（画像を外して投稿し直している）。`artifacts_read_failed` は artifacts バケットを読めなかった（待ちの上限を超えたときも含む）。`no_image_found` は、画像の候補を先頭から 10 件まで試して 1 枚も読めなかった（画像の保存期間が過ぎたか消された、または大きすぎるか gzip の印が付いている） |
 | `web_url_unset` | 集計の投稿に結果画面のリンクを付けなかった（`runId` 付き） | vg-ops のジョブの環境変数 `VG_WEB_URL` が無いか、`https://` の URL でない。値は Terraform（`infra/run.tf`）で渡すので、`gcloud` で足さずに Terraform を直す（手で足すと次の apply で消える） |
 
+### 監査ログを見る
+
+承認・デプロイ記録と、サービスアカウントを誰がいつ借りたか（`vg-tf-admin` を含む）の記録は、ロックしたログバケット `vg-audit` に 400 日残ります（計画 4 章）。運用チーム（デプロイ担当を含む）は、自分のアカウントで `_AllLogs` のビューを読みます。`--freshness` の既定は 1 日なので、遡る日数を付けます。
+
+```sh
+gcloud logging read 'jsonPayload.event="approval" OR jsonPayload.event="deployment"' --project=vg-example-123456 \
+  --bucket=vg-audit --location=asia-northeast1 --view=_AllLogs --freshness=30d
+gcloud logging read 'protoPayload.serviceName="iamcredentials.googleapis.com"' --project=vg-example-123456 \
+  --bucket=vg-audit --location=asia-northeast1 --view=_AllLogs --freshness=30d \
+  --format='table(timestamp,protoPayload.authenticationInfo.principalEmail,resource.labels.email_id,protoPayload.methodName)'
+```
+
+- 承認とデプロイ記録の行は、監査 ID（`jsonPayload.auditId`）で重複を見分けます。毎朝の完了確認が、出し損ねた行を出し直すためです（計画 2.4）
+- 借用の記録の `principalEmail` が借りた人、`email_id` が借りられた SA です。人で絞るときは、フィルタに `AND protoPayload.authenticationInfo.principalEmail="<メール>"` を足します
+- 借用の記録が空のときは、「読めない」と「借用が無い」を見分けるため、先に直近の `scripts/deploy.sh` での借用（誰のものでもよい）が出ることを確かめます。`--freshness` は直近のデプロイが入る日数にします。出なければ読めていないので、デプロイ担当が `--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` を付けて読みます（借りた分だけ、自分の借用の行が増えます）。借りて読んでも出なければ、記録そのものが止まっています。段 D の「Policy Analyzer で見えないもの」の監査の設定と、`gcloud logging sinks describe vg-audit --project=vg-example-123456` を確かめます
+- 限界: 監査ログが守るのは、入った行を消せないことまでです。次の行は偽れるか、残りません（計画 4 章「監査ログ」）
+  - Firestore に書けるサービスアカウントの中のコードは、出し直しを通して偽の承認・デプロイ記録の行を足せます
+  - `vg-ops`・`vg-web` が stdout に出す素の文字列に、外から来た改行と JSON が入ると、偽の行が入りえます（#179）
+  - ログを直接書ける主体（`vg-launcher`、`vg-tf-admin`）は、リソースを名乗った行を書けます
+  - 廃止予定の IAM API の `signJwt`・`signBlob` で SA に署名させた操作は、借用の記録に残りません。その JWT で `vg-tf-admin` として行った操作の記録は、主体が `vg-tf-admin` になり、デプロイ担当のどちらかはたどれません
+
 ### デプロイ担当を替える
 
 1. 2 名とも、手元の `infra/terraform.tfvars` の `deployers` を新しい顔ぶれに替えます。片方だけ替えると、もう 1 人のデプロイで外した人の権限が付け直されます。
@@ -401,7 +533,9 @@ node packages/capture/src/ops.ts dev-adopt --project vg-example-123456 \
    done
    ```
 
-4. 段 D の全てのロールの表と、Policy Analyzer の結果（組織管理者に依頼）をもう一度出し、外した人や知らない主体が無いことを確かめます。
+4. 段 D の全てのロールの表、Policy Analyzer の結果（組織管理者に依頼）、段 D の「Policy Analyzer で見えないもの」をもう一度出し、外した人や知らない主体が無いことを確かめます。あわせて、次の 2 つを見ます。
+   - 「監査ログを見る」の借用の記録で、外した人の借用が外した後に無いこと（`principalEmail` で絞ります）。外した直後は確かめられる時間が短いので、替えた担当が、運用チームの非公開の予定（カレンダーなど）に 7 日後の確認を入れ、その日にもう一度見ます。公開リポジトリの issue には、担当者のメールなどを書きません
+   - 組織管理者に、`users_group` と `ops_group` の参加の設定（2 章の前提）を見てもらうこと。招待だけになっていなかったなら、2 つのグループの今のメンバーを、運用チームが把握している顔ぶれと突き合わせます（自分で入った人は、設定を直しても残り、Policy Analyzer にも出ないため）
 
 ### ロックを外す
 

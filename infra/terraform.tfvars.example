@@ -8,7 +8,9 @@ mattermost_channel_id    = "abcdefghijklmnopqrstuvwxyz"
 mattermost_token_version = "1"
 
 ops_group = "group:vg-ops@example.com"
-deployers = ["user:deployer-a@example.com", "user:deployer-b@example.com"]
+# 画面（IAP）を使う利用者。組織のアカウントだけを、招待でしか入れないグループに入れる。デプロイ担当 2 名とも手元の terraform.tfvars に書く
+users_group = "group:vg-users@example.com"
+deployers   = ["user:deployer-a@example.com", "user:deployer-b@example.com"]
 
 # 毎日の見守り（vg-daily）を動かすときに false にする（最初の撮影で基準画像を作ってから）。
 # デプロイ担当 2 名とも手元の terraform.tfvars に書く。片方だけだと、もう 1 人のデプロイで既定の true に戻り vg-daily が止まる
