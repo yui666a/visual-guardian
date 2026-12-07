@@ -27,6 +27,18 @@ export const TEXT_MAX = {
   console: 500,
   pageError: 200,
 } as const;
+
+// ignore の候補のセレクタの形。撮影ジョブが候補を作るときと、画面が候補の広さを見るときに同じ形を使う。
+// 作ったセレクタの形（#id か tag.class:nth-of-type(n) を " > " でつないだもの、5 段まで）だけを受け付ける。ページの JS が evaluate の結果を
+// 差し替えて、html・body・* のような全体に当たる値を候補に出し、人が ignore に採ると以後の改ざんが写らなくなるため
+// 識別子は、CSS.escape がそのまま出す文字（英数字・_・-・U+0080 以上）と、逃がした列（\ と 16 進 1〜6 桁と空白 1 つ、または \ と 1 文字）だけ。
+// 16 進の後の空白を省けるようにしないのは、CSS.escape が必ず付けるのに加え、省けると 16 進と英数字の読み分けが何通りにもなり、
+// ページの JS が細工した長い文字列で照合が指数的に遅くなり（ReDoS）、期限ごと Node が止まるため
+const SELECTOR_IDENT = String.raw`(?:\\[0-9a-fA-F]{1,6} |\\[^0-9a-fA-F\n\r\f]|[A-Za-z0-9_\u0080-\uFFFF-])+`;
+const SELECTOR_PART = String.raw`(?:#${SELECTOR_IDENT}|(?![hH][tT][mM][lL]\b|[bB][oO][dD][yY]\b)[A-Za-z][A-Za-z0-9-]*(?:\.${SELECTOR_IDENT})*(?::nth-of-type\([1-9][0-9]*\))?)`;
+const SELECTOR_SHAPE = new RegExp(String.raw`^${SELECTOR_PART}(?: > ${SELECTOR_PART}){0,4}$`, "s");
+export const isCandidateSelector = (s: string): boolean => s.length <= TEXT_MAX.selector && SELECTOR_SHAPE.test(s);
+
 export const RELEASE_SHA = /^[0-9a-f]{40}$/;
 /** versionUrl などから読んだ版の値。前後の空白を除いて 40 桁の 16 進なら返す */
 export const releaseVersion = (raw: string): string | undefined => {

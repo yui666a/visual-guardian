@@ -72,7 +72,8 @@ async function seed(db: Firestore): Promise<void> {
       errors: { console: [XSS_TEXT, "javascript:alert(1)"], failedResources: [{ cause: "request_failed", method: "GET", url: "javascript:", resourceType: "image", errorText: XSS_TEXT }] },
       healthIssues: [{ cause: "http_status", method: "GET", url: "https://www.example.com/api", resourceType: "fetch", status: 500 }], healthIssuesTotal: 1,
     }),
-    [`runs/${RUN}/results/${HIDDEN}`]: resultDoc({ siteId: "biz", url: "https://biz.example.com/hidden" }),
+    // 変化ありにするのは、仮に一覧に出たときに、畳んだ「異常なし」の中ではなく見える節に出るようにするため
+    [`runs/${RUN}/results/${HIDDEN}`]: resultDoc({ siteId: "biz", status: "changed", url: "https://biz.example.com/hidden" }),
     [`runs/${RUN}/results/${JS_URL}`]: resultDoc({ status: "new", url: "JavaScript:alert(1)" }),
   };
   for (const [path, data] of Object.entries(docs)) await db.doc(path).set(data);
@@ -125,11 +126,16 @@ emulatorTest("トップ・チェック結果・比較の画面を開け、集計
     await page.goto(`${base}/runs/${RUN}`);
     const text = await page.locator("main").innerText();
     assert.match(text, /変化あり（1 件）/);
+    assert.doesNotMatch(await page.content(), /biz\.example\.com\/hidden/, "取り込みに失敗したシャードの結果は HTML のどこにも出さない");
     assert.match(text, /撮影できなかった部分/);
     assert.doesNotMatch(text, /hidden/, "取り込みに失敗したシャードの結果は出さない");
     await page.getByRole("link", { name: "変化あり" }).click();
     await page.waitForURL(new RegExp(`/results/${CHANGED}$`));
     assert.equal(await page.locator(".views img").count(), 3);
+    const slider = page.locator("[data-slider]");
+    await slider.waitFor({ state: "visible" });
+    await page.locator('input[type="range"]').fill("30");
+    assert.equal(await page.locator(".slider-top").evaluate((e) => (e instanceof HTMLElement ? e.style.clipPath : "")), "inset(0px 70% 0px 0px)", "CSP の下でもスライダーのスクリプトが動く");
     await page.waitForFunction(() => [...document.querySelectorAll(".views img")].every((i) => i instanceof HTMLImageElement && i.complete && i.naturalWidth > 0), undefined, { timeout: 10_000 });
     assert.equal((await page.request.get(`${base}/runs/${RUN}/results/${HIDDEN}`)).status(), 404);
   });

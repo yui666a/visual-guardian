@@ -35,12 +35,13 @@ ul.results li, ul.decisions li { margin-bottom: 0.5rem; }
 .slider { display: none; }
 @media (min-width: 768px) {
   .tabs, .compare > input { display: none; }
-  .views { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.5rem; }
+  .views { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 0.5rem; }
   .views figure { display: block; }
   .slider { display: block; margin-top: 1rem; }
   .slider-frame { position: relative; max-height: 80vh; overflow: auto; border: 1px solid #d0d7de; }
   .slider-frame .slider-top { position: absolute; top: 0; left: 0; }
   .slider input[type="range"] { width: 100%; }
+  .slider-ends { margin: 0.25rem 0 0; font-size: 0.9rem; }
 }
 `;
 

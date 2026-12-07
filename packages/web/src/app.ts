@@ -39,8 +39,11 @@ const relayType = (name: string) => {
 const RELAY_BUCKETS: ReadonlySet<string> = new Set<BucketName>(["artifacts", "baselines"]);
 const RELAY_COMMON = { "x-content-type-options": "nosniff", "content-security-policy": "sandbox" } as const;
 
-/** hono は %2F を / に戻すので、Firestore の別の文書のパスにさせないよう ID の形を絞る */
-const ID_PATTERN = /^[A-Za-z0-9_-]{1,200}$/;
+/**
+ * hono は %2F を / に戻すので、Firestore の別の文書のパスにさせないよう ID の形を絞る。
+ * __.*__ は Firestore が文書 ID に使わせないので、読みに行かずに 404 にする（approve の ID の規則と同じ）
+ */
+const ID_PATTERN = /^(?!__.*__$)[A-Za-z0-9_-]{1,200}$/;
 
 type Env = { Variables: { user: IapUser } };
 
@@ -78,7 +81,8 @@ async function topStatus(data: WebData, siteId: string, summaryOf: (runId: strin
 }
 
 /** 「前」の画像。missing は「前」の run の撮影画像か、撮った時点の基準の画像（今の baselines 文書は読まない） */
-async function beforeImage(data: WebData, warn: Warn, page: RunPage, id: string, r: ResultView): Promise<ImageRef | undefined> {
+/** 「前」の run の画像の期限を過ぎていれば "expired"（画面は「保存期間が過ぎています」と出す） */
+async function beforeImage(data: WebData, warn: Warn, now: number, page: RunPage, id: string, r: ResultView): Promise<ImageRef | "expired" | undefined> {
   if (r.images.base !== undefined) return { bucket: "artifacts", path: r.images.base };
   if (r.status !== "missing") return undefined;
   const beforeRunId = page.run.beforeRunId;
@@ -89,7 +93,11 @@ async function beforeImage(data: WebData, warn: Warn, page: RunPage, id: string,
       warn("web_before_unreadable", { severity: "WARNING", beforeRunId, message: e instanceof Error ? e.message : String(e) });
       return [undefined, undefined] as const;
     });
-    return beforePage !== undefined && before?.images.shot !== undefined && isCountableResult(beforePage, before) ? { bucket: "artifacts", path: before.images.shot } : undefined;
+    // 「前」の run の画像は「後」より先に消えるので、「前」の run の期限も見る
+    const expiresAt = beforePage?.summary?.imagesExpireAt[r.siteId];
+    const expired = expiresAt !== undefined && now >= expiresAt.toMillis();
+    if (beforePage === undefined || before?.images.shot === undefined || !isCountableResult(beforePage, before)) return undefined;
+    return expired ? "expired" : { bucket: "artifacts", path: before.images.shot };
   }
   if (r.baselineVersion === undefined) return undefined;
   const pageKey = id.slice(id.lastIndexOf("_") + 1);
@@ -210,13 +218,13 @@ export function createApp(deps: AppDeps): Hono<Env> {
     if (!ID_PATTERN.test(runId) || !ID_PATTERN.test(id)) return page(c, notFoundPage(), 404);
     const [p, r] = await Promise.all([data.run(runId), data.result(runId, id)]);
     if (p === undefined || r === undefined || !isDone(p) || !isCountableResult(p, r)) return page(c, notFoundPage(), 404);
-    const [before, approvals, sites] = await Promise.all([beforeImage(data, deps.warn, p, id, r), data.approvals(runId), data.sites()]);
+    const [before, approvals, sites] = await Promise.all([beforeImage(data, deps.warn, deps.now(), p, id, r), data.approvals(runId), data.sites()]);
     const images = {
-      ...(before === undefined ? {} : { before }),
+      ...(before === undefined || before === "expired" ? {} : { before }),
       ...(r.images.shot === undefined ? {} : { after: { bucket: "artifacts" as const, path: r.images.shot } }),
       ...(r.images.diff === undefined ? {} : { diff: { bucket: "artifacts" as const, path: r.images.diff } }),
     };
-    return page(c, resultPage({ page: p, id, result: r, images, approvals, sites, now: deps.now() }));
+    return page(c, resultPage({ page: p, id, result: r, images, beforeExpired: before === "expired", approvals, sites, now: deps.now() }));
   });
 
   app.notFound((c) => page(c, notFoundPage(), 404));

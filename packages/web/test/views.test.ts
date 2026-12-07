@@ -61,7 +61,7 @@ describe("runPage", () => {
     const out = await render(runPage({ page: page({ run: { state: "rejected", rejectReason: "no_valid_before", failedCondition: "same_version" }, summary: null }), results: [], approvals: [], sites: [site] }));
     assert.match(out, /組にできる「前」がありません/);
     assert.match(out, /満たさなかった条件：「前」を撮ったときに STG に今回の版が既に入っていた/);
-    assert.match(out, /同じ「前」で正しい SHA を入れて押し直してください/);
+    assert.match(out, /同じ「前」で正しい SHA を入れて押し直してください。入力が正しければ、STG を前の版に戻して「デプロイ前を撮る」から行ってください/);
     const unknown = await render(runPage({ page: page({ run: { state: "rejected", rejectReason: "no_valid_before", failedCondition: "brand_new" }, summary: null }), results: [], approvals: [], sites: [site] }));
     assert.match(unknown, /満たさなかった条件：brand_new/);
     assert.match(unknown, /条件に応じて「前」を撮り直してください/);
@@ -71,6 +71,8 @@ describe("runPage", () => {
     const mismatch = (observed: string) => render(runPage({ page: page({ run: { kind: "release-after", env: "stg", shards: ["corp_stg"], state: "rejected", rejectReason: "version_mismatch" }, summary: null }), results: [], approvals: [], sites: [site], versions: { observed } }));
     assert.match(await mismatch("b".repeat(40)), new RegExp(`STG が返した版：<code>${"b".repeat(40)}</code>`));
     assert.match(await mismatch("unreadable"), /STG が返した版：<code>読めない値<\/code>/);
+    const noRecord = await render(runPage({ page: page({ run: { kind: "release-after", env: "stg", shards: ["corp_stg"], state: "rejected", rejectReason: "version_mismatch" }, summary: null }), results: [], approvals: [], sites: [site] }));
+    assert.match(noRecord, /STG が返した版：<code>読めない値<\/code>/, "取り込みの前に拒否されて記録が無いときも出す");
     const noBefore = await render(runPage({
       page: page({ run: { kind: "release-after", env: "stg", shards: ["corp_stg"], state: "rejected", rejectReason: "no_valid_before", failedCondition: "same_version", releaseId: "c".repeat(40) }, summary: null }),
       results: [], approvals: [], sites: [site], versions: { before: "c".repeat(40) },
@@ -82,6 +84,26 @@ describe("runPage", () => {
     const at = async (env: string) => render(runPage({ page: page({ run: { kind: "update-after", env, shards: [`corp_${env}`], state: "rejected", rejectReason: "no_valid_before", failedCondition: "expired" }, summary: null }), results: [], approvals: [], sites: [site] }));
     assert.match(await at("prod"), /WP は更新済みなので、今から「前」を撮っても比べられません。次の毎日の見守りで確認されます/);
     assert.match(await at("stg"), /更新済みなので「前」を撮り直せません/);
+  });
+
+  test("running の「（「前」はそのまま使えます）」は「後」の run にだけ付ける", async () => {
+    const at = (kind: string) => render(runPage({ page: page({ run: { kind, env: "stg", shards: ["corp_stg"], state: "rejected", rejectReason: "running" }, summary: null }), results: [], approvals: [], sites: [site] }));
+    assert.match(await at("release-after"), /終わってから押し直してください（「前」はそのまま使えます）/);
+    const before = await at("release-before");
+    assert.match(before, /終わってから押し直してください/);
+    assert.doesNotMatch(before, /そのまま使えます/);
+  });
+
+  test("失敗した run にも、実行全体の確認不要の履歴を出す", async () => {
+    const out = await render(runPage({ page: page({ run: { kind: "release-after", env: "stg", shards: ["corp_stg"], state: "failed", failReason: "error" }, summary: null }), results: [], approvals: [approval({ scope: "run", resultId: undefined, decision: "waive", comment: "C で修正済み" })], sites: [site] }));
+    assert.match(out, /実行全体の確認不要/);
+    assert.match(out, /C で修正済み/);
+  });
+
+  test("一覧の行に、確認できなかった理由と「前回から続いている違い」を出す", async () => {
+    const out = await render(runPage({ page: page(), results: [row(ID.unconfirmed, { status: "unconfirmed", unconfirmedReason: "denied" }), row(ID.changed, { status: "changed", carriedFrom: "daily-20261130-1" })], approvals: [], sites: [site] }));
+    assert.match(out, /アクセスを拒否されました（403）/);
+    assert.match(out, /前回から続いている違い/);
   });
 
   test("撮影中と失敗の run には一覧を出さない", async () => {
@@ -126,6 +148,9 @@ describe("shardReasonText", () => {
     assert.equal(shardReasonText(shardViewSchema.parse({ status: "busy", ingest: "failed" }), false), "撮影の結果を取り込めませんでした");
     assert.equal(shardReasonText(shardViewSchema.parse({ status: "ok" }), true), "撮影の結果を取り込めませんでした");
     assert.equal(shardReasonText(shardViewSchema.parse({ status: "busy" }), false), "別のチェックが実行中でした");
+    assert.equal(shardReasonText(shardViewSchema.parse({ status: "lock_check_failed" }), false), "実行中のチェックの状態を確かめられませんでした");
+    assert.equal(shardReasonText(shardViewSchema.parse({ status: "version_changed" }), false), "撮影の途中で版が変わりました");
+    assert.equal(shardReasonText(shardViewSchema.parse({ status: "prereject", error: "bad_version" }), false), "STG の版を読めませんでした");
     assert.equal(shardReasonText(shardViewSchema.parse({ status: "sitemap_failed", error: "sitemap_shrunk" }), false), "見つからなくなるページが基準の画像の半分を超えました");
   });
 
@@ -222,6 +247,16 @@ describe("resultPage", () => {
     assert.match(out, /src="\/files\/artifacts\/a\.png"/);
   });
 
+  test("「前」の画像だけ期限を過ぎているときは、保存していないと言わずに保存期間が過ぎたことを出す", async () => {
+    const r = row(ID.missing, { status: "missing" });
+    const only = await render(resultPage({ page: page(), id: r.id, result: r.result, images: {}, beforeExpired: true, approvals: [], sites: [site], now: T1.toMillis() }));
+    assert.match(only, /画像の保存期間が過ぎています/);
+    assert.doesNotMatch(only, /保存していません/);
+    const changed = row(ID.changed, { status: "changed" });
+    const withAfter = await render(resultPage({ page: page(), id: changed.id, result: changed.result, images: { after: { bucket: "artifacts", path: "a.png" } }, beforeExpired: true, approvals: [], sites: [site], now: T1.toMillis() }));
+    assert.match(withAfter, /「前」の画像は保存期間が過ぎています/);
+  });
+
   test("画像の期限ちょうどから「画像の保存期間が過ぎています」を出し、画像を出さない", async () => {
     const images = { after: { bucket: "artifacts" as const, path: "a.png" } };
     const before = await view(row(ID.changed, { status: "changed" }), { images, now: LATER.toMillis() - 1 });
@@ -231,13 +266,17 @@ describe("resultPage", () => {
     assert.doesNotMatch(at, /\/files\//);
   });
 
-  test("class も id も無い ignore の候補には、広い範囲を隠すおそれの警告を出す", async () => {
+  test("class も id も無い、または撮影ジョブが作らない形の ignore の候補には、広い範囲を隠すおそれの警告を出す", async () => {
     assert.equal(isBroadSelector("main > div:nth-of-type(2)"), true);
     assert.equal(isBroadSelector("div.ad"), false);
     assert.equal(isBroadSelector("#hero"), false);
+    assert.equal(isBroadSelector("main > div.a:nth-of-type(2)"), false);
+    for (const s of ["div:not(.x)", ":is(main, .a)", ".a, main", "div.x *", "[id=x]", "body .x", "a.b ~ c.d", "html.js", "body.home", "BODY.home > main"]) assert.equal(isBroadSelector(s), true, s);
+    // 撮影ジョブは class・id を CSS.escape で逃がす（Tailwind の md:flex、数字で始まる id など）。正しい候補なので警告しない
+    for (const s of ["div.md\\:flex", "#\\31 23", "div.w-\\[10px\\] > p", "section.\\32 xl"]) assert.equal(isBroadSelector(s), false, s);
     const out = await view(row(ID.changed, { status: "changed", ignoreCandidates: [{ selector: "main", region: { x: 1, y: 2, w: 3, h: 4 } }] }));
     assert.match(out, /元にした違いの領域：x 1・y 2・幅 3・高さ 4/);
-    assert.match(out, /class も id も無いセレクタです/);
+    assert.match(out, /class も id も無いか、撮影ジョブが作らない形のセレクタです/);
   });
 
   test("一覧が上限で切られていれば、残りの件数と全件数を、件数が分からなければ省略したことを出す", async () => {
@@ -254,6 +293,28 @@ describe("resultPage", () => {
     assert.doesNotMatch(out, /id="v-before"|id="v-diff"/);
     assert.match(await view(row(ID.quiet)), /このページの画像は保存していません/);
     assert.match(await view(row(ID.quiet), { images: { after: { bucket: "artifacts", path: "a/../b.png" } } }), /画像を表示できません/);
+  });
+
+  test("「前」として撮った結果（撮影済み）の画像は「後」でなく「撮影した画像」と出す", async () => {
+    const out = await view(row(ID.captured, { status: "captured" }), { images: { after: { bucket: "artifacts", path: "a.png" } } });
+    assert.match(out, /<label for="v-after">撮影した画像<\/label>/);
+    assert.doesNotMatch(out, />後</);
+  });
+
+  test("撮影時のエラーが無ければ「ありません」と出す", async () => {
+    assert.match(await view(row(ID.quiet)), /<h2>撮影時のエラー<\/h2><p>ありません<\/p>/);
+  });
+
+  test("注意ありの止めた通信は、書き込みと WebSocket を見分けて出す", async () => {
+    const out = await view(row(ID.quiet, { healthIssues: [{ cause: "blocked", reason: "websocket", method: "GET", url: "wss://chat.example.com/" }, { cause: "blocked", reason: "write", method: "POST", url: "https://www.example.com/api" }], healthIssuesTotal: 2 }));
+    assert.match(out, /止めた通信（WebSocket） GET/);
+    assert.match(out, /止めた通信（書き込み） POST/);
+  });
+
+  test("属性の中の値もエスケープする（URL に \" を含めても属性を閉じさせない）", async () => {
+    const out = await view(row(ID.changed, { status: "changed", url: 'https://www.example.com/a"onmouseover="alert(1)' }));
+    assert.doesNotMatch(out, /"onmouseover="/);
+    assert.match(out, /href="https:\/\/www\.example\.com\/a&quot;onmouseover=&quot;alert\(1\)"/);
   });
 
   test("環境・画面幅・止めた通信の理由は日本語で出す", async () => {

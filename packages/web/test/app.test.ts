@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { generateKeyPairSync, sign } from "node:crypto";
 import { once } from "node:events";
 import { Readable } from "node:stream";
 import { describe, test } from "node:test";
@@ -10,8 +11,8 @@ import {
   approvalViewSchema, resultViewSchema, runViewSchema, shardViewSchema, summaryViewSchema,
   type Blobs, type ResultView, type RunPage, type WebData,
 } from "../src/data.ts";
-import { IAP_JWT_HEADER } from "../src/iap.ts";
-import { approvalDoc, biz, PAGE_KEY, resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T1 } from "./fixtures.ts";
+import { IAP_ISSUER, IAP_JWT_HEADER } from "../src/iap.ts";
+import { approvalDoc, biz, PAGE_KEY, resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1 } from "./fixtures.ts";
 
 const app = fileURLToPath(new URL("../src/app.ts", import.meta.url));
 const AUDIENCE = "/projects/123/locations/asia-northeast1/services/vg-web";
@@ -43,6 +44,24 @@ describe("起動", () => {
       const res: Response = await fetch(`http://127.0.0.1:${port}${path}`);
       assert.equal(res.status, 401, path);
     }
+  });
+
+  test("VG_IAP_PUBLIC_KEYS の鍵で署名した、VG_IAP_AUDIENCE 宛ての JWT は、本物の入口を通って受け付けられる", async (t) => {
+    const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const b64 = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");
+    const iat = Math.floor(Date.now() / 1000);
+    const input = `${b64({ alg: "ES256", kid: "k1" })}.${b64({ iss: IAP_ISSUER, aud: AUDIENCE, iat, exp: iat + 600, sub: "accounts.google.com:1", email: "dev@example.com" })}`;
+    const token = `${input}.${sign("sha256", Buffer.from(input), { key: privateKey, dsaEncoding: "ieee-p1363" }).toString("base64url")}`;
+    const keys = JSON.stringify({ k1: publicKey.export({ type: "spki", format: "pem" }).toString() });
+    const child = spawn(process.execPath, [app], { env: { ...startEnv, VG_IAP_PUBLIC_KEYS: keys } });
+    t.after(() => child.kill());
+    const [line] = await once(child.stdout, "data");
+    const port = /listening on (\d+)/.exec(String(line))?.[1];
+    assert.ok(port, String(line));
+    const ok: Response = await fetch(`http://127.0.0.1:${port}/static/app.css`, { headers: { [IAP_JWT_HEADER]: token } });
+    assert.equal(ok.status, 200);
+    const other: Response = await fetch(`http://127.0.0.1:${port}/static/app.css`, { headers: { [IAP_JWT_HEADER]: `${token}x` } });
+    assert.equal(other.status, 401);
   });
 
   test("PORT が 0〜65535 の整数でなければ、待ち受けずに理由を出して 1 で終わる", () => {
@@ -80,7 +99,7 @@ type Docs = Readonly<{
   runs: Readonly<Record<string, Readonly<{ run: Record<string, unknown>; summary?: Record<string, unknown>; shards: Record<string, Record<string, unknown>>; results: Record<string, Record<string, unknown>> }>>>;
 }>;
 
-function fakeData(docs: Docs, opts: Readonly<{ failSite?: string; sites?: readonly typeof site[] }> = {}): WebData & { reads: string[] } {
+function fakeData(docs: Docs, opts: Readonly<{ failSite?: string; sites?: readonly typeof site[] | null }> = {}): WebData & { reads: string[] } {
   const reads: string[] = [];
   const pageOf = (id: string): RunPage | undefined => {
     const d = docs.runs[id];
@@ -108,7 +127,7 @@ function fakeData(docs: Docs, opts: Readonly<{ failSite?: string; sites?: readon
     results: async (p) => Object.entries(docs.runs[p.id]?.results ?? {}).map(([id, r]) => ({ id, result: resultViewSchema.parse(r) })),
     result: async (runId, id) => (reads.push(`result ${runId} ${id}`), resultOf(runId, id)),
     approvals: async () => [approvalViewSchema.parse(approvalDoc({ resultId: ID, at: T1 }))],
-    sites: async () => opts.sites ?? [site],
+    sites: async () => (opts.sites === null ? undefined : (opts.sites ?? [site])),
   };
 }
 
@@ -227,6 +246,13 @@ describe("画面", () => {
     assert.equal(h.data.reads.filter((r) => r === `summary ${RUN}`).length, 1);
   });
 
+  test("「前」の run を読めなくても、拒否の画面は出す（「前」の版は出さない）", async () => {
+    const docs: Docs = { runs: { rej: { run: runDoc({ kind: "release-after", env: "stg", shards: ["corp_stg"], state: "rejected", rejectReason: "no_valid_before", failedCondition: "same_version", beforeRunId: "bef", releaseId: "d".repeat(40) }), shards: {}, results: {} }, bef: { run: { ...runDoc(), state: "weird" }, shards: {}, results: {} } } };
+    const res = await harness(docs).get("/runs/rej");
+    assert.equal(res.status, 200);
+    assert.match(await res.text(), /「前」の版：<code>—<\/code>/);
+  });
+
   test("拒否された run には、STG が返した版と「前」の版を並べる", async () => {
     const docs: Docs = {
       runs: {
@@ -240,6 +266,12 @@ describe("画面", () => {
     assert.match(await (await h.get("/runs/mis")).text(), new RegExp(`STG が返した版：<code>${"e".repeat(40)}</code>`));
   });
 
+  test("サイト設定を読めなければ、最近のチェックの run のサイトで行を作る", async () => {
+    const out = await (await harness(baseDocs, {}, { sites: null }).get("/")).text();
+    assert.match(out, /サイト設定を読めませんでした/);
+    assert.match(out, /<strong>corp<\/strong>/);
+  });
+
   test("毎日の見守りの run を読めないサイトは「状態を読めませんでした」とし、トップ全体は出す", async () => {
     const h = createApp({ data: fakeData(baseDocs, { failSite: "corp" }), blobs: fakeBlobs({}), verify, now: () => 0, warn: () => {} });
     const res = await h.request("/", { headers: { [IAP_JWT_HEADER]: "ok" } });
@@ -249,7 +281,7 @@ describe("画面", () => {
 
   test("形の合わない runId・resultId（%2F を含むものなど）は、データを読まずに 404", async () => {
     const h = harness();
-    for (const path of [`/runs/a%2Fshards%2Fb`, `/runs/${RUN}/results/a%2Fb`, `/runs/${"x".repeat(201)}`, `/runs/a.b`]) {
+    for (const path of [`/runs/a%2Fshards%2Fb`, `/runs/${RUN}/results/a%2Fb`, `/runs/${"x".repeat(201)}`, `/runs/a.b`, "/runs/__x__", `/runs/${RUN}/results/__x__`]) {
       assert.equal((await h.get(path)).status, 404, path);
     }
     assert.deepEqual(h.data.reads, []);
@@ -292,6 +324,24 @@ describe("画面", () => {
       const res = await harness(missingAfter(shardDoc({ status: "failed" }))).get(`/runs/${AFTER}/results/${ID}`);
       assert.equal(res.status, 200);
       assert.doesNotMatch(await res.text(), /before\/shot\.png/);
+    });
+
+    test("「前」の run の画像の期限を過ぎていれば出さない（「前」の画像は「後」より先に消える）", async () => {
+      const docs = missingAfter(shardDoc());
+      const expired: Docs = { runs: { ...docs.runs, [BEFORE]: { ...docs.runs[BEFORE]!, summary: summaryDoc({ imagesExpireAt: { corp: T0 } }) } } };
+      const res = await harness(expired).get(`/runs/${AFTER}/results/${ID}`);
+      assert.equal(res.status, 200);
+      const text = await res.text();
+      assert.doesNotMatch(text, /before\/shot\.png/);
+      assert.match(text, /画像の保存期間が過ぎています/, "保存していないとは言わない");
+    });
+
+    test("beforeRunId が ID の形でなければ「前」の run を読まない", async () => {
+      const docs = missingAfter(shardDoc());
+      const odd: Docs = { runs: { ...docs.runs, [AFTER]: { ...docs.runs[AFTER]!, run: runDoc({ kind: "update-after", beforeRunId: "a/b" }) } } };
+      const h = harness(odd);
+      assert.equal((await h.get(`/runs/${AFTER}/results/${ID}`)).status, 200);
+      assert.ok(!h.data.reads.some((r) => r.includes("a/b")));
     });
 
     test("「前」の run を読めなくても、比較の画面は「前」の画像なしで出す", async () => {
@@ -352,6 +402,17 @@ describe("画像の中継", () => {
     const h = harness();
     assert.equal(await (await h.get("/files/artifacts/public/a%20b.png")).text(), "SP");
     assert.deepEqual(h.blobs.opened, ["artifacts/public/a b.png"]);
+  });
+
+  test("中継の読み出しの例外は 502、処理の例外の 500 にも nosniff と sandbox を付ける", async () => {
+    const throwing: Blobs = { open: () => { throw new Error("sync"); } };
+    const a = createApp({ data: fakeData(baseDocs), blobs: { open: async (b, n) => throwing.open(b, n) }, verify, now: () => 0, warn: () => {} });
+    const res = await a.request("/files/artifacts/public/a.png", { headers: { [IAP_JWT_HEADER]: "ok" } });
+    assert.equal(res.status, 502);
+    const crashing = createApp({ data: { ...fakeData(baseDocs), recentRuns: async () => { throw new Error("db down"); } }, blobs: fakeBlobs({}), verify, now: () => 0, warn: () => {} });
+    const err = await crashing.request("/", { headers: { [IAP_JWT_HEADER]: "ok" } });
+    assert.equal(err.status, 500);
+    assert.deepEqual(relayHeaders(err), { nosniff: "nosniff", csp: "sandbox" });
   });
 
   test("無いオブジェクトは 404、読み出しの失敗は 502 で、どちらもキャッシュさせない", async () => {

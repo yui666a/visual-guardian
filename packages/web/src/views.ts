@@ -3,6 +3,7 @@ import type { Env, SiteConfig, Viewport } from "@vg/shared/config";
 import {
   RUN_KIND_NAMES, shardId, type FailedCondition, type FailReason, type RejectReason, type RunState, type ShardError, type UnconfirmedReason,
 } from "@vg/shared/models";
+import { isCandidateSelector } from "@vg/shared/manifest";
 import { html } from "hono/html";
 import type { ApprovalRow, BucketName, ResultRow, ResultView, RunPage, RunRow, ShardView } from "./data.ts";
 
@@ -20,7 +21,7 @@ const STATE_TEXT = {
 
 /** 計画 3.1「拒否の理由と画面の文言」 */
 export const REJECT_TEXT = {
-  running: { text: "別のチェックが実行中です", next: "終わってから押し直してください（「前」はそのまま使えます）" },
+  running: { text: "別のチェックが実行中です", next: "終わってから押し直してください" },
   lock_check_failed: { text: "実行中のチェックの状態を確かめられませんでした", next: "時間をおいて押し直してください。続くときは運用チームに連絡してください（ロックの解放）" },
   deploying: { text: "本システムのデプロイ中です", next: "しばらくおいて押し直してください。長く続くときはデプロイ担当に連絡してください" },
   version_mismatch: { text: "STG の版が入力した版になりませんでした（10 分待ちました）", next: "STG のデプロイと入力した SHA を確かめ、同じ「前」を選んで正しい SHA で「デプロイ後を撮って比べる」を押し直してください" },
@@ -35,7 +36,7 @@ export const FAILED_CONDITION_TEXT = {
   site_env_mismatch: "サイト・環境が違う",
   kind_mismatch: "種類が対にならない",
   not_found: "指定した「前」が無い",
-  before_failed: "「前」が失敗・拒否で終わった",
+  before_failed: "「前」が撮影できなかった・受け付けられなかった",
   not_finished: "「前」がまだ撮影中",
   failed_shards: "撮影できなかった部分がある",
   expired: "期限切れ",
@@ -46,7 +47,7 @@ export const FAILED_CONDITION_TEXT = {
 } as const satisfies Record<FailedCondition, string>;
 
 const FAILED_CONDITION_NEXT: Partial<Record<FailedCondition, string>> = {
-  same_version: "入力の誤りなら、同じ「前」で正しい SHA を入れて押し直してください",
+  same_version: "入力の誤りなら、同じ「前」で正しい SHA を入れて押し直してください。入力が正しければ、STG を前の版に戻して「デプロイ前を撮る」から行ってください",
   deployed_since_before: "STG を、本番に出た版を含む版（多くは本番の版。他の人の未リリースの版が入っていればその版）に戻して「デプロイ前を撮る」から行ってください。戻せなければ迂回で出してください",
 };
 
@@ -299,7 +300,7 @@ ${a.comment === "" ? "" : html`<p class="comment">${a.comment}</p>`}</li>`;
 const updateAfterExpiredNext = (env: Env): string =>
   env === "prod" ? "WP は更新済みなので、今から「前」を撮っても比べられません。次の毎日の見守りで確認されます" : "更新済みなので「前」を撮り直せません";
 
-/** 取り込みは 40 桁の SHA でない値を unreadable として記録する（通知と同じ言い方にする） */
+/** 取り込みは 40 桁の SHA でない値を unreadable として記録する。記録が無い（取り込みの前に拒否された）ときも同じ言い方にする（通知と同じ） */
 const shaOrUnreadable = (v: string): string => (/^[0-9a-f]{40}$/.test(v) ? v : "読めない値");
 
 export type RejectVersions = Readonly<{ observed?: string; before?: string }>;
@@ -311,13 +312,15 @@ function rejectBlock(run: RunRow["run"], versions: RejectVersions): Html {
   const cond = run.failedCondition;
   const condText = cond === undefined ? undefined : (CONDITION_TEXTS.get(cond) ?? cond);
   const condNext = cond === "expired" && run.kind === "update-after" ? updateAfterExpiredNext(run.env) : cond === undefined ? undefined : CONDITION_NEXTS.get(cond);
+  // 「後」が拒否されたときだけ、撮ってある「前」をそのまま使える（「前」自身が拒否されたときは使える「前」が無い）
+  const next = reason === "running" && run.kind.endsWith("-after") ? `${t.next}（「前」はそのまま使えます）` : t.next;
   return html`<section class="box warn"><p><strong>${t.text}</strong></p>
-${reason === "version_mismatch" && versions.observed !== undefined ? html`<p>STG が返した版：<code>${shaOrUnreadable(versions.observed)}</code></p>` : ""}
+${reason === "version_mismatch" ? html`<p>STG が返した版：<code>${shaOrUnreadable(versions.observed ?? "")}</code></p>` : ""}
 ${condText === undefined ? "" : html`<p>満たさなかった条件：${condText}</p>`}
 ${reason === "no_valid_before" && (versions.before !== undefined || run.releaseId !== undefined)
   ? html`<p>「前」の版：<code>${versions.before ?? "—"}</code>／入力した SHA：<code>${run.releaseId ?? "—"}</code></p>`
   : ""}
-<p>次にすること：${condNext ?? t.next}</p></section>`;
+<p>次にすること：${condNext ?? next}</p></section>`;
 }
 
 const shardLabel = (run: RunRow["run"], id: string, sites: readonly SiteConfig[] | undefined): string => {
@@ -334,6 +337,8 @@ export function runPage(input: Readonly<{ page: RunPage; results: readonly Resul
   const attention = new Set(summary?.needsDecision.health ?? []);
   const ingestShards = new Set(run.ingestShards ?? []);
   const runDecisions = input.approvals.filter((a) => a.scope === "run");
+  // 失敗した「後」も実行ごとの確認不要で片付けるので（§5.6）、失敗の run にも出す
+  const runDecisionBlock = runDecisions.length === 0 ? "" : html`<section><h2>実行全体の確認不要</h2><ul class="decisions">${runDecisions.map((a) => decisionLine(a, undefined))}</ul></section>`;
   const head = html`<h1>${RUN_KIND_NAMES[run.kind]}</h1>
 <dl class="meta">
 <dt>サイト</dt><dd>${run.siteIds.map((id) => siteName(sites, id)).join("、")}</dd>
@@ -351,7 +356,8 @@ ${run.afterDeployment === undefined ? "" : html`<p class="box">リリース（${
       case "rejected":
         return rejectBlock(run, input.versions ?? {});
       case "failed":
-        return html`<section class="box warn"><p><strong>${run.failReason === undefined ? "撮影できませんでした" : FAIL_REASON_TEXT[run.failReason]}</strong></p><p>次にすること：運用チームに連絡してください</p></section>`;
+        return html`<section class="box warn"><p><strong>${run.failReason === undefined ? "撮影できませんでした" : FAIL_REASON_TEXT[run.failReason]}</strong></p><p>次にすること：運用チームに連絡してください</p></section>
+${runDecisionBlock}`;
       case "finalized":
       case "notified":
         break;
@@ -360,10 +366,10 @@ ${run.afterDeployment === undefined ? "" : html`<p class="box">リリース（${
     return html`${(summary?.failedShards ?? []).length === 0 ? "" : html`<section class="box warn"><h2>撮影できなかった部分</h2><ul>
 ${(summary?.failedShards ?? []).map((id) => html`<li>${shardLabel(run, id, sites)}：${shardReasonText(page.shards[id], ingestShards.has(id))}</li>`)}
 </ul></section>`}
-${runDecisions.length === 0 ? "" : html`<section><h2>実行全体の確認不要</h2><ul class="decisions">${runDecisions.map((a) => decisionLine(a, undefined))}</ul></section>`}
+${runDecisionBlock}
 ${run.siteIds.map((siteId) => {
   const rows = input.results.filter((r) => r.result.siteId === siteId);
-  const shard = page.shards[`${siteId}_${run.env}`];
+  const shard = page.shards[shardId(siteId, run.env)];
   return html`<section class="site"><h2>${siteName(sites, siteId)}</h2>
 <p>確認待ち ${pendingFor(siteId, needs)} 件</p>
 ${logUrl(shard) === undefined ? "" : html`<p><a href="${logUrl(shard)}">通信の一覧をダウンロード</a></p>`}
@@ -384,15 +390,17 @@ ${sections(rows, attention).map((s) => {
 
 export type ImageRef = Readonly<{ bucket: BucketName; path: string }>;
 
-export function isBroadSelector(selector: string): boolean {
-  return !/[.#]/.test(selector);
-}
+/**
+ * 撮影ジョブが作る形（isCandidateSelector）でないもの（取り込みは候補の形を確かめないため）と、
+ * その形でも class も id も無いもの（タグだけの部品には . も # も入らない）を広い候補とみなす
+ */
+export const isBroadSelector = (selector: string): boolean => !isCandidateSelector(selector) || !/[.#]/.test(selector);
 
 function issueLine(i: ResultView["healthIssues"][number]): Html {
   switch (i.cause) {
     case "http_status": return html`<li>${i.status}（${resourceText(i.resourceType)}） ${i.method} <span class="url">${i.url}</span></li>`;
     case "request_failed": return html`<li>読み込めなかった通信（${resourceText(i.resourceType)}・${i.errorText}） ${i.method} <span class="url">${i.url}</span></li>`;
-    case "blocked": return html`<li>止めた書き込み ${i.method} <span class="url">${i.url}</span></li>`;
+    case "blocked": return html`<li>止めた通信（${BLOCKED_TEXT.get(i.reason) ?? i.reason}） ${i.method} <span class="url">${i.url}</span></li>`;
   }
 }
 
@@ -402,11 +410,18 @@ function figure(cls: string, label: string, url: string | undefined): Html | str
   return url === undefined ? "" : html`<figure class="${cls}"><figcaption>${label}</figcaption><img src="${url}" alt="${label}" loading="lazy"></figure>`;
 }
 
+const hasErrors = (r: ResultView): boolean =>
+  r.errors.httpStatus !== undefined || r.errors.pageError !== undefined || r.unconfirmedReason !== undefined
+  || r.healthIssues.length > 0 || (r.healthIssuesTotal ?? 0) > 0 || r.errors.failedResources.length > 0 || (r.failedResourcesTotal ?? 0) > 0
+  || r.blockedRequests.length > 0 || (r.blockedRequestsTotal ?? 0) > 0 || r.errors.console.length > 0 || (r.consoleTotal ?? 0) > 0;
+
 export function resultPage(input: Readonly<{
   page: RunPage;
   id: string;
   result: ResultView;
   images: Readonly<{ before?: ImageRef; after?: ImageRef; diff?: ImageRef }>;
+  /** 「前」の画像が別の run にあり、その run の画像の期限を過ぎている */
+  beforeExpired?: boolean;
   approvals: readonly ApprovalRow[];
   sites: readonly SiteConfig[] | undefined;
   now: number;
@@ -423,10 +438,11 @@ export function resultPage(input: Readonly<{
   const diff = imageUrl(input.images.diff);
   const shown = [
     { key: "before", tab: "前", label: "前", url: before },
-    { key: "after", tab: "後", label: "後", url: after },
+    // 「前」として撮った結果（撮影済み）の画像は「後」ではない
+    { key: "after", tab: r.status === "captured" ? "撮影した画像" : "後", label: r.status === "captured" ? "撮影した画像" : "後", url: after },
     { key: "diff", tab: "違い", label: "違い（赤枠）", url: diff },
   ].filter((v) => v.url !== undefined);
-  const imgs = expired
+  const imgs = expired || (shown.length === 0 && input.beforeExpired === true)
     ? html`<p class="box warn">画像の保存期間が過ぎています</p>`
     : shown.length === 0
       ? html`<p class="note">${stored ? "画像を表示できません" : "このページの画像は保存していません"}</p>`
@@ -437,8 +453,9 @@ ${shown.map((v, i) => html`<input type="radio" name="view" id="v-${v.key}"${i ==
 </div>
 ${before !== undefined && after !== undefined
   ? html`<div class="slider" data-slider hidden><div class="slider-frame"><img src="${after}" alt="後"><img class="slider-top" src="${before}" alt="前"></div>
-<input type="range" min="0" max="100" value="50" aria-label="「前」と「後」の境目"></div>`
+<p class="slider-ends">境目より左が「前」、右が「後」</p><input type="range" min="0" max="100" value="50" aria-label="「前」と「後」の境目"></div>`
   : ""}
+${input.beforeExpired === true ? html`<p class="note">「前」の画像は保存期間が過ぎています</p>` : ""}
 <p class="note">画像の保存期限：${when(expiresAt)}</p>`;
 
   const lists = html`
@@ -457,7 +474,7 @@ ${r.heightDelta === undefined && r.widthDelta === undefined ? "" : html`<p>高�
   const candidates = r.ignoreCandidates.length === 0 ? "" : html`<h3>ignore の候補</h3>
 <p class="note">撮影ジョブは候補の要素の大きさを記録しません。ignore に書く前に、開発者ツールで当たる範囲を確かめてください。</p>
 <ul>${r.ignoreCandidates.map((c) => html`<li><code>${c.selector}</code> <span class="note">元にした違いの領域：x ${c.region.x}・y ${c.region.y}・幅 ${c.region.w}・高さ ${c.region.h}</span>
-${isBroadSelector(c.selector) ? html`<p class="warn">class も id も無いセレクタです。ページの広い範囲を隠すおそれがあるので、ignore に書く前に開発者ツールで当たる範囲を確かめてください</p>` : ""}</li>`)}</ul>${more(r.ignoreCandidates.length, r.ignoreCandidatesTotal, r.truncated?.["ignoreCandidates"] === true)}`;
+${isBroadSelector(c.selector) ? html`<p class="warn">class も id も無いか、撮影ジョブが作らない形のセレクタです。ページの広い範囲を隠すおそれがあるので、ignore に書く前に開発者ツールで当たる範囲を確かめてください</p>` : ""}</li>`)}</ul>${more(r.ignoreCandidates.length, r.ignoreCandidatesTotal, r.truncated?.["ignoreCandidates"] === true)}`;
 
   const decisions = scopes.map((scope) => {
     const rows = input.approvals.filter((a) => a.scope === scope && a.resultId === id);
@@ -469,7 +486,7 @@ ${isBroadSelector(c.selector) ? html`<p class="warn">class も id も無いセ�
 <p>${pageUrl(r)}</p>
 <p class="note">${siteName(input.sites, r.siteId)}・${ENV_TEXT[r.env]}・${roleLabel(input.sites, r)}・${VIEWPORT_TEXT[r.viewport]}</p>
 ${imgs}
-<section><h2>撮影時のエラー</h2>${lists}</section>
+<section><h2>撮影時のエラー</h2>${hasErrors(r) ? lists : html`<p>ありません</p>`}</section>
 ${regions === "" && candidates === "" ? "" : html`<section><h2>違いの場所</h2>${regions}${candidates}</section>`}
 ${scopes.length === 0 ? "" : html`<section><h2>判断の記録</h2>${decisions}</section>`}`, { script: true });
 }

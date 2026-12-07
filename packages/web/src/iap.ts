@@ -156,7 +156,7 @@ const unauthorized = (cause: RejectCause) => Result.fail({ kind: "unauthorized",
 
 /**
  * 形・`alg`・`kid` を鍵を引く前に確かめ、署名・`iss`・`aud` は google-auth-library で確かめる。
- * 時刻は IAP の文書の値（ずれ 30 秒、寿命 10 分 + ずれ 2 回分）で自分でも確かめる。ライブラリは 300 秒のずれと 1 日の寿命まで通すため。
+ * 時刻は IAP の文書の値（ずれ 30 秒、寿命 10 分 + ずれ 2 回分）で自分でも確かめる。ライブラリは 300 秒のずれと、今から 1 日先までの exp を通すため。
  * `now` で変わるのは自分の時刻の検査だけで、ライブラリは実際の時計で確かめる（テストで境界を固定するための口で、実際の時計から 300 秒以上離して使わない）
  */
 export async function verifyIap(
