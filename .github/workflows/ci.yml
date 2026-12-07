@@ -9,6 +9,17 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # container を使わないジョブなので、services には ports で公開したポートに localhost で届く（計画 7 章の firestore:8080 は container のジョブの書き方）。
+    # emulator の既定の待ち受けは localhost:8080 で、コンテナの外から届かないので 0.0.0.0 を付ける
+    services:
+      firestore:
+        # 594.0.1-emulators（amd64 と arm64 の index）。packages/shared/scripts/firestore-emulator.sh もこの行を読む
+        image: gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:17b4e7f940db19984c051a321c32f57bf679cb7148835fd16ddc7ce2908a70d8
+        command: gcloud emulators firestore start --host-port=0.0.0.0:8080
+        ports:
+          - 8080:8080
+    env:
+      FIRESTORE_EMULATOR_HOST: localhost:8080
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -29,6 +40,11 @@ jobs:
         run: |
           node -e "import('playwright').then(async ({ chromium }) => { const b = await chromium.launch({ chromiumSandbox: true }); console.log(b.version()); await b.close(); })"
       - run: pnpm typecheck
+      # services には起動を待つ仕組みが無いので、テストの前に emulator が応答するまで待つ
+      - name: Firestore emulator が応答するまで待つ
+        run: |
+          for i in $(seq 1 60); do curl -sf --max-time 2 http://localhost:8080/ >/dev/null && exit 0; sleep 2; done
+          echo "Firestore emulator が応答しません" >&2; exit 1
       - run: pnpm check:config
       - run: pnpm test
   terraform:
