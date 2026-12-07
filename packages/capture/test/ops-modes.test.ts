@@ -5,7 +5,7 @@ import { Result } from "@praha/byethrow";
 import { parseSite, type SiteConfig, type SiteInput, type SitesBundle } from "@vg/shared/config";
 import type { CaptureBucket, JobsApi, WorkflowExecutionState, WorkflowsApi } from "@vg/shared/store";
 import { emulatorTest } from "../../shared/test/emulator.ts";
-import { jsonLog, loadActiveBundle, runMode, type ModeArgs, type ModeContext } from "../src/main.ts";
+import { jsonLog, loadActiveBundle, onceOnSuccess, runMode, type ModeArgs, type ModeContext } from "../src/main.ts";
 import { notifierFromEnv, type Notifier } from "../src/notify.ts";
 
 // ---- 偽物（承認された共通の部品は emulator.ts だけなので、store-fakes.ts は使わない） ----
@@ -413,7 +413,7 @@ test("ログは severity（無ければ INFO）と event を一番外に置い�
   ]);
 });
 
-test("設定の世代は、sites/active の名前（前後の空白を除く）で sites/<名前>.json を読み、パスにならない名前は拒む", async () => {
+test("設定の世代は、sites/active の名前（前後の空白を除く）で sites/<名前>.json を読み、英数字と - _ 以外を含む名前は拒む", async () => {
   const bucket = (active: string) => ({
     file: (path: string) => ({
       download: async (): Promise<readonly [Buffer]> => {
@@ -424,5 +424,18 @@ test("設定の世代は、sites/active の名前（前後の空白を除く）�
     }),
   });
   assert.deepEqual(await loadActiveBundle(bucket("gen-1\n")), { sites: [], mattermostUsers: {} });
-  await assert.rejects(loadActiveBundle(bucket("../x")));
+  for (const name of ["../x", "..", "a/b"]) await assert.rejects(loadActiveBundle(bucket(name)), name);
+});
+
+test("設定の読み込みは、成功した結果だけを覚え、失敗したら次の呼び出しで読み直す", async () => {
+  let calls = 0;
+  const load = onceOnSuccess(async () => {
+    calls++;
+    if (calls === 1) throw new Error("一時的な失敗");
+    return calls;
+  });
+  await assert.rejects(load(), /一時的な失敗/);
+  assert.equal(await load(), 2);
+  assert.equal(await load(), 2);
+  assert.equal(calls, 2);
 });

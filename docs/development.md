@@ -48,7 +48,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `shared/src/store.ts` | 実行の記録とロック（prepare・後始末・取り込みのフェンシング・finalize・完了確認）、Workflows・Cloud Run・capture バケットの差し替え口と本物の実装 | Firestore、Workflows・Cloud Run の API、GCS |
 | `capture/src/main.ts` | v1 の Job の入口。モードの振り分け（prepare・capture・finalize・check-daily・unlock・cleanup）、引数の検証、GCP のクライアントの組み立て、`--self-check` | Firestore、GCS、Workflows・Cloud Run の API、Mattermost、ブラウザ、標準出力 |
 | `capture/src/notify.ts` | Mattermost への投稿（通知チャンネルと本人あての DM）と、集計・拒否・止まりましたの文の組み立て | 通信する |
-| `capture/src/ops.ts` | 運用チームが手元で使うコマンド（P2 は `dev-adopt`。P3 で削除する） | Firestore、GCS、標準出力 |
+| `capture/src/ops.ts` | 手元で使うコマンド（P2 は、デプロイ担当が使う `dev-adopt`。P3 で `dev-adopt` を削除する） | Firestore、GCS、標準出力 |
 | `capture/src/urls.ts` | サイトマップの取得と解析、撮る URL の選び方 | 通信する |
 | `capture/src/browser.ts` | ブラウザの起動と、書き込みの通信を止める設定。撮影の引数の型（`ShootSite`） | ブラウザ |
 | `capture/src/shoot.ts` | 1 ページずつ開いて安定するまで撮る | ブラウザ |

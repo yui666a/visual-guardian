@@ -148,17 +148,17 @@ test("人でない triggeredBy（system:scheduler）は、通知チャンネル�
   assert.deepEqual(mm.received.map((r) => r.path), ["/api/v4/posts"]);
   assert.deepEqual(posts(mm.received), [{ channel_id: "chan", message: "本文" }]);
   assert.deepEqual(recipientOf("system:scheduler"), { kind: "none" });
-  assert.deepEqual(recipientOf("ops:Dev.Name+vg@example.co.jp"), { kind: "email", email: "Dev.Name+vg@example.co.jp" });
+  assert.deepEqual(recipientOf("ops:Dev.Name+vg@example.co.jp"), { kind: "person", email: "Dev.Name+vg@example.co.jp", shown: true });
 });
 
-test("@ を含むがメールの形でない宛先は、値を出さずに宛先を書いて通知チャンネルに送り、dm_unresolved（invalid_address）を出す", async (t) => {
-  const mm = await fakeMattermost(t, routes());
+test("@ を含むが本文に書けない文字のある宛先も DM を試し、退避するときは値を出さずに宛先を書き、dm_unresolved に値を付けない", async (t) => {
+  const mm = await fakeMattermost(t, routes({ "GET /api/v4/users/email/o'brien%40example.com": () => ({ status: 200, json: { id: USER } }) }));
   const l = logged();
-  await client(mm.url, l.log).postTo("ops:[確認](https://evil.example.com)@x", "本文");
-  await client(mm.url, l.log).postTo("o'brien@example.com", "本文");
-  assert.deepEqual(posts(mm.received), [{ channel_id: "chan", message: "宛先: 表示できない宛先\n本文" }, { channel_id: "chan", message: "宛先: 表示できない宛先\n本文" }]);
-  assert.deepEqual(l.events.map((e) => e.fields["reason"]), ["invalid_address", "invalid_address"]);
-  assert.ok(mm.received.every((r) => r.path === "/api/v4/posts"));
+  await client(mm.url, l.log).postTo("o'brien@example.com", "1");
+  await client(mm.url, l.log).postTo("ops:[確認](https://evil.example.com)@x", "2");
+  assert.deepEqual(posts(mm.received), [{ channel_id: DM, message: "1" }, { channel_id: "chan", message: "宛先: 表示できない宛先\n2" }]);
+  assert.deepEqual(l.events, [{ event: "dm_unresolved", fields: { severity: "WARNING", reason: "not_found" } }]);
+  assert.ok(mm.received.some((r) => r.path === `/api/v4/users/email/${encodeURIComponent("[確認](https://evil.example.com)@x")}`));
 });
 
 test("通知チャンネルへの投稿が 201 以外なら、トークンを含まない例外になる", async (t) => {

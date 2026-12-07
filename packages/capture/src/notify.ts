@@ -64,6 +64,10 @@ export type ShardView = z.output<typeof shardViewSchema>;
 
 export type Audience = "channel" | "person";
 
+const BEFORE_KINDS: ReadonlySet<RunKind> = new Set(["release-before", "update-before"]);
+/** 比べずに撮るだけの種類（「前」）の集計は起動した人あて、ほかは通知チャンネル */
+export const audienceOf = (kind: RunKind): Audience => (BEFORE_KINDS.has(kind) ? "person" : "channel");
+
 const JOB_FAILED = "撮影ジョブが失敗しました";
 
 function failureReason(s: ShardView | undefined): string {
@@ -126,7 +130,7 @@ export function summaryMessage(input: Readonly<{
   const heading = headingOf(runId, run.kind);
   const footer = `run: ${runId}`;
 
-  if (run.kind === "release-before" || run.kind === "update-before") {
+  if (BEFORE_KINDS.has(run.kind)) {
     return [`${heading}：撮り終えました`, ...countLine("確認できなかったページ", sum.unconfirmed), ...loginLines, ...failureLines, ...infoLines, footer].join("\n");
   }
   const decisionLines = [
@@ -223,15 +227,17 @@ export type MattermostDeps = Readonly<{
 }>;
 
 const REQUEST_TIMEOUT_MS = 30_000;
-// 運用チームが入れる ops: の値に括弧や角括弧があると、退避の投稿の宛先にリンクを書けるので、メールに使う文字に限る
-const EMAIL_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$/;
+// 本文に書けるメールの文字。運用チームが入れる ops: の値に括弧や角括弧があると、退避の投稿の宛先にリンクを書けるため
+export const EMAIL_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$/;
 const idSchema = z.object({ id: z.string().min(1) });
 
-/** ops: の接頭辞を外す。@ を含まなければ人ではない（system:scheduler など）。@ を含むがメールの形でなければ、人だが本文に出せない宛先 */
-export function recipientOf(triggeredBy: string): Readonly<{ kind: "none" } | { kind: "email"; email: string } | { kind: "invalid" }> {
+/**
+ * ops: の接頭辞を外す。@ を含まなければ人ではない（system:scheduler など）。
+ * @ を含めば DM を試す（アポストロフィなど、Workspace のメールに使えても本文に書けない文字があるため、本文に書けるかは shown で分ける）
+ */
+export function recipientOf(triggeredBy: string): Readonly<{ kind: "none" } | { kind: "person"; email: string; shown: boolean }> {
   const value = triggeredBy.startsWith("ops:") ? triggeredBy.slice("ops:".length) : triggeredBy;
-  if (EMAIL_RE.test(value)) return { kind: "email", email: value };
-  return value.includes("@") ? { kind: "invalid" } : { kind: "none" };
+  return value.includes("@") ? { kind: "person", email: value, shown: EMAIL_RE.test(value) } : { kind: "none" };
 }
 
 type DmTarget = Readonly<{ kind: "found"; userId: string } | { kind: "unresolved"; reason: "not_found" | "lookup_error" }>;
@@ -278,12 +284,7 @@ export function mattermost(env: MattermostEnv, deps: MattermostDeps): Notifier {
     postTo: async (triggeredBy, message) => {
       const recipient = recipientOf(triggeredBy);
       if (recipient.kind === "none") return postChannel(message);
-      if (recipient.kind === "invalid") {
-        // 形に合わない値を本文に入れないのは、括弧などで退避の投稿の宛先にリンクを書かせないため
-        deps.log("dm_unresolved", { severity: "WARNING", reason: "invalid_address" });
-        return postChannel(`宛先: 表示できない宛先\n${message}`);
-      }
-      const { email } = recipient;
+      const { email, shown } = recipient;
       const target = await findUser(email);
       let reason: "not_found" | "lookup_error" | "dm_failed" = target.kind === "unresolved" ? target.reason : "dm_failed";
       if (target.kind === "found" && botId !== undefined) {
@@ -294,8 +295,8 @@ export function mattermost(env: MattermostEnv, deps: MattermostDeps): Notifier {
         if (sent) return;
         reason = "dm_failed";
       }
-      deps.log("dm_unresolved", { severity: "WARNING", reason, to: email });
-      await postChannel(`宛先: ${plainText(email)}\n${message}`);
+      deps.log("dm_unresolved", { severity: "WARNING", reason, ...(shown ? { to: email } : {}) });
+      await postChannel(`宛先: ${shown ? plainText(email) : "表示できない宛先"}\n${message}`);
     },
   };
 }

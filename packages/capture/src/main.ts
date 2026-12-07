@@ -12,15 +12,15 @@ import { z } from "zod";
 import { envSchema, siteSchema, type SitesBundle } from "@vg/shared/config";
 import { decodePng } from "@vg/shared/diff";
 import { runKindSchema } from "@vg/shared/capture-input";
-import { captureConfigPath, CONFIG_ACTIVE_PATH, configGenerationPath, DEPLOY_LOCK_PATH, shardId, type RejectReason, type RunKind } from "@vg/shared/models";
+import { captureConfigPath, CONFIG_ACTIVE_PATH, configGenerationPath, DEPLOY_LOCK_PATH, shardId, type RejectReason, type RunKind, type RunState } from "@vg/shared/models";
 import {
   captureBucketApi, cleanupActiveRuns, cleanupRun, cloudRunJobsApi, finalizeRun, googleAuthRequest, markNotified, missingDailySites, prepareRun, repeatedFailures,
   resendNotifications, runDocSchema, unlockSites, workflowsApi, type CleanupOutcome, type Deps, type PrepareRequest, type RunDoc,
 } from "@vg/shared/store";
 import { launch } from "./browser.ts";
 import {
-  checkUnconfirmedMessage, notifierFromEnv, overdueMessage, rejectedMessage, shardViewSchema, stoppedMessage, summaryMessage, summaryViewSchema, versionChangedMessage,
-  type Audience, type Log, type Notifier, type RunView, type ShardView,
+  audienceOf, checkUnconfirmedMessage, notifierFromEnv, overdueMessage, rejectedMessage, shardViewSchema, stoppedMessage, summaryMessage, summaryViewSchema, versionChangedMessage,
+  type Log, type Notifier, type RunView, type ShardView,
 } from "./notify.ts";
 import { ID, runCaptureJob, taskDeadline, type JobLog } from "./shoot.ts";
 import { GCS_PUT_LIMIT_MS, GCS_REQUEST_TIMEOUT_MS, gcsSink, localSink, readGcsConfig, type Sink } from "./sink.ts";
@@ -140,8 +140,6 @@ export type ModeContext = Omit<Deps, "warn"> &
 // ロックを外した後も撮影ジョブが本番を撮り続けうる警告。計画 4 章のログ一致のアラートに無いので、check-daily と unlock は 1 で終えて Workflows の失敗として届ける
 const ORPHAN_EVENTS: ReadonlySet<string> = new Set(["orphan_capture_cancel_failed", "orphan_capture_check_failed"]);
 
-const BEFORE_KINDS: ReadonlySet<RunKind> = new Set(["release-before", "update-before"]);
-const audienceOf = (kind: RunKind): Audience => (BEFORE_KINDS.has(kind) ? "person" : "channel");
 
 const deployLockViewSchema = z.object({ holder: z.string(), acquiredAt: z.instanceof(Timestamp) });
 
@@ -189,17 +187,17 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
   };
 
   /**
-   * 後始末で run を終わりの状態にした（transitioned）側だけが呼ぶ。transitioned は 1 回しか真にならず後から出し直せないので、
-   * run を読めないときも例外にせず finished_post_failed を出して false を返し、残りの run の投稿を止めない
+   * 後始末で run を終わりの状態にした（transitioned）側だけが、後始末が書いた state で呼ぶ。transitioned は 1 回しか真にならず後から出し直せないので、
+   * run_failed は読み直しの前に出し、run を読めないときも例外にせず finished_post_failed を出して false を返し、残りの run の投稿を止めない
    */
-  const postFinished = async (runId: string): Promise<boolean> => {
+  const postFinished = async (runId: string, state: RunState): Promise<boolean> => {
+    if (state === "failed") log("run_failed", { severity: "ERROR", runId });
     const run = await readRun(runId).catch((e: unknown) => {
       log("finished_post_failed", { severity: "ERROR", runId, error: messageOf(e) });
       return null;
     });
     if (run === null) return false;
     if (run?.state === "failed") {
-      log("run_failed", { severity: "ERROR", runId, failReason: run.failReason });
       const message = stoppedMessage(runId, viewOf(run));
       await send("stopped", runId, () => (run.kind === "daily" ? notifier.postChannel(message) : notifier.postTo(run.triggeredBy, message)));
     } else if (run?.state === "rejected" && run.rejectReason !== undefined) {
@@ -207,13 +205,20 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
     }
     return true;
   };
-  const transitioned = (o: CleanupOutcome | { kind: string }): boolean => o.kind === "done" && "transitioned" in o && o.transitioned;
+  /** 後始末がこの呼び出しで run を終わりの状態にしたなら、その state */
+  const finishedBy = (o: CleanupOutcome | { kind: string }): RunState | undefined =>
+    o.kind === "done" && "transitioned" in o && "state" in o && o.transitioned ? o.state : undefined;
 
   /** 集計の投稿。届かなければ例外（呼び出し側が送り直しを決める） */
   const sendSummary = async (runId: string, run: RunDoc): Promise<void> => {
-    const summary = summaryViewSchema.parse((await db.collection("runSummaries").doc(runId).get()).data());
     const audience = audienceOf(run.kind);
-    const message = summaryMessage({ runId, run: viewOf(run), summary, shards: await readShards(runId, run.shards), audience });
+    // 読み取りの誤りに印を付けるのは、送り直しの記録では投稿の失敗と同じ mattermost_post_failed になり、Mattermost を疑わせないため
+    const message = await (async () => {
+      const summary = summaryViewSchema.parse((await db.collection("runSummaries").doc(runId).get()).data());
+      return summaryMessage({ runId, run: viewOf(run), summary, shards: await readShards(runId, run.shards), audience });
+    })().catch((e: unknown) => {
+      throw new Error(`集計の文書を読めません: ${messageOf(e)}`);
+    });
     if (message === undefined) return;
     await (audience === "channel" ? notifier.postChannel(message) : notifier.postTo(run.triggeredBy, message));
   };
@@ -229,17 +234,21 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
         if (rejected && result.rejectReason === "lock_check_failed") log("lock_check_failed", { severity: "ERROR", runId: req.runId });
         if (rejected && result.rejectReason !== undefined) await postRejection(req.runId, req.kind, result.rejectReason, req.triggeredBy);
         // 古い run の投稿に失敗しても 1 にしないのは、Workflows が新しい run を例外の経路で failed にしてしまうため（finished_post_failed は出る）
-        for (const owner of result.releasedOwners) if (transitioned(owner.outcome)) await postFinished(owner.runId);
+        for (const owner of result.releasedOwners) {
+          const state = finishedBy(owner.outcome);
+          if (state !== undefined) await postFinished(owner.runId, state);
+        }
         return 0;
       }
       case "finalize": {
         const { runId } = args;
+        // 集計の前に読むのは、集計で run を片付けた後の読み取りの失敗で例外の経路に回り、拒否の投稿を落とさないため（使う欄は run の作成の後に変わらない）
+        const run = await readRun(runId);
         const out = await finalizeRun(deps, runId, args.execId);
         if (out.kind === "discarded") {
           log("finalize_discarded", { runId, state: out.state });
           return 0;
         }
-        const run = await readRun(runId);
         if (run === undefined) throw new Error(`runs/${runId} がありません`);
         if (out.kind === "rejected") {
           await postRejection(runId, run.kind, out.rejectReason, run.triggeredBy, run);
@@ -293,11 +302,11 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
         if ("error" in r) {
           log("cleanup_failed", { severity: "ERROR", runId: r.runId, error: r.error });
           ok = false;
-        } else if (r.outcome.kind === "unknown") {
-          log("lock_check_failed", { severity: "ERROR", runId: r.runId, reason: r.outcome.reason });
-        } else if (transitioned(r.outcome) && !(await postFinished(r.runId))) {
-          ok = false;
+          continue;
         }
+        if (r.outcome.kind === "unknown") log("lock_check_failed", { severity: "ERROR", runId: r.runId, reason: r.outcome.reason });
+        const finished = finishedBy(r.outcome);
+        if (finished !== undefined && !(await postFinished(r.runId, finished))) ok = false;
       }
       return ok;
     });
@@ -343,7 +352,8 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
       const { runId } = a.target;
       const out = await cleanupRun(deps, { runId, execId: a.execId, steps: "all", assumeNotFoundEnded: a.assumeNotFoundEnded });
       if (out.kind === "missing") log("unlock_nothing", { runId });
-      const posted = transitioned(out) ? await postFinished(runId) : true;
+      const finished = finishedBy(out);
+      const posted = finished === undefined ? true : await postFinished(runId, finished);
       skipped(runId, out);
       return orphan || !posted ? 1 : 0;
     }
@@ -355,7 +365,8 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
         failed = true;
       } else {
         if (r.outcome.kind === "live" || r.outcome.kind === "unknown") skipped(r.runId, r.outcome);
-        if (transitioned(r.outcome) && r.runId !== undefined && !(await postFinished(r.runId))) failed = true;
+        const finished = finishedBy(r.outcome);
+        if (finished !== undefined && r.runId !== undefined && !(await postFinished(r.runId, finished))) failed = true;
       }
     }
     return failed || orphan ? 1 : 0;
@@ -373,8 +384,18 @@ export const jsonLog: Log = (event, fields) => {
   process.stdout.write(`${JSON.stringify({ severity, event, ...rest })}\n`);
 };
 
-// 世代の名前を検証するのは、sites/active の中身でパスを組み立てるため
-const generationNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/);
+// 世代の名前を検証するのは、sites/active の中身でパスを組み立てるため（deploy.sh が作る名前は UUID）
+const generationNameSchema = z.string().regex(/^[A-Za-z0-9_-]+$/);
+
+/** 成功した結果だけを覚える。失敗を覚えないのは、一時的な失敗で、同じ実行の後の手順まで「設定を読めません」にしないため */
+export function onceOnSuccess<T>(load: () => Promise<T>): () => Promise<T> {
+  let cached: Promise<T> | undefined;
+  return () =>
+    (cached ??= load().catch((e: unknown) => {
+      cached = undefined;
+      throw e;
+    }));
+}
 export async function loadActiveBundle(bucket: Readonly<{ file(path: string): { download(): Promise<readonly [Buffer, ...unknown[]]> } }>): Promise<unknown> {
   const [active] = await bucket.file(CONFIG_ACTIVE_PATH).download();
   const name = generationNameSchema.parse(active.toString("utf8").trim());
@@ -388,13 +409,7 @@ async function realContext(): Promise<ModeContext & Readonly<{ close: () => Prom
   const db = new Firestore({ projectId: project });
   const storage = new Storage({ projectId: project });
   const where = { project, location: REGION };
-  let bundle: Promise<unknown> | undefined;
-  // 失敗した読み込みを覚えないのは、一時的な失敗で、同じ実行の後の手順まで「設定を読めません」にしないため
-  const loadBundle = () =>
-    (bundle ??= loadActiveBundle(storage.bucket(`${project}-config`)).catch((e: unknown) => {
-      bundle = undefined;
-      throw e;
-    }));
+  const loadBundle = onceOnSuccess(() => loadActiveBundle(storage.bucket(`${project}-config`)));
   return {
     db,
     workflows: workflowsApi({ ...where, workflow: WORKFLOW }, new ExecutionsClient()),
@@ -434,8 +449,17 @@ if (import.meta.main) {
       console.error(mode !== undefined && MODES.has(mode) ? `${parsed.error}\n${USAGE}` : USAGE);
       process.exitCode = 2;
     } else {
-      const ctx = await realContext();
-      process.exitCode = await runMode(ctx, parsed.value).finally(() => ctx.close());
+      // 組み立ての失敗も mode_failed で出すのは、Workflows の失敗を受けた運用チームが同じ event で理由を探せるようにするため
+      const ctx = await realContext().catch((e: unknown) => {
+        jsonLog("mode_failed", { severity: "ERROR", mode, error: messageOf(e) });
+        return undefined;
+      });
+      if (ctx === undefined) process.exitCode = 1;
+      else {
+        process.exitCode = await runMode(ctx, parsed.value);
+        // 閉じる失敗で終了コードを変えないのは、モードの結果（Firestore に書き終えたこと）を Workflows に誤って失敗と見せないため
+        await ctx.close().catch((e: unknown) => jsonLog("close_failed", { severity: "WARNING", error: messageOf(e) }));
+      }
     }
   }
 }
