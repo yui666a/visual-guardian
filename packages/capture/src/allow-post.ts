@@ -148,7 +148,7 @@ export function matchAllowPost(rules: readonly AllowPostRule[], baseUrl: string,
   }
   if (url.origin !== new URL(baseUrl).origin) return null;
   if (OVERRIDE_HEADERS.some((h) => h in req.headers) || !plainUtf8(req.headers)) return null;
-  // 設定のパスも要求と同じ形（非 ASCII と空白は %xx）にそろえてから比べる
+  // 設定のパスも要求と同じ形（非 ASCII は %xx）にそろえてから比べる。パスに書けない文字（生の空白など）を含む値は当てない
   const samePath = rules.filter((rule) => rulePath(rule.path, url.origin) === url.pathname);
   for (const rule of samePath) {
     if ("graphql" in rule) {

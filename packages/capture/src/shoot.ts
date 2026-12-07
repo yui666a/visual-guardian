@@ -700,7 +700,8 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
       // 締め切りに負けた撮影は待たずにブラウザを閉じるので、その後に投げる例外は捨てる
       work.catch(() => {});
       const done = await Promise.race([work, limit.promise]).finally(limit.cancel);
-      if ("kind" in done) {
+      // 撮り終えた直後に締め切りを過ぎていれば、画像も書かない。余白の 10 分は requests.ndjson と manifest.json の書き込みに残す
+      if ("kind" in done || Date.now() >= a.deadline) {
         a.log("task_deadline", { remaining: urls.selected.length - i });
         timeoutFrom(i);
         break;
