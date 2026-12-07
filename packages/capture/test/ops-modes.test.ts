@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Timestamp, type Firestore } from "@google-cloud/firestore";
+import { Timestamp, type CollectionReference, type Firestore, type WhereFilterOp } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { parseSite, type SiteConfig, type SiteInput, type SitesBundle } from "@vg/shared/config";
 import type { CaptureBucket, JobsApi, WorkflowExecutionState, WorkflowsApi } from "@vg/shared/store";
@@ -10,7 +10,8 @@ import { notifierFromEnv, type Notifier } from "../src/notify.ts";
 
 // ---- 偽物（承認された共通の部品は emulator.ts だけなので、store-fakes.ts は使わない） ----
 
-type Posted = Readonly<{ to: string; message: string }>;
+// images は添付があるときだけ枚数を残す（添付の無い投稿の期待値を { to, message } のまま書けるように）
+type Posted = Readonly<{ to: string; message: string; images?: number }>;
 type LogLine = Readonly<{ event: string; fields: Readonly<Record<string, unknown>> }>;
 
 const site = (input: Partial<SiteInput> & Pick<SiteInput, "id">): SiteConfig =>
@@ -44,9 +45,9 @@ function world(db: Firestore, over: Partial<ModeContext> & Readonly<{ failPosts?
   const posts: Posted[] = [];
   const logs: LogLine[] = [];
   const { failPosts, bundle, ...rest } = over;
-  const record = (to: string) => async (message: string) => {
+  const record = (to: string) => async (message: string, images: readonly Uint8Array[] = []) => {
     if (failPosts === true) throw new Error("Mattermost が 503 を返しました");
-    posts.push({ to, message });
+    posts.push({ to, message, ...(images.length === 0 ? {} : { images: images.length }) });
   };
   const notifier: Notifier = { postChannel: record("channel"), postTo: async (who, message) => record(who)(message) };
   return {
@@ -66,6 +67,8 @@ function world(db: Firestore, over: Partial<ModeContext> & Readonly<{ failPosts?
         return b;
       },
       notifier,
+      artifacts: { read: async () => ({ kind: "not_found" }) },
+      webOrigin: undefined,
       imageDigest: "sha256:0",
       ...rest,
     },
@@ -324,6 +327,205 @@ emulatorTest("check-daily の送り直しで集計の記録が無ければ、not
   assert.equal(await runMode(w.ctx, checkDaily), 1);
   assert.equal(severityOf(w, "notify_resend_error"), "ERROR");
   assert.deepEqual(w.logs.filter((l) => l.event === "check_daily_step_failed").map((l) => l.fields["step"]), [2]);
+});
+
+// ---- 集計の投稿の画像・持ち越し・リンク ----
+
+// runs/<runId> の開始は JST の 2026-12-07 03:00
+const changedResult = (over: Readonly<Record<string, unknown>> = {}) => ({
+  url: "https://corp.example.com/", siteId: "corp", env: "prod", role: "anonymous", viewport: "desktop", status: "changed",
+  healthIssues: [], regions: [], baselineKey: "k", blockedRequests: [], ignoreCandidates: [],
+  errors: { console: [], failedResources: [] }, images: {}, firstSeenAt: Timestamp.fromDate(new Date("2026-12-06T18:00:00Z")),
+  ...over,
+});
+const notifyPath = (id: string) => `public/runs/daily-20261207-1/exec-run/corp/prod/anonymous/desktop/${id}/notify.png`;
+
+emulatorTest("finalize は、新しい変化の画像を候補の順（1 サイトの中では id の昇順）に読み、無い画像を飛ばして 3 枚まで添付し、持ち越しの日数と結果画面のリンクを付ける。撮影から来た文字列は本文に入れない", async (db) => {
+  await seedFinalizable(db, "daily-20261207-1");
+  const results = db.collection("runs/daily-20261207-1/results");
+  const evil = { url: "https://corp.example.com/@all", errors: { pageError: "@all [x](https://evil.example.com)", console: ["@here"], failedResources: [] } };
+  for (const id of ["e", "d", "c", "b", "a"]) await results.doc(id).set(changedResult({ ...evil, images: { notify: notifyPath(id) } }));
+  await results.doc("carried").set(changedResult({ carriedFrom: "daily-20261205-1", firstSeenAt: Timestamp.fromDate(new Date("2026-12-04T18:00:00Z")) }));
+  // 形の崩れた文書は、画像の候補にも日数にも使わない
+  await results.doc("0broken").set(changedResult({ firstSeenAt: "2026-11-01", images: { notify: notifyPath("0broken") } }));
+  const read: string[] = [];
+  const artifacts = { read: async (path: string) => {
+    read.push(path);
+    return path === notifyPath("b") ? { kind: "not_found" as const } : { kind: "found" as const, bytes: Buffer.from(path) };
+  } };
+  const w = world(db, { artifacts, webOrigin: "https://vg.example.com" });
+  assert.equal(await runMode(w.ctx, finalize("daily-20261207-1")), 0);
+  assert.deepEqual(read, ["a", "b", "c", "d"].map(notifyPath));
+  assert.deepEqual(w.posts, [{
+    to: "channel",
+    message: "昨夜のチェック：6 件で見た目が変わりました\n確認待ち 1 件（2 日前から）\n結果: https://vg.example.com/runs/daily-20261207-1\nrun: daily-20261207-1",
+    images: 3,
+  }]);
+  assert.ok(!events(w).includes("web_url_unset"));
+  assert.ok(!events(w).includes("image_upload_failed"), "1 枚でも読めれば no_image_found を出さない");
+});
+
+emulatorTest("finalize は、artifacts の読み取りが例外なら image_upload_failed を出し、画像なしで投稿して notified にする", async (db) => {
+  await seedFinalizable(db, "daily-20261207-1");
+  await db.doc("runs/daily-20261207-1/results/a").set(changedResult({ images: { notify: notifyPath("a") } }));
+  const w = world(db, { artifacts: { read: async () => { throw new Error("GCS が 503 を返しました"); } } });
+  assert.equal(await runMode(w.ctx, finalize("daily-20261207-1")), 0);
+  assert.deepEqual(w.posts, [{ to: "channel", message: "昨夜のチェック：1 件で見た目が変わりました\nrun: daily-20261207-1" }]);
+  assert.deepEqual(w.logs.find((l) => l.event === "image_upload_failed")?.fields, { severity: "WARNING", reason: "artifacts_read_failed", count: 1 });
+  assert.equal(await stateOf(db, "daily-20261207-1"), "notified");
+});
+
+emulatorTest("結果画面の origin が無ければ、投稿するときだけ web_url_unset を出す", async (db) => {
+  await seedFinalizable(db, "daily-20261207-1");
+  const w = world(db);
+  await runMode(w.ctx, finalize("daily-20261207-1"));
+  assert.deepEqual(w.logs.find((l) => l.event === "web_url_unset")?.fields, { severity: "WARNING", runId: "daily-20261207-1" });
+  await seedFinalizable(db, "daily-20261208-1", { configSnapshot: { corp: { ...CORP, notify: false } } });
+  const quiet = world(db);
+  await runMode(quiet.ctx, finalize("daily-20261208-1"));
+  assert.deepEqual(quiet.posts, []);
+  assert.ok(!events(quiet).includes("web_url_unset"));
+});
+
+emulatorTest("check-daily の送り直しでも、新しい変化の画像を添付し、結果画面のリンクを付ける", async (db) => {
+  await seedRun(db, "daily-20261207-1", { state: "finalized", completedAt: Timestamp.fromDate(new Date("2026-12-07T04:00:00Z")) });
+  await db.doc("runSummaries/daily-20261207-1").set({ perSite: { corp: { captured: 0, unchanged: 3, changed: 1, new: 0, missing: 0, unconfirmed: 0, carried: 0, attention: 0 } }, failedShards: [], offOriginUrlCount: 0, skippedUrlCount: 0, needsDecision: { visual: ["a"], health: [], unconfirmed: [] }, imagesExpireAt: {} });
+  await db.doc("runs/daily-20261207-1/shards/corp_prod").set({ status: "ok", ingest: "ok" });
+  await db.doc("runs/daily-20261207-1/results/a").set(changedResult({ images: { notify: notifyPath("a") } }));
+  const w = world(db, { artifacts: { read: async (path) => ({ kind: "found", bytes: Buffer.from(path) }) }, webOrigin: "https://vg.example.com" });
+  await runMode(w.ctx, checkDaily);
+  assert.deepEqual(w.posts[0], { to: "channel", message: "昨夜のチェック：1 件で見た目が変わりました\n結果: https://vg.example.com/runs/daily-20261207-1\nrun: daily-20261207-1", images: 1 });
+  assert.equal(await stateOf(db, "daily-20261207-1"), "notified");
+});
+
+emulatorTest("本人あての集計（「前」）は results を読まず、問い合わせが失敗する状態でも投稿される", async (db) => {
+  await seedFinalizable(db, "ui-c", { kind: "update-before", env: "stg", shards: ["corp_stg"], ingestShards: ["corp_stg"], triggeredBy: "dev@example.com" });
+  await db.doc("locks/corp_stg").set({ runId: "ui-c", workflowExecution: "exec-run" });
+  await db.doc("runs/ui-c/shards/corp_stg").set({ status: "ok", ingest: "ok" });
+  const w = world(failChangeQuery(db));
+  assert.equal(await runMode(w.ctx, finalize("ui-c")), 0);
+  assert.deepEqual(w.posts.map((p) => p.to), ["dev@example.com"]);
+  assert.equal(await stateOf(db, "ui-c"), "notified");
+});
+
+emulatorTest("finalize は、複数のサイトの画像の候補を、サイトごとに 1 枚ずつ順に読む", async (db) => {
+  const shop = site({ id: "shop", name: "店" });
+  await seedFinalizable(db, "daily-20261207-1", { siteIds: ["corp", "shop"], shards: ["corp_prod", "shop_prod"], ingestShards: ["corp_prod", "shop_prod"], configSnapshot: { corp: CORP, shop } });
+  await seedLock(db, "shop_prod", "daily-20261207-1", "exec-run");
+  await db.doc("runs/daily-20261207-1/shards/shop_prod").set({ status: "ok", ingest: "ok" });
+  for (const [siteId, id] of [["corp", "c1"], ["corp", "c2"], ["corp", "c3"], ["shop", "s1"], ["shop", "s2"], ["shop", "s3"]] as const) {
+    await db.doc(`runs/daily-20261207-1/results/${siteId}_prod_${id}`).set(changedResult({ siteId, images: { notify: `${siteId}/${id}` } }));
+  }
+  const read: string[] = [];
+  const w = world(db, { artifacts: { read: async (path) => (read.push(path), { kind: "found", bytes: Buffer.from(path) }) } });
+  assert.equal(await runMode(w.ctx, finalize("daily-20261207-1")), 0);
+  assert.deepEqual(read, ["corp/c1", "shop/s1", "corp/c2"]);
+  assert.equal(w.posts[0]?.images, 3);
+});
+
+emulatorTest("毎日の見守り以外（「後」）の集計は results を読まず、問い合わせが失敗する状態でも投稿される", async (db) => {
+  await seedFinalizable(db, "ui-d", { kind: "update-after", env: "stg", shards: ["corp_stg"], ingestShards: ["corp_stg"], triggeredBy: "dev@example.com" });
+  await db.doc("locks/corp_stg").set({ runId: "ui-d", workflowExecution: "exec-run" });
+  await db.doc("runs/ui-d/shards/corp_stg").set({ status: "ok", ingest: "ok" });
+  const w = world(failChangeQuery(db));
+  assert.equal(await runMode(w.ctx, finalize("ui-d")), 0);
+  assert.deepEqual(w.posts.map((p) => [p.to, p.images]), [["channel", undefined]]);
+  assert.equal(await stateOf(db, "ui-d"), "notified");
+});
+
+emulatorTest("本人あての集計（「前」）には画像を付けず、artifacts を読まない", async (db) => {
+  await seedFinalizable(db, "ui-b", { kind: "release-before", env: "stg", shards: ["corp_stg"], ingestShards: ["corp_stg"], triggeredBy: "dev@example.com" });
+  await db.doc("locks/corp_stg").set({ runId: "ui-b", workflowExecution: "exec-run" });
+  await db.doc("runs/ui-b/shards/corp_stg").set({ status: "ok", ingest: "ok", stgVersionBefore: "a".repeat(40) });
+  await db.doc("runs/ui-b/results/a").set(changedResult({ env: "stg", images: { notify: notifyPath("a") } }));
+  const read: string[] = [];
+  const w = world(db, { artifacts: { read: async (path) => (read.push(path), { kind: "found", bytes: Buffer.from(path) }) }, webOrigin: "https://vg.example.com" });
+  assert.equal(await runMode(w.ctx, finalize("ui-b")), 0);
+  assert.deepEqual(w.posts.map((p) => [p.to, p.images]), [["dev@example.com", undefined]]);
+  assert.deepEqual(read, []);
+});
+
+emulatorTest("finalize は、取り込みに回したのにシャードの文書が無いサイトを、取り込みの失敗として投稿する", async (db) => {
+  await seedFinalizable(db, "daily-20261207-1");
+  await db.doc("runs/daily-20261207-1/shards/corp_prod").delete();
+  const w = world(db);
+  assert.equal(await runMode(w.ctx, finalize("daily-20261207-1")), 0);
+  assert.deepEqual(w.posts, [{ to: "channel", message: "昨夜のチェック：見た目の変化はありません\n会社HP：取り込みに失敗しました\nrun: daily-20261207-1" }]);
+});
+
+emulatorTest("finalize は、画像の候補が 1 枚も読めなければ image_upload_failed を出し、試すのは先頭の 10 件まで", async (db) => {
+  await seedFinalizable(db, "daily-20261207-1");
+  const ids = Array.from({ length: 12 }, (_, i) => `p${String(i).padStart(2, "0")}`);
+  for (const id of ids) await db.doc(`runs/daily-20261207-1/results/${id}`).set(changedResult({ images: { notify: notifyPath(id) } }));
+  const read: string[] = [];
+  const w = world(db, { artifacts: { read: async (path) => (read.push(path), { kind: "not_found" }) } });
+  assert.equal(await runMode(w.ctx, finalize("daily-20261207-1")), 0);
+  assert.deepEqual(read, ids.slice(0, 10).map(notifyPath));
+  assert.equal(w.posts[0]?.images, undefined);
+  assert.deepEqual(w.logs.find((l) => l.event === "image_upload_failed")?.fields, { severity: "WARNING", reason: "no_image_found", count: 3 });
+});
+
+// results の status での問い合わせだけを失敗させる（finalize の集計の siteId での問い合わせは通す）
+function failChangeQuery(db: Firestore): Firestore {
+  const bind = <T extends object>(target: T, key: string | symbol) => {
+    const v: unknown = Reflect.get(target, key);
+    return typeof v === "function" ? v.bind(target) : v;
+  };
+  const results = (c: CollectionReference) => new Proxy(c, {
+    get: (t, key) => (key !== "where" ? bind(t, key) : (field: string, ...rest: [WhereFilterOp, unknown]) => {
+      if (field === "status") throw new Error("一時的な問い合わせの失敗");
+      return t.where(field, ...rest);
+    }),
+  });
+  return new Proxy(db, {
+    get: (t, key) => (key !== "collection" ? bind(t, key) : (path: string) => (path.endsWith("/results") ? results(t.collection(path)) : new Proxy(t.collection(path), {
+      get: (ct, ck) => (ck !== "doc" ? bind(ct, ck) : (id: string) => new Proxy(ct.doc(id), {
+        get: (dt, dk) => (dk !== "collection" ? bind(dt, dk) : (sub: string) => (sub === "results" ? results(dt.collection(sub)) : dt.collection(sub))),
+      })),
+    }))),
+  });
+}
+
+emulatorTest("check-daily の送り直しで results を読めなければ、集計の文書を読めないとして投稿せず、送り直しの回数を数える", async (db) => {
+  await seedRun(db, "daily-20261207-1", { state: "finalized", completedAt: Timestamp.fromDate(new Date("2026-12-07T04:00:00Z")) });
+  await db.doc("runSummaries/daily-20261207-1").set({ perSite: { corp: { captured: 0, unchanged: 3, changed: 0, new: 0, missing: 0, unconfirmed: 0, carried: 0, attention: 0 } }, failedShards: [], offOriginUrlCount: 0, skippedUrlCount: 0, needsDecision: { visual: [], health: [], unconfirmed: [] }, imagesExpireAt: {} });
+  await db.doc("runs/daily-20261207-1/shards/corp_prod").set({ status: "ok", ingest: "ok" });
+  const w = world(failChangeQuery(db));
+  await runMode(w.ctx, checkDaily);
+  assert.deepEqual(w.posts, []);
+  assert.match(String(w.logs.find((l) => l.event === "mattermost_post_failed")?.fields["error"]), /^集計の文書を読めません: 一時的な問い合わせの失敗/);
+  assert.equal((await db.doc("runSummaries/daily-20261207-1").get()).get("notifyAttempts"), 1);
+  assert.equal(await stateOf(db, "daily-20261207-1"), "finalized");
+});
+
+emulatorTest("finalize で results を読めなければ、集計は記録して投稿せず、finalized のまま 0 で終わる", async (db) => {
+  await seedFinalizable(db, "daily-20261207-1");
+  await db.doc("runs/daily-20261207-1/results/a").set(changedResult({ images: { notify: notifyPath("a") } }));
+  const w = world(failChangeQuery(db));
+  assert.equal(await runMode(w.ctx, finalize("daily-20261207-1")), 0);
+  assert.deepEqual(w.posts, []);
+  assert.match(String(w.logs.find((l) => l.event === "mattermost_post_failed")?.fields["error"]), /^集計の文書を読めません: 一時的な問い合わせの失敗/);
+  assert.equal(await stateOf(db, "daily-20261207-1"), "finalized");
+  assert.ok((await db.doc("runSummaries/daily-20261207-1").get()).exists);
+});
+
+emulatorTest("finalize は、大きすぎる画像を飛ばして次の候補で埋め、何枚か読めた後でも GCS の例外なら画像を全てやめる", async (db) => {
+  await seedFinalizable(db, "daily-20261207-1");
+  for (const id of ["a", "b", "c"]) await db.doc(`runs/daily-20261207-1/results/${id}`).set(changedResult({ images: { notify: notifyPath(id) } }));
+  const tooLarge = world(db, { artifacts: { read: async (path) => (path === notifyPath("a") ? { kind: "too_large" } : { kind: "found", bytes: Buffer.from(path) }) } });
+  assert.equal(await runMode(tooLarge.ctx, finalize("daily-20261207-1")), 0);
+  assert.equal(tooLarge.posts[0]?.images, 2);
+
+  await seedFinalizable(db, "daily-20261208-1");
+  for (const id of ["a", "b", "c", "d"]) await db.doc(`runs/daily-20261208-1/results/${id}`).set(changedResult({ images: { notify: notifyPath(id) } }));
+  const thrown = world(db, { artifacts: { read: async (path) => {
+    if (path === notifyPath("b")) throw new Error("GCS が 503 を返しました");
+    return { kind: "found", bytes: Buffer.from(path) };
+  } } });
+  assert.equal(await runMode(thrown.ctx, finalize("daily-20261208-1")), 0);
+  assert.equal(thrown.posts.length, 1);
+  assert.equal(thrown.posts[0]?.images, undefined);
+  assert.deepEqual(thrown.logs.find((l) => l.event === "image_upload_failed")?.fields, { severity: "WARNING", reason: "artifacts_read_failed", count: 3 });
 });
 
 // ---- unlock ----
