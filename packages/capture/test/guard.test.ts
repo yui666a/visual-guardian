@@ -1,0 +1,335 @@
+import assert from "node:assert/strict";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { after, before, test } from "node:test";
+import type { Browser } from "playwright";
+import { launch, newContext, type RequestLogEntry, type ShootSite } from "../src/browser.ts";
+import { healthIssues, shootPage } from "../src/shoot.ts";
+import { startFixture } from "./fixture/server.ts";
+import { testSite, type TestSiteInput } from "./site.ts";
+
+type Received = { method: string; path: string; body: string };
+const received: Received[] = [];
+const record = (req: IncomingMessage, res: ServerResponse) => {
+  let body = "";
+  req.on("data", (c: Buffer) => { body += c.toString("utf8"); });
+  req.on("end", () => {
+    received.push({ method: req.method ?? "", path: (req.url ?? "").split("?")[0], body });
+    res.writeHead(200, { "content-type": "application/json", "set-cookie": "sid=secret-cookie; Path=/" });
+    res.end("{}");
+  });
+};
+const PAGES = {
+  "/": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(200, { "content-type": "text/html" }); r.end("<h1>top</h1>"); },
+  "/graphql": record,
+  "/ajax": record,
+  "/session": record,
+  "/wp-json/analytics/hit": record,
+  "/api": record,
+  // 別の origin から呼ばれたときも、CORS で止まらずに 500 として届くようにする
+  "/api500": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(500, { "access-control-allow-origin": "*" }); r.end(); },
+  "/expected": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(404); r.end(); },
+  // 応答しない。打ち切られるまで開いたままにする
+  "/hang": () => {},
+  "/health.html": (_q: IncomingMessage, r: ServerResponse) => html(r, `<h1>health</h1><script>
+    fetch("/api500"); fetch("/expected");
+    fetch("/wp-json/analytics/hit", { method: "POST", body: "x" }).catch(() => {}); fetch("/wp-json/analytics/hit").catch(() => {});
+  </script>`),
+  // 開くたびに色を変えて開き直させ、そのたびに応答しない fetch を残す
+  "/reopen.html": (_q: IncomingMessage, r: ServerResponse, n: number) => html(r, `<div style="width:300px;height:300px;background:${["#f00", "#00f", "#0a0", "#000"][n % 4]}"></div>
+    <script>fetch("/hang").catch(() => {})</script>`),
+  // 2 回目からは文書の応答を遅らせる。その間も前の文書が短い間隔でポーリングを送り続ける。
+  // ポーリングの応答も遅らせ、遷移のときに必ず読み込み中のものが残るようにする（応答しないままにすると、1 つのホストへの接続の上限を埋めて遷移が進まない）
+  "/poll.html": (_q: IncomingMessage, r: ServerResponse, n: number) => setTimeout(() => html(r, `<div style="width:300px;height:300px;background:${["#f00", "#00f", "#0a0", "#000"][n % 4]}"></div>
+    <script>setInterval(() => fetch("/slow-api").catch(() => {}), 50)</script>`), n === 1 ? 0 : 500),
+  "/slow-api": (_q: IncomingMessage, r: ServerResponse) => setTimeout(() => { r.writeHead(200, { "content-type": "application/json" }); r.end("{}"); }, 300),
+  "/cross.html": (_q: IncomingMessage, r: ServerResponse) => html(r, `<h1>cross</h1><script>fetch(location.href.replace("localhost", "127.0.0.1").replace("/cross.html", "/api500")).catch(() => {})</script>`),
+  "/odd.png": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(999); r.end(); },
+  "/e599": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(599); r.end(); },
+  "/e600": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(600); r.end(); },
+  "/odd-status.html": (_q: IncomingMessage, r: ServerResponse) => html(r, `<img src="/odd.png"><script>fetch("/e599"); fetch("/e600")</script>`),
+  // 別の origin（127.0.0.1）から開かれ、自分の大域を親に知らせる
+  "/report-globals.html": (_q: IncomingMessage, r: ServerResponse) => html(r, `<script>
+    parent.postMessage(["WebTransport", "WebSocketStream", "Worker", "SharedWorker"].map((k) => k + ":" + typeof window[k]).join(" "), "*");
+  </script>`),
+  "/self-abort.html": (_q: IncomingMessage, r: ServerResponse) => html(r, `<h1>abort</h1><script>
+    const c = new AbortController(); fetch("/hang", { signal: c.signal }).catch(() => {}); setTimeout(() => c.abort(), 100);
+  </script>`),
+};
+function html(r: ServerResponse, body: string) {
+  r.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+  r.end(`<!doctype html><html><body style="margin:0">${body}</body></html>`);
+}
+
+let fx: Awaited<ReturnType<typeof startFixture>>;
+let browser: Browser;
+before(async () => { fx = await startFixture(PAGES); browser = await launch(); });
+after(async () => { await browser?.close(); await fx?.close(); });
+
+const site = (extra: Partial<TestSiteInput> = {}) => testSite({
+  id: "t", name: "t", kind: "app", baseUrl: fx.baseUrl, pages: { include: ["/"] },
+  allowPost: [{ path: "/graphql", graphql: { operations: ["Search"] } }, { path: "/ajax", form: { field: "action", values: ["search"] } }],
+  block: { paths: ["/wp-json/analytics/"] },
+  ...extra,
+});
+
+/** トップを開き、ページの中で send を実行して、その間にサーバーが受けた要求と通信の一覧を返す。 */
+async function during(send: string, opts: { login?: string; extra?: Partial<TestSiteInput> } = {}) {
+  const entries: RequestLogEntry[] = [];
+  const { context, log, gate } = await newContext(browser, site(opts.extra), "desktop", { onRequest: (e) => entries.push(e) });
+  if (opts.login) gate.openLogin(opts.login);
+  const from = received.length;
+  try {
+    const page = await context.newPage();
+    await page.goto(fx.baseUrl);
+    await page.evaluate(`(async () => { ${send} })()`);
+    return { got: received.slice(from), entries, blocked: log.blocked, gate, page };
+  } finally {
+    await context.close();
+  }
+}
+const post = (path: string, type: string, body: string, headers = "{}") =>
+  `await fetch(${JSON.stringify(path)}, { method: "POST", headers: { "content-type": ${JSON.stringify(type)}, ...${headers} }, body: ${JSON.stringify(body)} }).catch(() => {});`;
+
+test("同じ /graphql への POST のうち、許可した operation の query だけがサーバーに届く", async () => {
+  const send = [
+    { operationName: "Search", query: "query Search { a }" },
+    { operationName: "Delete", query: "query Delete { a }" },
+    { operationName: "Search", query: "mutation Search { a }" },
+  ].map((b) => post("/graphql", "application/json", JSON.stringify(b))).join("\n");
+  const { got, entries } = await during(send);
+  assert.deepEqual(got.map((g) => JSON.parse(g.body).query), ["query Search { a }"]);
+  assert.deepEqual(entries.filter((e) => e.method === "POST").map((e) => [e.decision, e.reason, e.matchedBy]), [
+    ["allowed", "allow_post", "Search"], ["blocked", "write", undefined], ["blocked", "write", undefined],
+  ]);
+});
+
+test("フォームは許可した値の 1 回だけが届き、同じフィールドの重複や読み替えで同じ名前になるキーは届かない", async () => {
+  const bodies = ["action=search", "action=delete", "action=search&action=delete", "action=search&%20action=delete", "action=search&action[]=delete", "action=search&_method=DELETE"];
+  const send = [...bodies.map((b) => post("/ajax", "application/x-www-form-urlencoded", b)), post("/ajax?action=delete", "application/x-www-form-urlencoded", "action=search")].join("\n");
+  const { got, entries } = await during(send);
+  assert.deepEqual(got.map((g) => g.body), ["action=search"]);
+  assert.deepEqual(entries.filter((e) => e.decision === "allowed" && e.method === "POST").map((e) => [e.reason, e.matchedBy]), [["allow_post", "search"]]);
+});
+
+test("ページの JS が同じ名前の Cookie を置いてから送ったフォームは届かない", async () => {
+  const { got } = await during(`document.cookie = "action=delete; path=/";\n${post("/ajax", "application/x-www-form-urlencoded", "action=search")}`);
+  assert.deepEqual(got, []);
+});
+
+test("名前の空の Cookie（値だけで送られ、PHP が名前として読む）で同じ名前を置いたフォームも届かない", async () => {
+  const { got } = await during(`document.cookie = "action; path=/";\n${post("/ajax", "application/x-www-form-urlencoded", "action=search")}`);
+  assert.deepEqual(got, []);
+});
+
+test("ログインの送信先への POST は、フラグを開いている間だけ届く", async () => {
+  const send = post("/session", "application/x-www-form-urlencoded", "user=a&password=p");
+  assert.equal((await during(send)).got.length, 0, "閉じているときは止まる");
+  const opened = await during(send, { login: "/session?next=/" });
+  assert.equal(opened.got.length, 1);
+  assert.deepEqual(opened.entries.find((e) => e.method === "POST"), { method: "POST", url: `${fx.baseUrl}session`, decision: "allowed", reason: "login" });
+});
+
+test("許可したパスやログインの送信先でも、POST 以外の書き込みと、UTF-8 として読めない本文は届かない", async () => {
+  const send = `${["PUT", "DELETE", "PATCH"].map((m) => `await fetch("/ajax", { method: "${m}", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "action=search" }).catch(() => {});
+await fetch("/session", { method: "${m}", body: "x" }).catch(() => {});`).join("\n")}
+await fetch("/graphql", { method: "POST", headers: { "content-type": "application/json" }, body: new Uint8Array([...new TextEncoder().encode('{"operationName":"Search","query":"query Search { a }","que'), 0xff, ...new TextEncoder().encode('ry":"mutation { a }"}')]) }).catch(() => {});`;
+  const { got } = await during(send, { login: "/session" });
+  assert.deepEqual(got, []);
+});
+
+test("ログインの送信先は、閉じた後の POST を止める", async () => {
+  const entries: RequestLogEntry[] = [];
+  const { context, gate } = await newContext(browser, site(), "desktop", { onRequest: (e) => entries.push(e) });
+  const from = received.length;
+  try {
+    const page = await context.newPage();
+    await page.goto(fx.baseUrl);
+    gate.openLogin("/session");
+    await page.evaluate(`(async () => { ${post("/session", "text/plain", "login")} })()`);
+    gate.closeLogin();
+    await page.evaluate(`(async () => { ${post("/session", "text/plain", "logout")} })()`);
+  } finally {
+    await context.close();
+  }
+  assert.deepEqual(received.slice(from).map((g) => g.body), ["login"]);
+});
+
+test("ログインの送信先に baseUrl と別の origin を渡すと例外にする", async () => {
+  const { context, gate } = await newContext(browser, site(), "desktop");
+  try {
+    assert.throws(() => gate.openLogin("http://127.0.0.1:1/session"), /別の origin/);
+  } finally {
+    await context.close();
+  }
+});
+
+test("block に当たる POST と GET は届かず、write ではなく tracker として止める", async () => {
+  const send = `${post("/wp-json/analytics/hit", "text/plain", "x")}\nawait fetch("/wp-json/analytics/hit").catch(() => {});
+try { new WebSocket("ws://" + location.host + "/wp-json/analytics/ws"); } catch (e) {}
+await new Promise((r) => setTimeout(r, 300));`;
+  const { got, blocked } = await during(send);
+  assert.equal(got.length, 0);
+  assert.deepEqual(blocked.map((b) => [b.method, b.kind]), [["POST", "tracker"], ["GET", "tracker"], ["WEBSOCKET", "tracker"]]);
+  assert.deepEqual(healthIssues({ failed: [], blocked }, site()), [], "block で止めたものは注意ありにしない");
+});
+
+test("通信の一覧は決めた項目だけを持ち、クエリ・本文・Cookie・Authorization を含まない", async () => {
+  const send = `await fetch("/api?token=secret-query", { headers: { authorization: "Bearer secret-auth" } });
+${post("/api?token=secret-query", "application/json", '{"password":"secret-body"}', '{ authorization: "Bearer secret-auth" }')}
+try { new WebSocket("ws://" + location.host + "/ws?token=secret-query"); } catch (e) {}
+await new Promise((r) => setTimeout(r, 300));`;
+  const { entries } = await during(send);
+  const text = JSON.stringify(entries);
+  for (const secret of ["secret-query", "secret-body", "secret-auth", "secret-cookie"]) assert.ok(!text.includes(secret), secret);
+  for (const e of entries) assert.ok(Object.keys(e).every((k) => ["method", "url", "decision", "reason", "matchedBy"].includes(k)), JSON.stringify(e));
+  assert.ok(entries.some((e) => e.method === "GET" && e.url === `${fx.baseUrl}api` && e.decision === "allowed"));
+  assert.ok(entries.some((e) => e.method === "POST" && e.reason === "write"));
+  assert.ok(entries.some((e) => e.method === "WEBSOCKET" && e.reason === "websocket"));
+});
+
+async function shoot(path: string, s: ShootSite) {
+  const { context, log } = await newContext(browser, s, "desktop");
+  try {
+    return await shootPage(context, log, s, "desktop", new URL(path, fx.baseUrl).href);
+  } finally {
+    await context.close();
+  }
+}
+
+test("同じ origin の fetch の 500 は、画像が安定していても注意ありの原因になり、expectedErrors に書いた組と block は原因にならない", async () => {
+  const s = { ...site(), expectedErrors: [{ path: "/expected", status: 404 }] };
+  const shot = await shoot("/health.html", s);
+  assert.equal(shot.kind, "ok");
+  assert.ok(shot.net);
+  assert.deepEqual(healthIssues(shot.net, s).map((i) => `${i.cause} ${new URL(i.url).pathname}`), ["http_status /api500"]);
+  assert.ok(!shot.net.failed.some((f) => f.url.includes("/wp-json/")), "block で止めたものは読み込めなかったにも数えない");
+  assert.deepEqual(shot.net.blocked.map((b) => [b.method, b.kind]), [["POST", "tracker"], ["GET", "tracker"]]);
+});
+
+test("開き直しで打ち切られた前の読み込みの fetch は記録せず、アプリが自分で打ち切った fetch は記録する", async () => {
+  const reopened = await shoot("/reopen.html", site());
+  assert.equal(reopened.shots, 4, "開き直している");
+  assert.deepEqual(reopened.net?.failed, []);
+  const aborted = await shoot("/self-abort.html", site());
+  assert.deepEqual(aborted.net?.failed.map((f) => [f.cause, new URL(f.url).pathname, f.resourceType]), [["request_failed", "/hang", "fetch"]]);
+  assert.equal(healthIssues(aborted.net!, site()).length, 1);
+});
+
+test("遷移の応答を待つ間に前の文書が始めたポーリングも、開き直しの打ち切りとして記録しない", async () => {
+  const shot = await shoot("/poll.html", site());
+  assert.equal(shot.shots, 4, "開き直している");
+  assert.deepEqual(shot.net?.failed.filter((f) => f.cause === "request_failed"), []);
+});
+
+test("apiOrigins に書いた別の origin の fetch の 500 は注意ありの原因になり、書かなければならない", async () => {
+  const other = fx.baseUrl.replace("localhost", "127.0.0.1").replace(/\/$/, "");
+  const withApi = { ...site(), apiOrigins: [other] };
+  const shot = await shoot("/cross.html", withApi);
+  assert.ok(shot.net);
+  assert.deepEqual(healthIssues(shot.net, withApi).map((i) => `${i.cause} ${new URL(i.url).origin}`), [`http_status ${other}`]);
+  assert.deepEqual(healthIssues(shot.net, site()), []);
+});
+
+test("400〜999 のステータスを読み込めなかったに記録し、注意ありの原因にするのは 599 までにする", async () => {
+  const shot = await shoot("/odd-status.html", site());
+  assert.ok(shot.net);
+  const failed = shot.net.failed.map((f) => `${new URL(f.url).pathname} ${f.cause === "http_status" && f.status}`).sort();
+  assert.deepEqual(failed, ["/e599 599", "/e600 600", "/odd.png 999"]);
+  assert.deepEqual(healthIssues(shot.net, site()).map((i) => new URL(i.url).pathname), ["/e599"]);
+});
+
+test("WebTransport・WebSocketStream・Worker・SharedWorker は、ページの本体、作った直後の iframe と window.open のページ、JS で作った iframe（about:blank・srcdoc・blob:）のどれからも作れない", async () => {
+  const { context } = await newContext(browser, site(), "desktop");
+  try {
+    const page = await context.newPage();
+    await page.goto(fx.baseUrl);
+    const found = await page.evaluate(async () => {
+      const kinds = (w: Window) => ["WebTransport", "WebSocketStream", "Worker", "SharedWorker"].map((k) => `${k}:${typeof (w as unknown as Record<string, unknown>)[k]}`).join(" ");
+      const frame = async (setup: (f: HTMLIFrameElement) => void) => {
+        const f = document.createElement("iframe");
+        setup(f);
+        const loaded = new Promise((r) => { f.onload = r; });
+        document.body.append(f);
+        await loaded;
+        return kinds(f.contentWindow!);
+      };
+      // 初期化スクリプトが間に合う前に読む攻撃を見込み、作った直後に同期で読む
+      const syncFrame = document.createElement("iframe");
+      document.body.append(syncFrame);
+      const popup = window.open("about:blank");
+      return {
+        secure: isSecureContext,
+        top: kinds(window),
+        syncIframe: kinds(syncFrame.contentWindow!),
+        syncPopup: popup ? kinds(popup) : "null",
+        blank: await frame(() => {}),
+        srcdoc: await frame((f) => { f.srcdoc = "<p>x</p>"; }),
+        blob: await frame((f) => { f.src = URL.createObjectURL(new Blob(["<p>b</p>"], { type: "text/html" })); }),
+      };
+    });
+    assert.equal(found.secure, true, "WebTransport が使える安全な文脈で確かめる");
+    const none = "WebTransport:undefined WebSocketStream:undefined Worker:undefined SharedWorker:undefined";
+    assert.deepEqual(found, { secure: true, top: none, syncIframe: none, syncPopup: none, blank: none, srcdoc: none, blob: none });
+  } finally {
+    await context.close();
+  }
+});
+
+test("ページの JS が WebSocketStream で接続しようとしても、サーバーに接続が届かない", async () => {
+  const from = fx.hits.length;
+  const { context } = await newContext(browser, site(), "desktop");
+  try {
+    const page = await context.newPage();
+    await page.goto(fx.baseUrl);
+    const thrown = await page.evaluate(async () => {
+      try {
+        const Ctor = (window as unknown as { WebSocketStream: new (url: string) => { opened: Promise<{ writable: WritableStream }> } }).WebSocketStream;
+        const s = new Ctor("ws://" + location.host + "/ws-stream");
+        const { writable } = await s.opened;
+        await writable.getWriter().write("DELETE all");
+        return "opened";
+      } catch (e) {
+        return e instanceof Error ? e.name : String(e);
+      }
+    });
+    assert.equal(thrown, "TypeError", "WebSocketStream が無いので作れない");
+    await new Promise((r) => setTimeout(r, 300));
+  } finally {
+    await context.close();
+  }
+  assert.deepEqual(fx.hits.slice(from).filter((h) => h.method === "UPGRADE"), []);
+});
+
+test("スクリプトを許さない sandbox の iframe と、別の origin の iframe でも、WebTransport・WebSocketStream・Worker・SharedWorker は使えない", async () => {
+  const { context } = await newContext(browser, site(), "desktop");
+  try {
+    const page = await context.newPage();
+    await page.goto(fx.baseUrl);
+    const crossUrl = new URL("/report-globals.html", fx.baseUrl.replace("localhost", "127.0.0.1")).href;
+    const found = await page.evaluate(async (cross) => {
+      const kinds = (w: Window) => ["WebTransport", "WebSocketStream", "Worker", "SharedWorker"].map((k) => `${k}:${typeof (w as unknown as Record<string, unknown>)[k]}`).join(" ");
+      // 親から中の大域を取り出す攻撃を見込み、スクリプトの動かない iframe も作った直後に読む
+      const sandboxed = document.createElement("iframe");
+      sandboxed.setAttribute("sandbox", "allow-same-origin");
+      document.body.append(sandboxed);
+      const sandboxSync = kinds(sandboxed.contentWindow!);
+      // 読み込んだ後の文書は realm が作り直されるので、sandbox と srcdoc を合わせた iframe も、読み込んだ後に読む
+      const sandboxedDoc = document.createElement("iframe");
+      sandboxedDoc.setAttribute("sandbox", "allow-same-origin");
+      sandboxedDoc.srcdoc = "<p>x</p>";
+      const loaded = new Promise((r) => { sandboxedDoc.onload = r; });
+      document.body.append(sandboxedDoc);
+      await loaded;
+      const sandboxSrcdoc = kinds(sandboxedDoc.contentWindow!);
+      const fromCross = new Promise<string>((r) => addEventListener("message", (e) => r(String(e.data)), { once: true }));
+      const other = document.createElement("iframe");
+      other.src = cross;
+      document.body.append(other);
+      return { sandboxSync, sandboxSrcdoc, cross: await fromCross };
+    }, crossUrl);
+    const none = "WebTransport:undefined WebSocketStream:undefined Worker:undefined SharedWorker:undefined";
+    assert.deepEqual(found, { sandboxSync: none, sandboxSrcdoc: none, cross: none });
+  } finally {
+    await context.close();
+  }
+});

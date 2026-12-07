@@ -2,6 +2,8 @@ import { matchesGlob } from "node:path";
 import { Result } from "@praha/byethrow";
 import { assertNever } from "@vg/shared/assert-never";
 import type { ShootSite } from "./browser.ts";
+import { canonicalUrl } from "@vg/shared/models";
+import { MAX_URLS as V1_MAX_URLS } from "@vg/shared/manifest";
 
 export const USER_AGENT_TAG = "visual-guardian";
 const MAX_SITEMAPS = 50;
@@ -11,7 +13,8 @@ const SITEMAP_TIMEOUT_MS = 30_000;
 
 export type SitemapFailure =
   | Readonly<{ kind: "http_status"; url: string; status: number; location?: string }>
-  | Readonly<{ kind: "network" | "too_large" | "not_sitemap" | "empty" | "too_many_sitemaps" | "too_many_urls"; url: string }>;
+  | Readonly<{ kind: "too_many_urls"; url: string; count: number }>
+  | Readonly<{ kind: "network" | "too_large" | "not_sitemap" | "empty" | "too_many_sitemaps"; url: string }>;
 
 export type Collected = Readonly<{ all: string[]; selected: string[]; offOriginCount: number; skippedCount: number }>;
 
@@ -152,15 +155,57 @@ async function fetchSitemap(url: string, fetcher: Fetcher): Result.ResultAsync<s
   return xml === null ? Result.fail({ kind: "too_large", url }) : Result.succeed(xml);
 }
 
+/**
+ * v1 の撮影の集め方（spec §5.2-1）。PoC と違う所を 1 つずつ名前で持つ。
+ * 子サイトマップの URL にページの正規化を当てないのは、取得に使うだけで、ページの同一性に関わらないため。読めない子サイトマップを
+ * 読み飛ばさないのは、そこに載ったページが全て「見つからなくなった」ように見え、一括承認で基準画像を消しうるため。基準画像がある URL を
+ * origin を含めずパスとクエリで突き合わせるのは、pageKey と同じ単位にして、baseUrl の origin を書き換えても先に取るため。
+ */
+export type CollectMode = Readonly<{
+  normalize: (raw: string, base: string, siteBase: string) => string | null;
+  sitemapUrl: (raw: string, base: string, siteBase: string) => string | null;
+  failOnBadSitemapUrl: boolean;
+  excludeBeforeLimit: boolean;
+  matchBaselineByPath: boolean;
+  maxUrls: number;
+}>;
+
+export const POC_COLLECT: CollectMode = {
+  normalize: (raw, base) => normalizeUrl(raw, base),
+  sitemapUrl: (raw, base) => normalizeUrl(raw, base),
+  failOnBadSitemapUrl: false,
+  excludeBeforeLimit: false,
+  matchBaselineByPath: false,
+  maxUrls: MAX_URLS,
+};
+export const V1_COLLECT: CollectMode = {
+  normalize: (raw, _base, siteBase) => {
+    const href = canonicalUrl(raw, siteBase);
+    return Result.isSuccess(href) ? href.value : null;
+  },
+  sitemapUrl: (raw, _base, siteBase) => normalizeUrl(raw, siteBase),
+  failOnBadSitemapUrl: true,
+  excludeBeforeLimit: true,
+  matchBaselineByPath: true,
+  maxUrls: V1_MAX_URLS,
+};
+
+const pathAndQuery = (href: string) => (URL.canParse(href) ? new URL(href).pathname + new URL(href).search : href);
+
 /** サイトマップと include から URL を集め、除外と並べ替えをして maxPages 件を選ぶ（poc.md 3.2-1）。 */
-export async function collectUrls(site: ShootSite, baselineUrls: Set<string>, fetcher: Fetcher = fetch): Result.ResultAsync<Collected, SitemapFailure> {
+export async function collectUrls(
+  site: ShootSite, baselineUrls: Set<string>, fetcher: Fetcher = fetch, mode: CollectMode = POC_COLLECT,
+): Result.ResultAsync<Collected, SitemapFailure> {
   const origin = new URL(site.baseUrl).origin;
   const found = new Set<string>();
   let offOriginCount = 0;
+  const normalize = (raw: string, base: string) => mode.normalize(raw, base, site.baseUrl);
+  const sitemapUrl = (raw: string, base: string) => mode.sitemapUrl(raw, base, site.baseUrl);
+  const counted = (href: string) => !mode.excludeBeforeLimit || !isExcluded(href, site.pages.exclude);
 
   const include: string[] = [];
   for (const raw of site.pages.include) {
-    const href = normalizeUrl(raw, site.baseUrl);
+    const href = normalize(raw, site.baseUrl);
     if (href === null) continue;
     if (new URL(href).origin !== origin) offOriginCount++;
     else include.push(href);
@@ -168,7 +213,7 @@ export async function collectUrls(site: ShootSite, baselineUrls: Set<string>, fe
   let fromSitemap = 0;
 
   if (site.pages.sitemap) {
-    const start = normalizeUrl(site.pages.sitemap, site.baseUrl);
+    const start = sitemapUrl(site.pages.sitemap, site.baseUrl);
     if (start === null || new URL(start).origin !== origin) {
       return Result.fail({ kind: "not_sitemap", url: site.pages.sitemap });
     }
@@ -186,19 +231,22 @@ export async function collectUrls(site: ShootSite, baselineUrls: Set<string>, fe
       if (parsed.kind === "urlset") {
         if (parsed.locs.length === 0) return Result.fail({ kind: "empty", url });
         for (const loc of parsed.locs) {
-          const href = normalizeUrl(loc, url);
+          const href = normalize(loc, url);
           if (href === null) continue;
           if (new URL(href).origin !== origin) offOriginCount++;
           else {
-            found.add(href);
+            if (counted(href)) found.add(href);
             fromSitemap++;
           }
         }
-        if (found.size > MAX_URLS) return Result.fail({ kind: "too_many_urls", url });
+        if (found.size > mode.maxUrls) return Result.fail({ kind: "too_many_urls", url, count: found.size });
       } else {
         for (const loc of parsed.locs) {
-          const child = normalizeUrl(loc, url);
-          if (child === null) continue;
+          const child = sitemapUrl(loc, url);
+          if (child === null) {
+            if (mode.failOnBadSitemapUrl) return Result.fail({ kind: "not_sitemap", url });
+            continue;
+          }
           if (new URL(child).origin !== origin) offOriginCount++;
           else if (!visited.has(child)) queue.push(child);
         }
@@ -210,10 +258,12 @@ export async function collectUrls(site: ShootSite, baselineUrls: Set<string>, fe
   if (site.pages.sitemap ? fromSitemap === 0 : include.length === 0) {
     return Result.fail({ kind: "empty", url: site.pages.sitemap ?? site.baseUrl });
   }
-  for (const u of include) found.add(u);
-  if (found.size > MAX_URLS) return Result.fail({ kind: "too_many_urls", url: site.baseUrl });
+  for (const u of include) if (counted(u)) found.add(u);
+  if (found.size > mode.maxUrls) return Result.fail({ kind: "too_many_urls", url: site.baseUrl, count: found.size });
   const all = [...found].filter((u) => !isExcluded(u, site.pages.exclude));
-  const ordered = orderUrls(all, include, baselineUrls);
+  const baselineKeys = new Set([...baselineUrls].map((u) => pathAndQuery(normalize(u, site.baseUrl) ?? u)));
+  const hasBaseline = mode.matchBaselineByPath ? new Set(all.filter((u) => baselineKeys.has(pathAndQuery(u)))) : baselineUrls;
+  const ordered = orderUrls(all, include, hasBaseline);
   const selected = ordered.slice(0, site.pages.maxPages);
   return Result.succeed({ all, selected, offOriginCount, skippedCount: ordered.length - selected.length });
 }
