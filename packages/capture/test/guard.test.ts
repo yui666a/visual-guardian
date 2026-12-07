@@ -233,3 +233,34 @@ test("400〜999 のステータスを読み込めなかったに記録し、注�
   assert.deepEqual(failed, ["/e599 599", "/e600 600", "/odd.png 999"]);
   assert.deepEqual(healthIssues(shot.net, site()).map((i) => new URL(i.url).pathname), ["/e599"]);
 });
+
+test("WebTransport・Worker・SharedWorker は、ページの本体と、JS で作った iframe（about:blank・srcdoc・blob:）のどれからも作れない", async () => {
+  const { context } = await newContext(browser, site(), "desktop");
+  try {
+    const page = await context.newPage();
+    await page.goto(fx.baseUrl);
+    const found = await page.evaluate(async () => {
+      const kinds = (w: Window) => ["WebTransport", "Worker", "SharedWorker"].map((k) => `${k}:${typeof (w as unknown as Record<string, unknown>)[k]}`).join(" ");
+      const frame = async (setup: (f: HTMLIFrameElement) => void) => {
+        const f = document.createElement("iframe");
+        setup(f);
+        const loaded = new Promise((r) => { f.onload = r; });
+        document.body.append(f);
+        await loaded;
+        return kinds(f.contentWindow!);
+      };
+      return {
+        secure: isSecureContext,
+        top: kinds(window),
+        blank: await frame(() => {}),
+        srcdoc: await frame((f) => { f.srcdoc = "<p>x</p>"; }),
+        blob: await frame((f) => { f.src = URL.createObjectURL(new Blob(["<p>b</p>"], { type: "text/html" })); }),
+      };
+    });
+    assert.equal(found.secure, true, "WebTransport が使える安全な文脈で確かめる");
+    const none = "WebTransport:undefined Worker:undefined SharedWorker:undefined";
+    assert.deepEqual(found, { secure: true, top: none, blank: none, srcdoc: none, blob: none });
+  } finally {
+    await context.close();
+  }
+});

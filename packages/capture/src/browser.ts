@@ -169,6 +169,8 @@ export async function newContext(
     const lock = (obj: object, name: string, value: unknown) => Object.defineProperty(obj, name, { value, configurable: false, writable: false });
     lock(window, "Worker", undefined);
     lock(window, "SharedWorker", undefined);
+    // WebTransport（HTTP/3）も route と routeWebSocket を通らないので、生成そのものを止める。Worker を消してあるので、Worker の中からも作れない
+    lock(window, "WebTransport", undefined);
     lock(window, "fetchLater", undefined);
     lock(Navigator.prototype, "sendBeacon", () => true);
     // 判定は Request に 1 回だけ直してから行い、その Request を渡す（getter や別の realm の Request で、判定と送信の値が食い違わないため）。
