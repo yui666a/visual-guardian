@@ -230,7 +230,7 @@ emulatorTest("run が無ければ後始末は何もしない", async (db) => {
   assert.deepEqual(await cleanupRun(testDeps(db), { runId: "nothing", execId: "e", steps: "all" }), { kind: "missing" });
 });
 
-emulatorTest("手動の解放は、ロックが指す run を後始末し、run の無いロックは消し、1 つのサイトの失敗で残りを止めない", async (db) => {
+emulatorTest("手動の解放は、ロックが指す run を後始末して結果にその runId を入れ、run の無いロックは消し、1 つのサイトの失敗で残りを止めない", async (db) => {
   await seedRun(db, R);
   await seedLock(db, "s1_prod", R);
   await seedLock(db, "s2_prod", "gone");
@@ -243,6 +243,7 @@ emulatorTest("手動の解放は、ロックが指す run を後始末し、run 
   });
   const outcomes = await unlockSites(deps, { siteIds: ["s4", "s1", "s2", "s3"], env: "prod", execId: "exec-unlock", assumeNotFoundEnded: true });
   assert.deepEqual(outcomes.map((o) => [o.siteId, o.outcome.kind]), [["s4", "error"], ["s1", "done"], ["s2", "orphan_lock_deleted"], ["s3", "no_lock"]]);
+  assert.deepEqual(outcomes.map((o) => [o.siteId, o.runId]), [["s4", "r-broken"], ["s1", R], ["s2", "gone"], ["s3", undefined]]);
   assert.equal(await lockExists(db, "s1_prod"), false);
   assert.equal(await lockExists(db, "s2_prod"), false);
   assert.equal(await lockExists(db, "s4_prod"), true);

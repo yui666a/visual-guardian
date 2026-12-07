@@ -26,12 +26,18 @@ importers:
       '@google-cloud/storage':
         specifier: 9.0.0
         version: 9.0.0
+      '@google-cloud/workflows':
+        specifier: 6.2.0
+        version: 6.2.0
       '@praha/byethrow':
         specifier: 0.13.0
         version: 0.13.0(typescript@5.9.3)
       '@vg/shared':
         specifier: workspace:*
         version: link:../shared
+      google-auth-library:
+        specifier: 11.3.4
+        version: 11.3.4
       graphql:
         specifier: 17.1.0
         version: 17.1.0
