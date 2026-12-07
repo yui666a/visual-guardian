@@ -11,17 +11,18 @@ import type { Browser } from "playwright";
 import { z } from "zod";
 import { envSchema, siteSchema, type SitesBundle } from "@vg/shared/config";
 import { decodePng } from "@vg/shared/diff";
+import { IMAGE_MAX_BYTES } from "@vg/shared/manifest";
 import { runKindSchema } from "@vg/shared/capture-input";
 import { captureConfigPath, CONFIG_ACTIVE_PATH, configGenerationPath, DEPLOY_LOCK_PATH, shardId, type RejectReason, type RunKind, type RunState } from "@vg/shared/models";
 import {
   captureBucketApi, cleanupActiveRuns, cleanupRun, cloudRunJobsApi, finalizeRun, googleAuthRequest, markNotified, missingDailySites, prepareRun, repeatedFailures,
-  resendNotifications, runDocSchema, unlockSites, workflowsApi, type CleanupOutcome, type Deps, type GcsBucketLike, type PrepareRequest, type RunDoc,
+  resendNotifications, runDocSchema, unlockSites, workflowsApi, type CaptureBucket, type CleanupOutcome, type Deps, type GcsBucketLike, type PrepareRequest, type RunDoc,
 } from "@vg/shared/store";
 import { launch } from "./browser.ts";
 import { artifactsBucketApi, readBucketApi, runIngest, type ArtifactsGcsBucket, type IngestDeps } from "./ingest.ts";
 import {
-  audienceOf, checkUnconfirmedMessage, notifierFromEnv, overdueMessage, rejectedMessage, shardViewSchema, stoppedMessage, summaryMessage, summaryViewSchema, versionChangedMessage,
-  type Log, type Notifier, type RunView, type ShardView,
+  audienceOf, checkUnconfirmedMessage, notifierFromEnv, notifyImages, overdueMessage, rejectedMessage, shardViewSchema, stoppedMessage, summaryMessage, summaryViewSchema,
+  versionChangedMessage, webOrigin, type ChangeView, type Log, type Notifier, type RunView, type ShardView,
 } from "./notify.ts";
 import { ID, runCaptureJob, taskDeadline, type JobLog } from "./shoot.ts";
 import { GCS_PUT_LIMIT_MS, GCS_REQUEST_TIMEOUT_MS, gcsSink, localSink, readGcsConfig, type Sink } from "./sink.ts";
@@ -134,6 +135,10 @@ export type ModeContext = Omit<Deps, "warn"> &
     /** 設定の世代の中身（JSON を読んだだけのもの）。runMode が bundleSchema で検証する */
     loadBundle: () => Promise<unknown>;
     notifier: Notifier;
+    /** 通知に添付する画像（results の images.notify）を読む artifacts バケット */
+    artifacts: Pick<CaptureBucket, "read">;
+    /** 結果画面の origin（VG_WEB_URL）。無ければ集計の投稿にリンクを付けない */
+    webOrigin: string | undefined;
     /** VG_IMAGE_DIGEST。prepare が run に記録する */
     imageDigest: string | undefined;
   }>;
@@ -142,6 +147,15 @@ export type ModeContext = Omit<Deps, "warn"> &
 const ORPHAN_EVENTS: ReadonlySet<string> = new Set(["orphan_capture_cancel_failed", "orphan_capture_check_failed"]);
 
 const deployLockViewSchema = z.object({ holder: z.string(), acquiredAt: z.instanceof(Timestamp) });
+// results の可変の欄は contract が決めるので、通知に使う欄だけを読む
+const resultChangeSchema = z.object({
+  siteId: z.string(),
+  env: envSchema,
+  carriedFrom: z.string().optional(),
+  firstSeenAt: z.instanceof(Timestamp),
+  images: z.object({ notify: z.string().optional() }).optional(),
+});
+const NOTIFY_IMAGES_MAX = 3;
 
 const bundleSchema = z.object({ sites: z.array(siteSchema), mattermostUsers: z.record(z.string(), z.string()) });
 export const parseBundle = (raw: unknown): SitesBundle => bundleSchema.parse(raw);
@@ -210,18 +224,48 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
   const finishedBy = (o: CleanupOutcome | { kind: string }): RunState | undefined =>
     o.kind === "done" && "transitioned" in o && "state" in o && o.transitioned ? o.state : undefined;
 
+  /** status: changed の results の、通知に使う欄。形の崩れた文書は飛ばす（1 件で集計の投稿を落とさないため） */
+  const readChanges = async (runId: string): Promise<readonly ChangeView[]> => {
+    const snap = await db.collection("runs").doc(runId).collection("results").where("status", "==", "changed").select("siteId", "env", "carriedFrom", "firstSeenAt", "images.notify").get();
+    return snap.docs.flatMap((d) => {
+      const r = resultChangeSchema.safeParse(d.data());
+      if (!r.success) return [];
+      const { siteId, env, carriedFrom, firstSeenAt, images } = r.data;
+      return [{ id: d.id, siteId, env, firstSeenAt: firstSeenAt.toDate(), ...(carriedFrom === undefined ? {} : { carriedFrom }), ...(images?.notify === undefined ? {} : { notifyImage: images.notify }) }];
+    });
+  };
+  /** 候補を順に読み、見つかったものを NOTIFY_IMAGES_MAX 枚まで返す。GCS の例外なら画像を全てやめる（テキストだけで投稿する） */
+  const readNotifyImages = async (paths: readonly string[]): Promise<readonly Uint8Array[]> => {
+    const images: Uint8Array[] = [];
+    // map で全てを読まないのは、無い画像を飛ばして次で埋めつつ、変化が数千件でも 3 枚見つかった所で読むのをやめるため
+    try {
+      for (const path of paths) {
+        if (images.length >= NOTIFY_IMAGES_MAX) break;
+        const got = await ctx.artifacts.read(path, IMAGE_MAX_BYTES);
+        if (got.kind === "found") images.push(got.bytes);
+      }
+    } catch {
+      log("image_upload_failed", { severity: "WARNING", reason: "artifacts_read_failed", count: Math.min(paths.length, NOTIFY_IMAGES_MAX) });
+      return [];
+    }
+    return images;
+  };
+
   /** 集計の投稿。届かなければ例外（呼び出し側が送り直しを決める） */
   const sendSummary = async (runId: string, run: RunDoc): Promise<void> => {
     const audience = audienceOf(run.kind);
     // 読み取りの誤りに印を付けるのは、送り直しの記録では投稿の失敗と同じ mattermost_post_failed になり、Mattermost を疑わせないため
-    const message = await (async () => {
+    const read = await (async () => {
       const summary = summaryViewSchema.parse((await db.collection("runSummaries").doc(runId).get()).data());
-      return summaryMessage({ runId, run: viewOf(run), summary, shards: await readShards(runId, run.shards), audience, changes: [], startedAt: run.startedAt.toDate(), webOrigin: undefined });
+      return { summary, shards: await readShards(runId, run.shards), changes: await readChanges(runId) };
     })().catch((e: unknown) => {
       throw new Error(`集計の文書を読めません: ${messageOf(e)}`);
     });
+    const counted = { run: viewOf(run), shards: read.shards, audience, changes: read.changes };
+    const message = summaryMessage({ runId, ...counted, summary: read.summary, startedAt: run.startedAt.toDate(), webOrigin: ctx.webOrigin });
     if (message === undefined) return;
-    await (audience === "channel" ? notifier.postChannel(message) : notifier.postTo(run.triggeredBy, message));
+    if (ctx.webOrigin === undefined) log("web_url_unset", { severity: "WARNING", runId });
+    await (audience === "channel" ? notifier.postChannel(message, await readNotifyImages(notifyImages(counted))) : notifier.postTo(run.triggeredBy, message));
   };
 
   try {
@@ -426,6 +470,8 @@ async function realContext(): Promise<ModeContext & Readonly<{ close: () => Prom
     log: jsonLog,
     loadBundle,
     notifier: notifierFromEnv(process.env, { log: jsonLog, loadUsers: async () => parseBundle(await loadBundle()).mattermostUsers }),
+    artifacts: readBucketApi(bucket("artifacts")),
+    webOrigin: webOrigin(process.env),
     imageDigest: process.env["VG_IMAGE_DIGEST"] || undefined,
     close: () => db.terminate(),
   };
