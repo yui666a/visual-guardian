@@ -27,9 +27,10 @@ pnpm workspace で、3 つのパッケージに分けている（`packages/stub`
 `pnpm test` などのコマンドはリポジトリのルートで打つ（パッケージのフォルダの中では、その package.json が選ばれて scripts が見つからない。中から打つときは `pnpm -w`）。
 パッケージをまたぐ import は `@vg/shared/<名前>`（`packages/shared/package.json` の `exports`）で、パッケージの中の import は相対パスで `.ts` まで書く。
 tsconfig の `paths` は使わない。Node が解釈しないためである。
+テスト用の共通部品（Firestore emulator の接続を作る `packages/shared/test/emulator.ts`）は、ほかのパッケージのテストから相対パスで import してよい。`exports` に出すと、本番のコードからも import できてしまうためである。
 
 - `packages/shared`：撮影ジョブ・取り込み・画面で共通に使うもの
-- `packages/capture`：ブラウザを動かす撮影。`src/poc/` は POC のコマンド（`pnpm vg`）だけが使うもの
+- `packages/capture`：ブラウザを動かす撮影と、その出力の取り込み（`ingest.ts`。ブラウザは使わず Firestore と GCS を読み書きする）。`src/poc/` は POC のコマンド（`pnpm vg`）だけが使うもの
 - `packages/web`：画面
 - ルートの `scripts/`：デプロイ担当が手元で使う道具（`deploy.sh`・`build-base.sh` と、それが呼ぶ `deploy-firestore.ts`）。テストは `scripts/test/` に置く。パッケージではないので、道具は実行時に `@vg/shared` を import しない（型と、テストでの値の照合だけに使う）。パッケージの中の道具（計測など）は `packages/<名前>/scripts/` に置く
 
@@ -46,12 +47,13 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `shared/src/assert-never.ts` | 判別共用体の枝を全て扱ったことを確かめる関数 | 無し |
 | `shared/src/capture-input.ts` | 撮影ジョブへの入力（`config.json`）のスキーマとバイト列 | 無し |
 | `shared/src/store.ts` | 実行の記録とロック（prepare・後始末・取り込みのフェンシング・finalize・完了確認）、Workflows・Cloud Run・capture バケットの差し替え口と本物の実装 | Firestore、Workflows・Cloud Run の API、GCS |
-| `capture/src/main.ts` | v1 の Job の入口。モードの振り分け（prepare・capture・finalize・check-daily・unlock・cleanup）、引数の検証、GCP のクライアントの組み立て、`--self-check` | Firestore、GCS、Workflows・Cloud Run の API、Mattermost、ブラウザ、標準出力 |
+| `capture/src/main.ts` | v1 の Job の入口。モードの振り分け（prepare・capture・ingest・finalize・check-daily・unlock・cleanup）、引数の検証、GCP のクライアントの組み立て、`--self-check` | Firestore、GCS、Workflows・Cloud Run の API、Mattermost、ブラウザ、標準出力 |
 | `capture/src/notify.ts` | Mattermost への投稿（通知チャンネルと本人あての DM）と、集計・拒否・止まりましたの文の組み立て | 通信する |
 | `capture/src/ops.ts` | 手元で使うコマンド（P2 は、デプロイ担当が使う `dev-adopt`。P3 で `dev-adopt` を削除する） | Firestore、GCS、標準出力 |
 | `capture/src/urls.ts` | サイトマップの取得と解析、撮る URL の選び方 | 通信する |
 | `capture/src/browser.ts` | ブラウザの起動と、書き込みの通信を止める設定。撮影の引数の型（`ShootSite`） | ブラウザ |
 | `capture/src/shoot.ts` | 1 ページずつ開いて安定するまで撮る | ブラウザ |
+| `capture/src/ingest.ts` | 撮影の出力の取り込み（vg-ingest の 1 つの task。manifest の検証、比較、results と shards の作成、artifacts への写し、通知用の切り出し画像） | Firestore、GCS |
 | `capture/src/poc/judge.ts` | ページの結果、見つからなくなったページ、採用で行うことの判定 | 無し |
 | `capture/src/poc/result.ts` | ページの結果と run の結果の型、結果の並び | 無し |
 | `capture/src/poc/run-id.ts` | `runId`（日本時間の `YYYYMMDD-HHmmss`）の型、組み立て、文字列の検査 | 無し |

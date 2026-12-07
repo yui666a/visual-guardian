@@ -7,7 +7,8 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Result } from "@praha/byethrow";
 import { browserEnv } from "../src/browser.ts";
-import { parseModeArgs } from "../src/main.ts";
+import { Firestore } from "@google-cloud/firestore";
+import { ingestDeps, parseModeArgs } from "../src/main.ts";
 
 const main = fileURLToPath(new URL("../src/main.ts", import.meta.url));
 const run = (args: string[], env: NodeJS.ProcessEnv = process.env) => spawnSync(process.execPath, [main, ...args], { encoding: "utf8", env, timeout: 60_000 });
@@ -18,12 +19,33 @@ test("--self-check は Chromium を起動して 1 枚撮り、ok と Chromium �
   assert.equal(r.status, 0);
 });
 
-test("まだ配線していないモード（ingest）は、そう出して 1 で終わる", () => {
-  for (const mode of ["ingest"]) {
-    const r = run([mode, "x"]);
-    assert.equal(r.stderr, `${mode} はまだ実装していません\n`, mode);
-    assert.equal(r.status, 1, mode);
+test("ingest の位置引数が runId と execId の 2 つでなければ、GCP のクライアントを作らずに ingest_bad_input を出して 1 で終わる", () => {
+  // 認証の情報を探せない環境にして、クライアントを作りに行けば mode_failed になることを使い分ける
+  const env = { ...process.env, GOOGLE_APPLICATION_CREDENTIALS: "/nonexistent", GOOGLE_CLOUD_PROJECT: "" };
+  for (const args of [["ingest"], ["ingest", "r"], ["ingest", "r", "e", "x"]]) {
+    const r = run(args, env);
+    assert.match(r.stdout, /"event":"ingest_bad_input"/, args.join(" "));
+    assert.doesNotMatch(r.stdout, /mode_failed/, args.join(" "));
+    assert.match(r.stderr, /ingest <runId> <execId>/, args.join(" "));
+    assert.equal(r.status, 1, args.join(" "));
   }
+});
+
+test("取り込みの依存は、capture・artifacts・baselines をそれぞれの用途のバケットから作る", async () => {
+  const opened: string[] = [];
+  const bucket = (purpose: "capture" | "artifacts" | "baselines") => {
+    const file = (name: string) => {
+      opened.push(`${purpose}:${name}`);
+      return { metadata: {}, getMetadata: async () => [{ generation: "1", size: "1" }] as const, download: async () => [Buffer.from("x")] as const, save: async () => undefined };
+    };
+    return { file };
+  };
+  const deps = ingestDeps(new Firestore({ projectId: "demo-vg-test" }), bucket);
+  await deps.capture.read("c", 10);
+  await deps.artifacts.read("a", 10);
+  await deps.baselines.read("b", 10);
+  assert.deepEqual([...new Set(opened)], ["capture:c", "artifacts:a", "baselines:b"]);
+  await deps.db.terminate();
 });
 
 test("引数の誤りは、GCP に触れずに理由と使い方を出して 2 で終わる", () => {

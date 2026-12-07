@@ -8,7 +8,7 @@ import { ALL_SITES, ANON_ROLE, canonicalJson, configHash, envSchema, siteSchema,
 import { MANIFEST_MAX_BYTES, parseManifest, type ManifestExpect } from "./manifest.ts";
 import {
   baselineUrlChunkId, captureConfigPath, captureManifestPath, captureOutDir, DEPLOY_LOCK_PATH, lockId, shardId,
-  type Baseline, type BaselineUrlChunk, type FailReason, type PrepareOutcome, type RejectReason, type ResultCounts, type ResultDoc, type ResultStatus, type Run, type RunKind, type RunState, type RunSummary,
+  SHARD_ERRORS, type Baseline, type BaselineUrlChunk, type FailReason, type PrepareOutcome, type RejectReason, type ResultCounts, type ResultDoc, type ResultStatus, type Run, type RunKind, type RunState, type RunSummary,
   type Shard, type ShardLock, type ShardStatus,
 } from "./models.ts";
 
@@ -174,7 +174,7 @@ export const shardDocSchema = z.object({
   offOriginUrlCount: z.number().optional(),
   skippedUrlCount: z.number().optional(),
   loginFailedRoles: z.array(z.string()).optional(),
-  error: z.string().optional(),
+  error: z.enum(SHARD_ERRORS).optional(),
 });
 export type ShardDoc = z.output<typeof shardDocSchema>;
 type ShardFits = Fits<Shard, ShardDoc>;
@@ -347,7 +347,7 @@ export type CleanupOutcome = Readonly<
 const prerejectShardSchema = z.object({ status: z.literal("prereject"), error: z.enum(["version_mismatch", "bad_version"]) });
 
 // 取り込みと同じ検証（runId・シャード・イメージダイジェスト・種類と理由の組み合わせ）を通った manifest の prereject だけを拒否の理由にする
-function manifestExpect(runId: string, run: RunDoc, siteId: string): ManifestExpect | undefined {
+export function manifestExpect(runId: string, run: RunDoc, siteId: string): ManifestExpect | undefined {
   const site = siteSchema.safeParse(run.configSnapshot[siteId]);
   const env = site.success ? site.data.environments[run.env] : undefined;
   if (!site.success || env === undefined) return undefined;
