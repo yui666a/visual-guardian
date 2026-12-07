@@ -459,11 +459,14 @@ test("実行名は、ロックの runId・workflowExecution が自分のもの�
   assert.deepEqual(calls("is_connection_error").map(({ sub }) => sub).sort(), ["is_retryable_get", "is_retryable_transaction"]);
 });
 
-test("既にある run は撮らずに返し、撮るのは自分のロックのシャードだけ", () => {
+test("既にある run は撮らずに返し、撮るシャード・取り込む一覧・取り込みの task の数は自分のロックのシャードだけから作る", () => {
   assert.ok(conditionsOf("run_capture", "runCheck").some((c) => c.condition === '${map.get(run, ["fields", "workflowExecution", "stringValue"]) != execId}' && asObj(c.return).outcome === "existing"));
   assert.deepEqual(conditionsOf("run_capture", "ownLock").map((c) => c.condition), [
     '${map.get(lock, ["fields", "runId", "stringValue"]) == req.runId and map.get(lock, ["fields", "workflowExecution", "stringValue"]) == execId}',
   ]);
+  const assigned = bodies("run_capture").flatMap(({ step, body }) => asList(body.assign).flatMap((a) => Object.keys(asObj(a)).filter((k) => k === "captureShards" || k === "shardValues").map((k) => `${step}:${k}`)));
+  assert.deepEqual(assigned.sort(), ["addShard:captureShards", "addShard:shardValues", "init:captureShards", "init:shardValues"]);
+  assert.ok(asList(conditionsOf("run_capture", "ownLock")[0]?.steps).some((st) => "addShard" in asObj(st)), "足すのは自分のロックの条件の中だけ");
   const capture = bodies("run_capture").find(({ step }) => step === "capture");
   assert.equal(asObj(asObj(capture?.body.parallel).for).in, "${captureShards}", "撮るのは選んだシャードだけ");
   assert.ok(JSON.stringify(bodies("run_capture").find(({ step }) => step === "writeIngestShards")?.body).includes('"values":"${shardValues}"'), "取り込むのも選んだシャードだけ");

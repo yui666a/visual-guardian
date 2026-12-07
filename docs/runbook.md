@@ -290,7 +290,7 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
 
 撮影の種類（`daily` など）の `vg-run` は、途中で例外になっても、`unlock` で後始末をしてから値（`outcome: error`）を返して終わります。そのため Workflows の実行の一覧では「成功」と表示されます。エラーは、Cloud Logging で `resource.type="workflows.googleapis.com/Workflow" severity>=ERROR` のログを見ます。ログの `event`（`workflow_error`・`cleanup_failed`・`ingest_cancel_failed`・`stop_failed`）と `error` に理由が出ます。Workflows の ERROR のアラートは P4 で監視を作ってから届き、それまでは check-daily も動いていません。毎日の見守りの朝の投稿が来なかった日と、「撮影が途中で止まりました」が届いた日は、このログを見ます。
 
-ERROR のログを見たら、そのログの `runId` で `vg-run` を `kind: unlock` で起動します。unlock は、持ち主の実行が動いていれば何もせず、終わっていればロックを外し、残ったロックと run の状態を返します（計画 9 章）。
+ERROR のログを見たら、そのログを出した Workflows の実行が一覧で動作中でなくなるのを待ってから、`vg-run` を `kind: unlock` で起動します（計画 2.2・9 章）。`runId` は、同じ実行の `workflow_error` のログに出ます（`stop_failed` などには出ません）。見つからなければ、`siteIds` と `env` で起動します。unlock は、持ち主の実行が動いていれば何もせず、終わっていればロックを外し、残ったロックと run の状態を返します。
 
 ```sh
 gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-123456 \
