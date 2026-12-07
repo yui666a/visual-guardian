@@ -3,7 +3,7 @@ import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import { runKindSchema } from "./capture-input.ts";
 import { envSchema, viewportSchema, type Env } from "./config.ts";
-import { baselineKey, baselineObjectPath, pageKey, type Approval, type Deployment, type Timestamp, type ApprovalScope, type Decision, type PageRef, type ResultStatus, type RunKind, type RunState } from "./models.ts";
+import { baselineKey, baselineObjectPath, pageKey, type Approval, type Baseline, type Deployment, type ResultDoc, type Run, type RunSummary, type Timestamp, type ApprovalScope, type Decision, type PageRef, type ResultStatus, type RunKind, type RunState } from "./models.ts";
 
 // ---- 入力（web との契約） ----
 
@@ -56,10 +56,15 @@ export type DecisionError = Readonly<
 
 // ---- 最新の判断 ----
 
+/** auditId は approvals の文書 ID（欄の auditId ではない。偽の文書が欄で別の ID を名乗っても、最新の判断を取り違えないため） */
 export type DecisionRow = Readonly<{ auditId: string; scope: ApprovalScope; resultId?: string; at: FirestoreTimestamp }>;
 
-export const decisionTargetKey = (target: Readonly<{ scope: ApprovalScope; resultId?: string }>): string =>
-  target.scope === "run" ? "run" : `${target.scope}:${target.resultId ?? ""}`;
+export function decisionTargetKey(target: Readonly<{ scope: ApprovalScope; resultId?: string }>): string {
+  if (target.scope === "run") return "run";
+  // resultId の無い visual などを空の鍵にすると、誰とも一致しない鍵を黙って返すため
+  if (target.resultId === undefined) throw new Error(`scope: ${target.scope} の判断に resultId がありません`);
+  return `${target.scope}:${target.resultId}`;
+}
 
 // ミリ秒に丸めずに比べるのは、同じミリ秒にコミットされた 2 つの判断を、ランダムな auditId の大小ではなく実際の順で並べるため
 const newer = (a: DecisionRow, b: DecisionRow): boolean => {
@@ -286,11 +291,15 @@ const keptSchema = z.enum(["before_mismatch", "advanced", "exists", "missing_aft
 // satisfies は各要素が型に含まれるかしか見ないので、models.ts の列挙に値が足されたときの漏れはこの向きの制約で捕まえる
 type Covers<Schema, Model extends Schema> = Model;
 const scopeSchema = z.enum(["visual", "health", "unconfirmed", "run"] as const satisfies readonly ApprovalScope[]);
+const runStateReadSchema = z.enum(["active", "finalized", "notified", "failed", "rejected"] as const satisfies readonly RunState[]);
+const resultStatusReadSchema = z.enum(["captured", "unchanged", "changed", "new", "missing", "unconfirmed"] as const satisfies readonly ResultStatus[]);
 const decisionSchema = z.enum(["approve", "reject", "waive"] as const satisfies readonly Decision[]);
 type EnumsCovered = [
   Covers<z.output<typeof keptSchema>, BaselineKeptReason>,
   Covers<z.output<typeof scopeSchema>, ApprovalScope>,
   Covers<z.output<typeof decisionSchema>, Decision>,
+  Covers<z.output<typeof runStateReadSchema>, RunState>,
+  Covers<z.output<typeof resultStatusReadSchema>, ResultStatus>,
 ];
 
 export const approvalDocSchema = z.object({
@@ -414,29 +423,32 @@ const RESTARTS_MAX = 5;
 export const BATCH_MAX = 100;
 
 const runReadSchema = z.object({
-  kind: z.enum(["daily", "release-before", "release-after", "update-before", "update-after"] as const satisfies readonly RunKind[]),
+  kind: runKindSchema,
   env: envSchema,
   siteIds: z.array(z.string()),
-  state: z.enum(["active", "finalized", "notified", "failed", "rejected"] as const satisfies readonly RunState[]),
+  state: runStateReadSchema,
   beforeRunId: z.string().optional(),
 });
+type RunReadFits = Fits<Pick<Run, "kind" | "env" | "siteIds" | "state" | "beforeRunId">, z.output<typeof runReadSchema>>;
 const startedAtSchema = z.object({ startedAt: timestampSchema });
 const summaryReadSchema = z.object({
   needsDecision: z.object({ visual: z.array(z.string()), health: z.array(z.string()), unconfirmed: z.array(z.string()) }),
   imagesExpireAt: z.record(z.string(), timestampSchema),
 });
+type SummaryReadFits = Fits<Pick<RunSummary, "needsDecision" | "imagesExpireAt">, z.output<typeof summaryReadSchema>>;
 const resultReadSchema = z.object({
   url: z.string(),
   siteId: z.string(),
   env: envSchema,
   role: z.string(),
   viewport: viewportSchema,
-  status: z.enum(["captured", "unchanged", "changed", "new", "missing", "unconfirmed"] as const satisfies readonly ResultStatus[]),
+  status: resultStatusReadSchema,
   baselineKey: z.string(),
   baselineVersion: z.number().int().optional(),
   beforeMatchesBaseline: z.boolean().optional(),
   images: z.object({ shot: z.string().optional(), base: z.string().optional(), diff: z.string().optional() }),
 });
+type ResultReadFits = Fits<Pick<ResultDoc, "url" | "siteId" | "env" | "role" | "viewport" | "status" | "baselineKey" | "baselineVersion" | "beforeMatchesBaseline">, Omit<z.output<typeof resultReadSchema>, "images">>;
 const baselineReadSchema = z.object({
   version: z.number().int().nonnegative(),
   retired: z.boolean().optional(),
@@ -444,6 +456,7 @@ const baselineReadSchema = z.object({
   object: z.string(),
   generation: z.string(),
 });
+type BaselineReadFits = Fits<Pick<Baseline, "version" | "retired" | "updatedAt" | "object" | "generation">, z.output<typeof baselineReadSchema>>;
 const decisionReadSchema = z.object({
   scope: scopeSchema,
   resultId: z.string().optional(),
@@ -496,7 +509,7 @@ async function readState(db: Firestore, reader: Reader, input: DecisionInput, be
     },
     beforeRunId: runDoc?.beforeRunId,
     // 型は必須だが、応答に readTime が無ければ SDK は埋めない
-    summaryReadTime: summarySnap.readTime as FirestoreTimestamp | undefined,
+    summaryReadTime: timestampSchema.optional().parse(summarySnap.readTime),
   };
 }
 
@@ -530,7 +543,10 @@ async function placeFile(deps: ApprovalDeps, op: Extract<BaselineOp, { kind: "cr
     skipped.push({ path, createdAt: copied.createdAt?.toISOString() ?? "unknown" });
     version++;
   }
-  deps.log("baseline_orphans_exhausted", { severity: "ERROR", baselineKey: resultId, skipped });
+  // log の失敗で、孤児が尽きたという例外の文を失わないため
+  try {
+    deps.log("baseline_orphans_exhausted", { severity: "ERROR", baselineKey: resultId, skipped });
+  } catch {}
   throw new Error(`baselines/${resultId} の次の版のファイルが ${ORPHANS_MAX} つ続けて既にあります`);
 }
 
@@ -603,8 +619,8 @@ export async function decide(deps: ApprovalDeps, by: Decider, raw: unknown): Res
   let beforeRead = false;
   for (let restart = 0; restart < RESTARTS_MAX; restart++) {
     const read = await readState(deps.db, plainReader(), input, beforeStartedAt);
-    // 「前」の startedAt を使うのは見た目の判断だけ。ほかの scope まで「前」の run の崩れで止めないため
-    if (!beforeRead && input.target.scope === "visual") {
+    // 「前」の startedAt を使うのは見た目の承認だけ。差し戻しやほかの scope まで「前」の run の崩れで止めないため
+    if (!beforeRead && input.target.scope === "visual" && input.decision === "approve") {
       beforeStartedAt = await readBeforeStartedAt(deps.db, read.state.run?.kind, read.beforeRunId);
       beforeRead = true;
     }

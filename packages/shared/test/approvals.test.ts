@@ -194,6 +194,8 @@ emulatorTest("daily の changed を承認すると、基準の版が上がり、
   assert.equal(a?.["baselineVersionTo"], 4);
   assert.equal(logs.filter((l) => l.event === "approval").length, 1);
   assert.equal(logs.find((l) => l.event === "approval")?.fields["auditId"], out.auditId);
+  // 直後の行には reemitted を付けない（監査ログの側で、出し直しの行より優先するため）
+  assert.equal("reemitted" in (logs.find((l) => l.event === "approval")?.fields ?? {}), false);
 });
 
 emulatorTest("同じ結果を 2 つのタブから同時に承認すると、片方が成功し、片方が latest_changed", async (db) => {
@@ -580,6 +582,13 @@ test("baselineFilesApi は ifGenerationMatch: 0 で写し、412 は既にある�
   assert.deepEqual(await baselineFilesApi(fakeBucket(new Map(), calls, 404), fakeBucket(new Map(), calls)).copyFromArtifacts("a.png", "v3.png"), { kind: "source_missing" });
   await assert.rejects(baselineFilesApi(fakeBucket(new Map([["a.png", { generation: 1, timeCreated: "t" }]]), calls, 404), fakeBucket(new Map(), calls)).copyFromArtifacts("a.png", "v5.png"));
   await assert.rejects(baselineFilesApi(fakeBucket(new Map(), calls, 503), fakeBucket(new Map(), calls)).copyFromArtifacts("a.png", "v4.png"));
+  // 作成時刻か generation が取れなければ例外（10 分の打ち切りが黙って効かなくならないため）
+  const noTime = new Map<string, { generation: number; timeCreated: string }>();
+  const brokenMeta = fakeBucket(noTime, calls);
+  const badTime: CopyBucketLike = { file: (name) => ({ ...brokenMeta.file(name), getMetadata: async () => [{ generation: 1, timeCreated: "壊れた値" }] }) };
+  await assert.rejects(baselineFilesApi(fakeBucket(noTime, calls), badTime).copyFromArtifacts("a.png", "v6.png"), /作成時刻/);
+  const badGeneration: CopyBucketLike = { file: (name) => ({ ...brokenMeta.file(name), getMetadata: async () => [{ generation: null, timeCreated: "2026-01-10T00:00:00.000Z" }] }) };
+  await assert.rejects(baselineFilesApi(fakeBucket(noTime, calls), badGeneration).copyFromArtifacts("a.png", "v7.png"), /generation/);
   assert.deepEqual(await baselineFilesApi(fakeBucket(new Map(), calls, 412), fakeBucket(new Map(), calls)).copyFromArtifacts("a.png", "gone.png"), { kind: "exists" });
 });
 
@@ -609,6 +618,7 @@ emulatorTest("出し直しは、auditPending の承認とデプロイ記録を r
   ]);
   assert.equal(logs.find((l) => l.event === "approval")?.fields["reemitted"], true);
   assert.equal(logs.find((l) => l.event === "deployment")?.fields["deploymentId"], "s1_uuid");
+  assert.equal(logs.find((l) => l.event === "deployment")?.fields["reemitted"], true);
   assert.equal((await db.collection("approvals").doc(stopped.auditId).get()).get("auditPending"), false);
   const dep = (await db.collection("deployments").doc("s1_uuid").get()).data();
   assert.equal(dep?.["auditPending"], false);

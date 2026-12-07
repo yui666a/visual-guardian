@@ -4,13 +4,13 @@ import { Timestamp } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import {
   approvalAuditLine, decisionInputSchema, decisionTargetKey, deploymentAuditLine, effectFromApproval, effectOf, latestDecisions, planDecision, unreadableAuditLine,
-  type BaselineView, type DecisionInput, type DecisionState, type ResultView,
+  type BaselineView, type Decider, type DecisionInput, type DecisionState, type ResultView,
 } from "../src/approvals.ts";
 import { baselineKey, pageKey, type PageRef } from "../src/models.ts";
 
 const NOW = new Date("2026-01-10T00:00:00Z");
 const ms = (iso: string) => Timestamp.fromDate(new Date(iso));
-const BY = { sub: "u-1", email: "alice@example.com" } as const;
+const BY = { sub: "u-1", email: "alice@example.com" } as const satisfies Decider;
 const URL_A = "https://s1.example.com/a";
 const ref = (siteId = "s1", env: "prod" | "stg" = "prod"): PageRef => ({ siteId, env, role: "anon", viewport: "desktop", pageKey: pageKey(URL_A) });
 const RID = baselineKey(ref());
@@ -140,9 +140,16 @@ test("latestDecisions は対象ごとに at の降順（ミリ秒より細かい
   assert.equal(latestDecisions([early, late]).get("run")?.auditId, "a");
 });
 
-test("decisionTargetKey は scope:resultId、run は run", () => {
+test("decisionTargetKey は scope:resultId、run は run で、resultId の無い visual は例外", () => {
   assert.equal(decisionTargetKey({ scope: "visual", resultId: "x" }), "visual:x");
   assert.equal(decisionTargetKey({ scope: "run" }), "run");
+  assert.throws(() => decisionTargetKey({ scope: "visual" }));
+});
+
+test("入力の検査は対象の確かめより先に、期限は画面に出した最新の判断の照合より先に当たる", () => {
+  assert.deepEqual(errorOf(state({ run: undefined }), input({ decision: "waive", comment: "x" })), { kind: "invalid_input", reason: "decision_scope" });
+  const expired = state({ summary: { needsDecision: { visual: [RID], health: [], unconfirmed: [] }, imagesExpireAt: { s1: ms("2026-01-01T00:00:00Z") } } });
+  assert.deepEqual(errorOf(expired, input({ expectedLatest: "someone" })), { kind: "images_expired" });
 });
 
 test("画面に出した最新の判断と違えば latest_changed で、基準にした承認があっても先にこちらが返る", () => {
@@ -191,6 +198,11 @@ test("本番の update-after の changed は、beforeMatchesBaseline が true �
   assert.deepEqual(opOf(ua("prod", { beforeMatchesBaseline: false }, baseline())), { kind: "kept", reason: "before_mismatch" });
   assert.deepEqual(opOf(ua("prod", { beforeMatchesBaseline: true }, baseline({ version: 4 }))), { kind: "kept", reason: "advanced" });
   assert.deepEqual(opOf(ua("prod", { beforeMatchesBaseline: true }, baseline({ retired: true }))), { kind: "kept", reason: "advanced" });
+  assert.deepEqual(opOf(ua("prod", { beforeMatchesBaseline: true }, undefined)), { kind: "kept", reason: "advanced" });
+  // 欄が無いときは、「前」が基準と同じか確かめていないので更新しない
+  assert.deepEqual(opOf(ua("prod", {}, baseline())), { kind: "kept", reason: "before_mismatch" });
+  // 「前」の startedAt を使うのは new だけ
+  assert.equal(opOf({ ...ua("prod", { beforeMatchesBaseline: true }, baseline()), beforeStartedAt: undefined }).kind, "create");
 });
 
 test("本番の update-after の new は、「前」の撮影以後に基準が動いていれば advanced、それより前の live は exists、無いか古い retired なら作る", () => {
@@ -279,7 +291,7 @@ test("承認は欄の auditId が文書 ID と違えば audit_id_mismatch、形�
 });
 
 test("デプロイ記録の 1 行は文書 ID を deploymentId に出し、auditId を文書 ID と照合しない", () => {
-  const doc = { auditId: "d-audit", auditPending: true, notifyPending: false, siteId: "s1", sha: "a".repeat(40), recordedAt: ms("2026-01-10T00:00:00Z"), recordedBy: { sub: "u-1", email: "alice@example.com" }, bypassReason: "緊急", initial: true };
+  const doc = { auditId: "d-audit", auditPending: true, notifyPending: false, siteId: "s1", sha: "a".repeat(40), recordedAt: ms("2026-01-10T00:00:00Z"), recordedBy: { sub: "u-1", email: "alice@example.com", extra: "出さない" }, bypassReason: "緊急", initial: true };
   assert.deepEqual(deploymentAuditLine("s1_uuid", doc, false), Result.succeed({
     event: "deployment",
     fields: { severity: "NOTICE", auditId: "d-audit", deploymentId: "s1_uuid", siteId: "s1", sha: "a".repeat(40), recordedAt: "2026-01-10T00:00:00.000Z", recordedBy: { sub: "u-1", email: "alice@example.com" }, bypassReason: "緊急", initial: true },
