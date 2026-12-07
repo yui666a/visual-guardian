@@ -134,7 +134,9 @@ test("設定のパスは要求と同じ形にそろえ、読み直すと別の�
   const origin = "https://www.example.com";
   const cases: [string, string | null][] = [
     ["/graphql", "/graphql"], ["/お知らせ", "/%E3%81%8A%E7%9F%A5%E3%82%89%E3%81%9B"], ["/a b", "/a%20b"],
-    ["//graphql", null], ["/search?x", null], ["/a#x", null], ["/a/../b", null], ["//[", null], ["/\\evil.example/api", null],
+    ["/%E3%81%8A%E7%9F%A5", "/%E3%81%8A%E7%9F%A5"], ["/a%20b", "/a%20b"], ["/a%2Fb", "/a%2Fb"],
+    ["//graphql", null], ["//www.example.com/graphql", null], ["graphql", null], ["/search?x", null], ["/a#x", null], ["/a/../b", null], ["/a/%2e%2E/b", null], ["/a/./b", null], ["//[", null],
+    ["/\\evil.example/api", null], ["/a\\b", null], ["/\uD800", null],
   ];
   for (const [path, want] of cases) assert.equal(rulePath(path, origin), want, path);
 });
