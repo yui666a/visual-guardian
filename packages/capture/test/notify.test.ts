@@ -148,6 +148,8 @@ test("人でない triggeredBy（system:scheduler）は、通知チャンネル�
   assert.deepEqual(mm.received.map((r) => r.path), ["/api/v4/posts"]);
   assert.deepEqual(posts(mm.received), [{ channel_id: "chan", message: "本文" }]);
   assert.equal(recipientEmail("system:scheduler"), undefined);
+  assert.equal(recipientEmail("ops:[確認](https://evil.example.com)@x"), undefined, "リンクの書式を含む値は人として扱わない");
+  assert.equal(recipientEmail("ops:Dev.Name+vg@example.co.jp"), "Dev.Name+vg@example.co.jp");
 });
 
 test("通知チャンネルへの投稿が 201 以外なら、トークンを含まない例外になる", async (t) => {

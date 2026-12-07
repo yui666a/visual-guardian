@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { test } from "node:test";
 import { Timestamp, type Firestore } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { parseSite, type SiteConfig, type SiteInput, type SitesBundle } from "@vg/shared/config";
 import type { CaptureBucket, JobsApi, WorkflowExecutionState, WorkflowsApi } from "@vg/shared/store";
 import { emulatorTest } from "../../shared/test/emulator.ts";
-import { runMode, type ModeArgs, type ModeContext } from "../src/main.ts";
+import { jsonLog, loadActiveBundle, runMode, type ModeArgs, type ModeContext } from "../src/main.ts";
 import { notifierFromEnv, type Notifier } from "../src/notify.ts";
 
 // ---- 偽物（承認された共通の部品は emulator.ts だけなので、store-fakes.ts は使わない） ----
@@ -181,6 +182,16 @@ emulatorTest("finalize は集計を通知チャンネルに投稿してから no
   assert.equal(await stateOf(db, "daily-20261207-1"), "notified");
 });
 
+emulatorTest("finalize は、版が変わったシャードがあり集計がチャンネルあてなら、起動した人にも版の変化を投稿する", async (db) => {
+  await seedFinalizable(db, "ui-a", { kind: "release-after", env: "stg", shards: ["corp_stg"], ingestShards: ["corp_stg"], triggeredBy: "dev@example.com" });
+  await db.doc("locks/corp_stg").set({ runId: "ui-a", workflowExecution: "exec-run" });
+  await db.doc("runs/ui-a/shards/corp_stg").set({ status: "version_changed", ingest: "ok" });
+  const w = world(db);
+  assert.equal(await runMode(w.ctx, finalize("ui-a")), 0);
+  assert.deepEqual(w.posts.map((p) => p.to), ["dev@example.com", "channel"]);
+  assert.equal(w.posts[0]?.message, "リリース前チェック（デプロイ後）：撮影中に STG の版が変わりました（会社HP）\nrun: ui-a");
+});
+
 emulatorTest("finalize の投稿が失敗すると、mattermost_post_failed を出し、finalized のまま 0 で終わる", async (db) => {
   await seedFinalizable(db, "daily-20261207-1");
   const w = world(db, { failPosts: true });
@@ -297,6 +308,16 @@ emulatorTest("check-daily は、1 時間以上 finalized の run の集計を送
   assert.equal(await stateOf(db, "daily-20261207-1"), "notified");
 });
 
+emulatorTest("check-daily は、サイトマップの取得の失敗が 3 日続いたサイトに sitemap_failed_repeated を ERROR で出す", async (db) => {
+  for (const [day, runId] of [["2026-12-04T19:00:00Z", "daily-20261205-1"], ["2026-12-05T19:00:00Z", "daily-20261206-1"], ["2026-12-06T19:00:00Z", "daily-20261207-1"]] as const) {
+    await seedRun(db, runId, { state: "notified", startedAt: Timestamp.fromDate(new Date(day)) });
+    await db.doc(`runs/${runId}/shards/corp_prod`).set({ status: "sitemap_failed", error: "fetch_failed" });
+  }
+  const w = world(db);
+  await runMode(w.ctx, checkDaily);
+  assert.deepEqual(w.logs.filter((l) => l.event === "sitemap_failed_repeated").map((l) => [l.fields["severity"], l.fields["siteId"]]), [["ERROR", "corp"]]);
+});
+
 emulatorTest("check-daily の送り直しで集計の記録が無ければ、notify_resend_error を出して 1 で終わる", async (db) => {
   await seedRun(db, "daily-20261207-1", { state: "finalized", completedAt: Timestamp.fromDate(new Date("2026-12-07T04:00:00Z")) });
   const w = world(db);
@@ -376,3 +397,32 @@ emulatorTest("cleanup は、投稿せずに指定の手順だけを行って 0 �
   assert.deepEqual(w.posts, []);
 });
 
+
+test("ログは severity（無ければ INFO）と event を一番外に置いた JSON の 1 行で出す", (t) => {
+  const lines: string[] = [];
+  t.mock.method(process.stdout, "write", (chunk: string) => {
+    lines.push(chunk);
+    return true;
+  });
+  jsonLog("check_daily_alive", {});
+  jsonLog("daily_overdue", { severity: "ERROR", siteIds: ["corp"] });
+  t.mock.restoreAll();
+  assert.deepEqual(lines.map((l) => [l.endsWith("\n"), JSON.parse(l)]), [
+    [true, { severity: "INFO", event: "check_daily_alive" }],
+    [true, { severity: "ERROR", event: "daily_overdue", siteIds: ["corp"] }],
+  ]);
+});
+
+test("設定の世代は、sites/active の名前（前後の空白を除く）で sites/<名前>.json を読み、パスにならない名前は拒む", async () => {
+  const bucket = (active: string) => ({
+    file: (path: string) => ({
+      download: async (): Promise<readonly [Buffer]> => {
+        if (path === "sites/active") return [Buffer.from(active)];
+        if (path === "sites/gen-1.json") return [Buffer.from(JSON.stringify({ sites: [], mattermostUsers: {} }))];
+        throw new Error(`知らないパス: ${path}`);
+      },
+    }),
+  });
+  assert.deepEqual(await loadActiveBundle(bucket("gen-1\n")), { sites: [], mattermostUsers: {} });
+  await assert.rejects(loadActiveBundle(bucket("../x")));
+});

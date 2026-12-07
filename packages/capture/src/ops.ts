@@ -24,6 +24,7 @@ export function parseDevAdoptArgs(args: readonly string[]): Result.Result<DevAdo
   const missing = Object.entries({ project, impersonate, by, run }).filter(([, v]) => v === "").map(([n]) => `--${n}`);
   if (missing.length > 0) return Result.fail(`必須の引数がありません: ${missing.join(" ")}`);
   if (!/^[^@\s]+@[^@\s]+$/.test(by)) return Result.fail(`--by には実行者のメールを書いてください: ${by}`);
+  if (!impersonate.endsWith(`@${project}.iam.gserviceaccount.com`)) return Result.fail(`--impersonate は --project のサービスアカウントにしてください: ${impersonate}`);
   return Result.succeed({ project, impersonate, by, runId: run });
 }
 
@@ -61,6 +62,11 @@ export async function devAdopt(
     const page = { siteId: r.siteId, env: r.env, role: r.role, viewport: r.viewport, pageKey: pageKey(r.url) };
     // 取り込みが書いた鍵を、URL から組み立て直した鍵と照らすのは、ずれた鍵で基準画像を作ると次の毎日の見守りで見つけられないため
     if (r.baselineKey !== baselineKey(page)) throw new Error(`results/${doc.id} の baselineKey が URL から組み立てた鍵と違います`);
+    // 写し元のパスを照らすのは、owner の権限で、別のサイト・run・ページの画像をこのページの基準画像にしないため
+    const suffix = `/${r.siteId}/${r.env}/${r.role}/${r.viewport}/${page.pageKey}/shot.png`;
+    if (r.images.shot !== undefined && !(r.images.shot.includes(`/runs/${input.runId}/`) && r.images.shot.endsWith(suffix))) {
+      throw new Error(`results/${doc.id} の images.shot がこの run とページの画像のパスではありません`);
+    }
     const ref = deps.db.collection("baselines").doc(r.baselineKey);
     if (r.images.shot === undefined || (await ref.get()).exists) {
       skipped++;
@@ -122,8 +128,6 @@ if (import.meta.main) {
   } else {
     const { project, impersonate, by, runId } = parsed.value;
     const source = await new GoogleAuth({ scopes: ["https://www.googleapis.com/auth/cloud-platform"] }).getClient();
-    // ADC の quota project が別の組織を向いていても、iamcredentials をそちらで呼ばない
-    source.quotaProjectId = project;
     const authClient = new Impersonated({ sourceClient: source, targetPrincipal: impersonate, targetScopes: ["https://www.googleapis.com/auth/cloud-platform"] });
     const db = new Firestore({ projectId: project, authClient });
     try {

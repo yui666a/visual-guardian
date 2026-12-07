@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Firestore, Timestamp } from "@google-cloud/firestore";
-import { Storage, type Bucket } from "@google-cloud/storage";
+import { Storage } from "@google-cloud/storage";
 import { ExecutionsClient } from "@google-cloud/workflows";
 import { Result } from "@praha/byethrow";
 import { GoogleAuth } from "google-auth-library";
@@ -375,7 +375,7 @@ export const jsonLog: Log = (event, fields) => {
 
 // 世代の名前を検証するのは、sites/active の中身でパスを組み立てるため
 const generationNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/);
-async function loadActiveBundle(bucket: Bucket): Promise<unknown> {
+export async function loadActiveBundle(bucket: Readonly<{ file(path: string): { download(): Promise<readonly [Buffer, ...unknown[]]> } }>): Promise<unknown> {
   const [active] = await bucket.file(CONFIG_ACTIVE_PATH).download();
   const name = generationNameSchema.parse(active.toString("utf8").trim());
   const [bytes] = await bucket.file(configGenerationPath(name)).download();
@@ -389,7 +389,12 @@ async function realContext(): Promise<ModeContext & Readonly<{ close: () => Prom
   const storage = new Storage({ projectId: project });
   const where = { project, location: REGION };
   let bundle: Promise<unknown> | undefined;
-  const loadBundle = () => (bundle ??= loadActiveBundle(storage.bucket(`${project}-config`)));
+  // 失敗した読み込みを覚えないのは、一時的な失敗で、同じ実行の後の手順まで「設定を読めません」にしないため
+  const loadBundle = () =>
+    (bundle ??= loadActiveBundle(storage.bucket(`${project}-config`)).catch((e: unknown) => {
+      bundle = undefined;
+      throw e;
+    }));
   return {
     db,
     workflows: workflowsApi({ ...where, workflow: WORKFLOW }, new ExecutionsClient()),

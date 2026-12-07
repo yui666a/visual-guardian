@@ -223,7 +223,8 @@ export type MattermostDeps = Readonly<{
 }>;
 
 const REQUEST_TIMEOUT_MS = 30_000;
-const EMAIL_RE = /^[^@\s]+@[^@\s]+$/;
+// 運用チームが入れる ops: の値に括弧や角括弧があると、退避の投稿の宛先にリンクを書けるので、メールに使う文字に限る
+const EMAIL_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$/;
 const idSchema = z.object({ id: z.string().min(1) });
 
 /** 人なら、宛先のメール。ops: の接頭辞を外す。system:scheduler などは undefined */

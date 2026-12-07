@@ -9,6 +9,7 @@ import { emulatorTest } from "../../shared/test/emulator.ts";
 import { copyOnceWith, devAdopt, parseDevAdoptArgs, type CopyOnce } from "../src/ops.ts";
 
 const URL_NEW = "https://corp.example.com/new";
+const SHOT = `public/runs/daily-20261207-1/e/corp/prod/anon/desktop/${pageKey(URL_NEW)}/shot.png`;
 const page = (url: string) => ({ siteId: "corp", env: "prod", role: "anon", viewport: "desktop", pageKey: pageKey(url) }) as const;
 
 const seed = async (db: Firestore, over: Readonly<Record<string, unknown>> = {}) => {
@@ -16,7 +17,7 @@ const seed = async (db: Firestore, over: Readonly<Record<string, unknown>> = {})
   const result = (url: string, status: string, shot?: string) => ({
     url, status, siteId: "corp", env: "prod", role: "anon", viewport: "desktop", baselineKey: baselineKey(page(url)), images: shot === undefined ? {} : { shot },
   });
-  await db.doc("runs/daily-20261207-1/results/new1").set(result(URL_NEW, "new", "public/runs/daily-20261207-1/e/corp/prod/anon/desktop/k/shot.png"));
+  await db.doc("runs/daily-20261207-1/results/new1").set(result(URL_NEW, "new", SHOT));
   await db.doc("runs/daily-20261207-1/results/new2").set(result("https://corp.example.com/noshot", "new"));
   await db.doc("runs/daily-20261207-1/results/same").set(result("https://corp.example.com/same", "unchanged", "public/x/shot.png"));
 };
@@ -37,7 +38,7 @@ emulatorTest("dev-adopt は、new の結果の画像を基準画像の 1 版目�
   assert.deepEqual(out, Result.succeed({ adopted: 1, skipped: 1 }));
   const key = baselineKey(page(URL_NEW));
   const object = `corp/prod/anon/desktop/${pageKey(URL_NEW)}/v1.png`;
-  assert.deepEqual(c.done, [["public/runs/daily-20261207-1/e/corp/prod/anon/desktop/k/shot.png", object]]);
+  assert.deepEqual(c.done, [[SHOT, object]]);
   const baseline = (await db.doc(`baselines/${key}`).get()).data();
   assert.deepEqual({ ...baseline, updatedAt: undefined }, {
     url: URL_NEW, version: 1, object, generation: "42", sourceResultPath: "runs/daily-20261207-1/results/new1", approvedBy: "ops:deployer@example.com", updatedAt: undefined,
@@ -58,6 +59,16 @@ emulatorTest("同時に動いた別の dev-adopt が先に基準画像の文書�
   };
   assert.deepEqual(await devAdopt({ db, copyOnce: racing }, { runId: "daily-20261207-1", by: "a@example.com" }), Result.succeed({ adopted: 0, skipped: 2 }));
   assert.equal((await db.doc(`baselines/${key}`).get()).get("approvedBy"), "ops:other@example.com");
+});
+
+emulatorTest("results の images.shot がこの run とページの画像のパスでなければ、基準画像を作らずに止まる", async (db) => {
+  await seed(db);
+  for (const shot of ["public/runs/daily-20261206-1/e/corp/prod/anon/desktop/k/shot.png", "public/runs/daily-20261207-1/e/other/prod/anon/desktop/k/shot.png"]) {
+    const key = pageKey(URL_NEW);
+    await db.doc("runs/daily-20261207-1/results/new1").update({ "images.shot": shot.replace("/k/", `/${key}/`) });
+    await assert.rejects(devAdopt({ db, copyOnce: copies().copyOnce }, { runId: "daily-20261207-1", by: "a@example.com" }), /images\.shot/, shot);
+  }
+  assert.equal((await db.collection("baselines").get()).size, 0);
 });
 
 emulatorTest("results の baselineKey が URL から組み立てた鍵と違えば、基準画像を作らずに止まる", async (db) => {
@@ -98,10 +109,11 @@ test("写しは、作れても既にあっても（412）、写し先を読み�
   await assert.rejects(gen("1", Object.assign(new Error("forbidden"), { code: 403 })), /forbidden/);
 });
 
-test("dev-adopt の引数は、プロジェクト・借りる SA・実行者（メール）・run を全て要り、重複と知らない引数を拒む", () => {
+test("dev-adopt の引数は、プロジェクト・そのプロジェクトの借りる SA・実行者（メール）・run を全て要り、重複と知らない引数を拒む", () => {
   const all = ["--project", "vg-example-123456", "--impersonate", "vg-tf-admin@vg-example-123456.iam.gserviceaccount.com", "--by", "d@example.com", "--run=daily-20261207-1"];
   assert.deepEqual(parseDevAdoptArgs(all), Result.succeed({ project: "vg-example-123456", impersonate: "vg-tf-admin@vg-example-123456.iam.gserviceaccount.com", by: "d@example.com", runId: "daily-20261207-1" }));
-  for (const args of [all.slice(2), [...all, "--run=x"], [...all, "--force"], [...all.slice(0, 6), "--run="], [...all, "extra"], all.map((a) => (a === "d@example.com" ? "deployer" : a))]) {
+  const otherProjectSa = all.map((a) => (a.startsWith("vg-tf-admin@") ? "vg-tf-admin@other-project.iam.gserviceaccount.com" : a));
+  for (const args of [all.slice(2), [...all, "--run=x"], [...all, "--force"], [...all.slice(0, 6), "--run="], [...all, "extra"], all.map((a) => (a === "d@example.com" ? "deployer" : a)), otherProjectSa]) {
     assert.ok(Result.isFailure(parseDevAdoptArgs(args)), args.join(" "));
   }
 });
