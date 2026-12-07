@@ -894,7 +894,7 @@ const dataClassOnlySchema = z.object({ dataClass: z.enum(["public", "confidentia
 
 export type ShardSnapshot = Readonly<Record<string, ShardDoc | undefined>>;
 
-const countable = (s: ShardDoc | undefined): boolean => s?.status === "ok" && s.ingest === "ok";
+export const countable = (s: ShardDoc | undefined): boolean => s?.status === "ok" && s.ingest === "ok";
 const NOT_SHARD_FAILURES: ReadonlySet<ShardStatus | undefined> = new Set(["busy", "lock_check_failed", "sitemap_failed", "version_changed"]);
 
 export type RunSummaryDoc = Omit<RunSummary, "imagesExpireAt" | "notifiedAt" | "notifyAttempts" | "notifyFailed"> & Readonly<{ imagesExpireAt: Readonly<Record<string, Timestamp>> }>;

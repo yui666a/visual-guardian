@@ -1,0 +1,248 @@
+import assert from "node:assert/strict";
+import { PassThrough, Readable } from "node:stream";
+import { describe, test } from "node:test";
+import { setImmediate as tick } from "node:timers/promises";
+import type { Firestore } from "@google-cloud/firestore";
+import { emulatorTest } from "../../shared/test/emulator.ts";
+import { cachedSites, firestoreData, gcsBlobs, loadActiveSites, streamBlobs, type ConfigBucket, type StorageLike, type Warn } from "../src/data.ts";
+import { approvalDoc, LATER, resultDoc, rid, runDoc, shardDoc, site, siteInput, summaryDoc, T0, T1 } from "./fixtures.ts";
+
+const warnings = () => {
+  const seen: string[] = [];
+  const warn: Warn = (event) => void seen.push(event);
+  return { seen, warn };
+};
+
+describe("cachedSites", () => {
+  test("成功した結果を 60 秒覚え、過ぎたら読み直す", async () => {
+    let t = 0;
+    let loads = 0;
+    const get = cachedSites(async () => (loads++, [site]), warnings().warn, () => t);
+    assert.deepEqual(await get(), [site]);
+    t = 59_999;
+    await get();
+    assert.equal(loads, 1);
+    t = 60_000;
+    await get();
+    assert.equal(loads, 2);
+  });
+
+  test("読めなければ undefined を返して警告を出し、失敗を覚えない", async () => {
+    let fail = true;
+    const w = warnings();
+    const get = cachedSites(async () => {
+      if (fail) throw new Error("down");
+      return [site];
+    }, w.warn, () => 0);
+    assert.equal(await get(), undefined);
+    assert.deepEqual(w.seen, ["web_config_unreadable"]);
+    fail = false;
+    assert.deepEqual(await get(), [site], "同じ時刻でも読み直す");
+  });
+});
+
+describe("loadActiveSites", () => {
+  const bucket = (files: Record<string, string>): ConfigBucket & { read: string[] } => {
+    const read: string[] = [];
+    return {
+      read,
+      file: (path) => ({
+        download: async () => {
+          read.push(path);
+          const body = files[path];
+          if (body === undefined) throw new Error(`no ${path}`);
+          return [Buffer.from(body)] as const;
+        },
+      }),
+    };
+  };
+
+  test("sites/active が指す世代のファイルを読み、サイト設定として検証する", async () => {
+    const b = bucket({ "sites/active": "g-1\n", "sites/g-1.json": JSON.stringify({ sites: [siteInput], mattermostUsers: {} }) });
+    assert.deepEqual(await loadActiveSites(b), [site]);
+    assert.deepEqual(b.read, ["sites/active", "sites/g-1.json"]);
+  });
+
+  test("世代の名前が英数字・_・- でなければ、その名前でパスを組み立てずに失敗する", async () => {
+    for (const name of ["../x", "a/b", "", "a.json"]) {
+      const b = bucket({ "sites/active": name });
+      await assert.rejects(loadActiveSites(b), Error, name);
+      assert.deepEqual(b.read, ["sites/active"], name);
+    }
+  });
+
+  test("サイト設定が規則に合わない、または vg-ops と同じ形（mattermostUsers を含む）でなければ失敗する", async () => {
+    const bad = bucket({ "sites/active": "g", "sites/g.json": JSON.stringify({ sites: [{ ...siteInput, id: "Bad" }], mattermostUsers: {} }) });
+    await assert.rejects(loadActiveSites(bad));
+    const noUsers = bucket({ "sites/active": "g", "sites/g.json": JSON.stringify({ sites: [siteInput] }) });
+    await assert.rejects(loadActiveSites(noUsers));
+  });
+});
+
+/** 読まれるまで response も error も出さない、GCS の createReadStream と同じ順のストリーム */
+function lazySource(outcome: Readonly<{ kind: "ok"; body: string } | { kind: "error"; code: number }>) {
+  const state = { requested: false, destroyed: false };
+  const src = new Readable({
+    read() {
+      if (state.requested) return;
+      state.requested = true;
+      setImmediate(() => {
+        if (outcome.kind === "error") {
+          this.destroy(Object.assign(new Error(`status ${outcome.code}`), { code: outcome.code }));
+          return;
+        }
+        this.emit("response", {});
+        this.push(outcome.body);
+      });
+    },
+    destroy(err, cb) {
+      state.destroyed = true;
+      cb(err);
+    },
+  });
+  return { src, state };
+}
+
+const readAll = async (r: Readable) => {
+  let s = "";
+  for await (const chunk of r) s += String(chunk);
+  return s;
+};
+
+describe("streamBlobs", () => {
+  test("読み出しを始めてから response を待ち、本文を流すストリームで解決する", async () => {
+    const { src, state } = lazySource({ kind: "ok", body: "png-bytes" });
+    const opened = streamBlobs(() => src).open("artifacts", "a.png");
+    const out = await opened;
+    assert.ok(state.requested, "要求を送っている");
+    assert.ok(out !== undefined);
+    src.push(null);
+    assert.equal(await readAll(out), "png-bytes");
+  });
+
+  test("オブジェクトが無い（code 404）なら undefined で解決する", async () => {
+    const { src } = lazySource({ kind: "error", code: 404 });
+    assert.equal(await streamBlobs(() => src).open("baselines", "x.png"), undefined);
+  });
+
+  test("404 以外の失敗は reject する", async () => {
+    const { src } = lazySource({ kind: "error", code: 403 });
+    await assert.rejects(streamBlobs(() => src).open("artifacts", "x.png"), /403/);
+  });
+
+  test("解決した後に元のストリームが失敗しても、プロセスは落ちず、返したストリームがエラーで壊れる", async () => {
+    const { src } = lazySource({ kind: "ok", body: "partial" });
+    const out = await streamBlobs(() => src).open("artifacts", "a.png");
+    assert.ok(out instanceof PassThrough);
+    const errored = new Promise<unknown>((resolve) => out.once("error", resolve));
+    src.destroy(new Error("reset"));
+    assert.match(String(await errored), /reset/);
+  });
+
+  test("response を出さずに正常に終わったストリームも、その本文で解決する", async () => {
+    const out = await streamBlobs(() => Readable.from(["x"])).open("artifacts", "a.png");
+    assert.ok(out !== undefined);
+    assert.equal(await readAll(out), "x");
+  });
+
+  test("gcsBlobs は artifacts・baselines を <プロジェクト>-artifacts・-baselines のバケットに対応させる", async () => {
+    const seen: string[] = [];
+    const storage: StorageLike = { bucket: (b) => ({ file: (n) => ({ createReadStream: () => (seen.push(`${b}/${n}`), Readable.from(["x"])) }) }) };
+    const blobs = gcsBlobs(storage, "demo");
+    await blobs.open("artifacts", "public/a.png");
+    await blobs.open("baselines", "corp/prod/anon/desktop/k/v1.png");
+    assert.deepEqual(seen, ["demo-artifacts/public/a.png", "demo-baselines/corp/prod/anon/desktop/k/v1.png"]);
+  });
+
+  test("返したストリームを壊すと、元のストリーム（GCS への要求）も壊れる", async () => {
+    const { src, state } = lazySource({ kind: "ok", body: "x" });
+    const out = await streamBlobs(() => src).open("artifacts", "a.png");
+    out?.destroy();
+    await tick();
+    assert.ok(state.destroyed);
+  });
+});
+
+const RUN = "daily-20261201-1";
+const seed = async (db: Firestore, docs: Readonly<Record<string, Record<string, unknown>>>) => {
+  for (const [path, data] of Object.entries(docs)) await db.doc(path).set(data);
+};
+const data = (db: Firestore, warn: Warn = () => {}) => firestoreData(db, async () => [site], warn);
+
+emulatorTest("run は run・集計・シャードをまとめて読み、無い run は undefined", async (db) => {
+  await seed(db, { [`runs/${RUN}`]: runDoc({ afterDeployment: "a".repeat(40) }), [`runSummaries/${RUN}`]: summaryDoc(), [`runs/${RUN}/shards/corp_prod`]: shardDoc({ requestLogPath: "public/runs/x.ndjson" }) });
+  const page = await data(db).run(RUN);
+  assert.equal(page?.run.afterDeployment, "a".repeat(40));
+  assert.equal(page?.summary?.imagesExpireAt["corp"]?.toMillis(), LATER.toMillis());
+  assert.equal(page?.shards["corp_prod"]?.requestLogPath, "public/runs/x.ndjson");
+  assert.equal(await data(db).run("nothing"), undefined);
+});
+
+emulatorTest("形の崩れた run・集計は例外にし、latestDailyRuns も形の崩れた run があれば例外にする", async (db) => {
+  await seed(db, {
+    "runs/broken": { ...runDoc(), state: "weird" },
+    "runs/ok": runDoc(),
+    "runSummaries/ok": { ...summaryDoc(), failedShards: "x" },
+  });
+  await assert.rejects(data(db).run("broken"));
+  await assert.rejects(data(db).run("ok"));
+  await assert.rejects(data(db).latestDailyRuns("corp", 5));
+});
+
+emulatorTest("results は集計に数えるシャードの、run と同じ環境の結果だけを返し、形の崩れた文書は外して警告を出す", async (db) => {
+  const w = warnings();
+  await seed(db, {
+    [`runs/${RUN}`]: runDoc({ siteIds: ["corp", "biz"], shards: ["corp_prod", "biz_prod"], ingestShards: ["corp_prod", "biz_prod"] }),
+    [`runs/${RUN}/shards/corp_prod`]: shardDoc(),
+    [`runs/${RUN}/shards/biz_prod`]: shardDoc({ ingest: "failed" }),
+    [`runs/${RUN}/results/${rid()}`]: resultDoc({ status: "changed" }),
+    [`runs/${RUN}/results/${rid("corp", "1111111111111111", "stg")}`]: resultDoc({ env: "stg" }),
+    [`runs/${RUN}/results/${rid("corp", "2222222222222222")}`]: { ...resultDoc(), status: "weird" },
+    [`runs/${RUN}/results/${rid("biz")}`]: resultDoc({ siteId: "biz" }),
+  });
+  const d = data(db, w.warn);
+  const page = await d.run(RUN);
+  assert.ok(page !== undefined);
+  const rows = await d.results(page);
+  assert.deepEqual(rows.map((r) => r.id), [rid()]);
+  assert.deepEqual(w.seen, ["web_malformed_doc"]);
+});
+
+emulatorTest("latestDailyRuns はそのサイトを含む毎日の見守りを新しい順に、recentRuns は種類を問わず新しい順に返す", async (db) => {
+  const at = (h: number) => ({ startedAt: T0.toMillis() + h * 3_600_000 });
+  const { Timestamp } = await import("@google-cloud/firestore");
+  const ts = (h: number) => Timestamp.fromMillis(at(h).startedAt);
+  await seed(db, {
+    "runs/d1": runDoc({ startedAt: ts(0) }),
+    "runs/d2": runDoc({ startedAt: ts(24) }),
+    "runs/other-site": runDoc({ siteIds: ["biz"], shards: ["biz_prod"], startedAt: ts(30) }),
+    "runs/release": runDoc({ kind: "release-before", env: "stg", shards: ["corp_stg"], startedAt: ts(36) }),
+  });
+  const w = warnings();
+  const d = data(db, w.warn);
+  assert.deepEqual((await d.latestDailyRuns("corp", 5)).map((r) => r.id), ["d2", "d1"]);
+  await db.doc("runs/broken").set({ kind: "release-before", siteIds: ["corp"], startedAt: ts(40) });
+  assert.deepEqual((await d.recentRuns(3)).map((r) => r.id), ["release", "other-site"], "形の崩れた run は外す");
+  assert.ok(w.seen.includes("web_malformed_doc"));
+});
+
+emulatorTest("approvals は run の判断を at の新しい順に返し、形の崩れた文書は外し、知らない baselineKept の値も通す", async (db) => {
+  const { Timestamp } = await import("@google-cloud/firestore");
+  await seed(db, {
+    "approvals/a1": approvalDoc({ auditId: "a1", at: T0 }),
+    "approvals/a2": approvalDoc({ auditId: "a2", at: T1, baselineKept: "something_new" }),
+    "approvals/a3": approvalDoc({ auditId: "a3", runId: "other" }),
+    "approvals/bad": { ...approvalDoc({ auditId: "bad", at: Timestamp.fromMillis(T1.toMillis() + 1) }), scope: "nope" },
+  });
+  const w = warnings();
+  const rows = await data(db, w.warn).approvals(RUN);
+  assert.deepEqual(rows.map((r) => r.auditId), ["a2", "a1"]);
+  assert.equal(rows[0]?.baselineKept, "something_new");
+  assert.deepEqual(w.seen, ["web_malformed_doc"]);
+});
+
+emulatorTest("result は 1 件の結果を返し、無ければ undefined", async (db) => {
+  await seed(db, { [`runs/${RUN}/results/${rid()}`]: resultDoc({ errors: { console: ["<script>x</script>"], failedResources: [] } }) });
+  assert.deepEqual((await data(db).result(RUN, rid()))?.errors.console, ["<script>x</script>"]);
+  assert.equal(await data(db).result(RUN, rid("corp", "ffffffffffffffff")), undefined);
+});
