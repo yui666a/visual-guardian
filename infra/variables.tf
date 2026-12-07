@@ -84,6 +84,15 @@ variable "ops_group" {
   }
 }
 
+variable "users_group" {
+  description = "画面を使う利用者のグループ（group:<メール>）。招待でしか入れない組織のグループにする"
+  type        = string
+  validation {
+    condition     = startswith(var.users_group, "group:")
+    error_message = "users_group は group: で始めてください。"
+  }
+}
+
 variable "deployers" {
   description = "vg-tf-admin を借りられるデプロイ担当（user:<メール>）"
   type        = list(string)
