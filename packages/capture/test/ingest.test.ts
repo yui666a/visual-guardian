@@ -890,3 +890,154 @@ emulatorTest("持ち越した changed のページも、同じ task のやり直
   assert.equal(failedEvents(h).length, 0);
   assert.equal((await shardDoc(db, "s1_prod"))?.["status"], "ok");
 });
+
+// ---- status: ok の取り込み（「前」と「後」） ----
+
+emulatorTest("release-before は判定せずに captured を作って撮影画像を残し、stgVersionBefore を記録して finalize が run に写す", async (db) => {
+  await seed(db, { kind: "release-before", env: "stg", siteOver: { kind: "app" } });
+  const h = harness(db);
+  putJson(h.capture, manifestPathOf("s1", RUN, "stg"), { ...okManifest("s1", ["/"], { env: "stg" }), stgVersionBefore: SHA_A });
+  h.capture.objects.set(captureImagePath(outDirOf("s1", RUN, "stg"), refOf("s1", "/", { env: "stg" })), { bytes: solidPng(10, 10) });
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  const r = await result(db, resultId(refOf("s1", "/", { env: "stg" })));
+  assert.equal(r?.["status"], "captured");
+  assert.equal("baselineVersion" in (r ?? {}), false);
+  assert.ok(typeof r?.["images"]?.["shot"] === "string");
+  assert.equal((await shardDoc(db, "s1_stg"))?.["stgVersionBefore"], SHA_A);
+  await finalizeRun({ db, now: () => new Date("2026-01-02T00:00:00Z") }, RUN, EXEC);
+  assert.equal((await db.collection("runs").doc(RUN).get()).get("stgVersionBefore"), SHA_A);
+});
+
+emulatorTest("update-before は、retired でない基準画像の版を baselineVersion に記録し、missing を作らない", async (db) => {
+  await seed(db, { kind: "update-before" });
+  await seedBaseline(db, "s1", "/", { version: 4 });
+  await seedBaseline(db, "s1", "/gone");
+  const h = harness(db);
+  putJson(h.capture, manifestPathOf("s1"), okManifest("s1", ["/"]));
+  putShot(h, "s1", "/", solidPng(10, 10));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  const r = await result(db, idOf("s1", "/"));
+  assert.equal(r?.["status"], "captured");
+  assert.equal(r?.["baselineVersion"], 4);
+  assert.equal(await resultCount(db), 1);
+});
+
+const BEFORE = "ui-s1-update-before-00000000-0000-0000-0000-000000000001";
+async function seedBefore(
+  db: Firestore, h: Harness, pages: readonly { path: string; status?: string; png?: Buffer; baselineVersion?: number; role?: string }[],
+  over: Readonly<{ state?: string; env?: "prod" | "stg"; shardStatus?: string }> = {},
+) {
+  const env = over.env ?? "prod";
+  await seed(db, { runId: BEFORE, kind: "update-before", env, state: over.state ?? "notified" });
+  await db.collection("locks").doc(`s1_${env}`).delete();
+  await db.collection("runs").doc(BEFORE).collection("shards").doc(`s1_${env}`).set({ status: over.shardStatus ?? "ok", ingest: "ok" });
+  for (const p of pages) {
+    const ref = refOf("s1", p.path, { env, ...(p.role === undefined ? {} : { role: p.role }) });
+    const shot = artifactImagePath("public", BEFORE, EXEC, ref, "shot");
+    if (p.png !== undefined) h.artifacts.objects.set(shot, { bytes: p.png });
+    await db.collection("runs").doc(BEFORE).collection("results").doc(resultId(ref)).set({
+      url: `${baseUrlOf("s1")}${p.path}`, siteId: "s1", env, role: ref.role, viewport: "desktop", status: p.status ?? "captured",
+      images: p.png === undefined ? {} : { shot }, ...(p.baselineVersion === undefined ? {} : { baselineVersion: p.baselineVersion }),
+      healthIssues: [], regions: [], baselineKey: resultId(ref), errors: { console: [], failedResources: [] }, blockedRequests: [], ignoreCandidates: [], firstSeenAt: STARTED_AT,
+    });
+  }
+}
+const afterRun = (db: Firestore, kind: "update-after" | "release-after" = "update-after", env: "prod" | "stg" = "prod") =>
+  seed(db, { kind, env, ...(kind === "release-after" ? { siteOver: { kind: "app" } } : {}), extra: { beforeRunId: BEFORE } });
+
+emulatorTest("update-after は「前」と比べて unchanged・changed・new・no_before を作り、今回の URL に無い「前」のページを missing にし、通知用の画像を作らない", async (db) => {
+  const h = harness(db);
+  await seedBefore(db, h, [
+    { path: "/a", png: solidPng(50, 50) },
+    { path: "/b", png: solidPng(50, 50) },
+    { path: "/c", status: "unconfirmed" },
+    { path: "/gone", png: solidPng(50, 50) },
+    { path: "/a", png: solidPng(50, 50), role: "admin" },
+  ]);
+  await afterRun(db);
+  putJson(h.capture, manifestPathOf("s1"), okManifest("s1", ["/a", "/b", "/c", "/n"]));
+  putShot(h, "s1", "/a", solidPng(50, 50));
+  putShot(h, "s1", "/b", markedPng(50, 50));
+  putShot(h, "s1", "/c", solidPng(50, 50));
+  putShot(h, "s1", "/n", solidPng(50, 50));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  assert.equal((await result(db, idOf("s1", "/a")))?.["status"], "unchanged");
+  const changed = await result(db, idOf("s1", "/b"));
+  assert.equal(changed?.["status"], "changed");
+  assert.deepEqual(Object.keys(changed?.["images"] ?? {}).sort(), ["base", "diff", "shot"]);
+  assert.equal(changed?.["beforeMatchesBaseline"], false);
+  const noBefore = await result(db, idOf("s1", "/c"));
+  assert.equal(noBefore?.["status"], "unconfirmed");
+  assert.equal(noBefore?.["unconfirmedReason"], "no_before");
+  assert.ok(typeof noBefore?.["images"]?.["shot"] === "string");
+  assert.equal((await result(db, idOf("s1", "/n")))?.["status"], "new");
+  assert.equal((await result(db, idOf("s1", "/gone")))?.["status"], "missing");
+  assert.equal((await result(db, idOf("s1", "/a", { role: "admin" })))?.["status"], "missing");
+  assert.equal(await resultCount(db), 6);
+});
+
+emulatorTest("update-after の changed は、「前」の画像が「前」の時点の基準画像と同じときだけ beforeMatchesBaseline を true にし、「前」の baselineVersion を写す", async (db) => {
+  const h = harness(db);
+  await seedBefore(db, h, [
+    { path: "/same", png: solidPng(50, 50), baselineVersion: 3 },
+    { path: "/differs", png: solidPng(50, 50), baselineVersion: 3 },
+    { path: "/nobase", png: solidPng(50, 50), baselineVersion: 3 },
+    { path: "/broken", png: solidPng(50, 50), baselineVersion: 3 },
+  ]);
+  h.baselines.objects.set(baselineObjectPath(refOf("s1", "/broken"), 3), { bytes: Buffer.from("not a png at all, really not") });
+  h.baselines.objects.set(baselineObjectPath(refOf("s1", "/same"), 3), { bytes: solidPng(50, 50) });
+  h.baselines.objects.set(baselineObjectPath(refOf("s1", "/differs"), 3), { bytes: markedPng(50, 50) });
+  await afterRun(db);
+  putJson(h.capture, manifestPathOf("s1"), okManifest("s1", ["/same", "/differs", "/nobase", "/broken"]));
+  for (const p of ["/same", "/differs", "/nobase", "/broken"]) putShot(h, "s1", p, markedPng(50, 50, 20, 10));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  for (const [p, want] of [["/same", true], ["/differs", false], ["/nobase", false], ["/broken", false]] as const) {
+    const r = await result(db, idOf("s1", p));
+    assert.equal(r?.["status"], "changed", p);
+    assert.equal(r?.["beforeMatchesBaseline"], want, p);
+    assert.equal(r?.["baselineVersion"], 3, p);
+  }
+});
+
+emulatorTest("release-after は「前」と比べ、beforeMatchesBaseline も通知用の画像も持たない", async (db) => {
+  const h = harness(db);
+  await seedBefore(db, h, [{ path: "/", png: solidPng(50, 50) }], { env: "stg" });
+  await afterRun(db, "release-after", "stg");
+  putJson(h.capture, manifestPathOf("s1", RUN, "stg"), okManifest("s1", ["/"], { env: "stg" }));
+  h.capture.objects.set(captureImagePath(outDirOf("s1", RUN, "stg"), refOf("s1", "/", { env: "stg" })), { bytes: markedPng(50, 50) });
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  const r = await result(db, resultId(refOf("s1", "/", { env: "stg" })));
+  assert.equal(r?.["status"], "changed");
+  assert.equal("beforeMatchesBaseline" in (r ?? {}), false);
+  assert.equal("notify" in (r?.["images"] ?? {}), false);
+});
+
+emulatorTest("今回の URL にあって maxPages で撮らなかった「前」のページは、結果を作らない", async (db) => {
+  const h = harness(db);
+  await seedBefore(db, h, [{ path: "/a", png: solidPng(50, 50) }, { path: "/later", png: solidPng(50, 50) }]);
+  await seed(db, { kind: "update-after", siteOver: { pages: { maxPages: 1 } }, extra: { beforeRunId: BEFORE } });
+  putJson(h.capture, manifestPathOf("s1"), { ...okManifest("s1", ["/a", "/later"]), skippedUrlCount: 1, pages: [mPage("s1", "/a")] });
+  putShot(h, "s1", "/a", solidPng(50, 50));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  assert.equal((await shardDoc(db, "s1_prod"))?.["status"], "ok");
+  assert.equal(await resultCount(db), 1);
+});
+
+for (const [name, setup] of [
+  ["「後」の run に beforeRunId が無い", async (db: Firestore, h: Harness) => { await seedBefore(db, h, []); await seed(db, { kind: "update-after" }); }],
+  ["「前」の run が無い", async (db: Firestore) => { await seed(db, { kind: "update-after", extra: { beforeRunId: "missing" } }); }],
+  ["「前」の run が集計を終えていない", async (db: Firestore, h: Harness) => { await seedBefore(db, h, [], { state: "active" }); await afterRun(db); }],
+  ["「前」の run の環境が違う", async (db: Firestore, h: Harness) => { await seedBefore(db, h, [], { env: "stg" }); await afterRun(db); }],
+  ["「前」のシャードを取り込めていない", async (db: Firestore, h: Harness) => { await seedBefore(db, h, [], { shardStatus: "failed" }); await afterRun(db); }],
+  ["「前」の captured の結果に画像が無い", async (db: Firestore, h: Harness) => { await seedBefore(db, h, [{ path: "/" }]); await afterRun(db); }],
+] as const) {
+  emulatorTest(`${name}ときは、全ページを new にせず ingest_failed にする`, async (db) => {
+    const h = harness(db);
+    await setup(db, h);
+    putJson(h.capture, manifestPathOf("s1"), okManifest("s1", ["/"]));
+    putShot(h, "s1", "/", solidPng(10, 10));
+    assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+    assert.equal((await shardDoc(db, "s1_prod"))?.["error"], "ingest_failed");
+    assert.equal(await resultCount(db), 0);
+  });
+}

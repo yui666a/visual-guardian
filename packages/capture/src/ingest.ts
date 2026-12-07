@@ -502,15 +502,17 @@ const emptyResultLists = {
 
 async function ingestShot(deps: IngestDeps, ctx: ShotContext): Promise<Result.Result<ShardOutcome, ShardFailure>> {
   const { run, runId, siteId, site, expect, m, outDir, fence } = ctx;
-  if (run.kind !== "daily") throw new Error(`${run.kind} の取り込みはまだ作っていません`);
-  const baselines = await readBaselines(deps.db, siteId, run.env);
+  const isAfter = run.kind === "release-after" || run.kind === "update-after";
+  const baselines = isAfter ? [] : await readBaselines(deps.db, siteId, run.env);
+  const before = isAfter ? await readBefore(deps.db, run, siteId) : [];
   const urlKeys = new Set(m.urls.map(pageKey));
   const gone = missingFromBaselines(baselines, urlKeys, expect);
   const shotFields = shotShardFields(m, expect);
-  if (shrunk(gone) && run.acceptShrink !== true) {
+  if (run.kind === "daily" && shrunk(gone) && run.acceptShrink !== true) {
     return Result.succeed({ kind: "write", shard: { ...ctx.common, ...shotFields, status: "sitemap_failed", error: "sitemap_shrunk" } });
   }
   const byAxis = new Map(baselines.map((b) => [axisKey(b), b]));
+  const beforeById = new Map(before.map((b) => [b.id, b]));
   // ページの処理を let と後から足す images の命令的な形で書くのは、写す順（shot → base → diff → notify → result の作成）と、
   // 画像のバイト列を手放す位置を 1 か所で読めるようにするため（docs/development.md「規範から外すとき」）
   let carry: CarrySource | undefined | "unread" = "unread";
@@ -534,7 +536,8 @@ async function ingestShot(deps: IngestDeps, ctx: ShotContext): Promise<Result.Re
         else reason = "too_large";
       }
     }
-    const plan = planPage(run.kind, reason, { kind: "baseline", baseline: byAxis.get(axisKey(ref)) });
+    const source: PageSource = isAfter ? { kind: "before", before: beforeById.get(id) } : { kind: "baseline", baseline: byAxis.get(axisKey(ref)) };
+    const plan = planPage(run.kind, reason, source);
     const images: { shot?: string; base?: string; diff?: string; notify?: string } = {};
     const putShot = async () => {
       if (shot === undefined) return;
@@ -544,6 +547,7 @@ async function ingestShot(deps: IngestDeps, ctx: ShotContext): Promise<Result.Re
     let status: ResultDoc["status"];
     let compared: Readonly<{ regions: ReturnType<typeof capRegions>; heightDelta: number; widthDelta: number }> | undefined;
     let carried: Readonly<{ runId: string; firstSeenAt: Timestamp }> | undefined;
+    let beforeMatchesBaseline: boolean | undefined;
     switch (plan.kind) {
       case "unconfirmed":
       case "captured":
@@ -552,11 +556,10 @@ async function ingestShot(deps: IngestDeps, ctx: ShotContext): Promise<Result.Re
         await putShot();
         break;
       case "compare_before":
-        throw new Error("「前」との比較はまだ作っていません");
       case "compare_baseline": {
         if (shot === undefined) throw new Error(`${id} の画像がありません`);
-        const basePath = baselineObjectPath(ref, plan.baselineVersion);
-        const base = await readRequired(deps.baselines, basePath);
+        const basePath = plan.kind === "compare_baseline" ? baselineObjectPath(ref, plan.baselineVersion) : plan.shot;
+        const base = await readRequired(plan.kind === "compare_baseline" ? deps.baselines : deps.artifacts, basePath);
         const result = comparePng(base, shot, site.threshold);
         if (!result.changed) {
           status = "unchanged";
@@ -567,9 +570,12 @@ async function ingestShot(deps: IngestDeps, ctx: ShotContext): Promise<Result.Re
         const bs = requirePng(base, basePath);
         const shotSize = requirePng(shot, id);
         compared = { regions: capRegions(result.regions), heightDelta: shotSize.height - bs.height, widthDelta: shotSize.width - bs.width };
-        if (carry === "unread") carry = await findCarrySource(deps.db, run, siteId);
-        carried = await carriedChange(deps, carry, id, shot, site.threshold);
-        const rendered = renderDiff(shot, result.regions, site.notify && carried === undefined);
+        if (run.kind === "daily") {
+          if (carry === "unread") carry = await findCarrySource(deps.db, run, siteId);
+          carried = await carriedChange(deps, carry, id, shot, site.threshold);
+        }
+        // 画像を添付するのは毎日の見守りの通知だけ（spec §5.7）
+        const rendered = renderDiff(shot, result.regions, run.kind === "daily" && site.notify && carried === undefined);
         await putShot();
         images.base = artifactPath(ref, "base");
         await deps.artifacts.write(images.base, base, PNG);
@@ -578,6 +584,11 @@ async function ingestShot(deps: IngestDeps, ctx: ShotContext): Promise<Result.Re
         if (rendered.notify !== undefined) {
           images.notify = artifactPath(ref, "notify");
           await deps.artifacts.write(images.notify, rendered.notify, PNG);
+        }
+        if (run.kind === "update-after") {
+          beforeMatchesBaseline = plan.kind === "compare_before" && plan.baselineVersion !== undefined
+            ? await matchesBaseline(deps, base, baselineObjectPath(ref, plan.baselineVersion), site.threshold)
+            : false;
         }
         break;
       }
@@ -595,6 +606,7 @@ async function ingestShot(deps: IngestDeps, ctx: ShotContext): Promise<Result.Re
       ...(compared === undefined ? {} : { regionsTotal: compared.regions.regionsTotal, heightDelta: compared.heightDelta, widthDelta: compared.widthDelta }),
       baselineKey: id,
       ...("baselineVersion" in plan && plan.baselineVersion !== undefined ? { baselineVersion: plan.baselineVersion } : {}),
+      ...(beforeMatchesBaseline === undefined ? {} : { beforeMatchesBaseline }),
       images,
       errors: {
         ...(page.httpStatus === undefined ? {} : { httpStatus: page.httpStatus }),
@@ -609,10 +621,14 @@ async function ingestShot(deps: IngestDeps, ctx: ShotContext): Promise<Result.Re
     if (created === "discarded") return Result.succeed({ kind: "discarded" });
   }
 
-  for (const b of gone.missing) {
+  type Missing = Readonly<{ id: string; url: string; role: string; viewport: Viewport; baselineVersion?: number }>;
+  const missing: readonly Missing[] = run.kind === "daily"
+    ? gone.missing.map((b) => ({ id: b.id, url: b.url, role: b.role, viewport: b.viewport, baselineVersion: b.version }))
+    : missingFromBefore(before, urlKeys, expect).map((b) => ({ id: b.id, url: b.url, role: b.role, viewport: b.viewport }));
+  for (const b of missing) {
     const doc: ResultDoc = {
       url: b.url, siteId, env: run.env, role: b.role, viewport: b.viewport, status: "missing",
-      ...emptyResultLists, regions: [], baselineKey: b.id, baselineVersion: b.version, images: {},
+      ...emptyResultLists, regions: [], baselineKey: b.id, ...(b.baselineVersion === undefined ? {} : { baselineVersion: b.baselineVersion }), images: {},
       errors: { console: [], failedResources: [] }, firstSeenAt: run.startedAt,
     };
     const created = await createResult(deps, fence, b.id, doc);
@@ -621,6 +637,51 @@ async function ingestShot(deps: IngestDeps, ctx: ShotContext): Promise<Result.Re
 
   const requestLogPath = await copyRequestLog(deps, ctx);
   return Result.succeed({ kind: "write", shard: { ...ctx.common, ...shotFields, status: "ok", ...(requestLogPath === undefined ? {} : { requestLogPath }) } });
+}
+
+/** 「前」の画像が、「前」を撮った時点の基準画像と同じか。基準画像が無い・読めないときは false（承認で基準を更新しない側に倒す） */
+async function matchesBaseline(deps: IngestDeps, before: Buffer, baselinePath: string, threshold: SiteConfig["threshold"]): Promise<boolean> {
+  // GCS の例外は「読めない」に含めず、シャードの取り込みの失敗にする（失敗の側に倒れる）
+  const got = await deps.baselines.read(baselinePath, IMAGE_MAX_BYTES);
+  if (got.kind !== "found" || pngSize(got.bytes) === undefined) return false;
+  return !comparePng(got.bytes, before, threshold).changed;
+}
+
+const beforeRunSchema = z.object({ state: z.string(), env: z.string() });
+const beforeResultSchema = z.object({
+  url: z.string(),
+  env: z.string(),
+  role: z.string(),
+  viewport: viewportSchema,
+  status: resultStatusSchema,
+  // select("images.shot") は、shot の無い文書では images ごと返さない
+  images: z.object({ shot: z.string().optional() }).optional(),
+  baselineVersion: z.number().int().optional(),
+});
+
+/** 「後」の比較元。prepare の組の条件を通った「前」では外れないので、外れれば例外（黙って全ページを new にしない） */
+async function readBefore(db: Firestore, run: IngestRun, siteId: string): Promise<readonly BeforeResult[]> {
+  const beforeRunId = run.beforeRunId;
+  if (beforeRunId === undefined) throw new Error("「後」の run に beforeRunId がありません");
+  const ref = db.collection("runs").doc(beforeRunId);
+  const snap = await ref.get();
+  if (!snap.exists) throw new Error(`「前」の runs/${beforeRunId} がありません`);
+  const b = beforeRunSchema.parse(snap.data());
+  if (b.state !== "finalized" && b.state !== "notified") throw new Error(`「前」の runs/${beforeRunId} は ${b.state} です`);
+  if (b.env !== run.env) throw new Error(`「前」の runs/${beforeRunId} の環境が ${b.env} です`);
+  const shard = prevShardSchema.parse((await ref.collection("shards").doc(shardId(siteId, run.env)).get()).data() ?? {});
+  if (shard.status !== "ok" || shard.ingest !== "ok") throw new Error(`「前」の runs/${beforeRunId} のシャードを取り込めていません`);
+  const results = await ref.collection("results").where("siteId", "==", siteId)
+    .select("url", "env", "role", "viewport", "status", "images.shot", "baselineVersion").get();
+  return results.docs.flatMap((d): BeforeResult[] => {
+    const r = beforeResultSchema.parse(d.data());
+    if (r.env !== run.env) return [];
+    const common = { id: d.id, url: r.url, role: r.role, viewport: r.viewport, ...(r.baselineVersion === undefined ? {} : { baselineVersion: r.baselineVersion }) };
+    const shot = r.images?.shot;
+    if (r.status !== "captured") return [{ ...common, status: r.status, ...(shot === undefined ? {} : { shot }) }];
+    if (shot === undefined) throw new Error(`「前」の結果 ${d.id} に画像がありません`);
+    return [{ ...common, status: "captured", shot }];
+  });
 }
 
 async function createResult(deps: IngestDeps, fence: IngestFence, id: string, doc: ResultDoc): Promise<"created" | "discarded"> {
