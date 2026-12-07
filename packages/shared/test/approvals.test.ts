@@ -141,7 +141,8 @@ async function seed(
 }
 
 async function seedBaseline(db: Firestore, gcs: ReturnType<typeof fakeGcs>, n: number, version: number, o: Readonly<{ retired?: boolean; updatedAt?: Timestamp; env?: "prod" | "stg" }> = {}) {
-  const object = baselineObjectPath(ref(n, o.env), version);
+  // 外した文書は外す前の版の object を持ち、version の番号のファイルは無い（retire の実装と同じ形）
+  const object = baselineObjectPath(ref(n, o.env), o.retired === true ? version - 1 : version);
   gcs.baselines.set(object, { generation: "1", createdAt: new Date() });
   await db.collection("baselines").doc(id(n, o.env)).set({
     url: URL(n), version, object, generation: "1", sourceResultPath: "runs/old/results/x", approvedBy: "ops:bob@example.com",
@@ -172,11 +173,13 @@ emulatorTest("decide の入口は / を含む resultId・本文の by を malfor
   assert.deepEqual(err(await decide(deps, BY, { ...visual("r1", 1), by: BY })), { kind: "invalid_input", reason: "malformed" });
   await assert.rejects(decide(deps, { sub: "", email: "a@example.com" }, visual("r1", 1)));
   await assert.rejects(decideBatch(deps, { sub: "u", email: "" }, [visual("r1", 1)]));
-  // 監査 ID が入力の書式に合わなければ、何も書かずに例外（画面が expectedLatest として送り返せない ID を作らない）
-  const { gcs } = world(db);
-  await seed(db, gcs, "r1", { kind: "release-after", env: "stg", results: [{ n: 1, status: "changed", baselineVersion: 1 }] });
-  await assert.rejects(decide({ ...deps, artifacts: gcs.exists, newAuditId: () => "a/b" }, BY, visual("r1", 1, "approve", null, "stg")), /監査 ID/);
+  // 監査 ID が入力の書式に合わなければ、ファイルも文書も書かずに例外（画面が expectedLatest として送り返せない ID を作らない）。
+  // "a.b" は Firestore が文書 ID として受け付けるが、入力の書式には合わない
+  const w = world(db, { newAuditId: () => "a.b" });
+  await seed(db, w.gcs, "r1", { results: [{ n: 1, status: "new" }] });
+  await assert.rejects(decide(w.deps, BY, visual("r1", 1)), /監査 ID/);
   assert.deepEqual(await approvalsOf(db, "r1"), []);
+  assert.deepEqual(w.gcs.copies, []);
 });
 
 // ---- 基準画像の CAS（daily） ----
