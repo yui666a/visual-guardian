@@ -20,6 +20,12 @@ importers:
 
   packages/capture:
     dependencies:
+      '@google-cloud/firestore':
+        specifier: 9.4.1
+        version: 9.4.1
+      '@google-cloud/storage':
+        specifier: 9.0.0
+        version: 9.0.0
       '@praha/byethrow':
         specifier: 0.13.0
         version: 0.13.0(typescript@5.9.3)

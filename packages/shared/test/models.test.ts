@@ -107,6 +107,10 @@ test("artifacts バケットは、dataClass を先頭に置く", () => {
     "confidential/runs/daily-20261207-1/exec1/corphp/prod/anon/desktop/0123456789abcdef/diff.png",
   );
   assert.equal(
+    artifactImagePath("public", "daily-20261207-1", "exec1", page, "notify"),
+    "public/runs/daily-20261207-1/exec1/corphp/prod/anon/desktop/0123456789abcdef/notify.png",
+  );
+  assert.equal(
     artifactRequestsPath("public", "daily-20261207-1", "exec1", "corphp", "prod"),
     "public/runs/daily-20261207-1/exec1/corphp/prod/requests/corphp_prod.ndjson",
   );

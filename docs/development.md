@@ -27,6 +27,7 @@ pnpm workspace で、3 つのパッケージに分けている（`packages/stub`
 `pnpm test` などのコマンドはリポジトリのルートで打つ（パッケージのフォルダの中では、その package.json が選ばれて scripts が見つからない。中から打つときは `pnpm -w`）。
 パッケージをまたぐ import は `@vg/shared/<名前>`（`packages/shared/package.json` の `exports`）で、パッケージの中の import は相対パスで `.ts` まで書く。
 tsconfig の `paths` は使わない。Node が解釈しないためである。
+テスト用の共通部品（Firestore emulator の接続を作る `packages/shared/test/emulator.ts`）は、ほかのパッケージのテストから相対パスで import してよい。`exports` に出すと、本番のコードからも import できてしまうためである。
 
 - `packages/shared`：撮影ジョブ・取り込み・画面で共通に使うもの
 - `packages/capture`：ブラウザを動かす撮影。`src/poc/` は POC のコマンド（`pnpm vg`）だけが使うもの

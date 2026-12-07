@@ -57,6 +57,11 @@ export type Run = Readonly<{
 export type BaselineUrlChunk = Readonly<{ siteId: string; n: number; urls: readonly string[] }>;
 
 export type ShardStatus = "ok" | "busy" | "lock_check_failed" | "sitemap_failed" | "version_changed" | "prereject" | "failed";
+/** sitemap_failed・prereject の理由と、取り込まなかったシャードの理由（no_manifest・invalid_manifest は撮影ジョブの失敗、ingest_failed は取り込みの失敗） */
+export const SHARD_ERRORS = [
+  "fetch_failed", "too_many_urls", "sitemap_shrunk", "version_mismatch", "bad_version", "invalid_manifest", "no_manifest", "ingest_failed",
+] as const;
+export type ShardError = (typeof SHARD_ERRORS)[number];
 /** `runs/{runId}/shards/{siteId}_{env}` */
 export type Shard = Readonly<{
   status?: ShardStatus;
@@ -71,7 +76,7 @@ export type Shard = Readonly<{
   blockedCount?: number;
   loginFailedRoles?: readonly string[];
   requestLogPath?: string;
-  error?: string;
+  error?: ShardError;
   pageSeconds?: number;
   workflowExecution?: string;
 }>;
@@ -99,7 +104,7 @@ export type ResultDoc = Readonly<{
   baselineKey: string;
   baselineVersion?: number;
   beforeMatchesBaseline?: boolean;
-  images: Readonly<{ shot?: string; base?: string; diff?: string }>;
+  images: Readonly<{ shot?: string; base?: string; diff?: string; notify?: string }>;
   errors: Readonly<{ httpStatus?: number; pageError?: string; console: readonly string[]; failedResources: readonly Readonly<FailedResource>[] }>;
   blockedRequests: readonly Readonly<BlockedRequest>[];
   ignoreCandidates: readonly Readonly<IgnoreCandidate>[];
@@ -196,7 +201,7 @@ export type DeployLock = Readonly<{ holder: string; token: string; acquiredAt: T
 export type ShardLock = Readonly<{ runId: string; workflowExecution: string; jobExecution?: string }>;
 
 export type DataClass = SiteConfig["dataClass"];
-export type ArtifactImage = "shot" | "base" | "diff";
+export type ArtifactImage = "shot" | "base" | "diff" | "notify";
 
 export type InvalidUrl = Readonly<{ kind: "invalid_url" }>;
 
