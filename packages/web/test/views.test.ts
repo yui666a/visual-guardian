@@ -9,6 +9,7 @@ import {
 import {
   isBroadSelector, pendingFor, REJECT_TEXT, resultPage, runPage, sections, shardReasonText, siteStatus, topPage, UNCONFIRMED_TEXT,
 } from "../src/views.ts";
+import { APP_JS } from "../src/static.ts";
 import { approvalDoc, biz, LATER, resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1 } from "./fixtures.ts";
 
 const render = async (v: unknown): Promise<string> => String(await v);
@@ -405,6 +406,12 @@ describe("resultPage", () => {
       }
     });
   });
+});
+
+test("app.js は DOM に HTML として解釈させる書き方を使わない", () => {
+  for (const api of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "DOMParser", "createContextualFragment", "setHTMLUnsafe", "srcdoc"]) {
+    assert.ok(!APP_JS.includes(api), api);
+  }
 });
 
 test("src は hono/html から html だけを import し、エスケープを外す書き方（raw、isEscaped、動的な import）を使わない", async () => {

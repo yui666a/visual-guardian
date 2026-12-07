@@ -49,7 +49,11 @@ ul.results li, ul.decisions li { margin-bottom: 0.5rem; }
 }
 `;
 
-/** `/static/app.js`。スライダーの値を「前」の画像の切り抜きに写すだけ（style の個々の欄への代入は CSP の style-src に止められない） */
+/**
+ * `/static/app.js`。スライダー、一括承認、判断のフォームの二度押しの防止と書きかけの保存。
+ * DOM には textContent と createElement だけで書く（撮影から来た URL を HTML として解釈させないため）。
+ * テンプレートリテラルを使わないのは、この TS のテンプレートの中に置くため
+ */
 export const APP_JS = `
 for (const slider of document.querySelectorAll("[data-slider]")) {
   const top = slider.querySelector(".slider-top");
@@ -59,5 +63,163 @@ for (const slider of document.querySelectorAll("[data-slider]")) {
   range.addEventListener("input", apply);
   apply();
   slider.hidden = false;
+}
+
+// Firefox は再読み込みの後もスクリプトで変えた無効の状態と選択を引き継ぐので、押せないボタンや選んでいない結果の選択を残さない
+for (const b of document.querySelectorAll("form[data-decide] button, [data-batch-start]")) b.disabled = false;
+for (const c of document.querySelectorAll("input[data-pick], input[data-select-all]")) {
+  c.disabled = false;
+  c.checked = false;
+}
+for (const el of document.querySelectorAll("[data-js]")) el.hidden = false;
+
+// 結果の文を出した後に done を外すのは、再読み込みや URL の共有で同じ文を出し続けないため
+const here = new URL(location.href);
+const done = here.searchParams.get("done");
+if (done !== null) {
+  here.searchParams.delete("done");
+  history.replaceState(history.state, "", here.pathname + here.search + here.hash);
+}
+
+// 使えない環境で例外を投げても、スクリプトの残り（二度押しの防止、一括承認）を止めない
+const store = {
+  get(key) {
+    try {
+      return sessionStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  },
+  set(key, value) {
+    try {
+      sessionStorage.setItem(key, value);
+    } catch {}
+  },
+  remove(key) {
+    try {
+      sessionStorage.removeItem(key);
+    } catch {}
+  },
+};
+const DRAFTS = "vg-drafts";
+const SENT = "vg-sent";
+const forms = [...document.querySelectorAll("form[data-decide]")];
+const fieldOf = (form, name) => {
+  const el = form.elements.namedItem(name);
+  return el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el : null;
+};
+const keyOf = (form) => [form.getAttribute("action"), fieldOf(form, "scope")?.value ?? "", fieldOf(form, "resultId")?.value ?? ""].join("|");
+const readDrafts = () => {
+  try {
+    const v = JSON.parse(store.get(DRAFTS) ?? "{}");
+    return typeof v === "object" && v !== null ? v : {};
+  } catch {
+    return {};
+  }
+};
+// 書きかけを戻すのは送った後に戻った画面（done がある）だけ。後日開いた画面に古い理由を戻し、気づかずに記録させないため
+const drafts = done === null ? {} : readDrafts();
+const sent = store.get(SENT);
+store.remove(SENT);
+if (done === "recorded" && sent !== null) delete drafts[sent];
+store.set(DRAFTS, JSON.stringify(drafts));
+for (const form of forms) {
+  const comment = fieldOf(form, "comment");
+  const saved = drafts[keyOf(form)];
+  if (comment !== null && typeof saved === "string" && comment.value === "") comment.value = saved;
+}
+let sending = false;
+for (const form of forms) {
+  form.addEventListener("submit", (e) => {
+    // 別のフォームを続けて送ると、前の送信の結果が画面に出ないまま上書きされるので、画面の全てのフォームで 1 回だけにする
+    if (sending) {
+      e.preventDefault();
+      return;
+    }
+    sending = true;
+    const all = {};
+    for (const f of forms) {
+      const c = fieldOf(f, "comment");
+      if (c !== null && c.value !== "") all[keyOf(f)] = c.value;
+    }
+    store.set(DRAFTS, JSON.stringify(all));
+    store.set(SENT, keyOf(form));
+    // 送信のイベントの中で無効にすると、押したボタンの decision がフォームのデータから落ちる
+    setTimeout(() => {
+      for (const b of form.querySelectorAll("button")) b.disabled = true;
+    });
+  });
+}
+addEventListener("pageshow", (e) => {
+  if (!e.persisted) return;
+  sending = false;
+  for (const b of document.querySelectorAll("form[data-decide] button")) b.disabled = false;
+});
+
+for (const all of document.querySelectorAll("input[data-select-all]")) {
+  all.addEventListener("change", () => {
+    for (const c of document.querySelectorAll("input[data-pick]")) if (c.dataset.section === all.dataset.selectAll && !c.disabled) c.checked = all.checked;
+  });
+}
+
+const BATCH_SIZE = 100;
+const batch = document.querySelector("[data-batch]");
+const start = batch?.querySelector("[data-batch-start]");
+const status = batch?.querySelector("[data-batch-status]");
+const list = batch?.querySelector("[data-batch-items]");
+const isReport = (r) => typeof r === "object" && r !== null && typeof r.recorded === "number" && typeof r.stale === "number" && Array.isArray(r.items);
+// returnValue も入れるのは、preventDefault だけでは確認を出さない古い Chrome・Edge があるため
+const holdPage = (e) => {
+  e.preventDefault();
+  e.returnValue = true;
+};
+if (batch instanceof HTMLElement && start instanceof HTMLButtonElement && status !== null && list !== null) {
+  start.addEventListener("click", async () => {
+    const picked = [...document.querySelectorAll("input[data-pick]")].filter((c) => c.checked);
+    if (picked.length === 0) {
+      status.textContent = "承認する結果を選んでください";
+      return;
+    }
+    start.disabled = true;
+    for (const c of document.querySelectorAll("input[data-pick], input[data-select-all]")) c.disabled = true;
+    list.replaceChildren();
+    addEventListener("beforeunload", holdPage);
+    let sentCount = 0;
+    let recorded = 0;
+    let stale = 0;
+    let unknown = 0;
+    try {
+      for (let i = 0; i < picked.length; i += BATCH_SIZE) {
+        const chunk = picked.slice(i, i + BATCH_SIZE);
+        status.textContent = "送っています（" + sentCount + " / " + picked.length + " 件済み）";
+        const body = JSON.stringify({ items: chunk.map((c) => ({ resultId: c.value, expectedLatest: c.dataset.expected ? c.dataset.expected : null })) });
+        let report = null;
+        try {
+          const res = await fetch(batch.dataset.batch, { method: "POST", headers: { "content-type": "application/json" }, body });
+          if (res.ok) report = await res.json();
+        } catch {
+          report = null;
+        }
+        if (!isReport(report)) {
+          status.textContent = "途中で止まりました（" + sentCount + " / " + picked.length + " 件まで送りました）。開き直して判断の記録を確かめてください";
+          return;
+        }
+        for (const item of report.items) {
+          if (item?.kind === "unknown") unknown++;
+          if (typeof item?.text !== "string" || item.text === "") continue;
+          const li = document.createElement("li");
+          li.textContent = (chunk[item.index]?.dataset.name ?? "") + "：" + item.text;
+          list.append(li);
+        }
+        sentCount += chunk.length;
+        recorded += report.recorded;
+        stale += report.stale;
+      }
+      const failed = picked.length - recorded - stale - unknown;
+      status.textContent = picked.length + " 件のうち " + recorded + " 件を記録しました（古くなった " + stale + " 件、記録できなかった " + failed + " 件、記録できたか確かめられなかった " + unknown + " 件）。開き直すと最新の状態になります";
+    } finally {
+      removeEventListener("beforeunload", holdPage);
+    }
+  });
 }
 `;
