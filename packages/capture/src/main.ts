@@ -15,9 +15,10 @@ import { runKindSchema } from "@vg/shared/capture-input";
 import { captureConfigPath, CONFIG_ACTIVE_PATH, configGenerationPath, DEPLOY_LOCK_PATH, shardId, type RejectReason, type RunKind, type RunState } from "@vg/shared/models";
 import {
   captureBucketApi, cleanupActiveRuns, cleanupRun, cloudRunJobsApi, finalizeRun, googleAuthRequest, markNotified, missingDailySites, prepareRun, repeatedFailures,
-  resendNotifications, runDocSchema, unlockSites, workflowsApi, type CleanupOutcome, type Deps, type PrepareRequest, type RunDoc,
+  resendNotifications, runDocSchema, unlockSites, workflowsApi, type CleanupOutcome, type Deps, type GcsBucketLike, type PrepareRequest, type RunDoc,
 } from "@vg/shared/store";
 import { launch } from "./browser.ts";
+import { artifactsBucketApi, readBucketApi, runIngest, type ArtifactsGcsBucket, type IngestDeps } from "./ingest.ts";
 import {
   audienceOf, checkUnconfirmedMessage, notifierFromEnv, overdueMessage, rejectedMessage, shardViewSchema, stoppedMessage, summaryMessage, summaryViewSchema, versionChangedMessage,
   type Log, type Notifier, type RunView, type ShardView,
@@ -403,18 +404,23 @@ export async function loadActiveBundle(bucket: Readonly<{ file(path: string): { 
   return JSON.parse(bytes.toString("utf8"));
 }
 
-async function realContext(): Promise<ModeContext & Readonly<{ close: () => Promise<void> }>> {
+/** vg-ops と vg-ingest が共通に使う GCP のクライアント。バケット名は `<プロジェクト ID>-<用途>`（infra/main.tf） */
+async function gcpClients() {
   const auth = new GoogleAuth({ scopes: ["https://www.googleapis.com/auth/cloud-platform"] });
   const project = await auth.getProjectId();
-  const db = new Firestore({ projectId: project });
   const storage = new Storage({ projectId: project });
+  return { auth, project, db: new Firestore({ projectId: project }), bucket: (purpose: "capture" | "artifacts" | "baselines" | "config") => storage.bucket(`${project}-${purpose}`) };
+}
+
+async function realContext(): Promise<ModeContext & Readonly<{ close: () => Promise<void> }>> {
+  const { auth, project, db, bucket } = await gcpClients();
   const where = { project, location: REGION };
-  const loadBundle = onceOnSuccess(() => loadActiveBundle(storage.bucket(`${project}-config`)));
+  const loadBundle = onceOnSuccess(() => loadActiveBundle(bucket("config")));
   return {
     db,
     workflows: workflowsApi({ ...where, workflow: WORKFLOW }, new ExecutionsClient()),
     jobs: cloudRunJobsApi(where, googleAuthRequest(await auth.getClient())),
-    capture: captureBucketApi(storage.bucket(`${project}-capture`)),
+    capture: captureBucketApi(bucket("capture")),
     now: () => new Date(),
     sleep: (ms) => sleep(ms),
     log: jsonLog,
@@ -427,10 +433,10 @@ async function realContext(): Promise<ModeContext & Readonly<{ close: () => Prom
 
 // ---- 入口 ----
 
-const UNWIRED = new Set(["ingest"]);
-const MODES = new Set(["prepare", "capture", "finalize", "check-daily", "unlock", "cleanup", ...UNWIRED]);
+const MODES = new Set(["prepare", "capture", "ingest", "finalize", "check-daily", "unlock", "cleanup"]);
 const USAGE = `使い方: node packages/capture/src/main.ts <${[...MODES].join("|")}> [引数...]
        node packages/capture/src/main.ts capture <runId> <execId> <configGeneration>
+       node packages/capture/src/main.ts ingest <runId> <execId>   （CLOUD_RUN_TASK_INDEX・CLOUD_RUN_EXECUTION を読む）
        node packages/capture/src/main.ts --self-check   Chromium を sandbox 付きで起動して 1 枚撮る`;
 
 // Cloud Logging が JSON の 1 行を構造化ログとして読む（severity と message）
@@ -440,10 +446,8 @@ if (import.meta.main) {
   const [mode, ...rest] = process.argv.slice(2);
   if (mode === "--self-check") await selfCheck();
   else if (mode === "capture") await capture(rest);
-  else if (mode !== undefined && UNWIRED.has(mode)) {
-    console.error(`${mode} はまだ実装していません`);
-    process.exitCode = 1;
-  } else {
+  else if (mode === "ingest") process.exitCode = await ingest(rest);
+  else {
     const parsed = parseModeArgs(mode ?? "", rest);
     if (Result.isFailure(parsed)) {
       console.error(mode !== undefined && MODES.has(mode) ? `${parsed.error}\n${USAGE}` : USAGE);
@@ -461,6 +465,37 @@ if (import.meta.main) {
         await ctx.close().catch((e: unknown) => jsonLog("close_failed", { severity: "WARNING", error: messageOf(e) }));
       }
     }
+  }
+}
+
+/** 取り込みの依存。用途とバケットの対応をテストで確かめられるよう、バケットを引数で受ける */
+export const ingestDeps = (db: Firestore, bucket: (purpose: "capture" | "artifacts" | "baselines") => GcsBucketLike & ArtifactsGcsBucket): IngestDeps => ({
+  db,
+  sleep: (ms) => sleep(ms),
+  capture: captureBucketApi(bucket("capture")),
+  artifacts: artifactsBucketApi(bucket("artifacts")),
+  baselines: readBucketApi(bucket("baselines")),
+  log: jsonLog,
+});
+
+/** vg-ingest の 1 つの task。引数の数をクライアントを作る前に確かめ（runIngest と同じく 1 で終える。q の取り決め）、中身の検証は runIngest に任せる */
+async function ingest(args: readonly string[]): Promise<number> {
+  if (args.length !== 2) {
+    jsonLog("ingest_bad_input", { severity: "ERROR", args, error: "位置引数は runId と execId の 2 つ" });
+    console.error(USAGE);
+    return 1;
+  }
+  const clients = await gcpClients().catch((e: unknown) => {
+    jsonLog("mode_failed", { severity: "ERROR", mode: "ingest", error: messageOf(e) });
+    return undefined;
+  });
+  if (clients === undefined) return 1;
+  const { db, bucket } = clients;
+  try {
+    return await runIngest(ingestDeps(db, bucket), args, process.env);
+  } finally {
+    // 閉じる失敗で終了コードを変えないのは、取り込みの結果（Firestore に書き終えたこと）を Workflows に誤って失敗と見せないため
+    await db.terminate().catch((e: unknown) => jsonLog("close_failed", { severity: "WARNING", error: messageOf(e) }));
   }
 }
 
