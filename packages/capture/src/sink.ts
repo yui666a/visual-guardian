@@ -50,7 +50,8 @@ export function gcsSink(bucket: GcsBucket, prefix: string, limitMs = GCS_PUT_LIM
     }
   };
   return {
-    // ライブラリの再試行の上限は、再試行するかを決めるときにしか見られず、送信中の要求や 412 の後の確認は止めないので、put の全体を壁時計で打ち切る
+    // ライブラリの再試行の上限は、再試行するかを決めるときにしか見られず、送信中の要求や 412 の後の確認は止めないので、put の全体を壁時計で打ち切る。
+    // 打ち切っても裏の要求は止めない（ライブラリに止める口が無い）ので、打ち切った書き込みが後から成功して、ファイルが残ることはある
     async put(name, data, contentType) {
       const work = write(name, data, contentType);
       work.catch(() => {});

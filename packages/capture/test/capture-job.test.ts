@@ -299,3 +299,20 @@ test("締め切りが近くても、撮れた書き込みの要らない結果�
   ]);
   assert.deepEqual(events.filter((e) => e.event === "task_deadline").map((e) => e.fields), [{ timedOutUrls: 1 }]);
 });
+
+test("最後の URL で書き込みの期限を過ぎたら、その画面幅から後の画像を書かずに timeout にし、件数をログに出す", { timeout: 60_000 }, async () => {
+  const deadline = Date.now() + 20_000;
+  let first = true;
+  const stallAfterFirst = (inner: Sink): Sink => ({
+    put: async (name, data, type) => {
+      await inner.put(name, data, type);
+      if (name.endsWith(".png") && first) {
+        first = false;
+        await new Promise((r) => setTimeout(r, Math.max(0, deadline - Date.now() + 10)));
+      }
+    },
+  });
+  const { manifest, events } = await run({ site: { pages: { include: ["/a"] }, viewports: ["desktop", "mobile"] } }, { deadline }, stallAfterFirst);
+  assert.deepEqual(okPages(manifest).map((p) => [p.viewport, p.unconfirmedReason]), [["desktop", undefined], ["mobile", "timeout"]]);
+  assert.deepEqual(events.filter((e) => e.event === "task_deadline").map((e) => e.fields), [{ timedOutUrls: 1 }]);
+});

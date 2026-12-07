@@ -649,6 +649,7 @@ const untilDeadline = (deadline: number) => {
 /**
  * 撮影ジョブの 1 つの task（1 シャード）。撮らずに終えるときは失敗を返し、何も書かない。撮ったときは画像・requests.ndjson・manifest.json の順に書く。
  * ブラウザが落ちたとき、manifest が契約に合わないとき、requests.ndjson・manifest.json を書けないときは例外を投げる（manifest を書かないので、そのシャードは「撮影ジョブの失敗」になる）。
+ * ただし manifest.json の書き込みが時間の上限で打ち切られたときは、裏で続いた書き込みが後から成功すると manifest は残り、そのシャードは取り込まれる。
  */
 export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manifest["status"], CaptureRefusal> {
   const parsed = parseCaptureInput(a.config);

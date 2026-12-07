@@ -80,3 +80,14 @@ test("GCS の put は、ライブラリの再試行や 412 の後の確認が長
   await assert.rejects(gcsSink(hang.bucket, "p/", 200).put("a.png", "x", "image/png"), /200ms で終わりませんでした/);
   assert.ok(Date.now() - t0 < 2_000);
 });
+
+test("GCS の put は、412 の後の確認が返らなくても、上限の時間で失敗にする", async () => {
+  const bucket: GcsBucket = {
+    file: () => ({
+      save: async () => { throw Object.assign(new Error("precondition"), { code: 412 }); },
+      getMetadata: () => new Promise(() => {}),
+      download: async () => [Buffer.from("")],
+    }),
+  };
+  await assert.rejects(gcsSink(bucket, "p/", 200).put("a.png", "x", "image/png"), /200ms で終わりませんでした/);
+});
