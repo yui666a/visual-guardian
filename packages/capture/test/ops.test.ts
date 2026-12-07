@@ -14,6 +14,7 @@ const page = (url: string) => ({ siteId: "corp", env: "prod", role: "anon", view
 
 const seed = async (db: Firestore, over: Readonly<Record<string, unknown>> = {}) => {
   await db.doc("runs/daily-20261207-1").set({ kind: "daily", state: "notified", ...over });
+  await db.doc("runs/daily-20261207-1/shards/corp_prod").set({ status: "ok", ingest: "ok" });
   const result = (url: string, status: string, shot?: string) => ({
     url, status, siteId: "corp", env: "prod", role: "anon", viewport: "desktop", baselineKey: baselineKey(page(url)), images: shot === undefined ? {} : { shot },
   });
@@ -35,7 +36,7 @@ emulatorTest("dev-adopt は、new の結果の画像を基準画像の 1 版目�
   await seed(db);
   const c = copies();
   const out = await devAdopt({ db, copyOnce: c.copyOnce }, { runId: "daily-20261207-1", by: "deployer@example.com" });
-  assert.deepEqual(out, Result.succeed({ adopted: 1, skipped: 1 }));
+  assert.deepEqual(out, Result.succeed({ adopted: 1, skipped: 0, noShot: 1, uncounted: 0 }));
   const key = baselineKey(page(URL_NEW));
   const object = `corp/prod/anon/desktop/${pageKey(URL_NEW)}/v1.png`;
   assert.deepEqual(c.done, [[SHOT, object]]);
@@ -47,7 +48,15 @@ emulatorTest("dev-adopt は、new の結果の画像を基準画像の 1 版目�
 
 emulatorTest("dev-adopt は finalized の毎日の見守りも採用する", async (db) => {
   await seed(db, { state: "finalized" });
-  assert.deepEqual(await devAdopt({ db, copyOnce: copies().copyOnce }, { runId: "daily-20261207-1", by: "a@example.com" }), Result.succeed({ adopted: 1, skipped: 1 }));
+  assert.deepEqual(await devAdopt({ db, copyOnce: copies().copyOnce }, { runId: "daily-20261207-1", by: "a@example.com" }), Result.succeed({ adopted: 1, skipped: 0, noShot: 1, uncounted: 0 }));
+});
+
+emulatorTest("取り込みに失敗したシャード（status か ingest が ok でない）の new は採用せず、数を分けて返す", async (db) => {
+  await seed(db);
+  await db.doc("runs/daily-20261207-1/shards/corp_prod").set({ status: "failed", ingest: "failed" });
+  const c = copies();
+  assert.deepEqual(await devAdopt({ db, copyOnce: c.copyOnce }, { runId: "daily-20261207-1", by: "a@example.com" }), Result.succeed({ adopted: 0, skipped: 0, noShot: 0, uncounted: 2 }));
+  assert.deepEqual(c.done, []);
 });
 
 emulatorTest("同時に動いた別の dev-adopt が先に基準画像の文書を作っていたら、それを使って飛ばす", async (db) => {
@@ -57,17 +66,24 @@ emulatorTest("同時に動いた別の dev-adopt が先に基準画像の文書�
     await db.doc(`baselines/${key}`).set({ approvedBy: "ops:other@example.com" });
     return "7";
   };
-  assert.deepEqual(await devAdopt({ db, copyOnce: racing }, { runId: "daily-20261207-1", by: "a@example.com" }), Result.succeed({ adopted: 0, skipped: 2 }));
+  assert.deepEqual(await devAdopt({ db, copyOnce: racing }, { runId: "daily-20261207-1", by: "a@example.com" }), Result.succeed({ adopted: 0, skipped: 1, noShot: 1, uncounted: 0 }));
   assert.equal((await db.doc(`baselines/${key}`).get()).get("approvedBy"), "ops:other@example.com");
 });
 
 emulatorTest("results の images.shot がこの run とページの画像のパスでなければ、基準画像を作らずに止まる", async (db) => {
   await seed(db);
-  for (const shot of ["public/runs/daily-20261206-1/e/corp/prod/anon/desktop/k/shot.png", "public/runs/daily-20261207-1/e/other/prod/anon/desktop/k/shot.png"]) {
+  const c = copies();
+  for (const shot of [
+    "public/runs/daily-20261206-1/e/corp/prod/anon/desktop/k/shot.png",
+    "public/runs/daily-20261207-1/e/other/prod/anon/desktop/k/shot.png",
+    "public/runs/daily-20261207-1/corp/prod/anon/desktop/k/shot.png",
+    "x/public/runs/daily-20261207-1/e/corp/prod/anon/desktop/k/shot.png",
+  ]) {
     const key = pageKey(URL_NEW);
     await db.doc("runs/daily-20261207-1/results/new1").update({ "images.shot": shot.replace("/k/", `/${key}/`) });
-    await assert.rejects(devAdopt({ db, copyOnce: copies().copyOnce }, { runId: "daily-20261207-1", by: "a@example.com" }), /images\.shot/, shot);
+    await assert.rejects(devAdopt({ db, copyOnce: c.copyOnce }, { runId: "daily-20261207-1", by: "a@example.com" }), /images\.shot/, shot);
   }
+  assert.deepEqual(c.done, []);
   assert.equal((await db.collection("baselines").get()).size, 0);
 });
 
@@ -82,7 +98,7 @@ emulatorTest("dev-adopt を 2 回実行すると、2 回目は既にある基準
   await seed(db);
   await devAdopt({ db, copyOnce: copies().copyOnce }, { runId: "daily-20261207-1", by: "a@example.com" });
   const c = copies();
-  assert.deepEqual(await devAdopt({ db, copyOnce: c.copyOnce }, { runId: "daily-20261207-1", by: "b@example.com" }), Result.succeed({ adopted: 0, skipped: 2 }));
+  assert.deepEqual(await devAdopt({ db, copyOnce: c.copyOnce }, { runId: "daily-20261207-1", by: "b@example.com" }), Result.succeed({ adopted: 0, skipped: 1, noShot: 1, uncounted: 0 }));
   assert.deepEqual(c.done, []);
   assert.equal((await db.doc(`baselines/${baselineKey(page(URL_NEW))}`).get()).get("approvedBy"), "ops:a@example.com");
 });
@@ -100,13 +116,22 @@ emulatorTest("dev-adopt は、run が無いか、集計済みの毎日の見守�
   assert.deepEqual(await devAdopt({ db, copyOnce: copies().copyOnce }, { runId: "nothing", by: "a@example.com" }), Result.fail({ kind: "not_found" }));
 });
 
-test("写しは、作れても既にあっても（412）、写し先を読み直した generation を返し、読めなければ例外にする", async () => {
-  const gen = (generation: string | number | undefined, copyError?: unknown) =>
-    copyOnceWith({ copy: async () => { if (copyError !== undefined) throw copyError; }, generation: async () => generation })("a.png", "b.png");
-  assert.equal(await gen(1700000000000001), "1700000000000001");
-  assert.equal(await gen("42", Object.assign(new Error("exists"), { code: 412 })), "42");
-  await assert.rejects(gen(undefined), /generation が取れません/);
-  await assert.rejects(gen("1", Object.assign(new Error("forbidden"), { code: 403 })), /forbidden/);
+test("写しは、写し先を読み直した generation を返し、既にあれば（412）写し元と中身（md5Hash）が同じときだけそれを使う", async () => {
+  const exists = Object.assign(new Error("exists"), { code: 412 });
+  const gen = (target: { generation?: string | number; md5Hash?: string }, copyError?: unknown, sourceMd5 = "m1") =>
+    copyOnceWith({
+      copy: async () => {
+        if (copyError !== undefined) throw copyError;
+      },
+      source: async () => ({ md5Hash: sourceMd5 }),
+      target: async () => target,
+    })("a.png", "b.png");
+  assert.equal(await gen({ generation: 1700000000000001 }), "1700000000000001");
+  assert.equal(await gen({ generation: "42", md5Hash: "m1" }, exists), "42");
+  await assert.rejects(gen({ generation: "42", md5Hash: "m2" }, exists), /中身が違います/);
+  await assert.rejects(gen({ generation: "42" }, exists), /中身が違います/);
+  await assert.rejects(gen({}), /generation が取れません/);
+  await assert.rejects(gen({ generation: "1" }, Object.assign(new Error("forbidden"), { code: 403 })), /forbidden/);
 });
 
 test("dev-adopt の引数は、プロジェクト・そのプロジェクトの借りる SA・実行者（メール）・run を全て要り、重複と知らない引数を拒む", () => {

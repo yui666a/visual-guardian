@@ -307,7 +307,7 @@ gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-1234
 
 `runId` を指定したときは、戻り値の `locks` に、指定した `runId` が残っていなければ解放済みです（解放の後に別の run がロックを取ると、そこには別の `runId` が入ります）。`siteIds` と `env` で指定したときは、`locks` を見ても、どの run を後始末したかは分かりません。vg-ops のログの `event="unlock_site"` の `runId` と `outcome`（`done`・`no_lock`・`live`・`unknown`・`error` など）をサイトごとに見ます。
 
-解放されていなければ、vg-ops のログの `event="unlock_skipped"` の `liveness` と `reason` を見ます。vg-ops が例外で落ちたときは戻り値が無く、vg-ops のログに `event="mode_failed"`（`error` に理由）が出ます。
+解放されていなければ、vg-ops のログの `event="unlock_skipped"` の `liveness` と `reason` を見ます。vg-ops が 1 で終わったときは戻り値が無いので、vg-ops のログで下の 2 つ目の表の event（`mode_failed`・`cleanup_failed`・`orphan_capture_*`・`finished_post_failed`）を探します。
 
 - `liveness: live`（持ち主の Workflows の実行が動作中）: 取り消して押し直してよいのは、次の 3 つを全て満たすときだけです。満たさなければ、撮影中の毎日の見守りや開発者のチェックを止めてしまうので、取り消さずに待ちます。
   1. run の開始（`runs/<runId>.startedAt`。Firestore のコンソールで見る）から 7 時間（撮影の待ち 4 時間と取り込みの待ち 2 時間に余裕を足したもの）を超えても、その実行が `ACTIVE` のまま
@@ -341,7 +341,7 @@ gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-1234
 
 #### 最初の撮影の結果を基準画像にする（`dev-adopt`。P3 の画面ができるまで）
 
-初回の毎日の見守りでは全ページが「新しいページ」になります。採用する run は、通知チャンネルの集計の投稿の最後の行 `run: <runId>` で分かります。その投稿に「撮影ジョブが失敗しました」などの失敗の行が無いことを確かめてから、デプロイ担当が手元で次を実行し、その run の新しいページの画像を基準画像の 1 版目にします。人のアカウントは Firestore に書けないので、`vg-tf-admin` を借ります。2 回実行しても、既にある基準画像は飛ばすので同じ結果になります。途中で止まったら、同じ `--run` で実行し直します（写しだけが残った画像を、別の run の結果として記録しないため）。同じ理由で、2 人で別の run を同時に採用しません。初回に確認できなかったページ（`unconfirmed`）は、翌朝に新しいページとして出るので、その run でもう一度実行します。
+初回の毎日の見守りでは全ページが「新しいページ」になります。採用する run は、通知チャンネルの集計の投稿の最後の行 `run: <runId>` で分かります。その投稿に「撮影ジョブが失敗しました」などの失敗の行が無いことを確かめてから、デプロイ担当が手元で次を実行し、その run の新しいページの画像を基準画像の 1 版目にします。人のアカウントは Firestore に書けないので、`vg-tf-admin` を借ります。2 回実行しても、既にある基準画像は飛ばすので同じ結果になります。途中で止まったら、同じ `--run` で実行し直します（写しだけが残った画像を、別の run の結果として記録しないため）。同じ理由で、2 人で別の run を同時に採用しません。初回に確認できなかったページ（`unconfirmed`）は、翌朝に新しいページとして出るので、その run でもう一度実行します。`baselineKey` か `images.shot`、写し先の中身の違いで止まったときは、取り込みの不具合として報告し、実行し直しません（何度実行しても同じ所で止まります）。取り込みに失敗したシャードの新しいページは採用しないので、そのサイトを撮り直してから、撮り直した run で実行します。
 
 実行する前に、main の最新を取り、CI が通っていることを確かめ、`pnpm install --frozen-lockfile` で依存を揃えます（`vg-tf-admin` の権限で動くので、レビューを経たコードだけを動かすため。`scripts/deploy.sh` と同じ前提）。`approvedBy` に残るのは `--by` に書いた値（本人の申告）で、ほかに誰が実行したかの記録は残りません（`vg-tf-admin` を借りる呼び出しと Firestore・GCS への書き込みは Data Access の監査ログで、このプロジェクトでは有効にしていないため）。`--by` には必ず自分のメールを書きます。
 
@@ -361,10 +361,10 @@ node packages/capture/src/ops.ts dev-adopt --project vg-example-123456 \
 | `shard_failed` | 撮影ジョブが落ちたか、出力を取り込めなかったシャードがある（取り込みも出す） | 結果画面とそのシャードの取り込みのログ |
 | `lock_check_failed` | ロックの持ち主の Workflows の実行の状態を確かめられなかった。check-daily では後始末をしなかった run（`runId` 付き）、prepare では拒否した要求、finalize では撮らなかったシャード（`shard` 付き）。手動の unlock はこの event を出さず、`unlock_skipped` を出す | `reason` を、上の「unlock の結果を読む」の `unknown` と同じく読む。prepare・finalize のものは、時間をおいて撮り直す（`ops-` のキー）か、続くなら Workflows API の障害を疑う |
 | `daily_overdue` | 今日の毎日の見守りが揃っていない | その日の `vg-run` の実行と、上の「`vg-run` の失敗を見る」 |
-| `mattermost_post_failed` | Mattermost への投稿に失敗した。集計は 1 時間後から完了確認が 3 回まで送り直す（`vg-check-daily` が動く P4 までは、手で起動した完了確認だけが送り直す） | Mattermost の状態と `VG_MATTERMOST_*`（3 章）。`error` に理由 |
-| `dm_unresolved` | 本人あての DM を送れず、通知チャンネルに宛先を書いて送った | `reason` が `not_found` なら `config/mattermost-users.yaml` にその人が無い。`lookup_error` なら Mattermost の状態と、設定の世代（`sites/active`）を読めるか。`dm_failed` なら Mattermost の状態と、対応表の ID が古くないか。`invalid_address` なら起動の `triggeredBy` がメールの形（英数字と `._%+-`）でない（宛先は本文に出さない） |
+| `mattermost_post_failed` | Mattermost への投稿に失敗した。集計は 1 時間後から完了確認が 3 回まで送り直す（`vg-check-daily` が動く P4 までは、手で起動した完了確認だけが送り直す） | Mattermost の状態と `VG_MATTERMOST_*`（3 章）。`error` に理由。`error` が「集計の文書を読めません」で始まるときは Mattermost ではなく、`runSummaries/<runId>` と `runs/<runId>/shards` の形を疑う（この失敗も送り直しの回数に数えられ、3 回で諦める） |
+| `dm_unresolved` | 本人あての DM を送れず、通知チャンネルに宛先を書いて送った | `reason` が `not_found` なら `config/mattermost-users.yaml` にその人が無い。`lookup_error` なら Mattermost の状態と、設定の世代（`sites/active`）を読めるか。`dm_failed` なら Mattermost の状態と、対応表の ID が古くないか。メールに本文に書けない文字があると、宛先は「表示できない宛先」と出る（値はログにも出さない） |
 | `sitemap_failed_repeated`・`login_failed_repeated` | 同じサイト（・ロール）の失敗が 3 日続いた | サイトマップの URL と、撮影用アカウントのパスワード |
-| `check_daily_alive` の途絶（13 時間） | 毎朝の完了確認が動いていない | `gcloud scheduler jobs describe vg-check-daily --location=asia-northeast1 --project=vg-example-123456` の `state`、check-daily の `vg-run` の実行の一覧、vg-ops のログの `mode_failed` |
+| `check_daily_alive` の途絶（13 時間） | 毎朝の完了確認が動いていない | `gcloud scheduler jobs describe vg-check-daily --location=asia-northeast1 --project=vg-example-123456` の `state`、check-daily の `vg-run` の実行の一覧、`gcloud run jobs executions list --job=vg-ops --region=asia-northeast1 --project=vg-example-123456` の実行の状態と、vg-ops のログ（クライアントの組み立ての失敗は `mode_failed`、落ちたときは stderr） |
 
 次の event は独自のアラートを持たず、vg-ops を 1 で終えて Workflows の実行の失敗として届きます。Workflows の実行の失敗を受けたら、同じ時刻の vg-ops のログでこれらを探します。
 
@@ -373,7 +373,7 @@ node packages/capture/src/ops.ts dev-adopt --project vg-example-123456 \
 | `mode_failed` | モードが例外で落ちた（`mode` と `error` に理由）。prepare・finalize なら Workflows は後始末に回る |
 | `cleanup_failed` | run の後始末（撮影ジョブの取り消しとロックの解放）が失敗した。unlock を押し直す |
 | `notify_resend_error` | 通知の送り直しで、run か集計の記録を読めなかった。直すまで完了確認のたびに出る |
-| `orphan_capture_cancel_failed`・`orphan_capture_check_failed` | ロックを外した後も、撮影ジョブが本番を撮り続けているかもしれない。`gcloud run jobs executions list --job=vg-cap-<サイト> --region=asia-northeast1 --project=vg-example-123456` で終わっていない実行を確かめ、あればデプロイ担当が `gcloud run jobs executions cancel <実行名> --region=asia-northeast1 --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で取り消す（運用チームの権限では取り消せない） |
+| `orphan_capture_cancel_failed`・`orphan_capture_check_failed` | ロックを外した後も、撮影ジョブが本番を撮り続けているかもしれない。`gcloud run jobs executions list --job=vg-cap-<サイト> --region=asia-northeast1 --project=vg-example-123456` で終わっていない実行を確かめ、あればデプロイ担当が `gcloud run jobs executions cancel <実行名> --region=asia-northeast1 --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で取り消す（運用チームの権限では取り消せない）。prepare で出たときは vg-ops を 1 で終えない（新しい run を失敗にしないため）ので Workflows の失敗にならず、ログの検索でだけ見つかる（アラートは issue #100） |
 | `check_daily_step_failed` | 毎朝の完了確認の手順の 1 つが失敗した（`step` の番号と `error`） |
 | `finished_post_failed` | 後始末で終わらせた run を読めず、「撮影が途中で止まりました」と `run_failed` を出せなかった（`runId` 付き）。`runs/<runId>` の `state` を見る。prepare で出たときは Workflows の失敗にならないので、ログの検索でだけ見つかる |
 
