@@ -54,7 +54,7 @@ export type Run = Readonly<{
 }>;
 
 /** `runs/{runId}/baselineUrlChunks/{siteId}_{n}` */
-export type BaselineUrlChunk = Readonly<{ siteId: string; urls: readonly string[] }>;
+export type BaselineUrlChunk = Readonly<{ siteId: string; n: number; urls: readonly string[] }>;
 
 export type ShardStatus = "ok" | "busy" | "lock_check_failed" | "sitemap_failed" | "version_changed" | "prereject" | "failed";
 /** `runs/{runId}/shards/{siteId}_{env}` */
