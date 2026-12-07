@@ -424,8 +424,8 @@ export async function cleanupRun(deps: Deps, input: CleanupInput): Promise<Clean
   return { kind: "done", ...result };
 }
 
-// Workflows を取り消したときに起動の要求が途中だと、撮影ジョブの実行は一覧を取った後に遅れて作られうる。ロックを外した後に一覧を取り直し、
-// 残っていれば取り消して知らせる。例外にしないのは、ロックも run の状態も書き終えていて、ここで止めても戻せないため。
+// Workflows を取り消したときに起動の要求が途中だと、撮影ジョブの実行は一覧を取った後に遅れて作られうる。
+// 例外にしないのは、ロックも run の状態も書き終えていて、ここで止めても戻せないため。
 // 引数が読めない実行を作成の時刻で取り消さないのは、ロックを外した後は、次の run が起動した実行と見分けられないため
 async function cancelOrphanCaptures(deps: Deps, runId: string, run: RunDoc): Promise<void> {
   try {
@@ -434,7 +434,10 @@ async function cancelOrphanCaptures(deps: Deps, runId: string, run: RunDoc): Pro
       const job = captureJobName(siteId);
       for (const e of await listExecutions(deps, job)) {
         const name = shortExecutionName(e.name);
-        if (executionDone(e) || others.has(name) || hasRunArg(e, runId) !== true) continue;
+        if (executionDone(e) || others.has(name)) continue;
+        const ofThisRun = hasRunArg(e, runId);
+        if (ofThisRun === undefined) deps.warn("job_args_unreadable", { job, execution: name });
+        if (ofThisRun !== true) continue;
         deps.warn("orphan_capture", { runId, job, execution: name });
         await cancelJobExecution(deps, job, name).catch((err: unknown) => deps.warn("orphan_capture_cancel_failed", { runId, job, execution: name, error: messageOf(err) }));
       }
@@ -877,7 +880,7 @@ type ResultCount = Readonly<{
   carriedFrom?: string;
 }>;
 
-// 一覧は上限で空になりうるので、総件数と切ったことの印でも判定する（空の一覧だけを見ると、注意ありが判断の対象から漏れる）
+// 空の一覧だけで判定しないのは、取り込みが一覧を上限で空にしうり、注意ありが判断の対象から漏れるため
 const hasAttention = (r: ResultCount): boolean => r.healthIssues.length > 0 || (r.healthIssuesTotal ?? 0) > 0 || r.truncated?.healthIssues === true;
 type ResultCountFits = Fits<ResultCount, Readonly<{ id: string } & z.output<typeof resultCountSchema>>>;
 const dataClassOnlySchema = z.object({ dataClass: z.enum(["public", "confidential"]) });
