@@ -29,6 +29,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @vg/capture exec playwright install --with-deps chromium
+      # web の e2e は web の playwright の版の Chromium を使う。capture と版が同じなら何も入れない
+      - run: pnpm --filter @vg/web exec playwright install chromium
       # ubuntu 24.04 は AppArmor が権限の無いユーザー名前空間を止めるので、chromiumSandbox: true の Chromium が起動しない。
       # サンドボックスは外さず、CI の中だけでこの制限を外す（docs/poc.md 4 章）
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
