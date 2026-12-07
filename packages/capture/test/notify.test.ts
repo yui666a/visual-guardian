@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createServer, type IncomingMessage } from "node:http";
 import { test, type TestContext } from "node:test";
 import { Result } from "@praha/byethrow";
+import { RUN_KIND_NAMES } from "@vg/shared/models";
 import {
   checkUnconfirmedMessage, mattermost, notifierFromEnv, overdueMessage, parseMattermostEnv, recipientOf, rejectedMessage, stoppedMessage, summaryMessage,
   notifyImages, versionChangedMessage, webOrigin, type ChangeView, type RunView, type ShardView, type SummaryView,
@@ -349,6 +350,20 @@ test("止まりました・版の変化・完了確認の欠け・確かめら�
   assert.equal(versionChangedMessage("ui-x", { ...r, kind: "release-after" }, ["shop"]), "リリース前チェック（デプロイ後）：撮影中に STG の版が変わりました（店）\nrun: ui-x");
   assert.equal(overdueMessage(["会社HP", "@店"]), "今朝のチェックが完了していません（会社HP、＠店）");
   assert.equal(checkUnconfirmedMessage(), "今朝のチェックの完了を確かめられませんでした（設定を読めません）");
+});
+
+test("見出し・止まりました・版の変化・拒否の文の種類の呼び名は、結果画面と同じ RUN_KIND_NAMES の値（毎日の見守りの見出しを除く）", () => {
+  for (const kind of Object.keys(RUN_KIND_NAMES) as (keyof typeof RUN_KIND_NAMES)[]) {
+    const name = RUN_KIND_NAMES[kind];
+    const r = run({ kind, env: kind === "daily" ? "prod" : "stg", configSnapshot: { corp: site("会社HP") } });
+    if (kind !== "daily") {
+      const heading = msg({ runId: "ui-x", run: r, summary: summary({ corp: counts({ captured: 1 }) }), shards: { corp_stg: ok }, audience: "person" })?.split("\n")[0];
+      assert.ok(heading?.startsWith(`${name}：`), `${kind}: ${heading}`);
+    }
+    assert.ok(stoppedMessage("ui-x", r).startsWith(`${name}：`), kind);
+    assert.ok(versionChangedMessage("ui-x", r, ["corp"]).startsWith(`${name}：`), kind);
+    assert.ok(rejectedMessage({ runId: "ui-x", kind, reason: "running" }).startsWith(`${name}を始められませんでした：`), kind);
+  }
 });
 
 test("拒否の文は、計画 3.1 の表の画面の文言を使う", () => {

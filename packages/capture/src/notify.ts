@@ -1,19 +1,11 @@
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import type { Env } from "@vg/shared/config";
-import { shardId, type RejectReason, type RunKind } from "@vg/shared/models";
+import { RUN_KIND_NAMES, shardId, type RejectReason, type RunKind } from "@vg/shared/models";
 
 export type Log = (event: string, fields: Readonly<Record<string, unknown>>) => void;
 
 // ---- 投稿の文 ----
-
-const KIND_NAMES = {
-  daily: "毎日の見守り",
-  "release-before": "リリース前チェック（デプロイ前）",
-  "release-after": "リリース前チェック（デプロイ後）",
-  "update-before": "更新前後チェック（更新前）",
-  "update-after": "更新前後チェック（更新後）",
-} as const satisfies Record<RunKind, string>;
 
 /** 設定の値でも、誤記でメンションやコードの書式が効かないよう、全角に置き換える */
 export const plainText = (s: string): string => s.replaceAll("@", "＠").replaceAll("`", "｀").replace(/[\r\n]+/g, " ");
@@ -96,7 +88,7 @@ function failureReason(s: ShardView | undefined, ingested: boolean): string {
 }
 
 const headingOf = (runId: string, kind: RunKind): string =>
-  kind !== "daily" ? KIND_NAMES[kind] : runId.startsWith("ops-") ? "毎日の見守りの撮り直し" : "昨夜のチェック";
+  kind !== "daily" ? RUN_KIND_NAMES[kind] : runId.startsWith("ops-") ? "毎日の見守りの撮り直し" : "昨夜のチェック";
 
 /** runs/{runId}/results の status: changed のうち、投稿に使う欄 */
 export type ChangeView = Readonly<{ id: string; siteId: string; env: Env; carriedFrom?: string; firstSeenAt: Date; notifyImage?: string }>;
@@ -210,10 +202,10 @@ export function summaryMessage(input: Readonly<{
 
 const siteList = (run: Pick<RunView, "siteIds" | "configSnapshot">): string => siteViews(run).map((s) => s.name).join("、");
 
-export const stoppedMessage = (runId: string, run: RunView): string => `${KIND_NAMES[run.kind]}：撮影が途中で止まりました（${siteList(run)}）\nrun: ${runId}`;
+export const stoppedMessage = (runId: string, run: RunView): string => `${RUN_KIND_NAMES[run.kind]}：撮影が途中で止まりました（${siteList(run)}）\nrun: ${runId}`;
 
 export const versionChangedMessage = (runId: string, run: RunView, siteIds: readonly string[]): string =>
-  `${KIND_NAMES[run.kind]}：撮影中に STG の版が変わりました（${siteList({ siteIds, configSnapshot: run.configSnapshot })}）\nrun: ${runId}`;
+  `${RUN_KIND_NAMES[run.kind]}：撮影中に STG の版が変わりました（${siteList({ siteIds, configSnapshot: run.configSnapshot })}）\nrun: ${runId}`;
 
 export const overdueMessage = (siteNames: readonly string[]): string => `今朝のチェックが完了していません（${siteNames.map(plainText).join("、")}）`;
 
@@ -249,7 +241,7 @@ function rejectText(reason: RejectReason, observedVersion: string | undefined, d
 }
 
 export const rejectedMessage = (input: Readonly<{ runId: string; kind: RunKind; reason: RejectReason; observedVersion?: string; deployLock?: DeployLockView }>): string =>
-  `${KIND_NAMES[input.kind]}を始められませんでした：${rejectText(input.reason, input.observedVersion, input.deployLock)}\nrun: ${input.runId}`;
+  `${RUN_KIND_NAMES[input.kind]}を始められませんでした：${rejectText(input.reason, input.observedVersion, input.deployLock)}\nrun: ${input.runId}`;
 
 // ---- Mattermost への投稿 ----
 
@@ -286,7 +278,7 @@ export type MattermostDeps = Readonly<{
 
 const REQUEST_TIMEOUT_MS = 30_000;
 // 本文に書けるメールの文字。運用チームが入れる ops: の値に括弧や角括弧があると、退避の投稿の宛先にリンクを書けるため
-export const EMAIL_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$/;
+const EMAIL_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$/;
 const idSchema = z.object({ id: z.string().min(1) });
 const uploadSchema = z.object({ file_infos: z.array(idSchema) });
 

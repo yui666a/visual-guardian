@@ -112,7 +112,7 @@ export type ResultView = Readonly<{
   images: Readonly<{ shot?: string; base?: string; diff?: string }>;
 }>;
 
-/** retired の欄が無い文書（dev-adopt が作るもの）は live */
+/** retired の欄が無い文書は live（P2 の手元の採用のコマンドで作った基準画像は retired の欄を持たないため） */
 export type BaselineView = Readonly<{ version: number; retired: boolean; updatedAt: Timestamp; object: string; generation: string }>;
 
 export type BaselineExpect = Readonly<{ kind: "absent" } | { kind: "present"; version: number; retired: boolean }>;
