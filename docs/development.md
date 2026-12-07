@@ -51,6 +51,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `capture/src/urls.ts` | サイトマップの取得と解析、撮る URL の選び方 | 通信する |
 | `capture/src/browser.ts` | ブラウザの起動と、書き込みの通信を止める設定。撮影の引数の型（`ShootSite`） | ブラウザ |
 | `capture/src/shoot.ts` | 1 ページずつ開いて安定するまで撮る | ブラウザ |
+| `capture/src/ingest.ts` | 撮影の出力の取り込み（vg-ingest の 1 つの task。manifest の検証、比較、results と shards の作成、artifacts への写し、通知用の切り出し画像） | Firestore、GCS |
 | `capture/src/poc/judge.ts` | ページの結果、見つからなくなったページ、採用で行うことの判定 | 無し |
 | `capture/src/poc/result.ts` | ページの結果と run の結果の型、結果の並び | 無し |
 | `capture/src/poc/run-id.ts` | `runId`（日本時間の `YYYYMMDD-HHmmss`）の型、組み立て、文字列の検査 | 無し |
