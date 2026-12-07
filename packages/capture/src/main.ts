@@ -140,7 +140,6 @@ export type ModeContext = Omit<Deps, "warn"> &
 // ロックを外した後も撮影ジョブが本番を撮り続けうる警告。計画 4 章のログ一致のアラートに無いので、check-daily と unlock は 1 で終えて Workflows の失敗として届ける
 const ORPHAN_EVENTS: ReadonlySet<string> = new Set(["orphan_capture_cancel_failed", "orphan_capture_check_failed"]);
 
-
 const deployLockViewSchema = z.object({ holder: z.string(), acquiredAt: z.instanceof(Timestamp) });
 
 const bundleSchema = z.object({ sites: z.array(siteSchema), mattermostUsers: z.record(z.string(), z.string()) });
@@ -188,15 +187,16 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
 
   /**
    * 後始末で run を終わりの状態にした（transitioned）側だけが、後始末が書いた state で呼ぶ。transitioned は 1 回しか真にならず後から出し直せないので、
-   * run_failed は読み直しの前に出し、run を読めないときも例外にせず finished_post_failed を出して false を返し、残りの run の投稿を止めない
+   * run を読めないときも run_failed（理由は読めないので runId だけ）を出し、例外にせず finished_post_failed を出して false を返し、残りの run の投稿を止めない
    */
   const postFinished = async (runId: string, state: RunState): Promise<boolean> => {
-    if (state === "failed") log("run_failed", { severity: "ERROR", runId });
     const run = await readRun(runId).catch((e: unknown) => {
+      if (state === "failed") log("run_failed", { severity: "ERROR", runId });
       log("finished_post_failed", { severity: "ERROR", runId, error: messageOf(e) });
       return null;
     });
     if (run === null) return false;
+    if (state === "failed") log("run_failed", { severity: "ERROR", runId, failReason: run?.failReason });
     if (run?.state === "failed") {
       const message = stoppedMessage(runId, viewOf(run));
       await send("stopped", runId, () => (run.kind === "daily" ? notifier.postChannel(message) : notifier.postTo(run.triggeredBy, message)));

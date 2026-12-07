@@ -339,6 +339,60 @@ emulatorTest("unlock は、後始末で failed にした run に「止まりま�
   assert.deepEqual(events(w).filter((e) => e === "run_failed" || e === "mattermost_post_failed"), ["run_failed", "mattermost_post_failed"]);
 });
 
+// runs/<runId> の n 回目の doc().get() だけを失敗させる（トランザクションの中の読み取りは通す）。後始末が run を書いた後の読み直しの失敗を作るため
+function failNthRunGet(db: Firestore, runId: string, n: number): Firestore {
+  let calls = 0;
+  const bind = <T extends object>(target: T, key: string | symbol) => {
+    const v: unknown = Reflect.get(target, key);
+    return typeof v === "function" ? v.bind(target) : v;
+  };
+  return new Proxy(db, {
+    get: (t, key) =>
+      key !== "collection"
+        ? bind(t, key)
+        : (name: string) => {
+            const c = t.collection(name);
+            return new Proxy(c, {
+              get: (ct, ck) =>
+                ck !== "doc" || name !== "runs"
+                  ? bind(ct, ck)
+                  : (id: string) => {
+                      const d = ct.doc(id);
+                      return id !== runId
+                        ? d
+                        : new Proxy(d, {
+                            get: (dt, dk) =>
+                              dk !== "get"
+                                ? bind(dt, dk)
+                                : async () => {
+                                    calls++;
+                                    if (calls === n) throw new Error("一時的な読み取りの失敗");
+                                    return dt.get();
+                                  },
+                          });
+                    },
+            });
+          },
+  });
+}
+
+emulatorTest("unlock は、後始末の後に run を読み直せなくても run_failed と finished_post_failed を出し、1 で終わる", async (db) => {
+  await seedRun(db, "daily-20261207-1", { workflowExecution: "exec-dead" });
+  await seedLock(db, "corp_prod", "daily-20261207-1", "exec-dead");
+  const w = world(failNthRunGet(db, "daily-20261207-1", 2), { workflows: workflows({ "exec-dead": { kind: "state", state: "FAILED" } }) });
+  assert.equal(await runMode(w.ctx, unlockRun("daily-20261207-1")), 1);
+  assert.equal(await stateOf(db, "daily-20261207-1"), "failed");
+  assert.deepEqual(events(w).filter((e) => e === "run_failed" || e === "finished_post_failed"), ["run_failed", "finished_post_failed"]);
+  assert.deepEqual(w.posts, []);
+});
+
+emulatorTest("unlock が後始末で failed にした run の run_failed には、後始末が書いた failReason が付く", async (db) => {
+  await seedRun(db, "daily-20261207-1", { workflowExecution: "exec-dead" });
+  const w = world(db, { workflows: workflows({ "exec-dead": { kind: "state", state: "CANCELLED" } }) });
+  assert.equal(await runMode(w.ctx, unlockRun("daily-20261207-1")), 0);
+  assert.equal(w.logs.find((l) => l.event === "run_failed")?.fields["failReason"], "cancelled");
+});
+
 emulatorTest("unlock は、集計済みの run ではロックだけを消して投稿しない", async (db) => {
   await seedRun(db, "daily-20261207-1", { state: "notified" });
   await seedLock(db, "corp_prod", "daily-20261207-1");
