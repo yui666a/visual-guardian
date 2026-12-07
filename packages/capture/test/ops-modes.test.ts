@@ -1,0 +1,378 @@
+import assert from "node:assert/strict";
+import { Timestamp, type Firestore } from "@google-cloud/firestore";
+import { Result } from "@praha/byethrow";
+import { parseSite, type SiteConfig, type SiteInput, type SitesBundle } from "@vg/shared/config";
+import type { CaptureBucket, JobsApi, WorkflowExecutionState, WorkflowsApi } from "@vg/shared/store";
+import { emulatorTest } from "../../shared/test/emulator.ts";
+import { runMode, type ModeArgs, type ModeContext } from "../src/main.ts";
+import { notifierFromEnv, type Notifier } from "../src/notify.ts";
+
+// ---- 偽物（承認された共通の部品は emulator.ts だけなので、store-fakes.ts は使わない） ----
+
+type Posted = Readonly<{ to: string; message: string }>;
+type LogLine = Readonly<{ event: string; fields: Readonly<Record<string, unknown>> }>;
+
+const site = (input: Partial<SiteInput> & Pick<SiteInput, "id">): SiteConfig =>
+  Result.unwrap(parseSite({ name: input.id, kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: `https://${input.id}.example.com` } }, ...input }));
+const CORP = site({ id: "corp", name: "会社HP" });
+
+const workflows = (states: Readonly<Record<string, WorkflowExecutionState>>): WorkflowsApi => ({
+  executionState: async (execId) => states[execId] ?? { kind: "state", state: "SUCCEEDED" },
+});
+// list を throwOnList 回目以降で例外にすると、後始末の最後の取り直し（遅れて作られた撮影ジョブの確認）だけを失敗させられる
+const jobs = (throwOnList = Infinity): JobsApi => {
+  let lists = 0;
+  return {
+    get: async () => ({ kind: "not_found" }),
+    list: async () => {
+      lists++;
+      if (lists >= throwOnList) throw new Error("list に失敗しました");
+      return { kind: "found", executions: [] };
+    },
+    cancel: async () => {},
+  };
+};
+const capture: CaptureBucket = {
+  createOnce: async () => ({ kind: "created", generation: "1" }),
+  read: async () => ({ kind: "not_found" }),
+};
+
+type World = Readonly<{ ctx: ModeContext; posts: Posted[]; logs: LogLine[] }>;
+
+function world(db: Firestore, over: Partial<ModeContext> & Readonly<{ failPosts?: boolean; bundle?: SitesBundle | Error }> = {}): World {
+  const posts: Posted[] = [];
+  const logs: LogLine[] = [];
+  const { failPosts, bundle, ...rest } = over;
+  const record = (to: string) => async (message: string) => {
+    if (failPosts === true) throw new Error("Mattermost が 503 を返しました");
+    posts.push({ to, message });
+  };
+  const notifier: Notifier = { postChannel: record("channel"), postTo: async (who, message) => record(who)(message) };
+  return {
+    posts,
+    logs,
+    ctx: {
+      db,
+      workflows: workflows({}),
+      jobs: jobs(),
+      capture,
+      now: () => new Date("2026-12-07T06:00:00Z"),
+      sleep: async () => {},
+      log: (event, fields) => void logs.push({ event, fields }),
+      loadBundle: async () => {
+        const b = bundle ?? { sites: [CORP], mattermostUsers: {} };
+        if (b instanceof Error) throw b;
+        return b;
+      },
+      notifier,
+      imageDigest: "sha256:0",
+      ...rest,
+    },
+  };
+}
+
+const events = (w: World) => w.logs.map((l) => l.event);
+const severityOf = (w: World, event: string) => w.logs.find((l) => l.event === event)?.fields["severity"];
+
+// 種を RunDoc の型で縛らないのは、形の崩れた文書も書いて、読む側の検証（runDocSchema）を通すため
+const runDoc = (over: Readonly<Record<string, unknown>> = {}) => ({
+  kind: "daily",
+  env: "prod",
+  siteIds: ["corp"],
+  shards: ["corp_prod"],
+  workflowExecution: "exec-old",
+  imageDigest: "sha256:0",
+  configHashes: { corp: "h" },
+  configSnapshot: { corp: CORP },
+  baselineUrlCount: { corp: 0 },
+  baselineUrlHash: { corp: "h" },
+  fixedTime: "2026-01-01T12:00:00+09:00",
+  startedAt: Timestamp.fromDate(new Date("2026-12-06T18:00:00Z")),
+  triggeredBy: "system:scheduler",
+  state: "active",
+  ...over,
+});
+const seedRun = (db: Firestore, runId: string, over: Readonly<Record<string, unknown>> = {}) => db.doc(`runs/${runId}`).set(runDoc(over));
+const seedLock = (db: Firestore, shard: string, runId: string, workflowExecution = "exec-old") => db.doc(`locks/${shard}`).set({ runId, workflowExecution });
+const stateOf = async (db: Firestore, runId: string) => (await db.doc(`runs/${runId}`).get()).get("state");
+
+const prepare = (over: Partial<Extract<ModeArgs, { mode: "prepare" }>["req"]> = {}): ModeArgs => ({
+  mode: "prepare",
+  req: { kind: "daily", runId: "daily-20261207-1", env: "prod", execId: "exec-new", triggeredBy: "ops:dev@example.com", ...over },
+});
+
+// ---- prepare ----
+
+emulatorTest("prepare の拒否（デプロイ中）は、起動した人あてに、デプロイ担当と時刻を付けて投稿し、0 で終わる", async (db) => {
+  await db.doc("systemLocks/deploy").set({ holder: "deployer@example.com", token: "t", acquiredAt: Timestamp.fromDate(new Date("2026-12-07T01:02:00Z")) });
+  const w = world(db);
+  assert.equal(await runMode(w.ctx, prepare()), 0);
+  assert.deepEqual(w.posts, [{ to: "ops:dev@example.com", message: "毎日の見守りを始められませんでした：本システムのデプロイ中です（デプロイ担当: deployer＠example.com、2026-12-07 10:02 から）\nrun: daily-20261207-1" }]);
+});
+
+emulatorTest("prepare が既にある run を返すとき（existing）は投稿しない", async (db) => {
+  await seedRun(db, "daily-20261207-1");
+  const w = world(db);
+  assert.equal(await runMode(w.ctx, prepare()), 0);
+  assert.deepEqual(w.posts, []);
+});
+
+emulatorTest("prepare が後始末で終わらせた古い run にだけ「止まりました」を投稿し、撮影ジョブの確認の失敗（orphan）でも 0 で終わる", async (db) => {
+  await seedRun(db, "daily-20261206-1", { workflowExecution: "exec-old" });
+  await seedLock(db, "corp_prod", "daily-20261206-1");
+  const w = world(db, { jobs: jobs(2), workflows: workflows({ "exec-old": { kind: "state", state: "FAILED" } }) });
+  assert.equal(await runMode(w.ctx, prepare()), 0);
+  assert.equal(severityOf(w, "orphan_capture_check_failed"), "ERROR");
+  assert.equal(await stateOf(db, "daily-20261206-1"), "failed");
+  assert.equal(await stateOf(db, "daily-20261207-1"), "active");
+  assert.deepEqual(w.posts, [{ to: "channel", message: "毎日の見守り：撮影が途中で止まりました（会社HP）\nrun: daily-20261206-1" }]);
+  assert.ok(events(w).includes("run_failed"));
+});
+
+emulatorTest("prepare は、ロックの持ち主を確かめられなければ lock_check_failed を出し、拒否を本人に投稿する。同じ要求の 2 回目（existing）では出さない", async (db) => {
+  await seedRun(db, "ops-corp-a", { workflowExecution: "exec-old" });
+  await seedLock(db, "corp_prod", "ops-corp-a");
+  const w = world(db, { workflows: workflows({ "exec-old": { kind: "state", state: "UNAVAILABLE" } }) });
+  const req = { kind: "update-before", runId: "ui-00000000-0000-0000-0000-000000000000", siteId: "corp", triggeredBy: "dev@example.com" } as const;
+  assert.equal(await runMode(w.ctx, prepare(req)), 0);
+  assert.equal(severityOf(w, "lock_check_failed"), "ERROR");
+  assert.equal(w.posts[0]?.to, "dev@example.com");
+  assert.match(w.posts[0]?.message ?? "", /^更新前後チェック（更新前）を始められませんでした：実行中のチェックの状態を確かめられませんでした/);
+  const again = world(db, { workflows: workflows({ "exec-old": { kind: "state", state: "UNAVAILABLE" } }) });
+  assert.equal(await runMode(again.ctx, prepare({ ...req, execId: "exec-again" })), 0);
+  assert.deepEqual([events(again).includes("lock_check_failed"), again.posts], [false, []]);
+});
+
+emulatorTest("prepare の拒否の投稿が失敗しても、mattermost_post_failed を出して 0 で終わる。環境変数の欠けた notifier でも同じ", async (db) => {
+  await db.doc("systemLocks/deploy").set({ holder: "deployer@example.com", token: "t", acquiredAt: Timestamp.now() });
+  const failing = world(db, { failPosts: true });
+  assert.equal(await runMode(failing.ctx, prepare()), 0);
+  assert.equal(severityOf(failing, "mattermost_post_failed"), "ERROR");
+  const noEnv = world(db, { notifier: notifierFromEnv({}, { log: () => {}, loadUsers: async () => ({}) }) });
+  assert.equal(await runMode(noEnv.ctx, prepare({ execId: "exec-2" })), 0);
+  assert.match(String(noEnv.logs.find((l) => l.event === "mattermost_post_failed")?.fields["error"]), /VG_MATTERMOST_URL/);
+});
+
+emulatorTest("prepare は、VG_IMAGE_DIGEST が無いか、設定を読めないか形が崩れていれば、run を作らずに 1 で終わる", async (db) => {
+  const noDigest = world(db, { imageDigest: undefined });
+  assert.equal(await runMode(noDigest.ctx, prepare()), 1);
+  const broken = world(db, { loadBundle: async () => ({ sites: [{ id: "corp" }], mattermostUsers: {} }) });
+  assert.equal(await runMode(broken.ctx, prepare()), 1);
+  const noConfig = world(db, { bundle: new Error("sites/active を読めません") });
+  assert.equal(await runMode(noConfig.ctx, prepare()), 1);
+  assert.equal((await db.doc("runs/daily-20261207-1").get()).exists, false);
+  assert.equal(severityOf(noConfig, "mode_failed"), "ERROR");
+});
+
+// ---- finalize ----
+
+const seedFinalizable = async (db: Firestore, runId: string, over: Readonly<Record<string, unknown>> = {}, shard: Readonly<Record<string, unknown>> = { status: "ok", ingest: "ok" }) => {
+  await seedRun(db, runId, { workflowExecution: "exec-run", ingestShards: ["corp_prod"], ...over });
+  await seedLock(db, "corp_prod", runId, "exec-run");
+  await db.doc(`runs/${runId}/shards/corp_prod`).set(shard);
+};
+const finalize = (runId: string): ModeArgs => ({ mode: "finalize", runId, execId: "exec-run" });
+
+emulatorTest("finalize は集計を通知チャンネルに投稿してから notified にする", async (db) => {
+  await seedFinalizable(db, "daily-20261207-1");
+  const w = world(db);
+  assert.equal(await runMode(w.ctx, finalize("daily-20261207-1")), 0);
+  assert.deepEqual(w.posts, [{ to: "channel", message: "昨夜のチェック：会社HP、全 0 件異常なし ✅\nrun: daily-20261207-1" }]);
+  assert.equal(await stateOf(db, "daily-20261207-1"), "notified");
+});
+
+emulatorTest("finalize の投稿が失敗すると、mattermost_post_failed を出し、finalized のまま 0 で終わる", async (db) => {
+  await seedFinalizable(db, "daily-20261207-1");
+  const w = world(db, { failPosts: true });
+  assert.equal(await runMode(w.ctx, finalize("daily-20261207-1")), 0);
+  assert.equal(await stateOf(db, "daily-20261207-1"), "finalized");
+  assert.equal(severityOf(w, "mattermost_post_failed"), "ERROR");
+});
+
+emulatorTest("finalize は、全てのサイトが notify: false で失敗も無ければ、投稿せずに notified にする", async (db) => {
+  await seedFinalizable(db, "daily-20261207-1", { configSnapshot: { corp: { ...CORP, notify: false } } });
+  const w = world(db);
+  assert.equal(await runMode(w.ctx, finalize("daily-20261207-1")), 0);
+  assert.deepEqual(w.posts, []);
+  assert.equal(await stateOf(db, "daily-20261207-1"), "notified");
+});
+
+emulatorTest("finalize は、撮影ジョブの失敗のシャードに shard_failed を出し、失敗の行を投稿する", async (db) => {
+  await seedFinalizable(db, "daily-20261207-1", {}, { status: "failed", ingest: "failed", error: "no_manifest" });
+  const w = world(db);
+  assert.equal(await runMode(w.ctx, finalize("daily-20261207-1")), 0);
+  assert.equal(w.logs.find((l) => l.event === "shard_failed")?.fields["shard"], "corp_prod");
+  assert.match(w.posts[0]?.message ?? "", /会社HP：撮影ジョブが失敗しました/);
+});
+
+emulatorTest("finalize が版の確認の拒否（prereject）で run を rejected にしたら、起動した人に拒否を投稿する", async (db) => {
+  const app = site({ id: "corp", name: "会社HP", kind: "app", environments: { stg: { baseUrl: "https://stg.corp.example.com", versionUrl: "/version.txt" } }, pages: { include: ["/"] } });
+  await seedRun(db, "ui-r", { kind: "release-after", env: "stg", shards: ["corp_stg"], configSnapshot: { corp: app }, workflowExecution: "exec-run", triggeredBy: "dev@example.com", ingestShards: ["corp_stg"] });
+  await seedLock(db, "corp_stg", "ui-r", "exec-run");
+  await db.doc("runs/ui-r/shards/corp_stg").set({ status: "prereject", ingest: "ok", error: "version_mismatch", observedVersion: "unreadable" });
+  const w = world(db);
+  assert.equal(await runMode(w.ctx, finalize("ui-r")), 0);
+  assert.equal(await stateOf(db, "ui-r"), "rejected");
+  assert.deepEqual(w.posts, [{ to: "dev@example.com", message: "リリース前チェック（デプロイ後）を始められませんでした：STG の版が入力した版になりませんでした（10 分待ちました。STG が返した版: 読めない値）\nrun: ui-r" }]);
+});
+
+emulatorTest("finalize の拒否の投稿が失敗しても、run は rejected のまま 0 で終わる", async (db) => {
+  const app = site({ id: "corp", name: "会社HP", kind: "app", environments: { stg: { baseUrl: "https://stg.corp.example.com", versionUrl: "/version.txt" } }, pages: { include: ["/"] } });
+  await seedRun(db, "ui-r", { kind: "release-before", env: "stg", shards: ["corp_stg"], configSnapshot: { corp: app }, workflowExecution: "exec-run", triggeredBy: "dev@example.com", ingestShards: ["corp_stg"] });
+  await seedLock(db, "corp_stg", "ui-r", "exec-run");
+  await db.doc("runs/ui-r/shards/corp_stg").set({ status: "prereject", ingest: "ok", error: "bad_version" });
+  const w = world(db, { failPosts: true });
+  assert.equal(await runMode(w.ctx, finalize("ui-r")), 0);
+  assert.equal(await stateOf(db, "ui-r"), "rejected");
+  assert.ok(events(w).includes("mattermost_post_failed"));
+});
+
+emulatorTest("finalize は、run が active でなければ何も書かず投稿もせず、finalize_discarded を出す", async (db) => {
+  await seedFinalizable(db, "daily-20261207-1", { state: "failed" });
+  const w = world(db);
+  assert.equal(await runMode(w.ctx, finalize("daily-20261207-1")), 0);
+  assert.deepEqual(w.posts, []);
+  assert.deepEqual(events(w), ["finalize_discarded"]);
+});
+
+// ---- check-daily ----
+
+const checkDaily: ModeArgs = { mode: "check-daily", execId: "exec-check" };
+
+emulatorTest("check-daily は、止まった run を failed にして投稿し、確かめられない run には lock_check_failed を出し、最後に check_daily_alive を出す", async (db) => {
+  await seedRun(db, "daily-20261206-1", { workflowExecution: "exec-dead" });
+  await seedRun(db, "ops-corp-x", { workflowExecution: "exec-gone" });
+  const w = world(db, { workflows: workflows({ "exec-dead": { kind: "state", state: "FAILED" }, "exec-gone": { kind: "not_found" } }) });
+  await runMode(w.ctx, checkDaily);
+  assert.equal(await stateOf(db, "daily-20261206-1"), "failed");
+  assert.equal(await stateOf(db, "ops-corp-x"), "active");
+  assert.deepEqual(w.posts[0], { to: "channel", message: "毎日の見守り：撮影が途中で止まりました（会社HP）\nrun: daily-20261206-1" });
+  assert.equal(w.logs.find((l) => l.event === "lock_check_failed")?.fields["runId"], "ops-corp-x");
+  assert.equal(events(w).at(-1), "check_daily_alive");
+});
+
+emulatorTest("check-daily は、notify: false のサイトだけが欠けていても、完了確認の欠けを投稿する。投稿が失敗しても daily_overdue は先に出ていて、0 で終わる", async (db) => {
+  const trial = site({ id: "trial", name: "試験", notify: false });
+  const w = world(db, { bundle: { sites: [trial], mattermostUsers: {} } });
+  assert.equal(await runMode(w.ctx, checkDaily), 0);
+  assert.equal(severityOf(w, "daily_overdue"), "ERROR");
+  assert.deepEqual(w.posts, [{ to: "channel", message: "今朝のチェックが完了していません（試験）" }]);
+  const failing = world(db, { failPosts: true, bundle: { sites: [trial], mattermostUsers: {} } });
+  assert.equal(await runMode(failing.ctx, checkDaily), 0);
+  const order = events(failing);
+  assert.ok(order.indexOf("daily_overdue") < order.indexOf("mattermost_post_failed"));
+});
+
+emulatorTest("check-daily は、止まった run の後始末に失敗すれば cleanup_failed と手順の失敗を出して 1 で終わる。orphan の警告でも 1", async (db) => {
+  await seedRun(db, "daily-20261206-1", { workflowExecution: "exec-dead" });
+  const w = world(db, { jobs: jobs(1), workflows: workflows({ "exec-dead": { kind: "state", state: "FAILED" } }) });
+  assert.equal(await runMode(w.ctx, checkDaily), 1);
+  assert.equal(severityOf(w, "cleanup_failed"), "ERROR");
+  assert.deepEqual(w.logs.filter((l) => l.event === "check_daily_step_failed").map((l) => l.fields["step"]), [1]);
+  await db.doc("runs/daily-20261206-1").update({ state: "failed" });
+  await seedRun(db, "daily-20261205-1", { workflowExecution: "exec-dead" });
+  const orphan = world(db, { jobs: jobs(2), workflows: workflows({ "exec-dead": { kind: "state", state: "FAILED" } }) });
+  assert.equal(await runMode(orphan.ctx, checkDaily), 1);
+  assert.equal(severityOf(orphan, "orphan_capture_check_failed"), "ERROR");
+  assert.equal(orphan.logs.some((l) => l.event === "check_daily_step_failed"), false);
+});
+
+emulatorTest("check-daily は、設定を読めなければ確かめられないことを投稿し、残りの手順と check_daily_alive を行って 1 で終わる", async (db) => {
+  await seedRun(db, "daily-20261206-1", { workflowExecution: "exec-dead" });
+  const w = world(db, { bundle: new Error("sites/active を読めません"), workflows: workflows({ "exec-dead": { kind: "state", state: "FAILED" } }) });
+  assert.equal(await runMode(w.ctx, checkDaily), 1);
+  assert.equal(await stateOf(db, "daily-20261206-1"), "failed");
+  assert.deepEqual(w.posts.map((p) => p.message.split("\n")[0]), ["毎日の見守り：撮影が途中で止まりました（会社HP）", "今朝のチェックの完了を確かめられませんでした（設定を読めません）"]);
+  assert.deepEqual(w.logs.filter((l) => l.event === "check_daily_step_failed").map((l) => l.fields["step"]), [3, 4]);
+  assert.equal(events(w).at(-1), "check_daily_alive");
+});
+
+emulatorTest("check-daily は、1 時間以上 finalized の run の集計を送り直して notified にする", async (db) => {
+  await seedRun(db, "daily-20261207-1", { state: "finalized", completedAt: Timestamp.fromDate(new Date("2026-12-07T04:00:00Z")) });
+  await db.doc("runSummaries/daily-20261207-1").set({ perSite: { corp: { captured: 0, unchanged: 3, changed: 0, new: 0, missing: 0, unconfirmed: 0, carried: 0, attention: 0 } }, failedShards: [], offOriginUrlCount: 0, skippedUrlCount: 0, needsDecision: { visual: [], health: [], unconfirmed: [] }, imagesExpireAt: {} });
+  await db.doc("runs/daily-20261207-1/shards/corp_prod").set({ status: "ok", ingest: "ok" });
+  const w = world(db);
+  await runMode(w.ctx, checkDaily);
+  assert.deepEqual(w.posts[0], { to: "channel", message: "昨夜のチェック：会社HP、全 3 件異常なし ✅\nrun: daily-20261207-1" });
+  assert.equal(await stateOf(db, "daily-20261207-1"), "notified");
+});
+
+emulatorTest("check-daily の送り直しで集計の記録が無ければ、notify_resend_error を出して 1 で終わる", async (db) => {
+  await seedRun(db, "daily-20261207-1", { state: "finalized", completedAt: Timestamp.fromDate(new Date("2026-12-07T04:00:00Z")) });
+  const w = world(db);
+  assert.equal(await runMode(w.ctx, checkDaily), 1);
+  assert.equal(severityOf(w, "notify_resend_error"), "ERROR");
+  assert.deepEqual(w.logs.filter((l) => l.event === "check_daily_step_failed").map((l) => l.fields["step"]), [2]);
+});
+
+// ---- unlock ----
+
+const unlockRun = (runId: string): ModeArgs => ({ mode: "unlock", execId: "exec-unlock", target: { kind: "run", runId }, assumeNotFoundEnded: false });
+
+emulatorTest("unlock は、後始末で failed にした run に「止まりました」を投稿し、Mattermost が失敗しても 0 で終わる", async (db) => {
+  await seedRun(db, "daily-20261207-1", { workflowExecution: "exec-dead" });
+  await seedLock(db, "corp_prod", "daily-20261207-1", "exec-dead");
+  const w = world(db, { failPosts: true, workflows: workflows({ "exec-dead": { kind: "state", state: "CANCELLED" } }) });
+  assert.equal(await runMode(w.ctx, unlockRun("daily-20261207-1")), 0);
+  assert.equal(await stateOf(db, "daily-20261207-1"), "failed");
+  assert.deepEqual(events(w).filter((e) => e === "run_failed" || e === "mattermost_post_failed"), ["run_failed", "mattermost_post_failed"]);
+});
+
+emulatorTest("unlock は、集計済みの run ではロックだけを消して投稿しない", async (db) => {
+  await seedRun(db, "daily-20261207-1", { state: "notified" });
+  await seedLock(db, "corp_prod", "daily-20261207-1");
+  const w = world(db);
+  assert.equal(await runMode(w.ctx, unlockRun("daily-20261207-1")), 0);
+  assert.equal((await db.doc("locks/corp_prod").get()).exists, false);
+  assert.deepEqual(w.posts, []);
+});
+
+emulatorTest("unlock は、持ち主が動作中か確かめられなければ何もせず unlock_skipped を出して 0、run が無ければ unlock_nothing を出して 0", async (db) => {
+  await seedRun(db, "daily-20261207-1", { workflowExecution: "exec-live" });
+  await seedRun(db, "daily-20261206-1", { workflowExecution: "exec-gone" });
+  const w = world(db, { workflows: workflows({ "exec-live": { kind: "state", state: "ACTIVE" }, "exec-gone": { kind: "not_found" } }) });
+  assert.equal(await runMode(w.ctx, unlockRun("daily-20261207-1")), 0);
+  assert.equal(await runMode(w.ctx, unlockRun("daily-20261206-1")), 0);
+  assert.equal(await stateOf(db, "daily-20261207-1"), "active");
+  assert.equal(await stateOf(db, "daily-20261206-1"), "active");
+  assert.deepEqual(w.logs.filter((l) => l.event === "unlock_skipped").map((l) => [l.fields["severity"], l.fields["liveness"]]), [["WARNING", "live"], ["WARNING", "unknown"]]);
+  assert.equal(await runMode(w.ctx, unlockRun("nothing")), 0);
+  assert.ok(events(w).includes("unlock_nothing"));
+});
+
+emulatorTest("unlock --sites は、ロックが指していた run について投稿し、ロックの無いサイトは 0、サイトの失敗があれば 1", async (db) => {
+  await seedRun(db, "daily-20261207-1", { workflowExecution: "exec-dead" });
+  await seedLock(db, "corp_prod", "daily-20261207-1", "exec-dead");
+  await db.doc("runs/broken").set({ state: "active" });
+  await seedLock(db, "shop_prod", "broken");
+  const w = world(db, { workflows: workflows({ "exec-dead": { kind: "state", state: "FAILED" } }) });
+  const sites = (siteIds: readonly string[]): ModeArgs => ({ mode: "unlock", execId: "exec-unlock", target: { kind: "sites", siteIds, env: "prod" }, assumeNotFoundEnded: false });
+  assert.equal(await runMode(w.ctx, sites(["corp", "blog"])), 0);
+  assert.deepEqual(w.posts, [{ to: "channel", message: "毎日の見守り：撮影が途中で止まりました（会社HP）\nrun: daily-20261207-1" }]);
+  assert.equal(await runMode(w.ctx, sites(["shop"])), 1);
+  assert.equal(severityOf(w, "cleanup_failed"), "ERROR");
+  assert.equal(w.logs.find((l) => l.event === "cleanup_failed")?.fields["runId"], "broken");
+});
+
+emulatorTest("後始末の後の撮影ジョブの確認に失敗した警告は ERROR で出て、unlock を 1 で終える。ほかの store の警告は WARNING", async (db) => {
+  await seedRun(db, "daily-20261207-1", { workflowExecution: "exec-dead" });
+  const w = world(db, { jobs: jobs(2), workflows: workflows({ "exec-dead": { kind: "state", state: "FAILED" } }) });
+  assert.equal(await runMode(w.ctx, unlockRun("daily-20261207-1")), 1);
+  assert.equal(await stateOf(db, "daily-20261207-1"), "failed");
+  assert.equal(severityOf(w, "orphan_capture_check_failed"), "ERROR");
+  await seedRun(db, "daily-20261208-1", { workflowExecution: "exec-dead", jobExecutions: { corp: "vg-cap-corp-x" } });
+  const plain = world(db, { jobs: { ...jobs(), list: async () => ({ kind: "job_not_found" }) }, workflows: workflows({ "exec-dead": { kind: "state", state: "FAILED" } }) });
+  assert.equal(await runMode(plain.ctx, unlockRun("daily-20261208-1")), 0);
+  assert.equal(severityOf(plain, "job_not_found"), "WARNING");
+});
+
+// ---- cleanup ----
+
+emulatorTest("cleanup は、投稿せずに指定の手順だけを行って 0 で終わる", async (db) => {
+  await seedRun(db, "daily-20261207-1", { workflowExecution: "exec-run" });
+  const w = world(db);
+  assert.equal(await runMode(w.ctx, { mode: "cleanup", runId: "daily-20261207-1", execId: "exec-run", steps: "dedupe" }), 0);
+  assert.equal(await stateOf(db, "daily-20261207-1"), "active");
+  assert.deepEqual(w.posts, []);
+});
+

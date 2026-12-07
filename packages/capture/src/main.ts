@@ -1,19 +1,428 @@
-import { decodePng } from "@vg/shared/diff";
+import { setTimeout as sleep } from "node:timers/promises";
+import { Firestore, Timestamp } from "@google-cloud/firestore";
+import { Storage, type Bucket } from "@google-cloud/storage";
+import { ExecutionsClient } from "@google-cloud/workflows";
+import { Result } from "@praha/byethrow";
+import { GoogleAuth } from "google-auth-library";
 import type { Browser } from "playwright";
+import { z } from "zod";
+import { envSchema, siteSchema, type SitesBundle } from "@vg/shared/config";
+import { decodePng } from "@vg/shared/diff";
+import { runKindSchema } from "@vg/shared/capture-input";
+import { CONFIG_ACTIVE_PATH, configGenerationPath, DEPLOY_LOCK_PATH, shardId, type RejectReason, type RunKind } from "@vg/shared/models";
+import {
+  captureBucketApi, cleanupActiveRuns, cleanupRun, cloudRunJobsApi, finalizeRun, googleAuthRequest, markNotified, missingDailySites, prepareRun, repeatedFailures,
+  resendNotifications, runDocSchema, unlockSites, workflowsApi, type CleanupOutcome, type Deps, type PrepareRequest, type RunDoc,
+} from "@vg/shared/store";
 import { launch } from "./browser.ts";
+import {
+  checkUnconfirmedMessage, notifierFromEnv, overdueMessage, rejectedMessage, shardViewSchema, stoppedMessage, summaryMessage, summaryViewSchema, versionChangedMessage,
+  type Audience, type Log, type Notifier, type RunView, type ShardView,
+} from "./notify.ts";
 
-const MODES = new Set(["prepare", "capture", "ingest", "finalize", "check-daily", "unlock", "cleanup"]);
+const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+// ---- 引数（infra/workflows/vg-run.yaml が渡す形。書式は Workflows の入力検証が見るので、ここでは繰り返さない） ----
+
+export type ModeArgs = Readonly<
+  | { mode: "prepare"; req: PrepareRequest; releaseId?: string; beforeRunId?: string }
+  | { mode: "finalize"; runId: string; execId: string }
+  | { mode: "check-daily"; execId: string }
+  | { mode: "unlock"; execId: string; target: Readonly<{ kind: "run"; runId: string } | { kind: "sites"; siteIds: readonly string[]; env: z.output<typeof envSchema> }>; assumeNotFoundEnded: boolean }
+  | { mode: "cleanup"; runId: string; execId: string; steps: "cancel" | "dedupe"; sites?: readonly string[] }
+>;
+
+const FLAG = "assume-not-found-ended";
+const OPTIONS = {
+  "check-daily": { required: ["exec"], optional: [] },
+  unlock: { required: ["exec"], optional: ["run", "sites", "env", FLAG] },
+  cleanup: { required: ["run", "exec", "steps"], optional: ["sites"] },
+} as const;
+
+function parseOptions(mode: keyof typeof OPTIONS, args: readonly string[]): Result.Result<ReadonlyMap<string, string | true>, string> {
+  const spec = OPTIONS[mode];
+  const known: readonly string[] = [...spec.required, ...spec.optional];
+  const values = new Map<string, string | true>();
+  for (const arg of args) {
+    const m = /^--([a-z-]+)(?:=(.*))?$/s.exec(arg);
+    const [, name, value] = m ?? [];
+    if (name === undefined || !known.includes(name)) return Result.fail(`知らない引数です: ${arg}`);
+    if (values.has(name)) return Result.fail(`--${name} が 2 回あります`);
+    if ((name === FLAG) !== (value === undefined)) return Result.fail(name === FLAG ? `--${FLAG} は値を取りません` : `--${name}=<値> の形で書いてください`);
+    if (value === "") return Result.fail(`--${name} の値が空です`);
+    values.set(name, value ?? true);
+  }
+  const missing = spec.required.filter((n) => !values.has(n));
+  return missing.length > 0 ? Result.fail(`必須の引数がありません: ${missing.map((n) => `--${n}`).join(" ")}`) : Result.succeed(values);
+}
+
+const str = (o: ReadonlyMap<string, string | true>, name: string): string | undefined => {
+  const v = o.get(name);
+  return typeof v === "string" ? v : undefined;
+};
+const sitesOf = (v: string): readonly string[] | undefined => {
+  const sites = v.split(",");
+  return sites.some((s) => s === "") ? undefined : sites;
+};
+const blankToUndefined = (v: string): string | undefined => (v === "_" ? undefined : v);
+
+export function parseModeArgs(mode: string, args: readonly string[]): Result.Result<ModeArgs, string> {
+  switch (mode) {
+    case "prepare": {
+      if (args.length !== 9) return Result.fail(`prepare の引数は 9 個です（${args.length} 個）`);
+      const [kind = "", runId = "", siteId = "", env = "", execId = "", triggeredBy = "", releaseId = "", beforeRunId = "", acceptShrink = ""] = args;
+      const k = runKindSchema.safeParse(kind);
+      const e = envSchema.safeParse(env);
+      if (!k.success) return Result.fail(`知らない種類です: ${kind}`);
+      if (!e.success) return Result.fail(`知らない環境です: ${env}`);
+      if (acceptShrink !== "true" && acceptShrink !== "false") return Result.fail(`acceptShrink は true か false です: ${acceptShrink}`);
+      const site = blankToUndefined(siteId);
+      const release = blankToUndefined(releaseId);
+      const before = blankToUndefined(beforeRunId);
+      return Result.succeed({
+        mode,
+        req: { kind: k.data, runId, env: e.data, execId, triggeredBy, ...(site === undefined ? {} : { siteId: site }), ...(acceptShrink === "true" ? { acceptShrink: true } : {}) },
+        ...(release === undefined ? {} : { releaseId: release }),
+        ...(before === undefined ? {} : { beforeRunId: before }),
+      });
+    }
+    case "finalize": {
+      if (args.length !== 2) return Result.fail(`finalize の引数は 2 個です（${args.length} 個）`);
+      const [runId = "", execId = ""] = args;
+      return Result.succeed({ mode, runId, execId });
+    }
+    case "check-daily":
+      return Result.pipe(parseOptions(mode, args), Result.map((o): ModeArgs => ({ mode, execId: str(o, "exec") ?? "" })));
+    case "unlock":
+      return Result.pipe(parseOptions(mode, args), Result.andThen((o): Result.Result<ModeArgs, string> => {
+        const runId = str(o, "run");
+        const sites = str(o, "sites");
+        const env = str(o, "env");
+        const base = { mode, execId: str(o, "exec") ?? "", assumeNotFoundEnded: o.has(FLAG) } as const;
+        if ((runId === undefined) === (sites === undefined)) return Result.fail("--run か --sites のどちらか一方を指定してください");
+        if (runId !== undefined) return env === undefined ? Result.succeed({ ...base, target: { kind: "run", runId } }) : Result.fail("--run と --env は一緒に使えません");
+        const siteIds = sitesOf(sites ?? "");
+        const e = envSchema.safeParse(env);
+        if (siteIds === undefined) return Result.fail("--sites に空の要素があります");
+        return e.success ? Result.succeed({ ...base, target: { kind: "sites", siteIds, env: e.data } }) : Result.fail("--sites には --env=<stg か prod> が要ります");
+      }));
+    case "cleanup":
+      return Result.pipe(parseOptions(mode, args), Result.andThen((o): Result.Result<ModeArgs, string> => {
+        const steps = str(o, "steps");
+        const sites = str(o, "sites");
+        const siteIds = sites === undefined ? undefined : sitesOf(sites);
+        if (steps !== "cancel" && steps !== "dedupe") return Result.fail(`--steps は cancel か dedupe です: ${steps}`);
+        if (sites !== undefined && siteIds === undefined) return Result.fail("--sites に空の要素があります");
+        return Result.succeed({ mode, runId: str(o, "run") ?? "", execId: str(o, "exec") ?? "", steps, ...(siteIds === undefined ? {} : { sites: siteIds }) });
+      }));
+    default:
+      return Result.fail(`知らないモードです: ${mode}`);
+  }
+}
+
+// ---- モード ----
+
+export type ModeContext = Omit<Deps, "warn"> &
+  Readonly<{
+    log: Log;
+    /** 設定の世代の中身（JSON を読んだだけのもの）。runMode が bundleSchema で検証する */
+    loadBundle: () => Promise<unknown>;
+    notifier: Notifier;
+    /** VG_IMAGE_DIGEST。prepare が run に記録する */
+    imageDigest: string | undefined;
+  }>;
+
+// ロックを外した後も撮影ジョブが本番を撮り続けうる警告。計画 4 章のログ一致のアラートに無いので、check-daily と unlock は 1 で終えて Workflows の失敗として届ける
+const ORPHAN_EVENTS: ReadonlySet<string> = new Set(["orphan_capture_cancel_failed", "orphan_capture_check_failed"]);
+
+const BEFORE_KINDS: ReadonlySet<RunKind> = new Set(["release-before", "update-before"]);
+const audienceOf = (kind: RunKind): Audience => (BEFORE_KINDS.has(kind) ? "person" : "channel");
+
+const deployLockViewSchema = z.object({ holder: z.string(), acquiredAt: z.instanceof(Timestamp) });
+
+const bundleSchema = z.object({ sites: z.array(siteSchema), mattermostUsers: z.record(z.string(), z.string()) });
+export const parseBundle = (raw: unknown): SitesBundle => bundleSchema.parse(raw);
+
+export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number> {
+  let orphan = false;
+  const warn: Deps["warn"] = (event, fields) => {
+    if (ORPHAN_EVENTS.has(event)) orphan = true;
+    ctx.log(event, { severity: ORPHAN_EVENTS.has(event) ? "ERROR" : "WARNING", ...fields });
+  };
+  const deps: Deps = { ...ctx, warn };
+  const { db, log, notifier } = ctx;
+  const loadBundle = async () => parseBundle(await ctx.loadBundle());
+
+  // 失敗で終了コードを変えないのは、送り直さない投稿（§5.7。拒否は画面にも出る）で、ロックを外し終えたモードを処理の誤りに見せないため
+  const send = async (post: string, runId: string | undefined, f: () => Promise<void>): Promise<void> => {
+    await f().catch((e: unknown) => log("mattermost_post_failed", { severity: "ERROR", post, runId, error: messageOf(e) }));
+  };
+  const readRun = async (runId: string): Promise<RunDoc | undefined> => {
+    const snap = await db.collection("runs").doc(runId).get();
+    return snap.exists ? runDocSchema.parse(snap.data()) : undefined;
+  };
+  const viewOf = (run: RunDoc): RunView => ({ kind: run.kind, env: run.env, siteIds: run.siteIds, configSnapshot: run.configSnapshot });
+  const readShards = async (runId: string, ids: readonly string[]): Promise<Readonly<Record<string, ShardView | undefined>>> => {
+    const snaps = await Promise.all(ids.map((id) => db.collection("runs").doc(runId).collection("shards").doc(id).get()));
+    return Object.fromEntries(snaps.map((s, i) => [ids[i], s.exists ? shardViewSchema.parse(s.data()) : undefined]));
+  };
+
+  // 付記を読めないことで拒否の投稿そのものを落とさないよう、読み取りの失敗は付記なし（版は「読めない値」）にする
+  const postRejection = async (runId: string, kind: RunKind, reason: RejectReason, triggeredBy: string, run?: RunDoc): Promise<void> => {
+    const [only] = run?.shards ?? [];
+    const observedVersion =
+      reason === "version_mismatch" && only !== undefined
+        ? await db.collection("runs").doc(runId).collection("shards").doc(only).get().then((d) => shardViewSchema.safeParse(d.data()).data?.observedVersion, () => undefined)
+        : undefined;
+    const lock = reason === "deploying" ? await db.doc(DEPLOY_LOCK_PATH).get().then((d) => deployLockViewSchema.safeParse(d.data()), () => undefined) : undefined;
+    const message = rejectedMessage({
+      runId, kind, reason,
+      ...(observedVersion === undefined ? {} : { observedVersion }),
+      ...(lock?.success === true ? { deployLock: { holder: lock.data.holder, acquiredAt: lock.data.acquiredAt.toDate() } } : {}),
+    });
+    await send("rejected", runId, () => notifier.postTo(triggeredBy, message));
+  };
+
+  /**
+   * 後始末で run を終わりの状態にした（transitioned）側だけが呼ぶ。transitioned は 1 回しか真にならず後から出し直せないので、
+   * run を読めないときも例外にせず finished_post_failed を出して false を返し、残りの run の投稿を止めない
+   */
+  const postFinished = async (runId: string): Promise<boolean> => {
+    const run = await readRun(runId).catch((e: unknown) => {
+      log("finished_post_failed", { severity: "ERROR", runId, error: messageOf(e) });
+      return null;
+    });
+    if (run === null) return false;
+    if (run?.state === "failed") {
+      log("run_failed", { severity: "ERROR", runId, failReason: run.failReason });
+      const message = stoppedMessage(runId, viewOf(run));
+      await send("stopped", runId, () => (run.kind === "daily" ? notifier.postChannel(message) : notifier.postTo(run.triggeredBy, message)));
+    } else if (run?.state === "rejected" && run.rejectReason !== undefined) {
+      await postRejection(runId, run.kind, run.rejectReason, run.triggeredBy, run);
+    }
+    return true;
+  };
+  const transitioned = (o: CleanupOutcome | { kind: string }): boolean => o.kind === "done" && "transitioned" in o && o.transitioned;
+
+  /** 集計の投稿。届かなければ例外（呼び出し側が送り直しを決める） */
+  const sendSummary = async (runId: string, run: RunDoc): Promise<void> => {
+    const summary = summaryViewSchema.parse((await db.collection("runSummaries").doc(runId).get()).data());
+    const audience = audienceOf(run.kind);
+    const message = summaryMessage({ runId, run: viewOf(run), summary, shards: await readShards(runId, run.shards), audience });
+    if (message === undefined) return;
+    await (audience === "channel" ? notifier.postChannel(message) : notifier.postTo(run.triggeredBy, message));
+  };
+
+  try {
+    switch (args.mode) {
+      case "prepare": {
+        const { req } = args;
+        if (ctx.imageDigest === undefined) throw new Error("VG_IMAGE_DIGEST がありません");
+        const result = await prepareRun(deps, req, await loadBundle(), ctx.imageDigest);
+        log("prepare", { runId: result.runId, outcome: result.outcome, state: result.state, rejectReason: result.rejectReason });
+        const rejected = result.outcome === "rejected" || (result.outcome === "created" && result.state === "rejected");
+        if (rejected && result.rejectReason === "lock_check_failed") log("lock_check_failed", { severity: "ERROR", runId: req.runId });
+        if (rejected && result.rejectReason !== undefined) await postRejection(req.runId, req.kind, result.rejectReason, req.triggeredBy);
+        // 古い run の投稿に失敗しても 1 にしないのは、Workflows が新しい run を例外の経路で failed にしてしまうため（finished_post_failed は出る）
+        for (const owner of result.releasedOwners) if (transitioned(owner.outcome)) await postFinished(owner.runId);
+        return 0;
+      }
+      case "finalize": {
+        const { runId } = args;
+        const out = await finalizeRun(deps, runId, args.execId);
+        if (out.kind === "discarded") {
+          log("finalize_discarded", { runId, state: out.state });
+          return 0;
+        }
+        const run = await readRun(runId);
+        if (run === undefined) throw new Error(`runs/${runId} がありません`);
+        if (out.kind === "rejected") {
+          await postRejection(runId, run.kind, out.rejectReason, run.triggeredBy, run);
+          return 0;
+        }
+        for (const shard of out.shardFailed) log("shard_failed", { severity: "ERROR", runId, shard });
+        for (const shard of out.lockCheckFailed) log("lock_check_failed", { severity: "ERROR", runId, shard });
+        if (out.versionChanged.length > 0 && audienceOf(run.kind) === "channel") {
+          const sites = run.siteIds.filter((s) => out.versionChanged.includes(shardId(s, run.env)));
+          await send("version_changed", runId, () => notifier.postTo(run.triggeredBy, versionChangedMessage(runId, viewOf(run), sites)));
+        }
+        const sent = await sendSummary(runId, run).then(
+          () => true,
+          (e: unknown) => {
+            log("mattermost_post_failed", { severity: "ERROR", post: "summary", runId, error: messageOf(e) });
+            return false;
+          },
+        );
+        if (sent) await markNotified(deps, runId);
+        return 0;
+      }
+      case "check-daily":
+        return await checkDaily(args.execId);
+      case "unlock":
+        return await unlock(args);
+      case "cleanup": {
+        const out = await cleanupRun(deps, { runId: args.runId, execId: args.execId, steps: args.steps, ...(args.sites === undefined ? {} : { sites: args.sites }) });
+        log("cleanup", { runId: args.runId, steps: args.steps, outcome: out.kind });
+        return 0;
+      }
+    }
+  } catch (e) {
+    log("mode_failed", { severity: "ERROR", mode: args.mode, error: messageOf(e) });
+    return 1;
+  }
+
+  async function checkDaily(execId: string): Promise<number> {
+    let failed = false;
+    const step = async (n: number, f: () => Promise<boolean>): Promise<void> => {
+      const ok = await f().catch((e: unknown) => {
+        log("check_daily_step_failed", { severity: "ERROR", step: n, error: messageOf(e) });
+        return undefined;
+      });
+      if (ok === false) log("check_daily_step_failed", { severity: "ERROR", step: n });
+      if (ok !== true) failed = true;
+    };
+
+    await step(1, async () => {
+      let ok = true;
+      for (const r of await cleanupActiveRuns(deps, execId)) {
+        if ("error" in r) {
+          log("cleanup_failed", { severity: "ERROR", runId: r.runId, error: r.error });
+          ok = false;
+        } else if (r.outcome.kind === "unknown") {
+          log("lock_check_failed", { severity: "ERROR", runId: r.runId, reason: r.outcome.reason });
+        } else if (transitioned(r.outcome) && !(await postFinished(r.runId))) {
+          ok = false;
+        }
+      }
+      return ok;
+    });
+    await step(2, async () => {
+      let ok = true;
+      for (const r of await resendNotifications(deps, sendSummary)) {
+        if (r.result === "failed" || r.result === "gave_up") log("mattermost_post_failed", { severity: "ERROR", post: "summary", runId: r.runId, result: r.result, error: r.error });
+        if (r.result === "error") {
+          log("notify_resend_error", { severity: "ERROR", runId: r.runId, error: r.error });
+          ok = false;
+        }
+      }
+      return ok;
+    });
+    await step(3, async () => {
+      const sites = await loadBundle().catch(async (e: unknown) => {
+        await send("check_unconfirmed", undefined, () => notifier.postChannel(checkUnconfirmedMessage()));
+        throw e;
+      });
+      const missing = await missingDailySites(deps, sites.sites);
+      if (missing.length > 0) {
+        log("daily_overdue", { severity: "ERROR", siteIds: missing });
+        const names = missing.map((id) => sites.sites.find((s) => s.id === id)?.name ?? id);
+        await send("overdue", undefined, () => notifier.postChannel(overdueMessage(names)));
+      }
+      return true;
+    });
+    await step(4, async () => {
+      const repeated = await repeatedFailures(deps, (await loadBundle()).sites);
+      for (const siteId of repeated.sitemapFailed) log("sitemap_failed_repeated", { severity: "ERROR", siteId });
+      for (const { siteId, roleId } of repeated.loginFailed) log("login_failed_repeated", { severity: "ERROR", siteId, roleId });
+      return true;
+    });
+    log("check_daily_alive", {});
+    return failed || orphan ? 1 : 0;
+  }
+
+  async function unlock(a: Extract<ModeArgs, { mode: "unlock" }>): Promise<number> {
+    const skipped = (runId: string | undefined, o: CleanupOutcome) => {
+      if (o.kind === "live" || o.kind === "unknown") log("unlock_skipped", { severity: "WARNING", runId, liveness: o.kind, ...(o.kind === "unknown" ? { reason: o.reason } : {}) });
+    };
+    if (a.target.kind === "run") {
+      const { runId } = a.target;
+      const out = await cleanupRun(deps, { runId, execId: a.execId, steps: "all", assumeNotFoundEnded: a.assumeNotFoundEnded });
+      if (out.kind === "missing") log("unlock_nothing", { runId });
+      const posted = transitioned(out) ? await postFinished(runId) : true;
+      skipped(runId, out);
+      return orphan || !posted ? 1 : 0;
+    }
+    let failed = false;
+    for (const r of await unlockSites(deps, { siteIds: a.target.siteIds, env: a.target.env, execId: a.execId, assumeNotFoundEnded: a.assumeNotFoundEnded })) {
+      log("unlock_site", { siteId: r.siteId, runId: r.runId, outcome: r.outcome.kind });
+      if (r.outcome.kind === "error") {
+        log("cleanup_failed", { severity: "ERROR", siteId: r.siteId, runId: r.runId, error: r.outcome.message });
+        failed = true;
+      } else {
+        if (r.outcome.kind === "live" || r.outcome.kind === "unknown") skipped(r.runId, r.outcome);
+        if (transitioned(r.outcome) && r.runId !== undefined && !(await postFinished(r.runId))) failed = true;
+      }
+    }
+    return failed || orphan ? 1 : 0;
+  }
+}
+
+// ---- 本物の依存 ----
+
+const REGION = "asia-northeast1";
+const WORKFLOW = "vg-run";
+
+/** Cloud Run は JSON 1 行の severity を重大度として読む */
+export const jsonLog: Log = (event, fields) => {
+  const { severity = "INFO", ...rest } = fields;
+  process.stdout.write(`${JSON.stringify({ severity, event, ...rest })}\n`);
+};
+
+// 世代の名前を検証するのは、sites/active の中身でパスを組み立てるため
+const generationNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/);
+async function loadActiveBundle(bucket: Bucket): Promise<unknown> {
+  const [active] = await bucket.file(CONFIG_ACTIVE_PATH).download();
+  const name = generationNameSchema.parse(active.toString("utf8").trim());
+  const [bytes] = await bucket.file(configGenerationPath(name)).download();
+  return JSON.parse(bytes.toString("utf8"));
+}
+
+async function realContext(): Promise<ModeContext & Readonly<{ close: () => Promise<void> }>> {
+  const auth = new GoogleAuth({ scopes: ["https://www.googleapis.com/auth/cloud-platform"] });
+  const project = await auth.getProjectId();
+  const db = new Firestore({ projectId: project });
+  const storage = new Storage({ projectId: project });
+  const where = { project, location: REGION };
+  let bundle: Promise<unknown> | undefined;
+  const loadBundle = () => (bundle ??= loadActiveBundle(storage.bucket(`${project}-config`)));
+  return {
+    db,
+    workflows: workflowsApi({ ...where, workflow: WORKFLOW }, new ExecutionsClient()),
+    jobs: cloudRunJobsApi(where, googleAuthRequest(await auth.getClient())),
+    capture: captureBucketApi(storage.bucket(`${project}-capture`)),
+    now: () => new Date(),
+    sleep: (ms) => sleep(ms),
+    log: jsonLog,
+    loadBundle,
+    notifier: notifierFromEnv(process.env, { log: jsonLog, loadUsers: async () => parseBundle(await loadBundle()).mattermostUsers }),
+    imageDigest: process.env["VG_IMAGE_DIGEST"] || undefined,
+    close: () => db.terminate(),
+  };
+}
+
+// ---- 入口 ----
+
+const UNWIRED = new Set(["capture", "ingest"]);
+const MODES = new Set(["prepare", "finalize", "check-daily", "unlock", "cleanup", ...UNWIRED]);
 const USAGE = `使い方: node packages/capture/src/main.ts <${[...MODES].join("|")}> [引数...]
        node packages/capture/src/main.ts --self-check   Chromium を sandbox 付きで起動して 1 枚撮る`;
 
-const [mode] = process.argv.slice(2);
-if (mode === "--self-check") await selfCheck();
-else if (mode !== undefined && MODES.has(mode)) {
-  console.error(`${mode} はまだ実装していません`);
-  process.exitCode = 1;
-} else {
-  console.error(USAGE);
-  process.exitCode = 2;
+if (import.meta.main) {
+  const [mode, ...rest] = process.argv.slice(2);
+  if (mode === "--self-check") await selfCheck();
+  else if (mode !== undefined && UNWIRED.has(mode)) {
+    console.error(`${mode} はまだ実装していません`);
+    process.exitCode = 1;
+  } else {
+    const parsed = parseModeArgs(mode ?? "", rest);
+    if (Result.isFailure(parsed)) {
+      console.error(mode !== undefined && MODES.has(mode) ? `${parsed.error}\n${USAGE}` : USAGE);
+      process.exitCode = 2;
+    } else {
+      const ctx = await realContext();
+      process.exitCode = await runMode(ctx, parsed.value).finally(() => ctx.close());
+    }
+  }
 }
 
 // ネットワークに出ないページを撮るのは、vg-ops の疎通確認（デプロイの手順）が外のサイトの状態に左右されないため

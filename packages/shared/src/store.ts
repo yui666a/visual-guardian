@@ -449,6 +449,8 @@ async function cancelOrphanCaptures(deps: Deps, runId: string, run: RunDoc): Pro
 
 export type UnlockSiteOutcome = Readonly<{
   siteId: string;
+  /** そのサイトのロックが指していた run。後始末が終わりの状態にした run に、呼び出し側が投稿するため */
+  runId?: string;
   outcome: CleanupOutcome | { kind: "no_lock" } | { kind: "orphan_lock_deleted" } | { kind: "lock_changed" } | { kind: "error"; message: string };
 }>;
 
@@ -459,8 +461,8 @@ export async function unlockSites(
 ): Promise<readonly UnlockSiteOutcome[]> {
   const outcomes: UnlockSiteOutcome[] = [];
   for (const siteId of input.siteIds) {
-    const outcome = await unlockSite(deps, siteId, input).catch((e: unknown) => ({ kind: "error", message: messageOf(e) }) as const);
-    outcomes.push({ siteId, outcome });
+    const result = await unlockSite(deps, siteId, input).catch((e: unknown) => ({ outcome: { kind: "error", message: messageOf(e) } }) as const);
+    outcomes.push({ siteId, ...result });
   }
   return outcomes;
 }
@@ -469,19 +471,24 @@ async function unlockSite(
   deps: Deps,
   siteId: string,
   input: Readonly<{ env: Env; execId: string; assumeNotFoundEnded?: boolean }>,
-): Promise<UnlockSiteOutcome["outcome"]> {
+): Promise<Omit<UnlockSiteOutcome, "siteId">> {
   const ref = lockRef(deps.db, siteId, input.env);
   const lock = parseDoc(lockDocSchema, await ref.get());
-  if (lock === undefined) return { kind: "no_lock" };
-  const outcome = await cleanupRun(deps, { runId: lock.runId, execId: input.execId, steps: "all", assumeNotFoundEnded: input.assumeNotFoundEnded });
-  if (outcome.kind !== "missing") return outcome;
-  const deleted = await deps.db.runTransaction(async (tx) => {
-    const current = parseDoc(lockDocSchema, await tx.get(ref));
-    const orphan = current?.runId === lock.runId && !(await tx.get(runRef(deps.db, lock.runId))).exists;
-    if (orphan) tx.delete(ref);
-    return orphan;
-  });
-  return deleted ? { kind: "orphan_lock_deleted" } : { kind: "lock_changed" };
+  if (lock === undefined) return { outcome: { kind: "no_lock" } };
+  const runId = lock.runId;
+  try {
+    const outcome = await cleanupRun(deps, { runId, execId: input.execId, steps: "all", assumeNotFoundEnded: input.assumeNotFoundEnded });
+    if (outcome.kind !== "missing") return { runId, outcome };
+    const deleted = await deps.db.runTransaction(async (tx) => {
+      const current = parseDoc(lockDocSchema, await tx.get(ref));
+      const orphan = current?.runId === lock.runId && !(await tx.get(runRef(deps.db, lock.runId))).exists;
+      if (orphan) tx.delete(ref);
+      return orphan;
+    });
+    return { runId, outcome: deleted ? { kind: "orphan_lock_deleted" } : { kind: "lock_changed" } };
+  } catch (e) {
+    return { runId, outcome: { kind: "error", message: messageOf(e) } };
+  }
 }
 
 // ---- prepare: 対象の決定と、基準画像がある URL ----
