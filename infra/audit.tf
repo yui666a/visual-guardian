@@ -8,8 +8,9 @@ resource "google_logging_project_bucket_config" "audit" {
 }
 
 locals {
-  # vg-ingest・撮影ジョブを入れないのは、信頼しないページや撮影の出力を扱い、同じ event の行を stdout に出しうるため
-  audit_app = "(jsonPayload.event=\"approval\" OR jsonPayload.event=\"deployment\") AND ((resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${google_cloud_run_v2_service.web.name}\") OR (resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"${google_cloud_run_v2_job.jobs["vg-ops"].name}\"))"
+  # vg-ingest・撮影ジョブを入れないのは、信頼しないページや撮影の出力を扱い、同じ event の行を stdout に出しうるため。
+  # 名前をリソースの属性から取らないのは、vg-web と vg-ops を sink の後に新しい版にする依存（run.tf）と循環するため
+  audit_app = "(jsonPayload.event=\"approval\" OR jsonPayload.event=\"deployment\") AND ((resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${local.web_name}\") OR (resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"vg-ops\"))"
   # vg-tf-admin に限らないのは、owner は別の SA の tokenCreator を自分に付けてから借りられるため。logName をプロジェクト番号で書かないのは、保存される logName はプロジェクト ID で、番号では一致しないため。
   # 廃止予定の IAM API の signJwt・signBlob を条件に入れないのは、IAM の監査ログのページがこの 2 つを監査ログを出さないメソッドに挙げているため（https://docs.cloud.google.com/iam/docs/audit-logging ）
   audit_sa_use = "logName=\"projects/${var.project_id}/logs/cloudaudit.googleapis.com%2Fdata_access\" AND protoPayload.serviceName=\"iamcredentials.googleapis.com\""

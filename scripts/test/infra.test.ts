@@ -16,9 +16,14 @@ test("監査ログの sink は、vg-web と vg-ops の承認・デプロイ記�
   assert.match(audit, /^\s*filter\s*=\s*"\(\$\{local\.audit_app\}\) OR \(\$\{local\.audit_sa_use\}\)"$/m);
   const app =
     '(jsonPayload.event=\\"approval\\" OR jsonPayload.event=\\"deployment\\") AND ' +
-    '((resource.type=\\"cloud_run_revision\\" AND resource.labels.service_name=\\"${google_cloud_run_v2_service.web.name}\\") OR ' +
-    '(resource.type=\\"cloud_run_job\\" AND resource.labels.job_name=\\"${google_cloud_run_v2_job.jobs["vg-ops"].name}\\"))';
+    '((resource.type=\\"cloud_run_revision\\" AND resource.labels.service_name=\\"${local.web_name}\\") OR ' +
+    '(resource.type=\\"cloud_run_job\\" AND resource.labels.job_name=\\"vg-ops\\"))';
   assert.match(audit, new RegExp(`^\\s*audit_app\\s*=\\s*"${escape(app)}"$`, "m"));
+  const run = tf("run.tf");
+  assert.match(run, /^\s*web_name\s*=\s*"vg-web"$/m);
+  assert.match(block(run, 'resource "google_cloud_run_v2_service" "web"'), /^\s*name\s*=\s*local\.web_name$/m);
+  assert.match(run, /^\s*"vg-ops" = \{/m);
+  assert.match(block(run, 'resource "google_cloud_run_v2_job" "jobs"'), /^\s*name\s*=\s*each\.key$/m);
   const saUse =
     'logName=\\"projects/${var.project_id}/logs/cloudaudit.googleapis.com%2Fdata_access\\" AND ' +
     'protoPayload.serviceName=\\"iamcredentials.googleapis.com\\"';
@@ -87,4 +92,38 @@ test("capture の managed folder の前の _member は、destroy せずに state
       new RegExp(`removed \\{\\s*from = google_storage_managed_folder_iam_member\\.${name}\\s*lifecycle \\{\\s*destroy = false\\s*\\}\\s*\\}`),
     );
   }
+});
+
+test("監査ログのバケットは 400 日の保持でロックし、sink の宛先にする", () => {
+  const audit = tf("audit.tf");
+  const bucket = block(audit, 'resource "google_logging_project_bucket_config" "audit"');
+  assert.match(bucket, /retention_days\s*=\s*400\b/);
+  assert.match(bucket, /locked\s*=\s*true\b/);
+  const sink = block(audit, 'resource "google_logging_project_sink" "audit"');
+  assert.match(sink, /destination\s*=\s*"logging\.googleapis\.com\/\$\{google_logging_project_bucket_config\.audit\.id\}"/);
+});
+
+test("vg-web の IAP のポリシーは、Terraform が作る vg-web のサービスを名前で指す", () => {
+  const web = block(tf("iam.tf"), 'resource "google_iap_web_cloud_run_service_iam_policy" "web"');
+  assert.match(web, /cloud_run_service_name\s*=\s*google_cloud_run_v2_service\.web\.name/);
+});
+
+test("承認・デプロイ記録を出す vg-web と Job は、監査ログの sink ができてから新しい版にする", () => {
+  const run = tf("run.tf");
+  for (const header of ['resource "google_cloud_run_v2_job" "jobs"', 'resource "google_cloud_run_v2_service" "web"']) {
+    assert.match(block(run, header), /^\s*depends_on\s*=\s*\[[^\]]*google_logging_project_sink\.audit[^\]]*\]/m);
+  }
+});
+
+test("vg-web の IAP の JWT の audience は、プロジェクト番号・リージョン・サービス名で組み立てる", () => {
+  assert.match(
+    block(tf("run.tf"), 'resource "google_cloud_run_v2_service" "web"'),
+    /name\s*=\s*"VG_IAP_AUDIENCE"\s*value\s*=\s*"\/projects\/\$\{local\.project_number\}\/locations\/\$\{local\.region\}\/services\/\$\{local\.web_name\}"/,
+  );
+});
+
+test("利用者のグループは group: で始まる値だけを受け付け、既定値を持たない", () => {
+  const variable = block(tf("variables.tf"), 'variable "users_group"');
+  assert.match(variable, /condition\s*=\s*startswith\(var\.users_group, "group:"\)/);
+  assert.doesNotMatch(variable, /^\s*default\s*=/m);
 });

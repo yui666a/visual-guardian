@@ -83,8 +83,9 @@ resource "google_cloud_run_v2_job" "jobs" {
     }
   }
 
-  # Cloud Run は作成のときに参照するシークレットへの権限を確かめる。付与は名前で指すので、依存を書かないと並行して作られる
-  depends_on = [google_secret_manager_secret_iam_member.token_ops, google_project_service.apis]
+  # Cloud Run は作成のときに参照するシークレットへの権限を確かめる。付与は名前で指すので、依存を書かないと並行して作られる。
+  # sink に依存させないと、承認・デプロイ記録を出す新しい版が sink より先に動き、その行が監査ログのバケットに入らない
+  depends_on = [google_secret_manager_secret_iam_member.token_ops, google_project_service.apis, google_logging_project_sink.audit]
 }
 
 resource "google_cloud_run_v2_service" "web" {
@@ -130,5 +131,6 @@ resource "google_cloud_run_v2_service" "web" {
     }
   }
 
-  depends_on = [google_secret_manager_secret_iam_member.token_web, google_project_service.apis]
+  # sink に依存させないと、承認・デプロイ記録を出す新しい版が sink より先に動き、その行が監査ログのバケットに入らない
+  depends_on = [google_secret_manager_secret_iam_member.token_web, google_project_service.apis, google_logging_project_sink.audit]
 }
