@@ -521,8 +521,8 @@ export type CaptureJobArgs = Readonly<{
   openSink: (outDir: string) => Sink;
   /** この時刻（epoch ms）を過ぎたら、撮っていない URL を timeout にして閉じる。 */
   deadline: number;
-  /** 出力先への 1 回の書き込みにかかりうる最長の時間。締め切りのこれだけ前からは画像を書かない（GCS が詰まっても余白にはみ出さないため）。 */
-  writeLimitMs?: number;
+  /** 出力先への 1 回の書き込み（Sink.put）にかかりうる最長の時間。締め切りのこれだけ前からは画像を書かない（GCS が詰まっても余白にはみ出さないため）。 */
+  writeLimitMs: number;
   log: JobLog;
   fetcher?: Fetcher;
   launchBrowser?: () => Promise<Browser>;
@@ -690,6 +690,8 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
 
   let started = 0;
   let finished = 0;
+  // 締め切りで timeout にしたページを 1 つ以上持つ URL の数
+  let timedOutUrls = 0;
   const browser = await (a.launchBrowser ?? launch)();
   try {
     const contexts = new Map<Viewport, { context: BrowserContext; log: NetLog }>();
@@ -703,20 +705,21 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
       work.catch(() => {});
       const done = await Promise.race([work, limit.promise]).finally(limit.cancel);
       if ("kind" in done) {
-        a.log("task_deadline", { timedOutUrls: urls.selected.length - i });
+        timedOutUrls = urls.selected.length - i;
         timeoutFrom(i);
         break;
       }
-      let pastDeadline = false;
+      // 締め切りの、書き込み 1 回の最長の時間だけ前からは画像を書かない。余白の 10 分は requests.ndjson と manifest.json の書き込みに残す
+      const tooLateToWrite = () => Date.now() >= a.deadline - a.writeLimitMs;
+      let skippedImage = false;
       for (const shot of done) {
-        // 締め切りの、書き込み 1 回の最長の時間だけ前からは画像を書かない。余白の 10 分は requests.ndjson と manifest.json の書き込みに残す
-        pastDeadline ||= Date.now() >= a.deadline - (a.writeLimitMs ?? 0);
-        if (pastDeadline) {
+        let reason = unconfirmedReason(shot);
+        let error = shot.error;
+        // 書き込みの要らない結果（404・off_origin など）は、締め切りの近くでも撮れた結果として残す
+        if (pageHasImage(reason) && "image" in shot && (skippedImage ||= tooLateToWrite())) {
           addPage(url, shot.viewport, { unconfirmedReason: "timeout" }, EMPTY_LISTS);
           continue;
         }
-        let reason = unconfirmedReason(shot);
-        let error = shot.error;
         if (pageHasImage(reason) && "image" in shot) {
           // 1 枚の書き込みの失敗でシャード全体を「撮影ジョブの失敗」にせず、そのページだけを画像の無い page_error にする
           const put = await sink.put(captureImagePath("", { pageKey: pageKey(url), role: ANON_ROLE, viewport: shot.viewport }), shot.image, "image/png")
@@ -733,18 +736,18 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
           ...(error !== undefined ? { error: truncateText(error, TEXT_MAX.pageError) } : {}),
         }, pageLists(shot, site));
       }
-      if ((pastDeadline || Date.now() >= a.deadline - (a.writeLimitMs ?? 0)) && i + 1 < urls.selected.length) {
-        a.log("task_deadline", { timedOutUrls: urls.selected.length - i - 1 });
+      if (skippedImage || tooLateToWrite()) {
+        timedOutUrls = (skippedImage ? 1 : 0) + urls.selected.length - i - 1;
         timeoutFrom(i + 1);
         break;
       }
-      if (pastDeadline) a.log("task_deadline", { timedOutUrls: 0 });
     }
     finished = performance.now();
   } finally {
     await browser.close().catch(() => {});
   }
   const shootSeconds = (finished - started) / 1000;
+  if (timedOutUrls > 0) a.log("task_deadline", { timedOutUrls });
 
   await sink.put("requests.ndjson", requests.text(), "application/x-ndjson");
   await writeManifest({

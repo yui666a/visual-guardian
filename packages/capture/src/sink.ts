@@ -15,9 +15,9 @@ export type GcsBucket = {
   };
 };
 
-/** GCS の 1 回の要求と、再試行を合わせた合計の上限。撮影ジョブは、締め切りのこの合計だけ前からは画像を書かない。 */
+/** GCS の 1 回の要求の上限と、put 1 回（再試行と 412 の後の確認を合わせて）の上限。撮影ジョブは、締め切りの put 1 回の上限だけ前からは画像を書かない。 */
 export const GCS_REQUEST_TIMEOUT_MS = 60_000;
-export const GCS_TOTAL_TIMEOUT_MS = 240_000;
+export const GCS_PUT_LIMIT_MS = 240_000;
 
 /** 手元のフォルダに書く（手元の確認とテスト用）。 */
 export function localSink(dir: string): Sink {
@@ -37,18 +37,28 @@ const isPreconditionFailed = (e: unknown) => typeof e === "object" && e !== null
  * 412（既にある）のときは、既にあるものの MD5 が同じなら成功にする。クライアントの再試行より前の要求で作れていた場合に 412 になるため。
  * 中身が違えば失敗にする（同じ名前を 2 回書く誤りで、先に書いた画像が黙って残らないように）。
  */
-export function gcsSink(bucket: GcsBucket, prefix: string): Sink {
+export function gcsSink(bucket: GcsBucket, prefix: string, limitMs = GCS_PUT_LIMIT_MS): Sink {
   if (!prefix.endsWith("/")) throw new Error(`出力先の prefix は / で終えてください: ${prefix}`);
+  const write = async (name: string, data: Buffer | string, contentType: string) => {
+    const file = bucket.file(`${prefix}${name}`);
+    try {
+      await file.save(data, { contentType, resumable: false, preconditionOpts: { ifGenerationMatch: 0 } });
+    } catch (e) {
+      if (!isPreconditionFailed(e)) throw e;
+      const [existing] = await file.getMetadata();
+      if (existing.md5Hash !== createHash("md5").update(data).digest("base64")) throw new Error(`${prefix}${name} は既に別の中身で作られています`, { cause: e });
+    }
+  };
   return {
+    // ライブラリの再試行の上限は、再試行するかを決めるときにしか見られず、送信中の要求や 412 の後の確認は止めないので、put の全体を壁時計で打ち切る
     async put(name, data, contentType) {
-      const file = bucket.file(`${prefix}${name}`);
-      try {
-        await file.save(data, { contentType, resumable: false, preconditionOpts: { ifGenerationMatch: 0 } });
-      } catch (e) {
-        if (!isPreconditionFailed(e)) throw e;
-        const [existing] = await file.getMetadata();
-        if (existing.md5Hash !== createHash("md5").update(data).digest("base64")) throw new Error(`${prefix}${name} は既に別の中身で作られています`, { cause: e });
-      }
+      const work = write(name, data, contentType);
+      work.catch(() => {});
+      let timer: NodeJS.Timeout | undefined;
+      const expired = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${prefix}${name} の書き込みが ${limitMs}ms で終わりませんでした`)), limitMs);
+      });
+      await Promise.race([work, expired]).finally(() => clearTimeout(timer));
     },
   };
 }

@@ -73,7 +73,7 @@ async function run(o: Overrides = {}, extra: Partial<CaptureJobArgs> = {}, wrapS
   const result = await runCaptureJob({
     runId: "daily-20260101-1", siteId: "t", execution: EXEC, imageDigest: DIGEST, config: config(o),
     openSink: (outDir) => wrapSink(localSink(join(dir, outDir))), deadline: Date.now() + 10 * 60_000,
-    log: (event, fields) => events.push({ event, fields }), ...extra,
+    log: (event, fields) => events.push({ event, fields }), ...extra, writeLimitMs: extra.writeLimitMs ?? 0,
   });
   const out = join(dir, "t/out/runs/daily-20260101-1", EXEC, "t_prod");
   const files = await readdir(out).catch(() => [] as string[]);
@@ -142,7 +142,7 @@ test("撮影中に task の締め切りが来たら、撮影中と残りの URL 
     ["/a", "desktop", undefined], ["/a", "mobile", undefined],
     ["/stuck", "desktop", "timeout"], ["/stuck", "mobile", "timeout"], ["/b", "desktop", "timeout"], ["/b", "mobile", "timeout"],
   ]);
-  assert.ok(events.some((e) => e.event === "task_deadline"));
+  assert.deepEqual(events.filter((e) => e.event === "task_deadline").map((e) => e.fields), [{ timedOutUrls: 2 }]);
 });
 
 test("再試行で撮れたページは画像を 1 枚だけ書き、5xx が続くページは http_5xx、別の origin へ移るページは off_origin にする", async () => {
@@ -243,7 +243,7 @@ test("撮影中にブラウザが落ちたら、manifest.json を書かずに例
   t.after(() => { crashOnStuck = undefined; });
   await assert.rejects(runCaptureJob({
     runId: "daily-20260101-1", siteId: "t", execution: EXEC, imageDigest: DIGEST, config: config({ site: { pages: { include: ["/a", "/stuck"] } } }),
-    openSink: (outDir) => localSink(join(dir, outDir)), deadline: Date.now() + 10 * 60_000, log: () => {},
+    openSink: (outDir) => localSink(join(dir, outDir)), deadline: Date.now() + 10 * 60_000, writeLimitMs: 0, log: () => {},
     limits: { settleMs: 60_000 }, launchBrowser: async () => browser,
   }), /ブラウザが落ちました/);
   const out = join(dir, "t/out/runs/daily-20260101-1", EXEC, "t_prod");
@@ -275,7 +275,8 @@ test("画像を書いている途中で締め切りを過ぎたら、残りの�
       }
     },
   });
-  const { manifest, files } = await run({ site: { pages: { include: ["/a", "/b"] }, viewports: ["desktop", "mobile"] } }, { deadline }, stallAfterFirst);
+  const { manifest, files, events } = await run({ site: { pages: { include: ["/a", "/b"] }, viewports: ["desktop", "mobile"] } }, { deadline }, stallAfterFirst);
+  assert.deepEqual(events.filter((e) => e.event === "task_deadline").map((e) => e.fields), [{ timedOutUrls: 2 }]);
   const pages = okPages(manifest);
   assert.deepEqual(pages.map((p) => [new URL(p.url).pathname, p.viewport, p.unconfirmedReason]), [
     ["/a", "desktop", undefined], ["/a", "mobile", "timeout"], ["/b", "desktop", "timeout"], ["/b", "mobile", "timeout"],
@@ -287,5 +288,14 @@ test("締め切りまでの残りが書き込み 1 回の最長の時間より�
   const { manifest, files, events } = await run({ site: { pages: { include: ["/a", "/b"] } } }, { deadline: Date.now() + 30_000, writeLimitMs: 60_000 });
   assert.deepEqual(okPages(manifest).map((p) => [new URL(p.url).pathname, p.unconfirmedReason]), [["/a", "timeout"], ["/b", "timeout"]]);
   assert.deepEqual(files, ["manifest.json", "requests.ndjson"]);
+  assert.deepEqual(events.filter((e) => e.event === "task_deadline").map((e) => e.fields), [{ timedOutUrls: 2 }], "/a（画像を書かなかった）と /b");
+});
+
+test("締め切りが近くても、撮れた書き込みの要らない結果（404 など）は timeout にせずに残し、その後の URL は撮らずに timeout にする", { timeout: 60_000 }, async () => {
+  const { manifest, events } = await run({ site: { pages: { include: ["/missing", "/forbidden"] }, viewports: ["desktop", "mobile"] } }, { deadline: Date.now() + 30_000, writeLimitMs: 60_000 });
+  // 撮れた URL の結果は残し、その後の URL は画像を書けないので撮らずに timeout にする
+  assert.deepEqual(okPages(manifest).map((p) => [new URL(p.url).pathname, p.viewport, p.unconfirmedReason]), [
+    ["/missing", "desktop", "http_4xx"], ["/missing", "mobile", "http_4xx"], ["/forbidden", "desktop", "timeout"], ["/forbidden", "mobile", "timeout"],
+  ]);
   assert.deepEqual(events.filter((e) => e.event === "task_deadline").map((e) => e.fields), [{ timedOutUrls: 1 }]);
 });

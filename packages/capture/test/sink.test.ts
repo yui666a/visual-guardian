@@ -73,3 +73,10 @@ test("config.json は指定した世代だけを読み、世代でない値（�
   }
   assert.equal(calls.length, 1);
 });
+
+test("GCS の put は、ライブラリの再試行や 412 の後の確認が長引いても、上限の時間で失敗にする", async () => {
+  const hang = fakeBucket(() => new Promise(() => {}));
+  const t0 = Date.now();
+  await assert.rejects(gcsSink(hang.bucket, "p/", 200).put("a.png", "x", "image/png"), /200ms で終わりませんでした/);
+  assert.ok(Date.now() - t0 < 2_000);
+});
