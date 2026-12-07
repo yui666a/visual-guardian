@@ -330,7 +330,7 @@ gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-1234
 
 #### 毎朝の完了確認を手で起動する
 
-`vg-check-daily` が動く P4 までは、手で起動します。止まった run の失敗の記録とロックの解放、送れなかった通知の送り直し、今日の結果が揃っているかの確認を行います。
+`vg-check-daily` が動く P4 までは、手で起動します。止まった run の失敗の記録とロックの解放、送れなかった集計の通知の送り直し、今日の結果が揃っているかの確認を行います。
 
 ```sh
 gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-123456 \
@@ -361,7 +361,7 @@ node packages/capture/src/ops.ts dev-adopt --project vg-example-123456 \
 | `shard_failed` | 撮影ジョブが落ちたか、出力を取り込めなかったシャードがある（取り込みも出す） | 結果画面とそのシャードの取り込みのログ |
 | `lock_check_failed` | ロックの持ち主の Workflows の実行の状態を確かめられなかった。check-daily では後始末をしなかった run（`runId` 付き）、prepare では拒否した要求、finalize では撮らなかったシャード（`shard` 付き）。手動の unlock はこの event を出さず、`unlock_skipped` を出す | `reason` を、上の「unlock の結果を読む」の `unknown` と同じく読む。prepare・finalize のものは、時間をおいて撮り直す（`ops-` のキー）か、続くなら Workflows API の障害を疑う |
 | `daily_overdue` | 今日の毎日の見守りが揃っていない | その日の `vg-run` の実行と、上の「`vg-run` の失敗を見る」 |
-| `mattermost_post_failed` | Mattermost への投稿に失敗した。集計は 1 時間後から完了確認が 3 回まで送り直す（`vg-check-daily` が動く P4 までは、手で起動した完了確認だけが送り直す） | Mattermost の状態と `VG_MATTERMOST_*`（3 章）。`error` に理由。`error` が「集計の文書を読めません」で始まるときは Mattermost ではなく、`runSummaries/<runId>` と `runs/<runId>/shards` の形を疑う（この失敗も送り直しの回数に数えられ、3 回で諦める） |
+| `mattermost_post_failed` | Mattermost への投稿に失敗した。`post` が `summary`（集計）のものは、1 時間後から完了確認が 3 回まで送り直す（`vg-check-daily` が動く P4 までは、手で起動した完了確認だけが送り直す）。`stopped`・`rejected` などは送り直さない（止まった run は `run_failed` でも届き、拒否は画面に出る） | Mattermost の状態と `VG_MATTERMOST_*`（3 章）。`error` に理由。`error` が「集計の文書を読めません」で始まるときは Mattermost ではなく、`runSummaries/<runId>` と `runs/<runId>/shards` の形か、`runs/<runId>/results` の問い合わせを疑う（この失敗も送り直しの回数に数えられ、3 回で諦める） |
 | `dm_unresolved` | 本人あての DM を送れず、通知チャンネルに宛先を書いて送った | `reason` が `not_found` なら `config/mattermost-users.yaml` にその人が無い。`lookup_error` なら Mattermost の状態と、設定の世代（`sites/active`）を読めるか。`dm_failed` なら Mattermost の状態と、対応表の ID が古くないか。メールに本文に書けない文字があると、宛先は「表示できない宛先」と出る（値はログにも出さない） |
 | `sitemap_failed_repeated`・`login_failed_repeated` | 同じサイト（・ロール）の失敗が 3 日続いた | サイトマップの URL と、撮影用アカウントのパスワード |
 | `check_daily_alive` の途絶（13 時間） | 毎朝の完了確認が動いていない | `gcloud scheduler jobs describe vg-check-daily --location=asia-northeast1 --project=vg-example-123456` の `state`、check-daily の `vg-run` の実行の一覧、`gcloud run jobs executions list --job=vg-ops --region=asia-northeast1 --project=vg-example-123456` の実行の状態と、vg-ops のログ（クライアントの組み立ての失敗は `mode_failed`、落ちたときは stderr） |
@@ -376,6 +376,13 @@ node packages/capture/src/ops.ts dev-adopt --project vg-example-123456 \
 | `orphan_capture_cancel_failed`・`orphan_capture_check_failed` | ロックを外した後も、撮影ジョブが本番を撮り続けているかもしれない。`gcloud run jobs executions list --job=vg-cap-<サイト> --region=asia-northeast1 --project=vg-example-123456` で終わっていない実行を確かめ、あればデプロイ担当が `gcloud run jobs executions cancel <実行名> --region=asia-northeast1 --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で取り消す（運用チームの権限では取り消せない）。prepare で出たときは vg-ops を 1 で終えない（新しい run を失敗にしないため）ので Workflows の失敗にならず、ログの検索でだけ見つかる（アラートは issue #100） |
 | `check_daily_step_failed` | 毎朝の完了確認の手順の 1 つが失敗した（`step` の番号と `error`） |
 | `finished_post_failed` | 後始末で終わらせた run を読めず、「撮影が途中で止まりました」（または拒否）を投稿できなかった（`runId` 付き）。run が `failed` のときは `run_failed` は出ている（読めないので `failReason` は付かない）。`rejected` のときは拒否の投稿が落ちている。`runs/<runId>` の `state` と `failReason` を見る。prepare で出たときは Workflows の失敗にならないので、ログの検索でだけ見つかる |
+
+次の event は WARNING で、アラートを持ちません。どちらも投稿は続け、欠けるのは画像かリンクだけです（投稿そのものが失敗したときは、別に `mattermost_post_failed` が出ます）。通知の画像やリンクが無いと言われたときに、ログの検索で探します。`image_upload_failed` が出ていないのに画像が無ければ、添付する新しい変化が無かった（変化が持ち越しだけ、または `notify: false` のサイトだけ）か、結果に通知用の画像が作られていない（その run の取り込みのログを見ます）。毎日の見守り以外の種類と、本人あての投稿には、もともと画像を付けません。
+
+| event | 意味 | 最初に見るもの |
+|---|---|---|
+| `image_upload_failed` | 集計の投稿に画像を付けられず、テキストだけで投稿しようとした。`count` は添付しようとした画像の枚数（多くて 3。`artifacts_read_failed`・`no_image_found` では、画像の候補の数（多くて 3）） | `reason` で分ける。`files_403` は、Mattermost のファイルの添付が無効（`FileSettings.EnableFileAttachments`）か、bot が通知チャンネルのメンバーでない。`files_413` は要求がサーバーの `FileSettings.MaxFileSize`（または Mattermost の前段のプロキシの上限）を超えた。`files_<そのほかの番号>`・`files_invalid_response`・`request_failed` は Mattermost の状態。`posts_<4xx の番号>` は画像を付けた投稿が拒まれた（画像を外して投稿し直している）。`artifacts_read_failed` は artifacts バケットを読めなかった（待ちの上限を超えたときも含む）。`no_image_found` は、画像の候補を先頭から 10 件まで試して 1 枚も読めなかった（画像の保存期間が過ぎたか消された、または大きすぎるか gzip の印が付いている） |
+| `web_url_unset` | 集計の投稿に結果画面のリンクを付けなかった（`runId` 付き） | vg-ops のジョブの環境変数 `VG_WEB_URL` が無いか、`https://` の URL でない。値は Terraform（`infra/run.tf`）で渡すので、`gcloud` で足さずに Terraform を直す（手で足すと次の apply で消える） |
 
 ### デプロイ担当を替える
 

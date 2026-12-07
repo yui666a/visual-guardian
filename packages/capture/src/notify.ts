@@ -22,7 +22,7 @@ export const plainText = (s: string): string => s.replaceAll("@", "＠").replace
 const siteViewSchema = z.object({ name: z.string(), notify: z.boolean().default(true) });
 type SiteView = Readonly<{ id: string; name: string; notify: boolean }>;
 
-export type RunView = Readonly<{ kind: RunKind; env: Env; siteIds: readonly string[]; configSnapshot: Readonly<Record<string, unknown>> }>;
+export type RunView = Readonly<{ kind: RunKind; env: Env; siteIds: readonly string[]; configSnapshot: Readonly<Record<string, unknown>>; ingestShards?: readonly string[] }>;
 
 export function siteViews(run: Pick<RunView, "siteIds" | "configSnapshot">): readonly SiteView[] {
   return run.siteIds.map((id) => {
@@ -69,9 +69,16 @@ const BEFORE_KINDS: ReadonlySet<RunKind> = new Set(["release-before", "update-be
 export const audienceOf = (kind: RunKind): Audience => (BEFORE_KINDS.has(kind) ? "person" : "channel");
 
 const JOB_FAILED = "撮影ジョブが失敗しました";
+// 原因を添えないのは、ingest_failed が設定を読めない・results の後のシャードの書き込みの失敗も含み、取り込みが書かずに落ちたときは撮影が成功したかも分からないため
+const INGEST_FAILED = "取り込みに失敗しました";
+/** notify: false のサイトでもチャンネルに出す失敗。本システムの失敗で結果が 1 件も届かないため */
+const ALWAYS_POSTED: ReadonlySet<string> = new Set([JOB_FAILED, INGEST_FAILED]);
 
-function failureReason(s: ShardView | undefined): string {
-  if (s === undefined || s.ingest === "failed") return JOB_FAILED;
+/** ingested は取り込みに回したシャードか。回したのに ingest が無いのは、取り込みが書かずに落ちたとき（計画 7 章。finalize の集計と同じ条件） */
+function failureReason(s: ShardView | undefined, ingested: boolean): string {
+  if (ingested && s?.ingest === undefined) return INGEST_FAILED;
+  if (s === undefined) return JOB_FAILED;
+  if (s.ingest === "failed") return s.error === "ingest_failed" ? INGEST_FAILED : JOB_FAILED;
   switch (s.status) {
     case "busy":
       return "別のチェックが実行中のため確認できませんでした";
@@ -91,6 +98,53 @@ function failureReason(s: ShardView | undefined): string {
 const headingOf = (runId: string, kind: RunKind): string =>
   kind !== "daily" ? KIND_NAMES[kind] : runId.startsWith("ops-") ? "毎日の見守りの撮り直し" : "昨夜のチェック";
 
+/** runs/{runId}/results の status: changed のうち、投稿に使う欄 */
+export type ChangeView = Readonly<{ id: string; siteId: string; env: Env; carriedFrom?: string; firstSeenAt: Date; notifyImage?: string }>;
+
+type ChangeInput = Readonly<{ run: RunView; shards: Readonly<Record<string, ShardView | undefined>>; audience: Audience; changes: readonly ChangeView[] }>;
+
+const countedSites = (run: RunView, audience: Audience): readonly SiteView[] => (audience === "channel" ? siteViews(run).filter((s) => s.notify) : siteViews(run));
+// finalize の readCountableResults と同じ条件。落ちたシャードにも results は残るが、件数に入らないので画像にも日数にも使わない
+const countable = (s: ShardView | undefined): boolean => s?.status === "ok" && s.ingest === "ok";
+
+/** 件数に数えた results（件数に数えるサイト、集計に数えたシャード、run の環境）。持ち越しの日数と画像の候補の両方がここを通る */
+export function countedChanges(input: ChangeInput): readonly ChangeView[] {
+  const { run, shards, audience, changes } = input;
+  const sites = new Set(countedSites(run, audience).map((s) => s.id));
+  return changes.filter((c) => c.env === run.env && sites.has(c.siteId) && countable(shards[shardId(c.siteId, run.env)]));
+}
+
+/**
+ * 添付する画像の候補のパス。サイトごとの id の昇順の列から 1 枚ずつ順に取る（各サイトの 1 枚目、各サイトの 2 枚目、…）。
+ * id の昇順だけにしないのは、id がサイト id で始まるので、名前の順で先頭のサイトの画像だけが付き、後ろのサイトの崩れが画像に出ないため。
+ * 決まった順なので、同じ run の送り直しでも同じ画像になる
+ */
+export function notifyImages(input: ChangeInput): readonly string[] {
+  const sorted = countedChanges(input)
+    .filter((c) => c.carriedFrom === undefined)
+    .toSorted((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    .flatMap((c) => (c.notifyImage === undefined ? [] : [{ siteId: c.siteId, path: c.notifyImage }]));
+  const perSite = [...Map.groupBy(sorted, (c) => c.siteId).values()];
+  const rounds = perSite.reduce((n, paths) => Math.max(n, paths.length), 0);
+  return Array.from({ length: rounds }, (_, i) => perSite.flatMap((paths) => paths.slice(i, i + 1).map((c) => c.path))).flat();
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const jstDay = (d: Date): number => Math.floor((d.getTime() + 9 * 60 * 60 * 1000) / DAY_MS);
+
+function carriedSince(carried: readonly ChangeView[], startedAt: Date): string {
+  if (carried.length === 0) return "（前回からの持ち越し）";
+  const oldest = carried.reduce((t, c) => Math.min(t, c.firstSeenAt.getTime()), Infinity);
+  const days = jstDay(startedAt) - jstDay(new Date(oldest));
+  return days > 0 ? `（${days} 日前から）` : "（今日から）";
+}
+
+/** VG_WEB_URL を https の URL として読み、origin だけを返す（末尾の / やパスは捨てる）。無い・不正なら undefined */
+export function webOrigin(env: Readonly<Record<string, string | undefined>>): string | undefined {
+  const url = z.url({ protocol: /^https$/ }).safeParse(env["VG_WEB_URL"]);
+  return url.success ? new URL(url.data).origin : undefined;
+}
+
 const total = (c: Counts): number => c.captured + c.unchanged + c.changed + c.new + c.missing + c.unconfirmed;
 const countLine = (label: string, n: number, suffix = ""): readonly string[] => (n > 0 ? [`${label} ${n} 件${suffix}`] : []);
 
@@ -101,10 +155,13 @@ export function summaryMessage(input: Readonly<{
   summary: SummaryView;
   shards: Readonly<Record<string, ShardView | undefined>>;
   audience: Audience;
+  changes: readonly ChangeView[];
+  startedAt: Date;
+  webOrigin: string | undefined;
 }>): string | undefined {
   const { runId, run, summary, shards, audience } = input;
   const sites = siteViews(run);
-  const counted = audience === "channel" ? sites.filter((s) => s.notify) : sites;
+  const counted = countedSites(run, audience);
   const sum: Counts = { captured: 0, unchanged: 0, changed: 0, new: 0, missing: 0, unconfirmed: 0, carried: 0, attention: 0 };
   for (const s of counted) {
     const c = summary.perSite[s.id];
@@ -119,8 +176,8 @@ export function summaryMessage(input: Readonly<{
   });
   const failureLines = summary.failedShards.flatMap((id) => {
     const site = sites.find((s) => shardId(s.id, run.env) === id);
-    const reason = failureReason(shards[id]);
-    if (site === undefined || (audience === "channel" && !site.notify && reason !== JOB_FAILED)) return [];
+    const reason = failureReason(shards[id], run.ingestShards?.includes(id) === true);
+    if (site === undefined || (audience === "channel" && !site.notify && !ALWAYS_POSTED.has(reason))) return [];
     return [`${site.name}：${reason}`];
   });
   const infoLines = [
@@ -128,7 +185,7 @@ export function summaryMessage(input: Readonly<{
     ...countLine("origin が違うため除外した URL", sumShards((s) => s.offOriginUrlCount)),
   ];
   const heading = headingOf(runId, run.kind);
-  const footer = `run: ${runId}`;
+  const footer = [...(input.webOrigin === undefined ? [] : [`結果: ${input.webOrigin}/runs/${runId}`]), `run: ${runId}`].join("\n");
 
   if (BEFORE_KINDS.has(run.kind)) {
     return [`${heading}：撮り終えました`, ...countLine("確認できなかったページ", sum.unconfirmed), ...loginLines, ...failureLines, ...infoLines, footer].join("\n");
@@ -138,7 +195,7 @@ export function summaryMessage(input: Readonly<{
     ...countLine("見つからなくなったページ", sum.missing),
     ...countLine("確認できなかったページ", sum.unconfirmed),
     ...countLine("注意あり", sum.attention),
-    ...countLine("確認待ち", sum.carried, "（前回からの持ち越し）"),
+    ...countLine("確認待ち", sum.carried, carriedSince(countedChanges(input).filter((c) => c.carriedFrom !== undefined), input.startedAt)),
   ];
   const quiet = decisionLines.length === 0 && loginLines.length === 0 && failureLines.length === 0;
   if (counted.length === 0 && quiet) return undefined;
@@ -212,7 +269,8 @@ export function parseMattermostEnv(env: Readonly<Record<string, string | undefin
 }
 
 export type Notifier = Readonly<{
-  postChannel(message: string): Promise<void>;
+  /** images は添付する PNG。上げられなければテキストだけで投稿する（spec §5.7） */
+  postChannel(message: string, images?: readonly Uint8Array[]): Promise<void>;
   /** 起動した人（runs.triggeredBy）あて。人でなければ通知チャンネルに送る */
   postTo(triggeredBy: string, message: string): Promise<void>;
 }>;
@@ -230,6 +288,7 @@ const REQUEST_TIMEOUT_MS = 30_000;
 // 本文に書けるメールの文字。運用チームが入れる ops: の値に括弧や角括弧があると、退避の投稿の宛先にリンクを書けるため
 export const EMAIL_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$/;
 const idSchema = z.object({ id: z.string().min(1) });
+const uploadSchema = z.object({ file_infos: z.array(idSchema) });
 
 /**
  * ops: の接頭辞を外す。@ を含まなければ人ではない（system:scheduler など）。
@@ -264,6 +323,39 @@ export function mattermost(env: MattermostEnv, deps: MattermostDeps): Notifier {
   const post = async (channelId: string, message: string): Promise<void> => {
     idOf(await call("POST", "/posts", { channel_id: channelId, message }), 201, "posts");
   };
+  // 理由と枚数だけを出すのは、例外の文に Mattermost の URL が入りうるため
+  const imageFailed = (reason: string, count: number) => deps.log("image_upload_failed", { severity: "WARNING", reason, count });
+
+  /** 上げた画像の id。上げられなければ空 */
+  const upload = async (images: readonly Uint8Array[]): Promise<readonly string[]> => {
+    const form = new FormData();
+    // channel_id を files より前に置くのは、後に置くとサーバーが本文を先に全て読み溜める旧来の方式に落ちるため
+    form.append("channel_id", env.channelId);
+    // ファイル名を固定するのは、ページの URL やパスを投稿に出さないため（spec §5.7）
+    // new Blob([bytes]) にしないのは、SharedArrayBuffer を背にしうる Uint8Array は BlobPart の型に合わないため（画像は小さいので写す）
+    images.forEach((bytes, i) => form.append("files", new Blob([Uint8Array.from(bytes)], { type: "image/png" }), `change-${i + 1}.png`));
+    const res = await f(`${env.url}/api/v4/files`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${env.token}` },
+      body: form,
+      signal: AbortSignal.timeout(deps.timeoutMs ?? REQUEST_TIMEOUT_MS),
+    }).catch(() => undefined);
+    if (res === undefined) return (imageFailed("request_failed", images.length), []);
+    const parsed = uploadSchema.safeParse(await res.json().catch(() => undefined));
+    if (res.status !== 201) return (imageFailed(`files_${res.status}`, images.length), []);
+    if (!parsed.success || parsed.data.file_infos.length !== images.length) return (imageFailed("files_invalid_response", images.length), []);
+    return parsed.data.file_infos.map((i) => i.id);
+  };
+  const postChannel = async (message: string, images: readonly Uint8Array[] = []): Promise<void> => {
+    const fileIds = images.length === 0 ? [] : await upload(images);
+    if (fileIds.length > 0) {
+      const r = await call("POST", "/posts", { channel_id: env.channelId, message, file_ids: fileIds });
+      // 4xx は添付が原因の拒否で投稿は作られていないので、添付を外して 1 回だけ送り直す。5xx は作られた可能性があるので送り直さない
+      if (r.status < 400 || r.status >= 500) return void idOf(r, 201, "posts");
+      imageFailed(`posts_${r.status}`, images.length);
+    }
+    await post(env.channelId, message);
+  };
 
   const findUser = async (email: string): Promise<DmTarget> => {
     try {
@@ -278,7 +370,6 @@ export function mattermost(env: MattermostEnv, deps: MattermostDeps): Notifier {
     }
   };
 
-  const postChannel = (message: string) => post(env.channelId, message);
   return {
     postChannel,
     postTo: async (triggeredBy, message) => {
