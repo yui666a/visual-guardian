@@ -9,7 +9,7 @@ import {
   type ApprovalDeps, type BatchItem, type BatchReport, type Decider, type DecisionError, type DecisionOutcome,
 } from "@vg/shared/approvals";
 import { VIEWPORTS } from "@vg/shared/config";
-import { baselineObjectPath } from "@vg/shared/models";
+import { baselineObjectPath, type ApprovalScope } from "@vg/shared/models";
 import { GoogleAuth } from "google-auth-library";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
@@ -176,8 +176,9 @@ function batchText(item: BatchItem): string {
 const batchBodySchema = z.object({ items: z.array(z.unknown()).min(1).max(BATCH_MAX) });
 
 /** decision_failed に出す対象。本文から来た値なので、ID の形のときだけ出す */
+const SCOPES: ReadonlySet<string> = new Set(["visual", "health", "unconfirmed", "run"] as const satisfies readonly ApprovalScope[]);
 const targetOf = (scope: unknown, resultId: unknown) => ({
-  scope: typeof scope === "string" && ["visual", "health", "unconfirmed", "run"].includes(scope) ? scope : null,
+  scope: typeof scope === "string" && SCOPES.has(scope) ? scope : null,
   resultId: typeof resultId === "string" && ID_PATTERN.test(resultId) ? resultId : null,
 });
 

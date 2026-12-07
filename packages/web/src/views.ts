@@ -370,7 +370,8 @@ const BUTTON_TEXT = { approve: "承認する", reject: "差し戻す", waive: "�
 function decisionForm(runId: string, target: Readonly<{ scope: ApprovalScope; resultId?: string }>, expected: string | undefined, decisions: readonly Decision[], labelledBy: string): Html {
   const reasonOnly = decisions.length === 1 && decisions[0] === "waive";
   const label = reasonOnly ? "理由（必須）" : decisions.includes("waive") ? "コメント（確認不要にするときは必須）" : "コメント";
-  // autocomplete="off" にするのは、Firefox が再読み込みで hidden の scope・expectedLatest を前の画面の並びのまま戻し、別の対象や古い最新の判断で送らせないため
+  // autocomplete="off" にするのは、Firefox が再読み込みで hidden の scope・expectedLatest を前の画面の並びのまま戻し、別の対象や古い最新の判断で送らせないため。
+  // 送る前の書きかけもブラウザが戻さなくなるが、送った後でない画面に古い理由を戻さない方針（app.js の書きかけの扱い）に沿うので許す
   return html`<form method="post" action="${runPath(runId)}/decisions" class="decide" data-decide aria-labelledby="${labelledBy}" autocomplete="off">
 <input type="hidden" name="scope" value="${target.scope}">
 ${target.resultId === undefined ? "" : html`<input type="hidden" name="resultId" value="${target.resultId}">`}

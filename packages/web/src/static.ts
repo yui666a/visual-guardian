@@ -1,3 +1,5 @@
+import { BATCH_MAX } from "@vg/shared/approvals";
+
 /** `/static/app.css`。Dockerfile は src だけを写すので、別のファイルにせず定数で持つ */
 export const APP_CSS = `
 :root { color-scheme: light; font-family: system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; line-height: 1.6; }
@@ -48,8 +50,6 @@ ul.results li, ul.decisions li { margin-bottom: 0.5rem; }
   .slider-ends { margin: 0.25rem 0 0; font-size: 0.9rem; }
 }
 `;
-
-import { BATCH_MAX } from "@vg/shared/approvals";
 
 /**
  * `/static/app.js`。スライダー、一括承認、判断のフォームの二度押しの防止と書きかけの保存。
@@ -178,7 +178,10 @@ const holdPage = (e) => {
 if (batch instanceof HTMLElement && start instanceof HTMLButtonElement && status !== null && list !== null) {
   start.addEventListener("click", async () => {
     // 判断のフォームの送信と排他にするのは、先に始めた側の結果が画面に出ないまま、遷移で後の側が切れるため
-    if (sending) return;
+    if (sending) {
+      status.textContent = "送信中です。結果が出てから押してください";
+      return;
+    }
     const picked = [...document.querySelectorAll("input[data-pick]")].filter((c) => c.checked);
     if (picked.length === 0) {
       status.textContent = "承認する結果を選んでください";

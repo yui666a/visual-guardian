@@ -615,7 +615,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
   - `vg-tf-admin` を借りた `gcloud` の操作の後、`vg-audit` に借りた人のメールが付いた `GenerateAccessToken` の記録が出る
   - runbook 段 D の Policy Analyzer の結果が期待の一覧と一致し、デプロイ担当・バケット・Job・シークレットへの付与が結果に出る。段 D の「Policy Analyzer で見えないもの」の確認を、P3 のデプロイの後に 1 回流す（既に動いている環境では段 D が済んでいるため。runbook 4 章「P3（IAP と監査ログ）を動いている環境に入れる」）。managed folder の一覧に入れ子の `<サイト>/in/` と `<サイト>/out/` が出る（段 D のこの確認が上のフォルダだけを見ていないこと）
   - スマホの実機で、比較画面を操作できる
-  - 初回の毎日の見守りの `new` を画面で一括承認すると、翌朝の Scheduler からの実行で「異常なし」が届く
+  - runbook「最初の撮影の結果を基準画像にする」の run の `new` を画面で一括承認し、`vg-daily` を動かすと、翌朝の Scheduler からの実行で「異常なし」が届く
 
 ### P4 WP の全サイトへの展開と、試験運用の開始（3 人日、依存 P3）
 
@@ -624,7 +624,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
   - `config/sites/*.yaml`: WP の全サイトを追加する。本番は PC とスマホで撮り、サイトによってはタブレットも撮る。シークレットを使うサイトは、先にシークレットを手で作る
   - スマホの条件: 390px、`isMobile`、`hasTouch`、deviceScaleFactor 1
   - Terraform: 監視、予算。Scheduler `vg-check-daily` は P1 で停止したまま作ってあり、`infra/main.tf` で `paused` を `true` に固定しているので、次の項ではこの固定を `vg-daily` の `daily_paused` と同じく変数にして外す（`gcloud scheduler jobs resume` で外すと、次のデプロイで止まり直すため）
-  - `vg-check-daily` の Scheduler の `paused` を外す（`vg-daily` は P2 で外してある）
+  - `vg-check-daily` の Scheduler の `paused` を外す（`vg-daily` は P3 で最初の撮影の結果を基準画像にした後に外してある）
   - `vg rediff`（9 章）
   - `docs/runbook.md`: シークレットの作り方（`vg-origin` を付ける）、サイトの追加（`deploy.sh --infra-only` でサイトの撮影ジョブとサービスアカウントを作ってから `--config-only`。その後 spec 7 章の手順 6 のコマンドで初回を撮る）、STG の通信確認（6 章）、パスワードの更新、基盤の更新、ロックの解放、試験運用の記録の付け方、ページが正当に半分以上減ったときの縮小の受け入れ（9 章の `acceptShrink` の撮り直し → 「見つからなくなったページ」を一括承認）、URL が 5,000 件を超えて `too_many_urls` になったサイトは `exclude` で絞ること、ignore や閾値を変える設定を同期したときの撮り直し（基準画像は旧設定で撮ったものなので、`deploy.sh --config-only` の後に `ops-` キーで毎日の見守りを撮り直し、出た変化を一括承認する）
   - 通知先を、変数 `mattermost_channel_id` で、運用チーム専用のチャンネルにする
