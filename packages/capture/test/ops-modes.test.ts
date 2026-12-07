@@ -340,7 +340,7 @@ const changedResult = (over: Readonly<Record<string, unknown>> = {}) => ({
 });
 const notifyPath = (id: string) => `public/runs/daily-20261207-1/exec-run/corp/prod/anonymous/desktop/${id}/notify.png`;
 
-emulatorTest("finalize は、新しい変化の画像を id の順に読み、無い画像を飛ばして 3 枚まで添付し、持ち越しの日数と結果画面のリンクを付ける。撮影から来た文字列は本文に入れない", async (db) => {
+emulatorTest("finalize は、新しい変化の画像を候補の順（1 サイトの中では id の昇順）に読み、無い画像を飛ばして 3 枚まで添付し、持ち越しの日数と結果画面のリンクを付ける。撮影から来た文字列は本文に入れない", async (db) => {
   await seedFinalizable(db, "daily-20261207-1");
   const results = db.collection("runs/daily-20261207-1/results");
   const evil = { url: "https://corp.example.com/@all", errors: { pageError: "@all [x](https://evil.example.com)", console: ["@here"], failedResources: [] } };
@@ -406,6 +406,21 @@ emulatorTest("本人あての集計（「前」）は results を読まず、問
   assert.equal(await runMode(w.ctx, finalize("ui-c")), 0);
   assert.deepEqual(w.posts.map((p) => p.to), ["dev@example.com"]);
   assert.equal(await stateOf(db, "ui-c"), "notified");
+});
+
+emulatorTest("finalize は、複数のサイトの画像の候補を、サイトごとに 1 枚ずつ順に読む", async (db) => {
+  const shop = site({ id: "shop", name: "店" });
+  await seedFinalizable(db, "daily-20261207-1", { siteIds: ["corp", "shop"], shards: ["corp_prod", "shop_prod"], ingestShards: ["corp_prod", "shop_prod"], configSnapshot: { corp: CORP, shop } });
+  await seedLock(db, "shop_prod", "daily-20261207-1", "exec-run");
+  await db.doc("runs/daily-20261207-1/shards/shop_prod").set({ status: "ok", ingest: "ok" });
+  for (const [siteId, id] of [["corp", "c1"], ["corp", "c2"], ["corp", "c3"], ["shop", "s1"], ["shop", "s2"], ["shop", "s3"]] as const) {
+    await db.doc(`runs/daily-20261207-1/results/${siteId}_prod_${id}`).set(changedResult({ siteId, images: { notify: `${siteId}/${id}` } }));
+  }
+  const read: string[] = [];
+  const w = world(db, { artifacts: { read: async (path) => (read.push(path), { kind: "found", bytes: Buffer.from(path) }) } });
+  assert.equal(await runMode(w.ctx, finalize("daily-20261207-1")), 0);
+  assert.deepEqual(read, ["corp/c1", "shop/s1", "corp/c2"]);
+  assert.equal(w.posts[0]?.images, 3);
 });
 
 emulatorTest("毎日の見守り以外（「後」）の集計は results を読まず、問い合わせが失敗する状態でも投稿される", async (db) => {

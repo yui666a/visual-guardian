@@ -439,7 +439,7 @@ test("notify: false のサイト・集計に数えないシャード・別の環
   assert.match(msg({ run: r, summary: s, shards, changes }) ?? "", /^確認待ち 1 件（2 日前から）$/m);
 });
 
-test("画像の候補は、件数に数えた持ち越しでない変化のうち notify の画像があるものを、id の昇順で全て返す", () => {
+test("画像の候補は、件数に数えた持ち越しでない変化のうち notify の画像があるものを全て返し、1 サイトの中では id の昇順に並べる", () => {
   const r = run({ siteIds: ["corp", "trial", "half"], configSnapshot: { corp: site("会社HP"), trial: site("試験", false), half: site("半分") } });
   const shards = { corp_prod: ok, trial_prod: ok, half_prod: { status: "failed", ingest: "failed", error: "ingest_failed" } };
   const changes = [
