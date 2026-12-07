@@ -51,8 +51,8 @@ visual-guardian/
 │  │  └─ test/fixture/*, test/*.test.ts
 │  └─ web/
 │     ├─ Dockerfile             # node:24-slim
-│     ├─ src/app.ts, iap.ts, views.ts
-│     └─ test/e2e.test.ts
+│     ├─ src/app.ts, iap.ts, data.ts, views.ts, static.ts
+│     └─ test/*.test.ts（e2e.test.ts を含む）
 ├─ infra/                       # main.tf iam.tf data.tf run.tf ops.tf variables.tf terraform.tfvars
 │  └─ workflows/vg-run.yaml
 ├─ scripts/deploy.sh            # 本システムのデプロイ（デプロイ担当が手元で実行。10 章）
@@ -90,6 +90,22 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
    - `triggeredBy` は、`check-daily`・`unlock` とキーの無い `daily`（Scheduler）以外で必須にします。画面からの起動では vg-web が IAP の検証済みメールを入れます。運用チームが `gcloud` で起動するときは `ops:<実行者のメール>`（`^ops:[^@\s]+@[^@\s]+$`）を必須にします。画面からの値は `^[^@\s]+@[^@\s]+$` に限ります。§5.1 の「既定の前」は、リリース前チェックでこの値を使って本人の「前」を選びます。Scheduler の `daily` は `system:scheduler` を `vg-run` が入れます。
      
      `daily-` のキーは入力では受け付けません。外から未来の日付の `daily-` キーを作って、その日の毎日の見守りを止められないようにするためです。
+   - 種類ごとに受け付けるキーを決め、表に無いキーが付いている要求と、必須のキーが欠けた要求を拒否します（`infra/workflows/vg-run.yaml` の `keySets`）。書き間違えたキーを黙って無視しないためです。入力を組み立てる側（vg-web、運用チームの `gcloud`）は、この表のキーだけを付けます。
+
+     | 種類 | 必須のキー | 必須でなく受け付けるキー |
+     |---|---|---|
+     | `daily`（キー無し。Scheduler） | `kind`, `env` | 無し |
+     | `daily`（`ops-` のキー） | `kind`, `env`, `idempotencyKey`, `triggeredBy` | `siteId`, `acceptShrink` |
+     | `release-before`・`update-before` | `kind`, `siteId`, `env`, `idempotencyKey`, `triggeredBy` | 無し |
+     | `release-after` | `kind`, `siteId`, `env`, `idempotencyKey`, `triggeredBy`, `releaseId`, `beforeRunId` | 無し |
+     | `update-after` | `kind`, `siteId`, `env`, `idempotencyKey`, `triggeredBy`, `beforeRunId` | 無し |
+     | `check-daily` | `kind` | `env`（受け付けるが使わない） |
+     | `unlock` | `kind` | `runId`, `siteIds`, `env`, `assumeNotFoundEnded` |
+
+     - 値が `null` のキーは、表に無いキーの判定では付いているものとして拒否し、必須のキーの判定では欠けているものとして拒否します。入力を組み立てる側は、使わないキーを `null` で残さず、付けません。
+     - キーの無い `daily` は `siteId` を受け付けません。`siteId` を受け付ける `daily` は `ops-` のキーのものだけで、`acceptShrink: true` は `siteId` も要ります。
+     - `release-*`・`update-*` は `siteId` を必須にします。
+     - `unlock` は表のキーに加えて、`runId` か、`siteIds` と `env` の組のどちらか一方を必須にします（入力の検証の 2 つ目の項目）。
    - 撮影ジョブに渡すのは、検証した値と、この Workflows の実行 ID（`sys.get_env("GOOGLE_CLOUD_WORKFLOW_EXECUTION_ID")`）から組み立てた `args` だけです。環境変数は上書きしません。実行 ID はロックのフェンシングトークンと、撮影ジョブの実行の見分け（2.2 の手順 2）に使います。
    - `check-daily` と `unlock` は、ここから先の prepare・capture・finalize を通りません。`vg-ops` を `args: [check-daily, --exec=<execId>]` か `args: [unlock, --run=<runId>, --sites=<siteIds>, --env=<env>, --exec=<execId>, --assume-not-found-ended?]`（task 1 つ。`--run` か `--sites` と `--env` のどちらかを指定。入力の `assumeNotFoundEnded` が真のときだけ最後の引数を付ける）で起動し、終わるのを待って、その結果を返すだけです。run は作りません。
    - どちらも、二重に起動されても害はありません。check-daily の各処理（2.4）と共通の後始末（2.2）は、状態を確かめてから書くトランザクションなので、2 つ目は何もしないか、同じ結果になります。
@@ -563,7 +579,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
   - P3b（5 人日）: 承認、差し戻し、一括承認、新しいページと見つからなくなったページの承認、監査ログ（`auditPending` と出し直し）、CSRF の対策、画像付きの通知
 - **作業**
   - `web/src/iap.ts`: `x-goog-iap-jwt-assertion` を `google-auth-library` で検証する（署名、issuer `https://cloud.google.com/iap`、audience `/projects/{num}/locations/{region}/services/vg-web`）
-  - `web/src/app.ts`、`views.ts`: §5.8 の画面。用語は §5.8 に合わせる。「注意あり」の結果には、原因（止めた通信、読み込めなかった画像など）を出す。`afterDeployment` がある実行には、「リリース（SHA）の後の最初のチェック」と出す
+  - `web/src/app.ts`、`views.ts`: §5.8 の画面。用語は §5.8 に合わせる。「注意あり」の結果には、原因（止めた通信、読み込めなかった画像など）を出す。`afterDeployment` がある実行には、「リリース（SHA）の後の最初のチェック」と出す。`web/src` は `raw()` を使わない（リポジトリに lint が無いので、`web/test/views.test.ts` で `src` のソースを検査して禁止する）
   - 画像を中継するエンドポイント。パスの接頭辞を、artifacts と baselines に限る。`Content-Type` は GCS のメタデータを使わず拡張子で決めた固定の値（png は `image/png`、ndjson は `application/x-ndjson`。それ以外の拡張子は 404）を返し、`X-Content-Type-Options: nosniff` と `Content-Security-Policy: sandbox` を付ける。ndjson は `Content-Disposition: attachment` で返す。侵害された撮影ジョブが `text/html` の型で置いたファイルが、画面と同じ origin で HTML として動き、他サイトの承認を書けるのを防ぐため
   - サイト設定: `gs://<p>-config/sites/active` が指す世代を 60 秒のキャッシュで読む。画面の選択肢（サイト名、ロールのラベル、環境、`kind`）と、`vg-run` を起動する前の入力の検証（サイトと環境が設定にあるか、リリース前チェックの環境に `versionUrl` があるか）に使う
   - 承認・差し戻し・一括承認。1 件ずつ CAS を行い、古くなったものは件数を返す。一括承認は、画面が 100 件ごとにリクエストを分けて順に送り、進み具合を表示する（導入時の数百〜1,000 件の承認で、Cloud Run のリクエストのタイムアウトに当たらないため）
@@ -584,7 +600,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
     - `Origin` が違う POST は 403 になる
     - 監査ログを出す前に止めた承認が、check-daily で出し直される
     - artifacts に `contentType: text/html` で置いた `.png` と `.ndjson` を中継しても、`image/png`・`application/x-ndjson`（attachment）で、`X-Content-Type-Options: nosniff` と `Content-Security-Policy: sandbox` 付きで返る。それ以外の拡張子は 404 になる
-    - コンソールメッセージに `<img src=x onerror=alert(1)>` と `javascript:alert(1)` を含む結果を表示しても、スクリプトが動かず、文字列として出る。`javascript:` の URL はリンクにならない。画面の応答に `Content-Security-Policy`（`script-src 'self'`）が付く。`views.ts` は `raw()` を使わない（lint で禁止する）
+    - コンソールメッセージに `<img src=x onerror=alert(1)>` と `javascript:alert(1)` を含む結果を表示しても、スクリプトが動かず、文字列として出る。`javascript:` の URL はリンクにならない。画面の応答に `Content-Security-Policy`（`script-src 'self'`）が付く
   - P2 の `dev-adopt` を削除する
 - **完了条件**
   - `web/test/e2e.test.ts` が GitHub Actions で通る
@@ -877,7 +893,7 @@ GCP の認証を持ちません（`id-token: write` を付けない）。外部�
 3. capture と web のイメージをビルドし、Artifact Registry に push してダイジェストを得る
 4. `vg config build` で `config/sites/*.yaml` と `config/mattermost-users.yaml` を検証して 1 つの `sites.json`（対応表は `mattermostUsers`）を作り、`gs://<p>-config/sites/<世代>.json` として新しい名前で置く（世代はデプロイの UUID）。この時点では、`sites/active` はまだ前の世代を指している
 5. `terraform plan -var capture_digest=sha256:<d> -var web_digest=sha256:<d>` を表示し、確認の入力を求めてから同じ変数で `terraform apply`。Job と service のイメージと `VG_IMAGE_DIGEST` は Terraform だけが設定する（`gcloud run jobs update` と `ignore_changes` は使わない）。ダイジェストは `infra/terraform.tfvars` に残さず、手順 3 で得た値を渡す。イメージを変えずに Terraform だけを適用するとき（IAM や監視の変更）は `--infra-only` で、手順 1 のあと、Cloud Run の Job と service に今入っているダイジェストを読んで同じように渡す。Terraform の apply はいつも `scripts/deploy.sh` から行い、手で `terraform apply` しない（ダイジェストの変数を取り違えないため）
-6. apply と疎通確認（`vg-web` が 200 を返し、`vg-ops` の `--self-check` が通る）の後で、`sites/active` を手順 4 の世代に切り替える。切り替えは、読んだときの `sites/active` の generation を `ifGenerationMatch` に付けて書く（CAS）。apply か確認が失敗したら、`sites/active` は前の世代のまま残してロックを外す。新しい設定と古い Job・IAM が混ざった状態で撮影が動かないためである（https://docs.cloud.google.com/storage/docs/request-preconditions ）
+6. apply と疎通確認（`vg-web` の最新のリビジョンが Ready でトラフィックの 100% を受け、`vg-ops` の `--self-check` が通る。`vg-web` は IAP の JWT が無い要求に 401 を返すので、応答のステータスでは確かめない）の後で、`sites/active` を手順 4 の世代に切り替える。切り替えは、読んだときの `sites/active` の generation を `ifGenerationMatch` に付けて書く（CAS）。apply か確認が失敗したら、`sites/active` は前の世代のまま残してロックを外す。新しい設定と古い Job・IAM が混ざった状態で撮影が動かないためである（https://docs.cloud.google.com/storage/docs/request-preconditions ）
 7. `gs://<p>-config/sites/` の世代のうち、`sites/active` が指す世代と直前の世代以外を削除する（config バケットには lifecycle を付けないため。3.2）。直前の世代は、手順 6 の切り替えの前に `sites/active` が指していた世代で、手順 6 で読んだ値を使う。世代の名前は UUID で順序を持たず、失敗したデプロイが残した世代を直前とみなさないため
 
 サイトを追加・削除したときは、サイト別の撮影ジョブとサービスアカウントを作るため、`--infra-only` か通常のデプロイで Terraform を適用します。`--config-only` だけでは新しいサイトのジョブが無く、撮影が失敗します。
