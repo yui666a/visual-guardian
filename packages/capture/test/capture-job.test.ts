@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { Result } from "@praha/byethrow";
 import type { SiteInput } from "@vg/shared/config";
-import { FIXED_TIME } from "../src/browser.ts";
+import { FIXED_TIME } from "@vg/shared/capture-input";
 import { pageKey } from "@vg/shared/models";
 import { LIST_KEYS, listItemBytes, parseManifest, type Manifest } from "@vg/shared/manifest";
 import { runCaptureJob, taskDeadline, TASK_MARGIN_MS, TASK_TIMEOUT_MS, type CaptureJobArgs } from "../src/shoot.ts";

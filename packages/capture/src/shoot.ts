@@ -3,12 +3,12 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { Result } from "@praha/byethrow";
 import { errors, type BrowserContext, type Page, type Request as PwRequest } from "playwright";
 import { assertNever } from "@vg/shared/assert-never";
-import { FIXED_TIME, launch, newContext, type Blocked, type NetLog, type RequestLogEntry, type ShootSite } from "./browser.ts";
+import { launch, newContext, type Blocked, type NetLog, type RequestLogEntry, type ShootSite } from "./browser.ts";
 import { ANON_ROLE, MAX_PIXELS, MAX_SHOTS, MAX_WIDTH_FACTOR, VIEWPORTS, type Viewport } from "@vg/shared/config";
 import { compare, decodePng, drawRegions, encodePng, type Image, type Region } from "@vg/shared/diff";
 import { captureImagePath, captureOutDir, pageKey, shardId } from "@vg/shared/models";
 import type { Browser } from "playwright";
-import { parseCaptureInput, type CaptureInput } from "./contract-draft.ts";
+import { FIXED_TIME, parseCaptureInput, type CaptureInput } from "@vg/shared/capture-input";
 import {
   capList, encodeManifest, LIST_KEYS, LIST_MAX_ITEMS, listUrl, MANIFEST_LISTS_MAX_BYTES, pageHasImage, TEXT_MAX, truncateText,
   type CaptureUnconfirmedReason, type FailedResource, type HealthIssue, type IgnoreCandidate, type Manifest, type ManifestPage,

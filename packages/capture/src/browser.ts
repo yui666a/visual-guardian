@@ -1,10 +1,9 @@
 import { chromium, devices, type Browser, type BrowserContext, type Request as PwRequest } from "playwright";
+import { FIXED_TIME } from "@vg/shared/capture-input";
 import { VIEWPORTS, type EnvironmentConfig, type SiteConfig, type Viewport } from "@vg/shared/config";
 import { listUrl } from "@vg/shared/manifest";
 import { matchAllowPost } from "./allow-post.ts";
 import { USER_AGENT_TAG } from "./urls.ts";
-
-export const FIXED_TIME = "2026-01-01T12:00:00+09:00";
 
 // apiOrigins・expectedErrors を省略できるのは、PoC が環境の設定を渡さないため（PoC は「注意あり」を作らない）
 export type ShootSite = Omit<SiteConfig, "environments"> & { baseUrl: string } & Partial<Pick<EnvironmentConfig, "apiOrigins" | "expectedErrors">>;
