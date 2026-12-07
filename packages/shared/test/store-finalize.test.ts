@@ -348,3 +348,14 @@ emulatorTest("取り込みが失敗を書いたシャードは、prereject で�
   assert.ok(second.kind === "finalized");
   assert.deepEqual(second.versionChanged, []);
 });
+
+emulatorTest("注意ありの一覧が上限で空になっても、総件数か切った印があれば注意ありに数え、判断が要る結果に入れる", async (db) => {
+  await seedFinalizable(db);
+  await putResult(db, "s1_total", resultDoc("unchanged", { healthIssues: [], healthIssuesTotal: 3 }));
+  await putResult(db, "s1_truncated", resultDoc("unchanged", { healthIssues: [], truncated: { healthIssues: true } }));
+  await putResult(db, "s1_clean", resultDoc("unchanged", { healthIssues: [], healthIssuesTotal: 0 }));
+  const outcome = await finalizeRun(testDeps(db, { now: () => NOW }), R, "exec-run");
+  assert.ok(outcome.kind === "finalized");
+  assert.deepEqual(outcome.summary.needsDecision.health, ["s1_total", "s1_truncated"]);
+  assert.equal(outcome.summary.perSite["s1"]?.attention, 2);
+});

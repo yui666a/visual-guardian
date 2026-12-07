@@ -272,7 +272,8 @@ async function cancelAndWait(deps: Pick<Deps, "jobs" | "warn" | "sleep">, target
 
 const hasRunArg = (e: JobExecution, runId: string): boolean | undefined => executionArgs(e)?.includes(runId);
 
-// run の文書全体を読まないのは、ほかの run の 1 件の不備で、全ての run の後始末が止まらないようにするため
+// run の文書全体ではなく jobExecutions の欄だけを検証する（ほかの欄の不備では止めない）。この欄の不備を safeParse で飛ばさないのは、
+// その run の撮影ジョブが取り消しの除外から漏れ、動いている撮影を取り消す側に倒れるため。この欄が崩れていれば後始末は例外で止まる
 const jobExecutionsOnlySchema = z.object({ jobExecutions: z.record(z.string(), z.string()).optional() });
 
 async function otherActiveJobExecutions(db: Firestore, runId: string): Promise<ReadonlySet<string>> {
@@ -401,7 +402,8 @@ export async function cleanupRun(deps: Deps, input: CleanupInput): Promise<Clean
     if (liveness.kind !== "ended") return liveness;
     if (liveness.state === "CANCELLED") failReason = "cancelled";
   }
-  if (run.state !== "finalized" && run.state !== "notified") await cancelCaptureJobs(deps, input.runId, run, run.siteIds);
+  const capturing = run.state !== "finalized" && run.state !== "notified";
+  if (capturing) await cancelCaptureJobs(deps, input.runId, run, run.siteIds);
   const rejectReason = run.state === "active" ? await prerejectReason(deps, input.runId, run) : undefined;
   const result = await deps.db.runTransaction(async (tx): Promise<{ state: RunState; transitioned: boolean } | undefined> => {
     const current = parseDoc(runDocSchema, await tx.get(runRef(deps.db, input.runId)));
@@ -417,7 +419,29 @@ export async function cleanupRun(deps: Deps, input: CleanupInput): Promise<Clean
     });
     return { state, transitioned: true };
   });
-  return result === undefined ? { kind: "missing" } : { kind: "done", ...result };
+  if (result === undefined) return { kind: "missing" };
+  if (capturing) await cancelOrphanCaptures(deps, input.runId, run);
+  return { kind: "done", ...result };
+}
+
+// Workflows を取り消したときに起動の要求が途中だと、撮影ジョブの実行は一覧を取った後に遅れて作られうる。ロックを外した後に一覧を取り直し、
+// 残っていれば取り消して知らせる。例外にしないのは、ロックも run の状態も書き終えていて、ここで止めても戻せないため。
+// 引数が読めない実行を作成の時刻で取り消さないのは、ロックを外した後は、次の run が起動した実行と見分けられないため
+async function cancelOrphanCaptures(deps: Deps, runId: string, run: RunDoc): Promise<void> {
+  try {
+    const others = await otherActiveJobExecutions(deps.db, runId);
+    for (const siteId of run.siteIds) {
+      const job = captureJobName(siteId);
+      for (const e of await listExecutions(deps, job)) {
+        const name = shortExecutionName(e.name);
+        if (executionDone(e) || others.has(name) || hasRunArg(e, runId) !== true) continue;
+        deps.warn("orphan_capture", { runId, job, execution: name });
+        await cancelJobExecution(deps, job, name).catch((err: unknown) => deps.warn("orphan_capture_cancel_failed", { runId, job, execution: name, error: messageOf(err) }));
+      }
+    }
+  } catch (e) {
+    deps.warn("orphan_capture_check_failed", { runId, error: messageOf(e) });
+  }
 }
 
 export type UnlockSiteOutcome = Readonly<{
@@ -838,9 +862,23 @@ const resultCountSchema = z.object({
   env: envSchema,
   status: resultStatusSchema,
   healthIssues: z.array(z.unknown()),
+  healthIssuesTotal: z.number().int().min(0).optional(),
+  truncated: z.object({ healthIssues: z.literal(true).optional() }).optional(),
   carriedFrom: z.string().optional(),
 });
-type ResultCount = Readonly<{ id: string; siteId: string; env: Env; status: ResultStatus; healthIssues: readonly unknown[]; carriedFrom?: string }>;
+type ResultCount = Readonly<{
+  id: string;
+  siteId: string;
+  env: Env;
+  status: ResultStatus;
+  healthIssues: readonly unknown[];
+  healthIssuesTotal?: number;
+  truncated?: Readonly<{ healthIssues?: true }>;
+  carriedFrom?: string;
+}>;
+
+// 一覧は上限で空になりうるので、総件数と切ったことの印でも判定する（空の一覧だけを見ると、注意ありが判断の対象から漏れる）
+const hasAttention = (r: ResultCount): boolean => r.healthIssues.length > 0 || (r.healthIssuesTotal ?? 0) > 0 || r.truncated?.healthIssues === true;
 type ResultCountFits = Fits<ResultCount, Readonly<{ id: string } & z.output<typeof resultCountSchema>>>;
 const dataClassOnlySchema = z.object({ dataClass: z.enum(["public", "confidential"]) });
 
@@ -862,7 +900,7 @@ export function summarize(run: RunDoc, shards: ShardSnapshot, results: readonly 
     perSite[r.siteId] = counts;
     counts[r.status]++;
     if (r.carriedFrom !== undefined) counts.carried++;
-    if (r.healthIssues.length > 0) {
+    if (hasAttention(r)) {
       counts.attention++;
       health.push(r.id);
     }

@@ -311,3 +311,32 @@ emulatorTest("Workflows が完全なリソース名で記録した撮影ジョ�
   const capture = fakeCapture({ [manifestAt(runId)]: prereject(runId, "version_mismatch") });
   assert.deepEqual(await cleanupRun(testDeps(db, { capture }), { runId, execId: "exec-run", steps: "all" }), { kind: "done", state: "rejected", transitioned: true });
 });
+
+emulatorTest("後始末は、ロックを外した後に遅れて作られた撮影ジョブの実行も取り消して警告し、引数の読めない実行は取り消さない", async (db) => {
+  await seedRun(db, R, { jobExecutions: { s1: "vg-cap-s1-a" } });
+  await seedLock(db, "s1_prod", R);
+  const jobs = fakeJobs({ "vg-cap-s1": [running("vg-cap-s1-a", [R])] });
+  let lists = 0;
+  // 2 回目の一覧（ロックを外した後）で、起動の要求が遅れて届いた実行が現れる
+  const api: JobsApi = {
+    ...jobs.api,
+    list: async (job) => {
+      lists++;
+      if (lists === 2) jobs.executions.get(job)?.push(running("vg-cap-s1-late", ["capture", R]), running("vg-cap-s1-noargs"));
+      return jobs.api.list(job);
+    },
+  };
+  const deps = testDeps(db, { jobs: api });
+  assert.deepEqual(await cleanupRun(deps, { runId: R, execId: "exec-run", steps: "all" }), { kind: "done", state: "failed", transitioned: true });
+  assert.deepEqual(jobs.cancelled, ["vg-cap-s1/vg-cap-s1-a", "vg-cap-s1/vg-cap-s1-late"]);
+  assert.ok(deps.warnings.includes("orphan_capture"));
+  assert.equal(await lockExists(db, "s1_prod"), false);
+});
+
+emulatorTest("集計済みの run の後始末は、遅れて作られた撮影ジョブを探さない", async (db) => {
+  await seedRun(db, R, { state: "finalized" });
+  let lists = 0;
+  const api: JobsApi = { ...fakeJobs({}).api, list: async () => ((lists++), { kind: "job_not_found" }) };
+  await cleanupRun(testDeps(db, { jobs: api }), { runId: R, execId: "exec-run", steps: "all" });
+  assert.equal(lists, 0);
+});

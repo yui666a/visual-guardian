@@ -338,14 +338,17 @@ emulatorTest("後始末して取り直すのは 3 回までで、その後も別
   await seedLock(db, "s1_prod", "o0", "exec-o");
   await seedRun(db, "me", { workflowExecution: "exec-me" });
   let n = 0;
+  let lists = 0;
   const base = fakeJobs({}).api;
-  // 後始末のたびに、次の止まった持ち主がロックを取り直したことにする
+  // 後始末のたびに（後始末は撮影ジョブの取り消しと、ロックを外した後の確かめで 2 回一覧を取る。その 1 回目で）、次の止まった持ち主がロックを取り直したことにする
   const jobs = {
     ...base,
     list: async (job: string) => {
-      n++;
-      await seedRun(db, `o${n}`, { state: "failed", workflowExecution: "exec-o" });
-      await db.doc("locks/s1_prod").set({ runId: `o${n}`, workflowExecution: "exec-o" });
+      if (lists++ % 2 === 0) {
+        n++;
+        await seedRun(db, `o${n}`, { state: "failed", workflowExecution: "exec-o" });
+        await db.doc("locks/s1_prod").set({ runId: `o${n}`, workflowExecution: "exec-o" });
+      }
       return base.list(job);
     },
   };
