@@ -1,3 +1,4 @@
+import { setTimeout } from "node:timers/promises";
 import { FieldPath, Timestamp, type Firestore } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { siteSchema, viewportSchema, type Env, type SiteConfig, type Viewport } from "@vg/shared/config";
@@ -22,16 +23,34 @@ type Covers<Super, Sub extends Super> = Sub;
 type ManifestErrorsAreShardErrors = Covers<ShardError, Extract<Manifest, { status: "sitemap_failed" | "prereject" }>["error"]>;
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-const IHDR = [0x49, 0x48, 0x44, 0x52];
+const IHDR_LENGTH = 13;
 
-/** PNG の署名と、先頭の IHDR チャンクの幅・高さ。PNG でなければ undefined */
+/**
+ * PNG の署名とチャンクの見出しをたどり、デコードしてよい形なら IHDR の幅・高さを返す。そうでなければ undefined。
+ * デコードしてよい形は、IHDR が先頭に 1 つだけあり、8bit で、インターレースが無く、IEND で終わるもの。
+ * IHDR が 2 つあると pngjs は後の寸法で展開し、インターレースの PNG は出力の上限なしで展開するので、
+ * 寸法の確かめを迂回してメモリを尽きさせられるため（撮影ジョブの出す PNG は 8bit でインターレースが無い）
+ */
 export function pngSize(bytes: Uint8Array): Readonly<{ width: number; height: number }> | undefined {
-  if (bytes.length < 24) return undefined;
-  if (PNG_SIGNATURE.some((b, i) => bytes[i] !== b) || IHDR.some((b, i) => bytes[12 + i] !== b)) return undefined;
+  if (bytes.length < 8 + 12 + IHDR_LENGTH || PNG_SIGNATURE.some((b, i) => bytes[i] !== b)) return undefined;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const typeAt = (off: number) => String.fromCharCode(bytes[off + 4] ?? 0, bytes[off + 5] ?? 0, bytes[off + 6] ?? 0, bytes[off + 7] ?? 0);
+  if (view.getUint32(8) !== IHDR_LENGTH || typeAt(8) !== "IHDR") return undefined;
   const width = view.getUint32(16);
   const height = view.getUint32(20);
-  return width === 0 || height === 0 ? undefined : { width, height };
+  const bitDepth = bytes[24];
+  const interlace = bytes[28];
+  if (width === 0 || height === 0 || bitDepth !== 8 || interlace !== 0) return undefined;
+  // 見出しだけをたどる命令的なループにするのは、50MB の画像でもチャンクの数だけで済ませるため
+  let off = 8 + 12 + IHDR_LENGTH;
+  for (;;) {
+    if (off + 12 > bytes.length) return undefined;
+    const length = view.getUint32(off);
+    const type = typeAt(off);
+    if (type === "IHDR") return undefined;
+    if (type === "IEND") return { width, height };
+    off += 12 + length;
+  }
 }
 
 const ROLE_ID = /^[a-z0-9]+$/;
@@ -234,10 +253,20 @@ export type IngestLimits = Readonly<{ shardImagesMaxBytes: number }>;
 const DEFAULT_LIMITS: IngestLimits = { shardImagesMaxBytes: SHARD_IMAGES_MAX_BYTES };
 
 type WritableFile = Readonly<{ save(data: Buffer, options: { resumable: boolean; contentType: string }): Promise<unknown> }>;
-/** artifacts は上書きを許して書く。同じ task のやり直しで同じパスに同じ内容を書くため（パスは Workflows の実行 ID を含み、別の run とは重ならない） */
+const WRITE_ATTEMPTS = 3;
+const WRITE_BACKOFF_MS = 1_000;
+const RETRYABLE_STATUS: ReadonlySet<number> = new Set([408, 429, 500, 502, 503, 504]);
+const statusOf = (e: unknown): number | undefined => z.object({ code: z.number() }).safeParse(e).data?.code;
+/** 一時的な失敗（408・429・5xx と、状態コードの無い通信の例外）だけをやり直す */
+const retryable = (e: unknown): boolean => {
+  const code = statusOf(e);
+  return code === undefined || RETRYABLE_STATUS.has(code);
+};
+/** artifacts は上書きを許して書く。書き込みのやり直しで、同じパスに同じ内容を書くため（パスは Workflows の実行 ID を含み、別の run とは重ならない） */
 export type ArtifactsGcsBucket = Readonly<{ file(name: string, options?: { generation?: string | number }): Omit<GcsFileLike, "save"> & WritableFile }>;
 
-export function artifactsBucketApi(bucket: ArtifactsGcsBucket): ArtifactsBucket {
+/** sleep はテストで待ちを省くための口 */
+export function artifactsBucketApi(bucket: ArtifactsGcsBucket, sleep: (ms: number) => Promise<void> = (ms) => setTimeout(ms)): ArtifactsBucket {
   // 読み取りは capture と同じ実装を借りる。File を { ...f } で写さないのは、getMetadata・download はクラスのメソッドで写らず、this も外れるため
   const { read } = captureBucketApi({
     file: (name, options) => {
@@ -253,7 +282,17 @@ export function artifactsBucketApi(bucket: ArtifactsGcsBucket): ArtifactsBucket 
   return {
     read,
     write: async (path, bytes, contentType) => {
-      await bucket.file(path).save(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), { resumable: false, contentType });
+      const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      // 前提条件の無い save はクライアントが再試行しないので、ここで数回やり直す（パスは run と実行で一意で、中身は決まっているので上書きしてよい）
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await bucket.file(path).save(data, { resumable: false, contentType });
+          return;
+        } catch (e) {
+          if (attempt >= WRITE_ATTEMPTS || !retryable(e)) throw e;
+          await sleep(WRITE_BACKOFF_MS * 2 ** (attempt - 1));
+        }
+      }
     },
   };
 }
@@ -333,7 +372,10 @@ async function ingestTask(deps: IngestDeps, args: readonly string[], env: Readon
   }
   let failure: ShardFailure;
   if (Result.isSuccess(outcome)) {
-    if (outcome.value.kind === "discarded") return 0;
+    if (outcome.value.kind === "discarded") {
+      deps.log("ingest_discarded", { severity: "INFO", runId, shard, stage: "results" });
+      return 0;
+    }
     try {
       return await writeShard(deps, fence, outcome.value.shard, undefined);
     } catch (e) {
@@ -483,16 +525,25 @@ const NDJSON = "application/x-ndjson";
 /** 撮影ジョブの requestLog と同じ上限（行を足す前に確かめるので、ファイルはこれを超えない） */
 const REQUEST_LOG_MAX_BYTES = 5 * 1024 * 1024;
 
-const requirePng = (bytes: Buffer, path: string): Readonly<{ width: number; height: number }> => {
+type PngSize = Readonly<{ width: number; height: number }>;
+type FitsLimits = (size: PngSize) => boolean;
+
+const requirePng = (bytes: Buffer, path: string): PngSize => {
   const size = pngSize(bytes);
-  if (size === undefined) throw new Error(`${path} は PNG ではありません`);
+  if (size === undefined) throw new Error(`${path} はデコードしてよい形の PNG ではありません`);
   return size;
 };
 
-async function readRequired(bucket: Pick<CaptureBucket, "read">, path: string): Promise<Buffer> {
+/** デコードしてよい形で、画像の上限（§5.2-4）に収まる PNG か。比較元も撮影ジョブのバイト列を写したものなので、デコードの前に確かめる */
+const decodable = (bytes: Buffer, fits: FitsLimits): boolean => {
+  const size = pngSize(bytes);
+  return size !== undefined && fits(size);
+};
+
+async function readRequired(bucket: Pick<CaptureBucket, "read">, path: string, fits: FitsLimits): Promise<Buffer> {
   const got = await bucket.read(path, IMAGE_MAX_BYTES);
   if (got.kind !== "found") throw new Error(`${path} を読めません（${got.kind}）`);
-  requirePng(got.bytes, path);
+  if (!decodable(got.bytes, fits)) throw new Error(`${path} はデコードしてよい形か大きさではありません`);
   return got.bytes;
 }
 
@@ -517,6 +568,10 @@ async function ingestShot(deps: IngestDeps, ctx: ShotContext): Promise<Result.Re
   // 画像のバイト列を手放す位置を 1 か所で読めるようにするため（docs/development.md「規範から外すとき」）
   let carry: CarrySource | undefined | "unread" = "unread";
   let readBytes = 0;
+  const fitsFor = (viewport: Viewport): FitsLimits => (size) => fitsImageLimits(size, viewport, site.threshold.maxHeightPx[viewport]);
+  // 比較元は設定の高さ（maxHeightPx）では確かめない。設定を下げた後も、下げる前に承認した背の高い基準画像と比べて変化として出し、
+  // 承認で差し替えられるようにするため。メモリを守る幅と画素数の上限（設定によらない）だけで確かめる
+  const sourceFits = (viewport: Viewport): FitsLimits => (size) => fitsImageLimits(size, viewport, Number.POSITIVE_INFINITY);
   const artifactPath = (ref: PageRef, image: ArtifactImage) => artifactImagePath(site.dataClass, runId, fence.execId, ref, image);
 
   for (const page of m.pages) {
@@ -532,7 +587,7 @@ async function ingestShot(deps: IngestDeps, ctx: ShotContext): Promise<Result.Re
       else {
         readBytes += got.bytes.length;
         if (readBytes > ctx.limits.shardImagesMaxBytes) throw new Error(`シャードの画像が ${ctx.limits.shardImagesMaxBytes} バイトを超えました`);
-        if (fitsImageLimits(requirePng(got.bytes, path), page.viewport, site.threshold.maxHeightPx[page.viewport])) shot = got.bytes;
+        if (fitsFor(page.viewport)(requirePng(got.bytes, path))) shot = got.bytes;
         else reason = "too_large";
       }
     }
@@ -559,7 +614,8 @@ async function ingestShot(deps: IngestDeps, ctx: ShotContext): Promise<Result.Re
       case "compare_baseline": {
         if (shot === undefined) throw new Error(`${id} の画像がありません`);
         const basePath = plan.kind === "compare_baseline" ? baselineObjectPath(ref, plan.baselineVersion) : plan.shot;
-        const base = await readRequired(plan.kind === "compare_baseline" ? deps.baselines : deps.artifacts, basePath);
+        const fits = sourceFits(page.viewport);
+        const base = await readRequired(plan.kind === "compare_baseline" ? deps.baselines : deps.artifacts, basePath, fits);
         const result = comparePng(base, shot, site.threshold);
         if (!result.changed) {
           status = "unchanged";
@@ -572,7 +628,7 @@ async function ingestShot(deps: IngestDeps, ctx: ShotContext): Promise<Result.Re
         compared = { regions: capRegions(result.regions), heightDelta: shotSize.height - bs.height, widthDelta: shotSize.width - bs.width };
         if (run.kind === "daily") {
           if (carry === "unread") carry = await findCarrySource(deps.db, run, siteId);
-          carried = await carriedChange(deps, carry, id, shot, site.threshold);
+          carried = await carriedChange(deps, carry, id, shot, site.threshold, fits);
         }
         // 画像を添付するのは毎日の見守りの通知だけ（spec §5.7）
         const rendered = renderDiff(shot, result.regions, run.kind === "daily" && site.notify && carried === undefined);
@@ -587,7 +643,7 @@ async function ingestShot(deps: IngestDeps, ctx: ShotContext): Promise<Result.Re
         }
         if (run.kind === "update-after") {
           beforeMatchesBaseline = plan.kind === "compare_before" && plan.baselineVersion !== undefined
-            ? await matchesBaseline(deps, base, baselineObjectPath(ref, plan.baselineVersion), site.threshold)
+            ? await matchesBaseline(deps, base, baselineObjectPath(ref, plan.baselineVersion), site.threshold, fits)
             : false;
         }
         break;
@@ -640,10 +696,10 @@ async function ingestShot(deps: IngestDeps, ctx: ShotContext): Promise<Result.Re
 }
 
 /** 「前」の画像が、「前」を撮った時点の基準画像と同じか。基準画像が無い・読めないときは false（承認で基準を更新しない側に倒す） */
-async function matchesBaseline(deps: IngestDeps, before: Buffer, baselinePath: string, threshold: SiteConfig["threshold"]): Promise<boolean> {
+async function matchesBaseline(deps: IngestDeps, before: Buffer, baselinePath: string, threshold: SiteConfig["threshold"], fits: FitsLimits): Promise<boolean> {
   // GCS の例外は「読めない」に含めず、シャードの取り込みの失敗にする（失敗の側に倒れる）
   const got = await deps.baselines.read(baselinePath, IMAGE_MAX_BYTES);
-  if (got.kind !== "found" || pngSize(got.bytes) === undefined) return false;
+  if (got.kind !== "found" || !decodable(got.bytes, fits)) return false;
   return !comparePng(got.bytes, before, threshold).changed;
 }
 
@@ -693,7 +749,7 @@ async function createResult(deps: IngestDeps, fence: IngestFence, id: string, do
 
 /** 前回の同じ結果が未承認の changed で、今回の画像が前回の画像と同じなら、前回の変化を持ち越す */
 async function carriedChange(
-  deps: IngestDeps, source: CarrySource | undefined, id: string, shot: Buffer, threshold: SiteConfig["threshold"],
+  deps: IngestDeps, source: CarrySource | undefined, id: string, shot: Buffer, threshold: SiteConfig["threshold"], fits: FitsLimits,
 ): Promise<Readonly<{ runId: string; firstSeenAt: Timestamp }> | undefined> {
   if (source === undefined) return undefined;
   const snap = await deps.db.collection("runs").doc(source.runId).collection("results").doc(id).get();
@@ -702,7 +758,7 @@ async function carriedChange(
   // GCS の例外は「読めない」に含めず、シャードの取り込みの失敗にする（失敗の側に倒れ、変化は見逃さない）
   const got = await deps.artifacts.read(prev.images.shot, IMAGE_MAX_BYTES);
   // 前回の画像が期限で消えたなどで読めなければ、新しい変化として知らせる（見逃す側に倒さない）
-  if (got.kind !== "found" || pngSize(got.bytes) === undefined) return undefined;
+  if (got.kind !== "found" || !decodable(got.bytes, fits)) return undefined;
   return comparePng(got.bytes, shot, threshold).changed ? undefined : { runId: source.runId, firstSeenAt: prev.firstSeenAt };
 }
 

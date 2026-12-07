@@ -267,6 +267,18 @@ const invalidCases: readonly { name: string; issue: RegExp; manifest: (siteId: s
   { name: "正規化すると変わる URL", issue: /正規化されていない URL/, manifest: (s) => ({ ...okManifest(s, ["/"]), urls: [`${baseUrlOf(s)}/%7Ea`], pages: [{ ...mPage(s, "/"), url: `${baseUrlOf(s)}/%7Ea` }] }) },
   { name: "URL が 5,000 件を超える", issue: /(^|; )urls: .*5000/, manifest: (s) => okManifest(s, paths(5_001), { pages: paths(100).map((p) => mPage(s, p)), skippedUrlCount: 5_001 - 100 }) },
   { name: "一覧が 50 件を超える", issue: /pages\.0\.console\.items: .*50/, manifest: (s) => ({ ...okManifest(s, ["/"]), pages: [mPage(s, "/", { console: { items: Array.from({ length: 51 }, () => "e"), total: 51 } })] }) },
+  { name: "URL が正規化した後に 2,048 バイトを超える（パーセントエンコードで伸びた非 ASCII）", issue: /正規化されていない URL/, manifest: (s) => {
+    const long = `${baseUrlOf(s)}/${encodeURIComponent("あ".repeat(250))}`;
+    return { ...okManifest(s, ["/"]), urls: [long], pages: [{ ...mPage(s, "/"), url: long }] };
+  } },
+  { name: "全ページの一覧の合計が 7.5MB を超える", issue: /全ページの一覧の合計/, manifest: (s) => okManifest(s, paths(100), {
+    pages: paths(100).map((p) => mPage(s, p, {
+      console: { items: Array.from({ length: 50 }, () => "c".repeat(500)), total: 50 },
+      ignoreCandidates: { items: Array.from({ length: 50 }, () => ({ selector: "s".repeat(1_000), region: { x: 0, y: 0, w: 1, h: 1 } })), total: 50 },
+      blockedRequests: { items: Array.from({ length: 30 }, () => ({ reason: "write" as const, method: "POST", url: `${baseUrlOf(s)}/${"u".repeat(2_000)}` })), total: 30 },
+    })),
+  }) },
+  { name: "release-before の ok に stgVersionBefore が無い", issue: /stgVersionBefore: release-before では必須です/, manifest: (s) => okManifest(s, ["/"], { env: "stg" }), kind: "release-before", env: "stg", siteOver: { kind: "app" } },
   { name: "ページが 600 を超える", issue: /(^|; )pages: .*600/, manifest: (s) => okManifest(s, paths(601), { skippedUrlCount: 601 - 100 }) },
   { name: "release-before の stgVersionBefore が 40 桁の 16 進でない", issue: /stgVersionBefore: 40 桁の 16 進ではありません/, manifest: (s) => ({ ...okManifest(s, ["/"], { env: "stg" }), stgVersionBefore: "v1" }), kind: "release-before", env: "stg", siteOver: { kind: "app" } },
   { name: "毎日の見守りの prereject", issue: /prereject は、シャードが 1 つのリリース前チェックでだけ/, manifest: (s) => ({ status: "prereject", runId: RUN, shardId: `${s}_prod`, imageDigest: DIGEST, error: "version_mismatch" }) },
@@ -484,13 +496,29 @@ const markedPng = (width: number, height: number, size = 40, at = 0): Buffer => 
   for (let y = at; y < at + size; y++) for (let x = at; x < at + size; x++) data.set([0, 0, 0, 255], (y * width + x) * 4);
   return encodePng({ width, height, data });
 };
-/** IHDR だけの PNG（デコードできないので、デコードの前に止めたことを確かめられる） */
-const headerOnlyPng = (width: number, height: number): Buffer => {
-  const b = Buffer.alloc(33);
-  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]).copy(b);
-  b.writeUInt32BE(width, 16);
-  b.writeUInt32BE(height, 20);
-  return b;
+/** IHDR と IEND だけの PNG（画素が無くデコードできないので、デコードの前に止めたことを確かめられる）。CRC は 0 */
+const headerOnlyPng = (width: number, height: number, opts: Readonly<{ interlace?: number; extraIhdr?: boolean }> = {}): Buffer => {
+  const chunk = (type: string, data: Buffer) => {
+    const head = Buffer.alloc(8);
+    head.writeUInt32BE(data.length, 0);
+    head.write(type, 4, "latin1");
+    return Buffer.concat([head, data, Buffer.alloc(4)]);
+  };
+  const ihdr = (w: number, h: number) => {
+    const d = Buffer.alloc(13);
+    d.writeUInt32BE(w, 0);
+    d.writeUInt32BE(h, 4);
+    d[8] = 8;
+    d[9] = 6;
+    d[12] = opts.interlace ?? 0;
+    return d;
+  };
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", ihdr(width, height)),
+    ...(opts.extraIhdr === true ? [chunk("IHDR", ihdr(20_000, 20_000))] : []),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
 };
 
 const refOf = (siteId: string, path: string, over: Partial<PageRef> = {}): PageRef =>
@@ -1041,3 +1069,110 @@ for (const [name, setup] of [
     assert.equal(await resultCount(db), 0);
   });
 }
+
+// ---- 全体レビューで足したもの ----
+
+emulatorTest("2 つ目の IHDR やインターレースを持つ撮影画像は、デコードせずにシャードを ingest_failed にする", async (db) => {
+  for (const [runId, png] of [["r-2ihdr", headerOnlyPng(10, 10, { extraIhdr: true })], ["r-interlace", headerOnlyPng(10, 10, { interlace: 1 })]] as const) {
+    await seed(db, { runId });
+    const h = harness(db);
+    putJson(h.capture, manifestPathOf("s1", runId), okManifest("s1", ["/"], { runId }));
+    putShot(h, "s1", "/", png, runId);
+    assert.equal(await runIngest(h.deps, [runId, EXEC], taskEnv()), 0);
+    assert.equal((await shardDoc(db, "s1_prod", runId))?.["error"], "ingest_failed", runId);
+  }
+});
+
+emulatorTest("比較元の画像も、デコードしてよい形と上限を確かめ、外れればデコードせずに ingest_failed にする", async (db) => {
+  for (const [runId, base] of [["r-int", headerOnlyPng(10, 10, { interlace: 1 })], ["r-huge", headerOnlyPng(4 * 1440 + 1, 10)]] as const) {
+    await seed(db, { runId });
+    const ref = await seedBaseline(db, "s1", "/");
+    const h = harness(db);
+    putBase(h, ref, base);
+    putJson(h.capture, manifestPathOf("s1", runId), okManifest("s1", ["/"], { runId }));
+    putShot(h, "s1", "/", solidPng(10, 10), runId);
+    assert.equal(await runIngest(h.deps, [runId, EXEC], taskEnv()), 0);
+    assert.equal((await shardDoc(db, "s1_prod", runId))?.["error"], "ingest_failed", runId);
+  }
+});
+
+emulatorTest("前回の画像がデコードしてよい形でなければ、デコードせずに新しい変化として扱う", async (db) => {
+  const h = harness(db);
+  await seedPrev(db, h, headerOnlyPng(10, 10, { extraIhdr: true }));
+  await seedChangedToday(db, h, markedPng(100, 100));
+  await notCarried(db, h);
+});
+
+emulatorTest("「前」の時点の基準画像を読むときに GCS が例外を投げたら、ingest_failed にする", async (db) => {
+  const h = harness(db);
+  await seedBefore(db, h, [{ path: "/", png: solidPng(50, 50), baselineVersion: 3 }]);
+  await afterRun(db);
+  h.baselines.failOn.add(baselineObjectPath(refOf("s1", "/"), 3));
+  putJson(h.capture, manifestPathOf("s1"), okManifest("s1", ["/"]));
+  putShot(h, "s1", "/", markedPng(50, 50));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  assert.equal((await shardDoc(db, "s1_prod"))?.["error"], "ingest_failed");
+});
+
+emulatorTest("requests.ndjson を読むときに GCS が例外を投げたら、ingest_failed にする", async (db) => {
+  await seed(db);
+  const h = harness(db);
+  putJson(h.capture, manifestPathOf("s1"), okManifest("s1", ["/"]));
+  putShot(h, "s1", "/", solidPng(10, 10));
+  h.capture.failOn.add(captureRequestsPath(outDirOf("s1")));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  assert.equal((await shardDoc(db, "s1_prod"))?.["error"], "ingest_failed");
+});
+
+emulatorTest("取り込みの task が shards を書かずに終わったシャードは、status も ingest も無いまま finalize の failedShards に入る", async (db) => {
+  await seed(db);
+  const h = harness(db);
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv(0, "vg-ingest-other")), 0);
+  assert.equal(await shardDoc(db, "s1_prod"), undefined);
+  const finalized = await finalizeRun({ db, now: () => new Date("2026-01-02T00:00:00Z") }, RUN, EXEC);
+  assert.ok(finalized.kind === "finalized" && finalized.summary.failedShards.includes("s1_prod"));
+  assert.ok(finalized.kind === "finalized" && finalized.shardFailed.includes("s1_prod"));
+});
+
+test("artifactsBucketApi の書き込みは、一時的な失敗を待ちを伸ばしながら 3 回まで試し、直らない失敗はやり直さない", async () => {
+  let calls = 0;
+  let failWith: () => unknown = () => new Error("通信の切断");
+  let failures = 2;
+  const bucket = {
+    file: () => ({
+      metadata: {},
+      save: async () => { calls++; if (calls <= failures) throw failWith(); },
+      getMetadata: async () => [{}] as const,
+      download: async () => [Buffer.alloc(0)] as const,
+    }),
+  };
+  const waits: number[] = [];
+  const api = artifactsBucketApi(bucket, async (ms) => void waits.push(ms));
+  await api.write("p", new Uint8Array([1]), "image/png");
+  assert.equal(calls, 3);
+  assert.deepEqual(waits, [1_000, 2_000]);
+
+  calls = 0;
+  failures = 3;
+  failWith = () => Object.assign(new Error("503"), { code: 503 });
+  await assert.rejects(api.write("p", new Uint8Array([1]), "image/png"));
+  assert.equal(calls, 3);
+
+  calls = 0;
+  failWith = () => Object.assign(new Error("403"), { code: 403 });
+  await assert.rejects(api.write("p", new Uint8Array([1]), "image/png"));
+  assert.equal(calls, 1);
+});
+
+emulatorTest("比較元は設定の高さの上限では確かめず、設定を下げる前の背の高い基準画像とも比べて changed にする", async (db) => {
+  await seed(db, { siteOver: { threshold: { maxHeightPx: { desktop: 1_000 } } } });
+  const ref = await seedBaseline(db, "s1", "/");
+  const h = harness(db);
+  putBase(h, ref, solidPng(10, 2_000));
+  putJson(h.capture, manifestPathOf("s1"), okManifest("s1", ["/"]));
+  putShot(h, "s1", "/", solidPng(10, 500));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  const r = await result(db, idOf("s1", "/"));
+  assert.equal(r?.["status"], "changed");
+  assert.equal(r?.["heightDelta"], -1_500);
+});

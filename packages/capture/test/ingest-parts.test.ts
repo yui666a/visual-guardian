@@ -15,7 +15,7 @@ const axes = { roles: ["anon"], viewports: ["desktop", "mobile"] } as const;
 
 const solid = (width: number, height: number, v = 255): Image => ({ width, height, data: new Uint8Array(width * height * 4).fill(v) });
 
-test("pngSize は、PNG の IHDR から幅と高さを読む", () => {
+test("pngSize は、pngjs が書いた PNG の IHDR から幅と高さを読む", () => {
   assert.deepEqual(pngSize(encodePng(solid(37, 11))), { width: 37, height: 11 });
 });
 
@@ -34,6 +34,39 @@ test("pngSize は、24 バイト未満・署名の違い・IHDR が先頭に無�
   const zeroHeight = Buffer.from(png);
   zeroHeight.writeUInt32BE(0, 20);
   assert.equal(pngSize(zeroHeight), undefined);
+});
+
+/** IHDR（任意の値）と IEND だけの PNG。CRC は確かめないので 0 にする */
+const pngChunks = (...chunks: readonly (readonly [string, Buffer])[]): Buffer => Buffer.concat([
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  ...chunks.map(([type, data]) => {
+    const head = Buffer.alloc(8);
+    head.writeUInt32BE(data.length, 0);
+    head.write(type, 4, "latin1");
+    return Buffer.concat([head, data, Buffer.alloc(4)]);
+  }),
+]);
+const ihdr = (width: number, height: number, bitDepth = 8, interlace = 0): Buffer => {
+  const d = Buffer.alloc(13);
+  d.writeUInt32BE(width, 0);
+  d.writeUInt32BE(height, 4);
+  d[8] = bitDepth;
+  d[9] = 6;
+  d[12] = interlace;
+  return d;
+};
+
+test("pngSize は、IHDR が先頭に 1 つだけで、8bit でインターレースが無く、IEND で終わる PNG だけを受け付ける", () => {
+  assert.deepEqual(pngSize(pngChunks(["IHDR", ihdr(10, 20)], ["IEND", Buffer.alloc(0)])), { width: 10, height: 20 });
+  assert.deepEqual(pngSize(pngChunks(["IHDR", ihdr(10, 20)], ["IDAT", Buffer.alloc(5)], ["IEND", Buffer.alloc(0)])), { width: 10, height: 20 });
+  // 2 つ目の IHDR で寸法を上書きして、寸法の確かめを迂回させない
+  assert.equal(pngSize(pngChunks(["IHDR", ihdr(10, 20)], ["IHDR", ihdr(20_000, 20_000)], ["IEND", Buffer.alloc(0)])), undefined);
+  // インターレースの PNG は、pngjs が展開の大きさに上限を付けずに展開する
+  assert.equal(pngSize(pngChunks(["IHDR", ihdr(10, 20, 8, 1)], ["IEND", Buffer.alloc(0)])), undefined);
+  assert.equal(pngSize(pngChunks(["IHDR", ihdr(10, 20, 16)], ["IEND", Buffer.alloc(0)])), undefined);
+  assert.equal(pngSize(pngChunks(["IHDR", ihdr(10, 20)], ["IDAT", Buffer.alloc(5)])), undefined);
+  assert.equal(pngSize(pngChunks(["IHDR", ihdr(10, 20)], ["IDAT", Buffer.alloc(5)]).subarray(0, 40)), undefined);
+  assert.equal(pngSize(pngChunks(["IHDR", Buffer.alloc(12)], ["IEND", Buffer.alloc(0)])), undefined);
 });
 
 test("parseBaselineId は、{siteId}_{env}_{role}_{viewport}_{pageKey} を分け、形が違えば undefined を返す", () => {
