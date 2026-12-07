@@ -15,6 +15,10 @@ export type GcsBucket = {
   };
 };
 
+/** GCS の 1 回の要求と、再試行を合わせた合計の上限。撮影ジョブは、締め切りのこの合計だけ前からは画像を書かない。 */
+export const GCS_REQUEST_TIMEOUT_MS = 60_000;
+export const GCS_TOTAL_TIMEOUT_MS = 240_000;
+
 /** 手元のフォルダに書く（手元の確認とテスト用）。 */
 export function localSink(dir: string): Sink {
   return {

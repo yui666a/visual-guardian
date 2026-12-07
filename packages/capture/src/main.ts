@@ -8,7 +8,7 @@ import { captureConfigPath } from "@vg/shared/models";
 import type { Browser } from "playwright";
 import { launch } from "./browser.ts";
 import { ID, runCaptureJob, taskDeadline, type JobLog } from "./shoot.ts";
-import { gcsSink, localSink, readGcsConfig, type Sink } from "./sink.ts";
+import { GCS_REQUEST_TIMEOUT_MS, GCS_TOTAL_TIMEOUT_MS, gcsSink, localSink, readGcsConfig, type Sink } from "./sink.ts";
 
 const MODES = new Set(["prepare", "capture", "ingest", "finalize", "check-daily", "unlock", "cleanup"]);
 const USAGE = `使い方: node packages/capture/src/main.ts <${[...MODES].join("|")}> [引数...]
@@ -75,13 +75,13 @@ async function capture([runId, execId, generation]: string[]): Promise<void> {
       openSink = (outDir) => localSink(join(dir, outDir));
     } else {
       // 1 回の要求と再試行の合計に上限を付け、詰まった書き込みで task の締め切りの余裕（10 分）を使い切らないようにする
-      const storage = new Storage({ timeout: 60_000, retryOptions: { maxRetries: 3, totalTimeout: 240 } });
+      const storage = new Storage({ timeout: GCS_REQUEST_TIMEOUT_MS, retryOptions: { maxRetries: 3, totalTimeout: GCS_TOTAL_TIMEOUT_MS / 1000 } });
       const bucket = storage.bucket(`${await storage.storageTransport.authClient.getProjectId()}-capture`);
       config = await readGcsConfig(bucket, captureConfigPath(siteId, runId), generation);
       openSink = (outDir) => gcsSink(bucket, outDir);
     }
     log("capture_started", { runId, execId, siteId, execution });
-    const done = await runCaptureJob({ runId, siteId, execution, imageDigest: process.env.VG_IMAGE_DIGEST, config, openSink, deadline, log });
+    const done = await runCaptureJob({ runId, siteId, execution, imageDigest: process.env.VG_IMAGE_DIGEST, config, openSink, deadline, log, writeLimitMs: dir ? 0 : GCS_TOTAL_TIMEOUT_MS });
     if (Result.isFailure(done)) {
       console.log(JSON.stringify({ severity: "ERROR", message: done.error.message, event: "capture_refused", reason: done.error.kind }));
       process.exitCode = 1;

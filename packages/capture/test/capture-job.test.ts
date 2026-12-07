@@ -282,3 +282,10 @@ test("画像を書いている途中で締め切りを過ぎたら、残りの�
   ]);
   assert.deepEqual(files, [`${pageKey(fx.baseUrl + "a")}_anon_desktop.png`, "manifest.json", "requests.ndjson"]);
 });
+
+test("締め切りまでの残りが書き込み 1 回の最長の時間より短ければ、画像を書き始めずに timeout にする", { timeout: 60_000 }, async () => {
+  const { manifest, files, events } = await run({ site: { pages: { include: ["/a", "/b"] } } }, { deadline: Date.now() + 30_000, writeLimitMs: 60_000 });
+  assert.deepEqual(okPages(manifest).map((p) => [new URL(p.url).pathname, p.unconfirmedReason]), [["/a", "timeout"], ["/b", "timeout"]]);
+  assert.deepEqual(files, ["manifest.json", "requests.ndjson"]);
+  assert.deepEqual(events.filter((e) => e.event === "task_deadline").map((e) => e.fields), [{ timedOutUrls: 1 }]);
+});
