@@ -880,7 +880,7 @@ type ResultCount = Readonly<{
   carriedFrom?: string;
 }>;
 
-// 空の一覧だけで判定しないのは、取り込みが一覧を上限で空にしうり、注意ありが判断の対象から漏れるため
+// 空の一覧だけで判定しないのは、取り込みが一覧を上限で空にしうるので、注意ありが判断の対象から漏れるため
 const hasAttention = (r: ResultCount): boolean => r.healthIssues.length > 0 || (r.healthIssuesTotal ?? 0) > 0 || r.truncated?.healthIssues === true;
 type ResultCountFits = Fits<ResultCount, Readonly<{ id: string } & z.output<typeof resultCountSchema>>>;
 const dataClassOnlySchema = z.object({ dataClass: z.enum(["public", "confidential"]) });
