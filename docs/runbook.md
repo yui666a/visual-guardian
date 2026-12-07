@@ -284,15 +284,20 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
 
 止めるときは、2 名とも `daily_paused = true` に戻してから同じ手順で反映します。
 
-デプロイ担当を替えるときと、端末を作り直して `terraform.tfvars` を例から写したときも、`daily_paused = false` を書き足します。例のままでは既定の `true` になり、次のデプロイで `vg-daily` が止まります。
+デプロイ担当を替えるときと、端末を作り直して `terraform.tfvars` を例から写したときも、`daily_paused` に今の 2 名と同じ値を書きます。例のままでは既定の `true` になり、動かしている `vg-daily` が次のデプロイで止まります。
 
 ### `vg-run` の失敗を見る
 
 撮影の種類（`daily` など）の `vg-run` は、途中で例外になっても、`unlock` で後始末をしてから値（`outcome: error`）を返して終わります。そのため Workflows の実行の一覧では「成功」と表示されます。エラーは、Cloud Logging で `resource.type="workflows.googleapis.com/Workflow" severity>=ERROR` のログを見ます。ログの `event`（`workflow_error`・`cleanup_failed`・`ingest_cancel_failed`・`stop_failed`）と `error` に理由が出ます。Workflows の ERROR のアラートは P4 で監視を作ってから届き、それまでは check-daily も動いていません。毎日の見守りの朝の投稿が来なかった日と、「撮影が途中で止まりました」が届いた日は、このログを見ます。
 
-ERROR のログを見たら、撮影のロックが残っていないかを確かめ、残っていれば `vg-run` を `kind: unlock` で起動して外します（計画 9 章。持ち主の実行が動いていれば、unlock は何もしません）。
+ERROR のログを見たら、そのログの `runId` で `vg-run` を `kind: unlock` で起動します。unlock は、持ち主の実行が動いていれば何もせず、終わっていればロックを外し、残ったロックと run の状態を返します（計画 9 章）。
 
-実行の一覧で「失敗」と表示されたときは、まず実行のエラー（`gcloud workflows executions describe`）を見ます。撮影の種類では、入力の検証で拒んだとき（`invalid_input`。何も起動していません）と、後始末の `unlock` が失敗したときに失敗と表示されます。後者は撮影のロックが残りうるので、上と同じく `kind: unlock` で外します。`check-daily` と `unlock` の種類は、入力の検証で拒んだときと、vg-ops の起動・実行や結果の読み取りが失敗したときに失敗と表示されます。エラーが `ops_failed` なら vg-ops の実行（Cloud Run Jobs の `vg-ops`）のログで理由を見ます。
+```sh
+gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-123456 \
+  --data='{"kind":"unlock","runId":"<ログの runId>"}'
+```
+
+実行の一覧で「失敗」と表示されたときは、まず実行のエラー（`gcloud workflows executions describe`）を見ます。撮影の種類で、エラーが入力の検証の拒否（`invalid_input`。何も起動していません）でなければ、後始末が済んでいない（撮影のロックが残りうる）ので、上と同じく `kind: unlock` で外します。`check-daily` と `unlock` の種類は、入力の検証で拒んだときと、vg-ops の起動・実行や結果の読み取りが失敗したときに失敗と表示されます。エラーが `ops_failed` なら vg-ops の実行（Cloud Run Jobs の `vg-ops`）のログで理由を見ます。
 
 ### デプロイ担当を替える
 

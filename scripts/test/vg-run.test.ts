@@ -464,6 +464,10 @@ test("既にある run は撮らずに返し、撮るのは自分のロックの
   assert.deepEqual(conditionsOf("run_capture", "ownLock").map((c) => c.condition), [
     '${map.get(lock, ["fields", "runId", "stringValue"]) == req.runId and map.get(lock, ["fields", "workflowExecution", "stringValue"]) == execId}',
   ]);
+  const capture = bodies("run_capture").find(({ step }) => step === "capture");
+  assert.equal(asObj(asObj(capture?.body.parallel).for).in, "${captureShards}", "撮るのは選んだシャードだけ");
+  assert.ok(JSON.stringify(bodies("run_capture").find(({ step }) => step === "writeIngestShards")?.body).includes('"values":"${shardValues}"'), "取り込むのも選んだシャードだけ");
+  assert.equal(callArgs("launch").find((a) => String(a.job).includes("vg-ingest"))?.taskCount, "${len(captureShards)}", "取り込みの task は選んだシャードの数");
 });
 
 test("Firestore の patch は、どれも 429・500 系と接続のエラーでやり直す", () => {

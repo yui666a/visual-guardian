@@ -708,7 +708,7 @@ validate_input:
           - runIdPattern: "^[A-Za-z0-9-]{1,100}$"
           - opsTriggeredPattern: '^ops:[^@ \t\n\r\f]+@[^@ \t\n\r\f]+$'
           - uiTriggeredPattern: '^[^@ \t\n\r\f]+@[^@ \t\n\r\f]+$'
-    # 使わないキーも拒むのは、gcloud から書き間違えたキーを黙って無視しないため
+    # 表に無いキーを拒むのは、gcloud から書き間違えたキーを黙って無視しないため
     - keySets:
         assign:
           - allowedKeys:
