@@ -313,14 +313,22 @@ test("スクリプトを許さない sandbox の iframe と、別の origin の 
       sandboxed.setAttribute("sandbox", "allow-same-origin");
       document.body.append(sandboxed);
       const sandboxSync = kinds(sandboxed.contentWindow!);
+      // 読み込んだ後の文書は realm が作り直されるので、sandbox と srcdoc を合わせた iframe も、読み込んだ後に読む
+      const sandboxedDoc = document.createElement("iframe");
+      sandboxedDoc.setAttribute("sandbox", "allow-same-origin");
+      sandboxedDoc.srcdoc = "<p>x</p>";
+      const loaded = new Promise((r) => { sandboxedDoc.onload = r; });
+      document.body.append(sandboxedDoc);
+      await loaded;
+      const sandboxSrcdoc = kinds(sandboxedDoc.contentWindow!);
       const fromCross = new Promise<string>((r) => addEventListener("message", (e) => r(String(e.data)), { once: true }));
       const other = document.createElement("iframe");
       other.src = cross;
       document.body.append(other);
-      return { sandboxSync, cross: await fromCross };
+      return { sandboxSync, sandboxSrcdoc, cross: await fromCross };
     }, crossUrl);
     const none = "WebTransport:undefined WebSocketStream:undefined Worker:undefined SharedWorker:undefined";
-    assert.deepEqual(found, { sandboxSync: none, cross: none });
+    assert.deepEqual(found, { sandboxSync: none, sandboxSrcdoc: none, cross: none });
   } finally {
     await context.close();
   }
