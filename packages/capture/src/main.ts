@@ -10,6 +10,7 @@ import { GoogleAuth } from "google-auth-library";
 import type { Browser } from "playwright";
 import { z } from "zod";
 import { envSchema, siteSchema, type SitesBundle } from "@vg/shared/config";
+import { resendAuditLogs } from "@vg/shared/approvals";
 import { decodePng } from "@vg/shared/diff";
 import { IMAGE_MAX_BYTES } from "@vg/shared/manifest";
 import { runKindSchema } from "@vg/shared/capture-input";
@@ -389,6 +390,16 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
       for (const siteId of repeated.sitemapFailed) log("sitemap_failed_repeated", { severity: "ERROR", siteId });
       for (const { siteId, roleId } of repeated.loginFailed) log("login_failed_repeated", { severity: "ERROR", siteId, roleId });
       return true;
+    });
+    await step(5, async () => {
+      let ok = true;
+      for (const r of await resendAuditLogs({ db, log })) {
+        if (r.result !== "failed") continue;
+        // error は理由のコードだけにする（文書の欄の値を vg-ops のログに流さない）
+        log("audit_resend_failed", { severity: "ERROR", collection: r.collection, docId: r.docId, error: r.reason, ...(r.reason === "query_failed" ? { detail: r.detail } : {}) });
+        ok = false;
+      }
+      return ok;
     });
     log("check_daily_alive", {});
     return failed || orphan ? 1 : 0;
