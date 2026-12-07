@@ -319,11 +319,14 @@ emulatorTest("本番の update-after は「前」の版を期待値にした CAS
   ok(await decide(deps, BY, visual("ua", 2, "reject", kept.auditId)));
 });
 
-emulatorTest("「前」の run の startedAt が崩れていても、update-after の health の判断は記録できる", async (db) => {
+emulatorTest("「前」の run の startedAt が崩れていても、update-after の health の判断と、new 以外の見た目の判断は記録できる", async (db) => {
   const { deps, gcs } = world(db);
   await db.collection("runs").doc("ub").set({ ...runSeed({ kind: "update-before", state: "notified" }), startedAt: "壊れた値" });
+  await seedBaseline(db, gcs, 1, 1);
   await seed(db, gcs, "ua", { kind: "update-after", beforeRunId: "ub", results: [{ n: 1, status: "changed", baselineVersion: 1, beforeMatchesBaseline: true }], health: [1] });
   ok(await decide(deps, BY, { runId: "ua", target: { scope: "health", resultId: id(1) }, decision: "approve", comment: "", expectedLatest: null }));
+  const rejected = ok(await decide(deps, BY, visual("ua", 1, "reject")));
+  ok(await decide(deps, BY, visual("ua", 1, "approve", rejected.auditId)));
 });
 
 emulatorTest("本番の update-after で版が進んでいれば kept: advanced、missing は外さず、STG は基準に触れない", async (db) => {
@@ -384,6 +387,8 @@ emulatorTest("孤児が 5 つ続くと baseline_orphans_exhausted（パスと作
   await seed(db, gcs, "d1", { results: [{ n: 1, status: "changed", baselineVersion: 3 }, { n: 2, status: "new" }] });
   for (let v = 4; v <= 8; v++) gcs.baselines.set(baselineObjectPath(ref(1), v), { generation: "7", createdAt: new Date("2026-01-01T00:00:00Z") });
   await assert.rejects(decide(deps, BY, visual("d1", 1)), /5 つ続けて/);
+  // log が例外を投げても、孤児が尽きたという例外の文を失わない
+  await assert.rejects(decide({ ...deps, log: () => { throw new Error("stdout が閉じています"); } }, BY, visual("d1", 1)), /5 つ続けて/);
   const event = logs.find((l) => l.event === "baseline_orphans_exhausted");
   assert.equal(event?.fields["severity"], "ERROR");
   assert.deepEqual(event?.fields["skipped"], [4, 5, 6, 7, 8].map((v) => ({ path: baselineObjectPath(ref(1), v), createdAt: "2026-01-01T00:00:00.000Z" })));

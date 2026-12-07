@@ -144,6 +144,10 @@ test("decisionTargetKey は scope:resultId、run は run で、resultId の無�
   assert.equal(decisionTargetKey({ scope: "visual", resultId: "x" }), "visual:x");
   assert.equal(decisionTargetKey({ scope: "run" }), "run");
   assert.throws(() => decisionTargetKey({ scope: "visual" }));
+  // latestDecisions は resultId の無い visual の行を飛ばし、例外にしない
+  const m = latestDecisions([{ auditId: "x", scope: "visual", at: ms("2026-01-01T00:00:00Z") }, row("a", "2026-01-01T00:00:00Z")]);
+  assert.equal(m.get(`visual:${RID}`)?.auditId, "a");
+  assert.equal(m.size, 1);
 });
 
 test("入力の検査は対象の確かめより先に、期限は画面に出した最新の判断の照合より先に当たる", () => {

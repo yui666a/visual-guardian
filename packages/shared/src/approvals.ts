@@ -77,6 +77,8 @@ const newer = (a: DecisionRow, b: DecisionRow): boolean => {
 export function latestDecisions<T extends DecisionRow>(rows: readonly T[]): ReadonlyMap<string, T> {
   const latest = new Map<string, T>();
   for (const row of rows) {
+    // resultId の無い visual などの行（decide からは作られない形の崩れた文書）は、1 件で画面ごと落とさないよう飛ばす
+    if (row.scope !== "run" && row.resultId === undefined) continue;
     const key = decisionTargetKey(row);
     const current = latest.get(key);
     if (current === undefined || newer(row, current)) latest.set(key, row);
@@ -619,8 +621,9 @@ export async function decide(deps: ApprovalDeps, by: Decider, raw: unknown): Res
   let beforeRead = false;
   for (let restart = 0; restart < RESTARTS_MAX; restart++) {
     const read = await readState(deps.db, plainReader(), input, beforeStartedAt);
-    // 「前」の startedAt を使うのは見た目の承認だけ。差し戻しやほかの scope まで「前」の run の崩れで止めないため
-    if (!beforeRead && input.target.scope === "visual" && input.decision === "approve") {
+    // 「前」の startedAt を使うのは本番の update-after の new の承認だけ。ほかの判断まで「前」の run の崩れで止めないため
+    const needsBefore = input.target.scope === "visual" && input.decision === "approve" && read.state.run?.env === "prod" && read.state.result?.status === "new";
+    if (!beforeRead && needsBefore) {
       beforeStartedAt = await readBeforeStartedAt(deps.db, read.state.run?.kind, read.beforeRunId);
       beforeRead = true;
     }
