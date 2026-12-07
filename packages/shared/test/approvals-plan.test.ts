@@ -279,10 +279,10 @@ test("承認は欄の auditId が文書 ID と違えば audit_id_mismatch、形�
 });
 
 test("デプロイ記録の 1 行は文書 ID を deploymentId に出し、auditId を文書 ID と照合しない", () => {
-  const doc = { auditId: "d-audit", auditPending: true, notifyPending: false, siteId: "s1", sha: "a".repeat(40), recordedAt: ms("2026-01-10T00:00:00Z"), recordedBy: { sub: "u-1", email: "alice@example.com" }, bypassReason: "緊急" };
+  const doc = { auditId: "d-audit", auditPending: true, notifyPending: false, siteId: "s1", sha: "a".repeat(40), recordedAt: ms("2026-01-10T00:00:00Z"), recordedBy: { sub: "u-1", email: "alice@example.com" }, bypassReason: "緊急", initial: true };
   assert.deepEqual(deploymentAuditLine("s1_uuid", doc, false), Result.succeed({
     event: "deployment",
-    fields: { severity: "NOTICE", auditId: "d-audit", deploymentId: "s1_uuid", siteId: "s1", sha: "a".repeat(40), recordedAt: "2026-01-10T00:00:00.000Z", recordedBy: { sub: "u-1", email: "alice@example.com" }, bypassReason: "緊急" },
+    fields: { severity: "NOTICE", auditId: "d-audit", deploymentId: "s1_uuid", siteId: "s1", sha: "a".repeat(40), recordedAt: "2026-01-10T00:00:00.000Z", recordedBy: { sub: "u-1", email: "alice@example.com" }, bypassReason: "緊急", initial: true },
   }));
 });
 

@@ -417,6 +417,15 @@ emulatorTest("前の試行がコミット済みなら二重に書かず、版を
   assert.equal((await baselineDoc(db, 2))?.["version"], 8);
 });
 
+emulatorTest("監査ログの 1 行だけを出せなかったときは、audit_emit_failed を auditId 付きで出して decide は成功を返す", async (db) => {
+  const { deps, gcs, logs } = world(db);
+  await seed(db, gcs, "ra", { kind: "release-after", env: "stg", results: [{ n: 1, status: "changed", baselineVersion: 1 }] });
+  const out = ok(await decide({ ...deps, log: (event, fields) => { if (event === "approval") throw new Error("落ちた"); logs.push({ event, fields }); } }, BY, visual("ra", 1, "approve", null, "stg")));
+  const failed = logs.find((l) => l.event === "audit_emit_failed");
+  assert.equal(failed?.fields["auditId"], out.auditId);
+  assert.equal(failed?.fields["severity"], "WARNING");
+});
+
 emulatorTest("log が全ての event で例外でも decide は成功を返し、auditPending は残る", async (db) => {
   const { deps, gcs } = world(db);
   await seed(db, gcs, "ra", { kind: "release-after", env: "stg", results: [{ n: 1, status: "changed", baselineVersion: 1 }] });
