@@ -234,13 +234,13 @@ test("400〜999 のステータスを読み込めなかったに記録し、注�
   assert.deepEqual(healthIssues(shot.net, site()).map((i) => new URL(i.url).pathname), ["/e599"]);
 });
 
-test("WebTransport・Worker・SharedWorker は、ページの本体、作った直後の iframe と window.open のページ、JS で作った iframe（about:blank・srcdoc・blob:）のどれからも作れない", async () => {
+test("WebTransport・WebSocketStream・Worker・SharedWorker は、ページの本体、作った直後の iframe と window.open のページ、JS で作った iframe（about:blank・srcdoc・blob:）のどれからも作れない", async () => {
   const { context } = await newContext(browser, site(), "desktop");
   try {
     const page = await context.newPage();
     await page.goto(fx.baseUrl);
     const found = await page.evaluate(async () => {
-      const kinds = (w: Window) => ["WebTransport", "Worker", "SharedWorker"].map((k) => `${k}:${typeof (w as unknown as Record<string, unknown>)[k]}`).join(" ");
+      const kinds = (w: Window) => ["WebTransport", "WebSocketStream", "Worker", "SharedWorker"].map((k) => `${k}:${typeof (w as unknown as Record<string, unknown>)[k]}`).join(" ");
       const frame = async (setup: (f: HTMLIFrameElement) => void) => {
         const f = document.createElement("iframe");
         setup(f);
@@ -264,9 +264,34 @@ test("WebTransport・Worker・SharedWorker は、ページの本体、作った�
       };
     });
     assert.equal(found.secure, true, "WebTransport が使える安全な文脈で確かめる");
-    const none = "WebTransport:undefined Worker:undefined SharedWorker:undefined";
+    const none = "WebTransport:undefined WebSocketStream:undefined Worker:undefined SharedWorker:undefined";
     assert.deepEqual(found, { secure: true, top: none, syncIframe: none, syncPopup: none, blank: none, srcdoc: none, blob: none });
   } finally {
     await context.close();
   }
+});
+
+test("ページの JS が WebSocketStream で接続しようとしても、サーバーに接続が届かない", async () => {
+  const from = fx.hits.length;
+  const { context } = await newContext(browser, site(), "desktop");
+  try {
+    const page = await context.newPage();
+    await page.goto(fx.baseUrl);
+    const thrown = await page.evaluate(async () => {
+      try {
+        const Ctor = (window as unknown as { WebSocketStream: new (url: string) => { opened: Promise<{ writable: WritableStream }> } }).WebSocketStream;
+        const s = new Ctor("ws://" + location.host + "/ws-stream");
+        const { writable } = await s.opened;
+        await writable.getWriter().write("DELETE all");
+        return "opened";
+      } catch (e) {
+        return e instanceof Error ? e.name : String(e);
+      }
+    });
+    assert.equal(thrown, "TypeError", "WebSocketStream が無いので作れない");
+    await new Promise((r) => setTimeout(r, 300));
+  } finally {
+    await context.close();
+  }
+  assert.deepEqual(fx.hits.slice(from).filter((h) => h.method === "UPGRADE"), []);
 });
