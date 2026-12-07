@@ -343,7 +343,7 @@ gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-1234
 
 初回の毎日の見守りでは全ページが「新しいページ」になります。採用する run は、通知チャンネルの集計の投稿の最後の行 `run: <runId>` で分かります。その投稿に「撮影ジョブが失敗しました」などの失敗の行が無いことを確かめてから、デプロイ担当が手元で次を実行し、その run の新しいページの画像を基準画像の 1 版目にします。人のアカウントは Firestore に書けないので、`vg-tf-admin` を借ります。2 回実行しても、既にある基準画像は飛ばすので同じ結果になります。途中で止まったら、同じ `--run` で実行し直します（写しだけが残った画像を、別の run の結果として記録しないため）。同じ理由で、2 人で別の run を同時に採用しません。初回に確認できなかったページ（`unconfirmed`）は、翌朝に新しいページとして出るので、その run でもう一度実行します。
 
-実行する前に、main の最新を取り、CI が通っていることを確かめ、`pnpm install --frozen-lockfile` で依存を揃えます（`vg-tf-admin` の権限で動くので、レビューを経たコードだけを動かすため。`scripts/deploy.sh` と同じ前提）。`approvedBy` に残るのは `--by` に書いた値で、借りた本人の記録の正は Cloud Audit Logs の委任の記録です。
+実行する前に、main の最新を取り、CI が通っていることを確かめ、`pnpm install --frozen-lockfile` で依存を揃えます（`vg-tf-admin` の権限で動くので、レビューを経たコードだけを動かすため。`scripts/deploy.sh` と同じ前提）。`approvedBy` に残るのは `--by` に書いた値（本人の申告）で、ほかに誰が実行したかの記録は残りません（`vg-tf-admin` を借りる呼び出しと Firestore・GCS への書き込みは Data Access の監査ログで、このプロジェクトでは有効にしていないため）。`--by` には必ず自分のメールを書きます。
 
 ```sh
 node packages/capture/src/ops.ts dev-adopt --project vg-example-123456 \
@@ -362,7 +362,7 @@ node packages/capture/src/ops.ts dev-adopt --project vg-example-123456 \
 | `lock_check_failed` | ロックの持ち主の Workflows の実行の状態を確かめられなかった。check-daily では後始末をしなかった run（`runId` 付き）、prepare では拒否した要求、finalize では撮らなかったシャード（`shard` 付き）。手動の unlock はこの event を出さず、`unlock_skipped` を出す | `reason` を、上の「unlock の結果を読む」の `unknown` と同じく読む。prepare・finalize のものは、時間をおいて撮り直す（`ops-` のキー）か、続くなら Workflows API の障害を疑う |
 | `daily_overdue` | 今日の毎日の見守りが揃っていない | その日の `vg-run` の実行と、上の「`vg-run` の失敗を見る」 |
 | `mattermost_post_failed` | Mattermost への投稿に失敗した。集計は 1 時間後から完了確認が 3 回まで送り直す（`vg-check-daily` が動く P4 までは、手で起動した完了確認だけが送り直す） | Mattermost の状態と `VG_MATTERMOST_*`（3 章）。`error` に理由 |
-| `dm_unresolved` | 本人あての DM を送れず、通知チャンネルに宛先を書いて送った | `reason` が `not_found` なら `config/mattermost-users.yaml` にその人が無い。`lookup_error` なら Mattermost の状態と、設定の世代（`sites/active`）を読めるか。`dm_failed` なら Mattermost の状態と、対応表の ID が古くないか |
+| `dm_unresolved` | 本人あての DM を送れず、通知チャンネルに宛先を書いて送った | `reason` が `not_found` なら `config/mattermost-users.yaml` にその人が無い。`lookup_error` なら Mattermost の状態と、設定の世代（`sites/active`）を読めるか。`dm_failed` なら Mattermost の状態と、対応表の ID が古くないか。`invalid_address` なら起動の `triggeredBy` がメールの形（英数字と `._%+-`）でない（宛先は本文に出さない） |
 | `sitemap_failed_repeated`・`login_failed_repeated` | 同じサイト（・ロール）の失敗が 3 日続いた | サイトマップの URL と、撮影用アカウントのパスワード |
 | `check_daily_alive` の途絶（13 時間） | 毎朝の完了確認が動いていない | `gcloud scheduler jobs describe vg-check-daily --location=asia-northeast1 --project=vg-example-123456` の `state`、check-daily の `vg-run` の実行の一覧、vg-ops のログの `mode_failed` |
 

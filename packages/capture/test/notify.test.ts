@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage } from "node:http";
 import { test, type TestContext } from "node:test";
 import { Result } from "@praha/byethrow";
 import {
-  checkUnconfirmedMessage, mattermost, notifierFromEnv, overdueMessage, parseMattermostEnv, recipientEmail, rejectedMessage, stoppedMessage, summaryMessage,
+  checkUnconfirmedMessage, mattermost, notifierFromEnv, overdueMessage, parseMattermostEnv, recipientOf, rejectedMessage, stoppedMessage, summaryMessage,
   versionChangedMessage, type RunView, type ShardView, type SummaryView,
 } from "../src/notify.ts";
 
@@ -147,9 +147,18 @@ test("人でない triggeredBy（system:scheduler）は、通知チャンネル�
   await client(mm.url).postTo("system:scheduler", "本文");
   assert.deepEqual(mm.received.map((r) => r.path), ["/api/v4/posts"]);
   assert.deepEqual(posts(mm.received), [{ channel_id: "chan", message: "本文" }]);
-  assert.equal(recipientEmail("system:scheduler"), undefined);
-  assert.equal(recipientEmail("ops:[確認](https://evil.example.com)@x"), undefined, "リンクの書式を含む値は人として扱わない");
-  assert.equal(recipientEmail("ops:Dev.Name+vg@example.co.jp"), "Dev.Name+vg@example.co.jp");
+  assert.deepEqual(recipientOf("system:scheduler"), { kind: "none" });
+  assert.deepEqual(recipientOf("ops:Dev.Name+vg@example.co.jp"), { kind: "email", email: "Dev.Name+vg@example.co.jp" });
+});
+
+test("@ を含むがメールの形でない宛先は、値を出さずに宛先を書いて通知チャンネルに送り、dm_unresolved（invalid_address）を出す", async (t) => {
+  const mm = await fakeMattermost(t, routes());
+  const l = logged();
+  await client(mm.url, l.log).postTo("ops:[確認](https://evil.example.com)@x", "本文");
+  await client(mm.url, l.log).postTo("o'brien@example.com", "本文");
+  assert.deepEqual(posts(mm.received), [{ channel_id: "chan", message: "宛先: 表示できない宛先\n本文" }, { channel_id: "chan", message: "宛先: 表示できない宛先\n本文" }]);
+  assert.deepEqual(l.events.map((e) => e.fields["reason"]), ["invalid_address", "invalid_address"]);
+  assert.ok(mm.received.every((r) => r.path === "/api/v4/posts"));
 });
 
 test("通知チャンネルへの投稿が 201 以外なら、トークンを含まない例外になる", async (t) => {

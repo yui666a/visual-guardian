@@ -227,10 +227,11 @@ const REQUEST_TIMEOUT_MS = 30_000;
 const EMAIL_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$/;
 const idSchema = z.object({ id: z.string().min(1) });
 
-/** 人なら、宛先のメール。ops: の接頭辞を外す。system:scheduler などは undefined */
-export function recipientEmail(triggeredBy: string): string | undefined {
-  const email = triggeredBy.startsWith("ops:") ? triggeredBy.slice("ops:".length) : triggeredBy;
-  return EMAIL_RE.test(email) ? email : undefined;
+/** ops: の接頭辞を外す。@ を含まなければ人ではない（system:scheduler など）。@ を含むがメールの形でなければ、人だが本文に出せない宛先 */
+export function recipientOf(triggeredBy: string): Readonly<{ kind: "none" } | { kind: "email"; email: string } | { kind: "invalid" }> {
+  const value = triggeredBy.startsWith("ops:") ? triggeredBy.slice("ops:".length) : triggeredBy;
+  if (EMAIL_RE.test(value)) return { kind: "email", email: value };
+  return value.includes("@") ? { kind: "invalid" } : { kind: "none" };
 }
 
 type DmTarget = Readonly<{ kind: "found"; userId: string } | { kind: "unresolved"; reason: "not_found" | "lookup_error" }>;
@@ -275,8 +276,14 @@ export function mattermost(env: MattermostEnv, deps: MattermostDeps): Notifier {
   return {
     postChannel,
     postTo: async (triggeredBy, message) => {
-      const email = recipientEmail(triggeredBy);
-      if (email === undefined) return postChannel(message);
+      const recipient = recipientOf(triggeredBy);
+      if (recipient.kind === "none") return postChannel(message);
+      if (recipient.kind === "invalid") {
+        // 形に合わない値を本文に入れないのは、括弧などで退避の投稿の宛先にリンクを書かせないため
+        deps.log("dm_unresolved", { severity: "WARNING", reason: "invalid_address" });
+        return postChannel(`宛先: 表示できない宛先\n${message}`);
+      }
+      const { email } = recipient;
       const target = await findUser(email);
       let reason: "not_found" | "lookup_error" | "dm_failed" = target.kind === "unresolved" ? target.reason : "dm_failed";
       if (target.kind === "found" && botId !== undefined) {
