@@ -261,3 +261,24 @@ test("画像を 1 枚書けなかったページは、画像の無い page_error
   assert.match(a.error ?? "", /画像を書けませんでした: 503 backend/);
   assert.equal(b.unconfirmedReason, undefined);
 });
+
+test("画像を書いている途中で締め切りを過ぎたら、残りの画面幅の画像は書かずに timeout にし、残りの URL も timeout にする", { timeout: 60_000 }, async () => {
+  const deadline = Date.now() + 20_000;
+  // 最初の画像を書き終えたところで、締め切りを過ぎるまで待たせる（GCS が詰まった状態）
+  let first = true;
+  const stallAfterFirst = (inner: Sink): Sink => ({
+    put: async (name, data, type) => {
+      await inner.put(name, data, type);
+      if (name.endsWith(".png") && first) {
+        first = false;
+        await new Promise((r) => setTimeout(r, Math.max(0, deadline - Date.now() + 10)));
+      }
+    },
+  });
+  const { manifest, files } = await run({ site: { pages: { include: ["/a", "/b"] }, viewports: ["desktop", "mobile"] } }, { deadline }, stallAfterFirst);
+  const pages = okPages(manifest);
+  assert.deepEqual(pages.map((p) => [new URL(p.url).pathname, p.viewport, p.unconfirmedReason]), [
+    ["/a", "desktop", undefined], ["/a", "mobile", "timeout"], ["/b", "desktop", "timeout"], ["/b", "mobile", "timeout"],
+  ]);
+  assert.deepEqual(files, [`${pageKey(fx.baseUrl + "a")}_anon_desktop.png`, "manifest.json", "requests.ndjson"]);
+});

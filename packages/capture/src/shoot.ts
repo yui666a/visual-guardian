@@ -700,13 +700,19 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
       // 締め切りに負けた撮影は待たずにブラウザを閉じるので、その後に投げる例外は捨てる
       work.catch(() => {});
       const done = await Promise.race([work, limit.promise]).finally(limit.cancel);
-      // 撮り終えた直後に締め切りを過ぎていれば、画像も書かない。余白の 10 分は requests.ndjson と manifest.json の書き込みに残す
-      if ("kind" in done || Date.now() >= a.deadline) {
+      if ("kind" in done) {
         a.log("task_deadline", { remaining: urls.selected.length - i });
         timeoutFrom(i);
         break;
       }
+      let pastDeadline = false;
       for (const shot of done) {
+        // 締め切りを過ぎてからは画像を書かない。余白の 10 分は requests.ndjson と manifest.json の書き込みに残す
+        pastDeadline ||= Date.now() >= a.deadline;
+        if (pastDeadline) {
+          addPage(url, shot.viewport, { unconfirmedReason: "timeout" }, EMPTY_LISTS);
+          continue;
+        }
         let reason = unconfirmedReason(shot);
         let error = shot.error;
         if (pageHasImage(reason) && "image" in shot) {
@@ -724,6 +730,11 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
           ...(reason ? { unconfirmedReason: reason } : {}),
           ...(error !== undefined ? { error: truncateText(error, TEXT_MAX.pageError) } : {}),
         }, pageLists(shot, site));
+      }
+      if (pastDeadline || Date.now() >= a.deadline) {
+        a.log("task_deadline", { remaining: urls.selected.length - i - 1 });
+        timeoutFrom(i + 1);
+        break;
       }
     }
     finished = performance.now();
