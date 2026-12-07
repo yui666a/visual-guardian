@@ -7,7 +7,10 @@ import { baselineKey, baselineObjectPath, pageKey, type Approval, type Deploymen
 
 // ---- 入力（web との契約） ----
 
-/** IAP の JWT から web が取り出した値。要求の本文とは別の引数で受ける */
+/**
+ * IAP の JWT から web が取り出した値。要求の本文とは別の引数で受ける。sub は JWT の sub をそのまま（accounts.google.com: の接頭辞付き）受けて userSub に記録する。
+ * 外さないのは、監査ログを IAP 側の記録と同じ値で突き合わせられるようにするため
+ */
 export type Decider = Readonly<{ sub: string; email: string }>;
 
 const ID = /^[A-Za-z0-9_-]{1,200}$/;
