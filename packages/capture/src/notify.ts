@@ -69,15 +69,14 @@ const BEFORE_KINDS: ReadonlySet<RunKind> = new Set(["release-before", "update-be
 export const audienceOf = (kind: RunKind): Audience => (BEFORE_KINDS.has(kind) ? "person" : "channel");
 
 const JOB_FAILED = "撮影ジョブが失敗しました";
-const INGEST_FAILED = "取り込みに失敗しました（撮った画像を結果にできませんでした）";
-// 撮影が成功したかは分からないので「撮った画像を」とは言わない
-const INGEST_UNWRITTEN = "取り込みに失敗しました";
+// 原因を添えないのは、ingest_failed が設定を読めない・results の後のシャードの書き込みの失敗も含み、取り込みが書かずに落ちたときは撮影が成功したかも分からないため
+const INGEST_FAILED = "取り込みに失敗しました";
 /** notify: false のサイトでもチャンネルに出す失敗。本システムの失敗で結果が 1 件も届かないため */
-const ALWAYS_POSTED: ReadonlySet<string> = new Set([JOB_FAILED, INGEST_FAILED, INGEST_UNWRITTEN]);
+const ALWAYS_POSTED: ReadonlySet<string> = new Set([JOB_FAILED, INGEST_FAILED]);
 
 /** ingested は取り込みに回したシャードか。回したのに ingest が無いのは、取り込みが書かずに落ちたとき（計画 7 章。finalize の集計と同じ条件） */
 function failureReason(s: ShardView | undefined, ingested: boolean): string {
-  if (ingested && s?.ingest === undefined) return INGEST_UNWRITTEN;
+  if (ingested && s?.ingest === undefined) return INGEST_FAILED;
   if (s === undefined) return JOB_FAILED;
   if (s.ingest === "failed") return s.error === "ingest_failed" ? INGEST_FAILED : JOB_FAILED;
   switch (s.status) {
@@ -115,12 +114,20 @@ export function countedChanges(input: ChangeInput): readonly ChangeView[] {
   return changes.filter((c) => c.env === run.env && sites.has(c.siteId) && countable(shards[shardId(c.siteId, run.env)]));
 }
 
-/** 添付する画像の候補のパス。id の昇順にするのは、同じ run の送り直しで同じ画像にするため */
-export const notifyImages = (input: ChangeInput): readonly string[] =>
-  countedChanges(input)
+/**
+ * 添付する画像の候補のパス。サイトごとの id の昇順の列から 1 枚ずつ順に取る（各サイトの 1 枚目、各サイトの 2 枚目、…）。
+ * id の昇順だけにしないのは、id がサイト id で始まるので、名前の順で先頭のサイトの画像だけが付き、後ろのサイトの崩れが画像に出ないため。
+ * 決まった順なので、同じ run の送り直しでも同じ画像になる
+ */
+export function notifyImages(input: ChangeInput): readonly string[] {
+  const sorted = countedChanges(input)
     .filter((c) => c.carriedFrom === undefined)
     .toSorted((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    .flatMap((c) => (c.notifyImage === undefined ? [] : [c.notifyImage]));
+    .flatMap((c) => (c.notifyImage === undefined ? [] : [{ siteId: c.siteId, path: c.notifyImage }]));
+  const perSite = [...Map.groupBy(sorted, (c) => c.siteId).values()];
+  const rounds = perSite.reduce((n, paths) => Math.max(n, paths.length), 0);
+  return Array.from({ length: rounds }, (_, i) => perSite.flatMap((paths) => paths.slice(i, i + 1).map((c) => c.path))).flat();
+}
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const jstDay = (d: Date): number => Math.floor((d.getTime() + 9 * 60 * 60 * 1000) / DAY_MS);

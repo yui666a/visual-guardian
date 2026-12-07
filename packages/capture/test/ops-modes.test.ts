@@ -408,6 +408,16 @@ emulatorTest("本人あての集計（「前」）は results を読まず、問
   assert.equal(await stateOf(db, "ui-c"), "notified");
 });
 
+emulatorTest("毎日の見守り以外（「後」）の集計は results を読まず、問い合わせが失敗する状態でも投稿される", async (db) => {
+  await seedFinalizable(db, "ui-d", { kind: "update-after", env: "stg", shards: ["corp_stg"], ingestShards: ["corp_stg"], triggeredBy: "dev@example.com" });
+  await db.doc("locks/corp_stg").set({ runId: "ui-d", workflowExecution: "exec-run" });
+  await db.doc("runs/ui-d/shards/corp_stg").set({ status: "ok", ingest: "ok" });
+  const w = world(failChangeQuery(db));
+  assert.equal(await runMode(w.ctx, finalize("ui-d")), 0);
+  assert.deepEqual(w.posts.map((p) => [p.to, p.images]), [["channel", undefined]]);
+  assert.equal(await stateOf(db, "ui-d"), "notified");
+});
+
 emulatorTest("本人あての集計（「前」）には画像を付けず、artifacts を読まない", async (db) => {
   await seedFinalizable(db, "ui-b", { kind: "release-before", env: "stg", shards: ["corp_stg"], ingestShards: ["corp_stg"], triggeredBy: "dev@example.com" });
   await db.doc("locks/corp_stg").set({ runId: "ui-b", workflowExecution: "exec-run" });

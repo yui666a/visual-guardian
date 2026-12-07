@@ -394,7 +394,7 @@ test("取り込みの失敗は撮影ジョブの失敗と文言を分け、notif
   };
   assert.equal(
     msg({ run: r, summary: summary({}, ["corp_prod", "trial_prod"]), shards }),
-    "昨夜のチェック：見た目の変化はありません\n会社HP：取り込みに失敗しました（撮った画像を結果にできませんでした）\n試験：取り込みに失敗しました（撮った画像を結果にできませんでした）\nrun: daily-20261207-1",
+    "昨夜のチェック：見た目の変化はありません\n会社HP：取り込みに失敗しました\n試験：取り込みに失敗しました\nrun: daily-20261207-1",
   );
   // 取り込みに回したのに文書が無いシャードは、取り込みが書かずに落ちたもの。回していないものは撮影ジョブの失敗
   const gone = { summary: summary({}, ["corp_prod"]), shards: {} };
@@ -456,6 +456,14 @@ test("画像の候補は、件数に数えた持ち越しでない変化のう�
   );
   // 本人あてでは notify: false のサイトも数える
   assert.ok(notifyImages({ run: r, shards, audience: "person", changes }).includes("public/runs/r/e/corp/prod/trial/notify.png"));
+});
+
+test("複数のサイトに新しい変化があれば、画像の候補はサイトごとの id の昇順から 1 枚ずつ順に取る", () => {
+  const r = run({ siteIds: ["corp", "shop", "blog"], configSnapshot: { corp: site("会社HP"), shop: site("店"), blog: site("ブログ") } });
+  const shards = { corp_prod: ok, shop_prod: ok, blog_prod: ok };
+  const at = (siteId: string, id: string) => change(`${siteId}_prod_${id}`, { siteId, notifyImage: `${siteId}/${id}` });
+  const changes = [at("corp", "c3"), at("shop", "s1"), at("corp", "c1"), at("blog", "b2"), at("corp", "c2"), at("blog", "b1")];
+  assert.deepEqual(notifyImages({ run: r, shards, audience: "channel", changes }), ["blog/b1", "corp/c1", "shop/s1", "blog/b2", "corp/c2", "corp/c3"]);
 });
 
 test("結果画面の origin があれば run の行の前にリンクを足し、無ければ付けない。画像のパスは本文に入れない", () => {

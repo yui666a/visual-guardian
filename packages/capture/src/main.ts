@@ -261,8 +261,8 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
     // 読み取りの誤りに印を付けるのは、送り直しの記録では投稿の失敗と同じ mattermost_post_failed になり、Mattermost を疑わせないため
     const read = await (async () => {
       const summary = summaryViewSchema.parse((await db.collection("runSummaries").doc(runId).get()).data());
-      // 本人あては「前」の種類だけで、持ち越しも画像も使わないので、読み取りの失敗で投稿を止めないよう読まない
-      return { summary, shards: await readShards(runId, run.shards), changes: audience === "channel" ? await readChanges(runId) : [] };
+      // 持ち越しと通知の画像は ingest が毎日の見守りにしか作らないので、ほかの種類では読み取りの失敗で完了の投稿を遅らせないよう読まない
+      return { summary, shards: await readShards(runId, run.shards), changes: run.kind === "daily" ? await readChanges(runId) : [] };
     })().catch((e: unknown) => {
       throw new Error(`集計の文書を読めません: ${messageOf(e)}`);
     });
