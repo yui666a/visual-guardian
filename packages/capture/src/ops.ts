@@ -1,0 +1,145 @@
+import { parseArgs } from "node:util";
+import { FieldValue, Firestore } from "@google-cloud/firestore";
+import { Storage } from "@google-cloud/storage";
+import { Result } from "@praha/byethrow";
+import { GoogleAuth, Impersonated } from "google-auth-library";
+import { z } from "zod";
+import { envSchema, viewportSchema } from "@vg/shared/config";
+import { baselineKey, baselineObjectPath, pageKey } from "@vg/shared/models";
+
+const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+export type DevAdoptArgs = Readonly<{ project: string; impersonate: string; by: string; runId: string }>;
+
+const OPTIONS = { project: { type: "string" }, impersonate: { type: "string" }, by: { type: "string" }, run: { type: "string" } } as const;
+
+export function parseDevAdoptArgs(args: readonly string[]): Result.Result<DevAdoptArgs, string> {
+  const parsed = Result.try({ try: () => parseArgs({ args: [...args], options: OPTIONS, tokens: true, strict: true }), catch: messageOf });
+  if (Result.isFailure(parsed)) return parsed;
+  const { tokens, values } = parsed.value;
+  const seen = tokens.flatMap((t) => (t.kind === "option" ? [t.name] : []));
+  const twice = seen.find((n, i) => seen.indexOf(n) !== i);
+  if (twice !== undefined) return Result.fail(`--${twice} が 2 回あります`);
+  const { project = "", impersonate = "", by = "", run = "" } = values;
+  const missing = Object.entries({ project, impersonate, by, run }).filter(([, v]) => v === "").map(([n]) => `--${n}`);
+  if (missing.length > 0) return Result.fail(`必須の引数がありません: ${missing.join(" ")}`);
+  if (!/^[^@\s]+@[^@\s]+$/.test(by)) return Result.fail(`--by には実行者のメールを書いてください: ${by}`);
+  return Result.succeed({ project, impersonate, by, runId: run });
+}
+
+/** artifacts の src を baselines の dst に、上書きしない作成で写し、dst の generation を返す。既にあれば、その generation を返す */
+export type CopyOnce = (src: string, dst: string) => Promise<string>;
+
+export type DevAdoptError = Readonly<{ kind: "not_found" } | { kind: "not_adoptable"; state: string; runKind: string }>;
+
+const runHeadSchema = z.object({ kind: z.string(), state: z.string() });
+// results の可変の配列の形は取り込みが決めるので、採用に使う欄だけを読む
+const newResultSchema = z.object({
+  url: z.string(),
+  siteId: z.string(),
+  env: envSchema,
+  role: z.string(),
+  viewport: viewportSchema,
+  baselineKey: z.string(),
+  images: z.object({ shot: z.string().optional() }),
+});
+
+export async function devAdopt(
+  deps: Readonly<{ db: Firestore; copyOnce: CopyOnce }>,
+  input: Readonly<{ runId: string; by: string }>,
+): Result.ResultAsync<Readonly<{ adopted: number; skipped: number }>, DevAdoptError> {
+  const runRef = deps.db.collection("runs").doc(input.runId);
+  const runSnap = await runRef.get();
+  if (!runSnap.exists) return Result.fail({ kind: "not_found" });
+  const run = runHeadSchema.parse(runSnap.data());
+  if (run.kind !== "daily" || (run.state !== "finalized" && run.state !== "notified")) return Result.fail({ kind: "not_adoptable", state: run.state, runKind: run.kind });
+
+  let adopted = 0;
+  let skipped = 0;
+  for (const doc of (await runRef.collection("results").where("status", "==", "new").get()).docs) {
+    const r = newResultSchema.parse(doc.data());
+    const page = { siteId: r.siteId, env: r.env, role: r.role, viewport: r.viewport, pageKey: pageKey(r.url) };
+    // 取り込みが書いた鍵を、URL から組み立て直した鍵と照らすのは、ずれた鍵で基準画像を作ると次の毎日の見守りで見つけられないため
+    if (r.baselineKey !== baselineKey(page)) throw new Error(`results/${doc.id} の baselineKey が URL から組み立てた鍵と違います`);
+    const ref = deps.db.collection("baselines").doc(r.baselineKey);
+    if (r.images.shot === undefined || (await ref.get()).exists) {
+      skipped++;
+      continue;
+    }
+    const object = baselineObjectPath(page, 1);
+    const generation = await deps.copyOnce(r.images.shot, object);
+    const created = await ref
+      .create({ url: r.url, version: 1, object, generation, sourceResultPath: `runs/${input.runId}/results/${doc.id}`, approvedBy: `ops:${input.by}`, updatedAt: FieldValue.serverTimestamp() })
+      .then(() => true, (e: unknown) => {
+        // 同時に動いた別の dev-adopt が先に作った基準画像は、そのまま使う
+        if (z.object({ code: z.literal(6) }).safeParse(e).success) return false;
+        throw e;
+      });
+    if (created) adopted++;
+    else skipped++;
+  }
+  return Result.succeed({ adopted, skipped });
+}
+
+const HTTP_PRECONDITION_FAILED = 412;
+
+/** artifacts から baselines への写しと、写し先の generation の読み取り */
+export type CopyBuckets = Readonly<{
+  /** 上書きしない作成（ifGenerationMatch: 0）。既にあれば code 412 の例外 */
+  copy(src: string, dst: string): Promise<void>;
+  generation(dst: string): Promise<string | number | null | undefined>;
+}>;
+
+// 写しの応答から generation を取らないのは、@google-cloud/storage の File.copy が写し先の metadata を埋めないため
+export function copyOnceWith(buckets: CopyBuckets): CopyOnce {
+  return async (src, dst) => {
+    await buckets.copy(src, dst).catch((e: unknown) => {
+      if (!z.object({ code: z.literal(HTTP_PRECONDITION_FAILED) }).safeParse(e).success) throw e;
+    });
+    const generation = await buckets.generation(dst);
+    if (generation === undefined || generation === null || generation === "") throw new Error(`${dst} の generation が取れません`);
+    return String(generation);
+  };
+}
+
+const storageBuckets = (storage: Storage, project: string): CopyBuckets => {
+  const artifacts = storage.bucket(`${project}-artifacts`);
+  const baselines = storage.bucket(`${project}-baselines`);
+  return {
+    copy: async (src, dst) => void (await artifacts.file(src).copy(baselines.file(dst), { preconditionOpts: { ifGenerationMatch: 0 } })),
+    generation: async (dst) => (await baselines.file(dst).getMetadata())[0].generation,
+  };
+};
+
+const USAGE = "使い方: node packages/capture/src/ops.ts dev-adopt --project <プロジェクト ID> --impersonate <借りる SA のメール> --by <実行者のメール> --run <runId>";
+
+if (import.meta.main) {
+  const [command, ...rest] = process.argv.slice(2);
+  const parsed = command === "dev-adopt" ? parseDevAdoptArgs(rest) : Result.fail("");
+  if (Result.isFailure(parsed)) {
+    console.error(parsed.error === "" ? USAGE : `${parsed.error}\n${USAGE}`);
+    process.exitCode = 2;
+  } else {
+    const { project, impersonate, by, runId } = parsed.value;
+    const source = await new GoogleAuth({ scopes: ["https://www.googleapis.com/auth/cloud-platform"] }).getClient();
+    // ADC の quota project が別の組織を向いていても、iamcredentials をそちらで呼ばない
+    source.quotaProjectId = project;
+    const authClient = new Impersonated({ sourceClient: source, targetPrincipal: impersonate, targetScopes: ["https://www.googleapis.com/auth/cloud-platform"] });
+    const db = new Firestore({ projectId: project, authClient });
+    try {
+      const out = await devAdopt({ db, copyOnce: copyOnceWith(storageBuckets(new Storage({ projectId: project, authClient }), project)) }, { runId, by });
+      if (Result.isFailure(out)) {
+        const e = out.error;
+        console.error(e.kind === "not_found" ? `runs/${runId} がありません` : `採用できるのは集計済み（finalized か notified）の毎日の見守りだけです（kind: ${e.runKind}、state: ${e.state}）`);
+        process.exitCode = 1;
+      } else {
+        console.log(`基準画像を ${out.value.adopted} 件採用し、${out.value.skipped} 件飛ばしました（既にある、画像が無い）`);
+      }
+    } catch (e) {
+      console.error(`止まりました: ${messageOf(e)}`);
+      process.exitCode = 1;
+    } finally {
+      await db.terminate();
+    }
+  }
+}
