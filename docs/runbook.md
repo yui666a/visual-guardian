@@ -341,7 +341,7 @@ gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-1234
 
 #### 最初の撮影の結果を基準画像にする（`dev-adopt`。P3 の画面ができるまで）
 
-初回の毎日の見守りでは全ページが「新しいページ」になります。採用する run は、通知チャンネルの集計の投稿の最後の行 `run: <runId>` で分かります。その投稿に「撮影ジョブが失敗しました」などの失敗の行が無いことを確かめてから、デプロイ担当が手元で次を実行し、その run の新しいページの画像を基準画像の 1 版目にします。人のアカウントは Firestore に書けないので、`vg-tf-admin` を借ります。2 回実行しても、既にある基準画像は飛ばすので同じ結果になります。途中で止まったら、同じ `--run` で実行し直します（写しだけが残った画像を、別の run の結果として記録しないため）。同じ理由で、2 人で別の run を同時に採用しません。初回に確認できなかったページ（`unconfirmed`）は、翌朝に新しいページとして出るので、その run でもう一度実行します。`baselineKey` か `images.shot`、写し先の中身の違いで止まったときは、取り込みの不具合として報告し、実行し直しません（何度実行しても同じ所で止まります）。取り込みに失敗したシャードの新しいページは採用しないので、そのサイトを撮り直してから、撮り直した run で実行します。
+初回の毎日の見守りでは全ページが「新しいページ」になります。採用する run は、通知チャンネルの集計の投稿の最後の行 `run: <runId>` で分かります。その投稿に「撮影ジョブが失敗しました」などの失敗の行が無いことを確かめてから、デプロイ担当が手元で次を実行し、その run の新しいページの画像を基準画像の 1 版目にします。人のアカウントは Firestore に書けないので、`vg-tf-admin` を借ります。2 回実行しても、既にある基準画像は飛ばすので同じ結果になります。途中で止まったら、同じ `--run` で実行し直します（写しだけが残った画像を、別の run の結果として記録しないため）。同じ理由で、2 人で別の run を同時に採用しません。初回に確認できなかったページ（`unconfirmed`）は、翌朝に新しいページとして出るので、その run でもう一度実行します。`baselineKey` か `images.shot` で止まったときは、取り込みの不具合として報告し、実行し直しません（何度実行しても同じ所で止まります）。「既にあり、中身が違います」で止まったときは、別の run の dev-adopt が写した後に止まって画像だけが残っています。その run を同じ `--run` で実行し直すか、分からなければそのページは P3 の承認に回します。取り込みに失敗したシャードの新しいページは採用しない（件数だけを出す）ので、計画 9 章のとおり、そのサイトを `ops-` のキーで撮り直し（`siteId` を指定した `daily`）、撮り直した run で実行します。
 
 実行する前に、main の最新を取り、CI が通っていることを確かめ、`pnpm install --frozen-lockfile` で依存を揃えます（`vg-tf-admin` の権限で動くので、レビューを経たコードだけを動かすため。`scripts/deploy.sh` と同じ前提）。`approvedBy` に残るのは `--by` に書いた値（本人の申告）で、ほかに誰が実行したかの記録は残りません（`vg-tf-admin` を借りる呼び出しと Firestore・GCS への書き込みは Data Access の監査ログで、このプロジェクトでは有効にしていないため）。`--by` には必ず自分のメールを書きます。
 
@@ -375,7 +375,7 @@ node packages/capture/src/ops.ts dev-adopt --project vg-example-123456 \
 | `notify_resend_error` | 通知の送り直しで、run か集計の記録を読めなかった。直すまで完了確認のたびに出る |
 | `orphan_capture_cancel_failed`・`orphan_capture_check_failed` | ロックを外した後も、撮影ジョブが本番を撮り続けているかもしれない。`gcloud run jobs executions list --job=vg-cap-<サイト> --region=asia-northeast1 --project=vg-example-123456` で終わっていない実行を確かめ、あればデプロイ担当が `gcloud run jobs executions cancel <実行名> --region=asia-northeast1 --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で取り消す（運用チームの権限では取り消せない）。prepare で出たときは vg-ops を 1 で終えない（新しい run を失敗にしないため）ので Workflows の失敗にならず、ログの検索でだけ見つかる（アラートは issue #100） |
 | `check_daily_step_failed` | 毎朝の完了確認の手順の 1 つが失敗した（`step` の番号と `error`） |
-| `finished_post_failed` | 後始末で終わらせた run を読めず、「撮影が途中で止まりました」と `run_failed` を出せなかった（`runId` 付き）。`runs/<runId>` の `state` を見る。prepare で出たときは Workflows の失敗にならないので、ログの検索でだけ見つかる |
+| `finished_post_failed` | 後始末で終わらせた run を読めず、「撮影が途中で止まりました」（または拒否）を投稿できなかった（`runId` 付き）。`run_failed` は出ている（読めないので `failReason` は付かない）。`runs/<runId>` の `state` と `failReason` を見る。prepare で出たときは Workflows の失敗にならないので、ログの検索でだけ見つかる |
 
 ### デプロイ担当を替える
 

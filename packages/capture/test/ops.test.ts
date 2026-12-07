@@ -59,6 +59,27 @@ emulatorTest("取り込みに失敗したシャード（status か ingest が ok
   assert.deepEqual(c.done, []);
 });
 
+emulatorTest("採用するのは status と ingest がどちらも ok のシャードの new だけで、シャードごとに判定し、崩れた結果があっても数えないシャードなら止まらない", async (db) => {
+  await db.doc("runs/daily-20261207-1").set({ kind: "daily", state: "notified" });
+  const shard = (siteId: string, doc: Readonly<Record<string, unknown>> | undefined) => (doc === undefined ? Promise.resolve() : db.doc(`runs/daily-20261207-1/shards/${siteId}_prod`).set(doc));
+  await shard("a", { status: "ok", ingest: "ok" });
+  await shard("b", { status: "ok", ingest: "failed" });
+  await shard("c", { status: "failed", ingest: "ok" });
+  await shard("d", undefined);
+  const newResult = (siteId: string, dataClass = "public") => {
+    const url = `https://${siteId}.example.com/new`;
+    const p = { siteId, env: "prod", role: "anon", viewport: "desktop", pageKey: pageKey(url) } as const;
+    return { url, status: "new", ...p, baselineKey: baselineKey(p), images: { shot: `${dataClass}/runs/daily-20261207-1/e/${siteId}/prod/anon/desktop/${p.pageKey}/shot.png` } };
+  };
+  await db.doc("runs/daily-20261207-1/results/a").set(newResult("a", "confidential"));
+  await db.doc("runs/daily-20261207-1/results/b").set({ ...newResult("b"), images: { shot: "not/a/valid/path.png" } });
+  await db.doc("runs/daily-20261207-1/results/c").set(newResult("c"));
+  await db.doc("runs/daily-20261207-1/results/d").set(newResult("d"));
+  const c = copies();
+  assert.deepEqual(await devAdopt({ db, copyOnce: c.copyOnce }, { runId: "daily-20261207-1", by: "a@example.com" }), Result.succeed({ adopted: 1, skipped: 0, noShot: 0, uncounted: 3 }));
+  assert.deepEqual(c.done.map(([src]) => src.split("/")[0]), ["confidential"]);
+});
+
 emulatorTest("同時に動いた別の dev-adopt が先に基準画像の文書を作っていたら、それを使って飛ばす", async (db) => {
   await seed(db);
   const key = baselineKey(page(URL_NEW));

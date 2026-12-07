@@ -37,7 +37,7 @@ export type DevAdoptError = Readonly<{ kind: "not_found" } | { kind: "not_adopta
 const runHeadSchema = z.object({ kind: z.string(), state: z.string() });
 const shardHeadSchema = z.object({ status: z.string().optional(), ingest: z.string().optional() });
 
-// 写し元が、この run・サイト・環境・ロール・画面幅・ページの shot であること（{public|confidential}/runs/{runId}/{execId}/... の形。計画 3.2）
+// artifactImagePath で組み直して比べないのは、execId を run から引けず（取り込みの実行の ID）、パスから切り出すと同じ照合になるため
 const isShotOf = (shot: string, runId: string, suffix: string): boolean =>
   ["public", "confidential"].some((dataClass) => {
     const head = `${dataClass}/runs/${runId}/`;
@@ -82,6 +82,11 @@ export async function devAdopt(
   let noShot = 0;
   let uncounted = 0;
   for (const doc of (await runRef.collection("results").where("status", "==", "new").get()).docs) {
+    // 形を確かめる前に数えるシャードかを見るのは、写さない結果の 1 件の崩れで、正常なシャードの採用まで止めないため（finalize と同じ）
+    if (!(await isCountable(`${String(doc.get("siteId"))}_${String(doc.get("env"))}`))) {
+      uncounted++;
+      continue;
+    }
     const r = newResultSchema.parse(doc.data());
     const page = { siteId: r.siteId, env: r.env, role: r.role, viewport: r.viewport, pageKey: pageKey(r.url) };
     // 取り込みが書いた鍵を、URL から組み立て直した鍵と照らすのは、ずれた鍵で基準画像を作ると次の毎日の見守りで見つけられないため
@@ -90,10 +95,6 @@ export async function devAdopt(
     const suffix = `/${r.siteId}/${r.env}/${r.role}/${r.viewport}/${page.pageKey}/shot.png`;
     if (r.images.shot !== undefined && !isShotOf(r.images.shot, input.runId, suffix)) {
       throw new Error(`results/${doc.id} の images.shot がこの run とページの画像のパスではありません`);
-    }
-    if (!(await isCountable(`${r.siteId}_${r.env}`))) {
-      uncounted++;
-      continue;
     }
     if (r.images.shot === undefined) {
       noShot++;
@@ -187,7 +188,7 @@ if (import.meta.main) {
         console.log(`基準画像を ${adopted} 件採用し、既にある ${skipped} 件を飛ばしました`);
         // 画像の無い new と集計に数えていないシャードの new を分けて出すのは、取り込みの異常か、撮り直しが要るかを見分けるため
         if (noShot > 0) console.log(`画像の無い新しいページが ${noShot} 件あります（取り込みの異常。報告してください）`);
-        if (uncounted > 0) console.log(`取り込みに失敗したシャードの新しいページ ${uncounted} 件は採用していません（撮り直してから、その run で実行してください）`);
+        if (uncounted > 0) console.log(`取り込みに失敗したシャードの新しいページ ${uncounted} 件は採用していません（そのサイトを撮り直してから、撮り直した run で実行してください）`);
       }
     } catch (e) {
       console.error(`止まりました: ${messageOf(e)}`);
