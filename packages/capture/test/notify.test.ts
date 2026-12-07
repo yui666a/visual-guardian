@@ -393,6 +393,10 @@ test("取り込みの失敗は撮影ジョブの失敗と文言を分け、notif
     msg({ run: r, summary: summary({}, ["corp_prod", "trial_prod"]), shards }),
     "昨夜のチェック：見た目の変化はありません\n会社HP：取り込みに失敗しました（撮った画像を結果にできませんでした）\n試験：取り込みに失敗しました（撮った画像を結果にできませんでした）\nrun: daily-20261207-1",
   );
+  // 取り込みに回したのに文書が無いシャードは、取り込みが書かずに落ちたもの。回していないものは撮影ジョブの失敗
+  const gone = { summary: summary({}, ["corp_prod"]), shards: {} };
+  assert.match(msg({ ...gone, run: run({ ingestShards: ["corp_prod"] }) }) ?? "", /会社HP：取り込みに失敗しました/);
+  assert.match(msg({ ...gone, run: run({ ingestShards: [] }) }) ?? "", /会社HP：撮影ジョブが失敗しました/);
   for (const error of ["no_manifest", "invalid_manifest", undefined]) {
     const text = msg({ summary: summary({}, ["corp_prod"]), shards: { corp_prod: { status: "failed", ingest: "failed", ...(error === undefined ? {} : { error }) } } }) ?? "";
     assert.match(text, /会社HP：撮影ジョブが失敗しました/, String(error));
@@ -543,6 +547,15 @@ test("file_ids 付きの投稿が待ちの上限を超えたら、届いたか�
   };
   await assert.rejects(mattermost({ url: mm.url, channelId: "chan", token: TOKEN }, { log: logged().log, loadUsers: async () => ({}), fetch: slowPosts, timeoutMs: 50 }).postChannel("本文", [PNG_A]));
   assert.equal(postCalls, 1);
+});
+
+test("file_ids 付きの投稿が 4xx で、投稿し直したテキストだけの投稿も失敗すると例外になる", async (t) => {
+  const mm = await fakeMattermost(t, routes({
+    "POST /api/v4/files": uploaded([FILE_A]),
+    "POST /api/v4/posts": (r) => ((r.body as { file_ids?: unknown }).file_ids === undefined ? { status: 503 } : { status: 400, json: {} }),
+  }));
+  await assert.rejects(client(mm.url).postChannel("本文", [PNG_A]), (e: Error) => /503/.test(e.message));
+  assert.equal(posts(mm.received).length, 2);
 });
 
 test("/files も、テキストだけの投稿も失敗すると、テキストだけの投稿を試したうえで例外になる", async (t) => {

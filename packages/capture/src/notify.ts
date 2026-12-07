@@ -22,7 +22,7 @@ export const plainText = (s: string): string => s.replaceAll("@", "＠").replace
 const siteViewSchema = z.object({ name: z.string(), notify: z.boolean().default(true) });
 type SiteView = Readonly<{ id: string; name: string; notify: boolean }>;
 
-export type RunView = Readonly<{ kind: RunKind; env: Env; siteIds: readonly string[]; configSnapshot: Readonly<Record<string, unknown>> }>;
+export type RunView = Readonly<{ kind: RunKind; env: Env; siteIds: readonly string[]; configSnapshot: Readonly<Record<string, unknown>>; ingestShards?: readonly string[] }>;
 
 export function siteViews(run: Pick<RunView, "siteIds" | "configSnapshot">): readonly SiteView[] {
   return run.siteIds.map((id) => {
@@ -73,8 +73,9 @@ const INGEST_FAILED = "取り込みに失敗しました（撮った画像を結
 /** notify: false のサイトでもチャンネルに出す失敗。本システムの失敗で結果が 1 件も届かないため */
 const ALWAYS_POSTED: ReadonlySet<string> = new Set([JOB_FAILED, INGEST_FAILED]);
 
-function failureReason(s: ShardView | undefined): string {
-  if (s === undefined) return JOB_FAILED;
+/** ingested は取り込みに回したシャードか。回したのに文書が無いのは、取り込みが書かずに落ちたとき（計画 7 章） */
+function failureReason(s: ShardView | undefined, ingested: boolean): string {
+  if (s === undefined) return ingested ? INGEST_FAILED : JOB_FAILED;
   if (s.ingest === "failed") return s.error === "ingest_failed" ? INGEST_FAILED : JOB_FAILED;
   switch (s.status) {
     case "busy":
@@ -165,7 +166,7 @@ export function summaryMessage(input: Readonly<{
   });
   const failureLines = summary.failedShards.flatMap((id) => {
     const site = sites.find((s) => shardId(s.id, run.env) === id);
-    const reason = failureReason(shards[id]);
+    const reason = failureReason(shards[id], run.ingestShards?.includes(id) === true);
     if (site === undefined || (audience === "channel" && !site.notify && !ALWAYS_POSTED.has(reason))) return [];
     return [`${site.name}：${reason}`];
   });

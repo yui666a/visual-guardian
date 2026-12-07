@@ -178,7 +178,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
     const snap = await db.collection("runs").doc(runId).get();
     return snap.exists ? runDocSchema.parse(snap.data()) : undefined;
   };
-  const viewOf = (run: RunDoc): RunView => ({ kind: run.kind, env: run.env, siteIds: run.siteIds, configSnapshot: run.configSnapshot });
+  const viewOf = (run: RunDoc): RunView => ({ kind: run.kind, env: run.env, siteIds: run.siteIds, configSnapshot: run.configSnapshot, ...(run.ingestShards === undefined ? {} : { ingestShards: run.ingestShards }) });
   const readShards = async (runId: string, ids: readonly string[]): Promise<Readonly<Record<string, ShardView | undefined>>> => {
     const snaps = await Promise.all(ids.map((id) => db.collection("runs").doc(runId).collection("shards").doc(id).get()));
     return Object.fromEntries(snaps.map((s, i) => [ids[i], s.exists ? shardViewSchema.parse(s.data()) : undefined]));

@@ -386,6 +386,29 @@ emulatorTest("結果画面の origin が無ければ、投稿するときだけ 
   assert.ok(!events(quiet).includes("web_url_unset"));
 });
 
+emulatorTest("check-daily の送り直しでも、新しい変化の画像を添付し、結果画面のリンクを付ける", async (db) => {
+  await seedRun(db, "daily-20261207-1", { state: "finalized", completedAt: Timestamp.fromDate(new Date("2026-12-07T04:00:00Z")) });
+  await db.doc("runSummaries/daily-20261207-1").set({ perSite: { corp: { captured: 0, unchanged: 3, changed: 1, new: 0, missing: 0, unconfirmed: 0, carried: 0, attention: 0 } }, failedShards: [], offOriginUrlCount: 0, skippedUrlCount: 0, needsDecision: { visual: ["a"], health: [], unconfirmed: [] }, imagesExpireAt: {} });
+  await db.doc("runs/daily-20261207-1/shards/corp_prod").set({ status: "ok", ingest: "ok" });
+  await db.doc("runs/daily-20261207-1/results/a").set(changedResult({ images: { notify: notifyPath("a") } }));
+  const w = world(db, { artifacts: { read: async (path) => ({ kind: "found", bytes: Buffer.from(path) }) }, webOrigin: "https://vg.example.com" });
+  await runMode(w.ctx, checkDaily);
+  assert.deepEqual(w.posts[0], { to: "channel", message: "昨夜のチェック：1 件で見た目が変わりました\n結果: https://vg.example.com/runs/daily-20261207-1\nrun: daily-20261207-1", images: 1 });
+  assert.equal(await stateOf(db, "daily-20261207-1"), "notified");
+});
+
+emulatorTest("本人あての集計（「前」）には画像を付けず、artifacts を読まない", async (db) => {
+  await seedFinalizable(db, "ui-b", { kind: "release-before", env: "stg", shards: ["corp_stg"], ingestShards: ["corp_stg"], triggeredBy: "dev@example.com" });
+  await db.doc("locks/corp_stg").set({ runId: "ui-b", workflowExecution: "exec-run" });
+  await db.doc("runs/ui-b/shards/corp_stg").set({ status: "ok", ingest: "ok", stgVersionBefore: "a".repeat(40) });
+  await db.doc("runs/ui-b/results/a").set(changedResult({ env: "stg", images: { notify: notifyPath("a") } }));
+  const read: string[] = [];
+  const w = world(db, { artifacts: { read: async (path) => (read.push(path), { kind: "found", bytes: Buffer.from(path) }) }, webOrigin: "https://vg.example.com" });
+  assert.equal(await runMode(w.ctx, finalize("ui-b")), 0);
+  assert.deepEqual(w.posts.map((p) => [p.to, p.images]), [["dev@example.com", undefined]]);
+  assert.deepEqual(read, []);
+});
+
 // results の status での問い合わせだけを失敗させる（finalize の集計の siteId での問い合わせは通す）
 function failChangeQuery(db: Firestore): Firestore {
   const bind = <T extends object>(target: T, key: string | symbol) => {
@@ -438,7 +461,7 @@ emulatorTest("finalize は、大きすぎる画像を飛ばして次の候補で
   assert.equal(tooLarge.posts[0]?.images, 2);
 
   await seedFinalizable(db, "daily-20261208-1");
-  for (const id of ["a", "b", "c"]) await db.doc(`runs/daily-20261208-1/results/${id}`).set(changedResult({ images: { notify: notifyPath(id) } }));
+  for (const id of ["a", "b", "c", "d"]) await db.doc(`runs/daily-20261208-1/results/${id}`).set(changedResult({ images: { notify: notifyPath(id) } }));
   const thrown = world(db, { artifacts: { read: async (path) => {
     if (path === notifyPath("b")) throw new Error("GCS が 503 を返しました");
     return { kind: "found", bytes: Buffer.from(path) };
@@ -446,7 +469,7 @@ emulatorTest("finalize は、大きすぎる画像を飛ばして次の候補で
   assert.equal(await runMode(thrown.ctx, finalize("daily-20261208-1")), 0);
   assert.equal(thrown.posts.length, 1);
   assert.equal(thrown.posts[0]?.images, undefined);
-  assert.equal(thrown.logs.find((l) => l.event === "image_upload_failed")?.fields["reason"], "artifacts_read_failed");
+  assert.deepEqual(thrown.logs.find((l) => l.event === "image_upload_failed")?.fields, { severity: "WARNING", reason: "artifacts_read_failed", count: 3 });
 });
 
 // ---- unlock ----
