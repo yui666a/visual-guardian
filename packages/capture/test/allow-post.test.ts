@@ -133,8 +133,9 @@ test("設定のパスは要求と同じ形にそろえ、読み直すと別の�
   const { rulePath } = await import("../src/allow-post.ts");
   const origin = "https://www.example.com";
   const cases: [string, string | null][] = [
-    ["/graphql", "/graphql"], ["/お知らせ", "/%E3%81%8A%E7%9F%A5%E3%82%89%E3%81%9B"], ["/a b", "/a%20b"],
+    ["/graphql", "/graphql"], ["/お知らせ", "/%E3%81%8A%E7%9F%A5%E3%82%89%E3%81%9B"], ["/a b", null], ["/\t/www.example.com/odd", null], ["/\n/www.example.com/odd", null], ["/a/.\t./b", null], ["/a/.. ", null], ["/a/..\u0001", null],
     ["/%E3%81%8A%E7%9F%A5", "/%E3%81%8A%E7%9F%A5"], ["/a%20b", "/a%20b"], ["/a%2Fb", "/a%2Fb"],
+    ["/wp-admin/admin-ajax.php", "/wp-admin/admin-ajax.php"], ["/api/v1;x=1/a:b@c", "/api/v1;x=1/a:b@c"],
     ["//graphql", null], ["//www.example.com/graphql", null], ["graphql", null], ["/search?x", null], ["/a#x", null], ["/a/../b", null], ["/a/%2e%2E/b", null], ["/a/./b", null], ["//[", null],
     ["/\\evil.example/api", null], ["/a\\b", null], ["/\uD800", null],
   ];

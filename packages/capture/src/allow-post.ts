@@ -33,13 +33,17 @@ const GRAPHQL_KEYS = new Set(["operationname", "query", "variables", "extensions
 const loosePercentDecode = (s: string) => s.replace(/%([0-9a-fA-F]{2})/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
 const cookieNames = (req: PostRequest) => (req.cookieNames ?? []).flatMap((n) => [n, loosePercentDecode(n)]);
 
+// パスに書ける文字（RFC 3986 の pchar と / と %xx）と、非 ASCII の文字だけを許す。URL のパーサーが読む前に捨てる文字（タブ・改行・
+// 末尾の空白や制御文字）や \ を、弾く文字として 1 つずつ並べないのは、並べ漏らした文字で下の // や .. の確認を抜けられるため
+const PATH_CHARS = /^\/(?:[A-Za-z0-9\-._~!$&'()*+,;=:@/]|%[0-9A-Fa-f]{2}|[^\x00-\x7f])*$/u;
+
 /**
- * 設定のパスを、要求の pathname と同じ形（非 ASCII と空白は %xx）にそろえる。読み直すと別の場所を指す値（`//host`、`\`、`?` や `#` を
- * 含むもの、`.`・`..` のセグメント）と読めない値は null にして、どの要求にも当てない。設定の書き損じで、許可が広がったりジョブが落ちたりしないため。
- * 書いてある %xx はそのまま残す（通信の一覧から写した値を、そのまま書けるように）。
+ * 設定のパスを、要求の pathname と同じ形（非 ASCII は %xx）にそろえる。読み直すと別の場所を指す値（`//` で始まるもの、`.`・`..` の
+ * セグメント、`?` や `#` を含むもの）と、パスに書けない文字を含む値は null にして、どの要求にも当てない。設定の書き損じで、許可が
+ * 広がったりジョブが落ちたりしないため。書いてある %xx はそのまま残す（通信の一覧から写した値を、そのまま書けるように）。
  */
 export function rulePath(path: string, origin: string): string | null {
-  if (!path.isWellFormed() || !path.startsWith("/") || path.startsWith("//") || path.includes("\\") || path.split("/").some((seg) => /^(?:\.|%2e){1,2}$/i.test(seg))) return null;
+  if (!path.isWellFormed() || !PATH_CHARS.test(path) || path.startsWith("//") || path.split("/").some((seg) => /^(?:\.|%2e){1,2}$/i.test(seg))) return null;
   const u = URL.parse(path, origin);
   return u && u.origin === origin && u.search === "" && u.hash === "" ? u.pathname : null;
 }
