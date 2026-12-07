@@ -1,4 +1,4 @@
-# P1 のスタブ。2.1 の手順（prepare・ingest・finalize・例外の経路の後始末）を持たないのは、P1 で確かめるのが skip_polling・実行名の記録・ポーリングだけで、P2 で本物に置き換えるため
+# run の作成・ロック・集計・後始末の分け方をここに持たないのは、Firestore の状態を見て決める処理を vg-ops の 1 か所にまとめるため。ここで書くのは実行名と取り込む一覧だけ（計画 2.1、3.1）
 main:
   params: [input]
   steps:
@@ -7,66 +7,1110 @@ main:
           - project: ${sys.get_env("GOOGLE_CLOUD_PROJECT_ID")}
           - location: ${sys.get_env("GOOGLE_CLOUD_LOCATION")}
           - execId: ${sys.get_env("GOOGLE_CLOUD_WORKFLOW_EXECUTION_ID")}
-          - siteId: ${map.get(input, "siteId")}
-          - env: ${map.get(input, "env")}
-          - sleepSeconds: ${default(map.get(input, "sleepSeconds"), 0)}
-    - validate:
+          - jobs: ${"projects/" + project + "/locations/" + location + "/jobs/"}
+          - docs: ${"projects/" + project + "/databases/(default)/documents/"}
+          - jobExecution: null
+    - checkInput:
+        call: validate_input
+        args:
+          input: ${input}
+        result: req
+    - route:
         switch:
-          - condition: ${get_type(siteId) != "string" or not(text.match_regex(siteId, "^[a-z0-9]{1,20}$"))}
-            next: invalidInput
-          - condition: ${get_type(env) != "string" or not(env in ["prod", "stg"])}
-            next: invalidInput
-          - condition: ${get_type(sleepSeconds) != "integer" or sleepSeconds < 0 or sleepSeconds > 3600}
-            next: invalidInput
-        next: names
-    - invalidInput:
-        raise: '入力は {"siteId": "^[a-z0-9]{1,20}$", "env": "prod|stg", "sleepSeconds": 0〜3600 の整数（省略時 0）} にしてください'
-    - names:
+          - condition: ${req.kind == "check-daily"}
+            next: checkDaily
+          - condition: ${req.kind == "unlock"}
+            next: unlock
+        next: capture
+    - checkDaily:
+        call: run_ops
+        args:
+          jobs: ${jobs}
+          argv: ${["check-daily", "--exec=" + execId]}
+        result: jobExecution
+    - checkDailyDone:
+        return:
+          kind: check-daily
+          jobExecution: ${jobExecution}
+    - unlock:
+        switch:
+          - condition: ${req.runId != null and req.assumeNotFoundEnded}
+            steps:
+              - unlockRunAssumed:
+                  call: run_ops
+                  args:
+                    jobs: ${jobs}
+                    argv: ${["unlock", "--run=" + req.runId, "--exec=" + execId, "--assume-not-found-ended"]}
+                  result: jobExecution
+          - condition: ${req.runId != null}
+            steps:
+              - unlockRun:
+                  call: run_ops
+                  args:
+                    jobs: ${jobs}
+                    argv: ${["unlock", "--run=" + req.runId, "--exec=" + execId]}
+                  result: jobExecution
+          - condition: ${req.assumeNotFoundEnded}
+            steps:
+              - unlockSitesAssumed:
+                  call: run_ops
+                  args:
+                    jobs: ${jobs}
+                    argv: ${["unlock", "--sites=" + req.sites, "--env=" + req.env, "--exec=" + execId, "--assume-not-found-ended"]}
+                  result: jobExecution
+          - condition: ${true}
+            steps:
+              - unlockSites:
+                  call: run_ops
+                  args:
+                    jobs: ${jobs}
+                    argv: ${["unlock", "--sites=" + req.sites, "--env=" + req.env, "--exec=" + execId]}
+                  result: jobExecution
+    - unlockResult:
+        call: unlock_result
+        args:
+          req: ${req}
+          docs: ${docs}
+        result: after
+    - unlockDone:
+        return:
+          kind: unlock
+          jobExecution: ${jobExecution}
+          runId: ${req.runId}
+          state: ${after.state}
+          locks: ${after.locks}
+    - capture:
+        try:
+          call: run_capture
+          args:
+            req: ${req}
+            execId: ${execId}
+            jobs: ${jobs}
+            docs: ${docs}
+          result: result
+        # 例外の経路で run の状態を読んで分けないのは、分け方（run が無い・集計済み・それ以外）を unlock が持つため（計画 2.1-6）
+        except:
+          as: e
+          steps:
+            - workflowError:
+                call: sys.log
+                args:
+                  json:
+                    event: workflow_error
+                    runId: ${req.runId}
+                    error: ${e}
+                  severity: ERROR
+            - unlockAfterError:
+                call: run_ops
+                args:
+                  jobs: ${jobs}
+                  argv: ${["unlock", "--run=" + req.runId, "--exec=" + execId]}
+            - stateUnread:
+                assign:
+                  - after: null
+            - stateAfterError:
+                try:
+                  call: get_doc
+                  args:
+                    name: ${docs + "runs/" + req.runId}
+                    fields: [state, rejectReason]
+                  result: after
+                except:
+                  as: re
+                  steps:
+                    - stateReadFailed:
+                        call: sys.log
+                        args:
+                          json:
+                            event: state_read_failed
+                            runId: ${req.runId}
+                            error: ${re}
+                          severity: WARNING
+            - errorDone:
+                return:
+                  runId: ${req.runId}
+                  outcome: error
+                  state: ${map.get(after, ["fields", "state", "stringValue"])}
+                  rejectReason: ${map.get(after, ["fields", "rejectReason", "stringValue"])}
+                  error: ${map.get(e, "message")}
+    - captureDone:
+        return: ${result}
+
+run_capture:
+  params: [req, execId, jobs, docs]
+  steps:
+    - init:
         assign:
-          - jobName: ${"projects/" + project + "/locations/" + location + "/jobs/vg-cap-" + siteId}
-          - lockName: ${"projects/" + project + "/databases/(default)/documents/locks/" + siteId + "_" + env}
-          - runId: ${"stub-" + execId}
-    - runJob:
+          - runName: ${docs + "runs/" + req.runId}
+          - acceptShrink: ${if(req.acceptShrink, "true", "false")}
+          - captureShards: []
+          - shardValues: []
+          - ingestExecution: null
+    - prepare:
+        call: run_ops
+        args:
+          jobs: ${jobs}
+          argv: ${["prepare", req.kind, req.runId, default(req.siteId, "_"), req.env, execId, req.triggeredBy, default(req.releaseId, "_"), default(req.beforeRunId, "_"), acceptShrink]}
+    - readOutcome:
+        call: get_doc
+        args:
+          name: ${docs + "prepareOutcomes/" + execId}
+          fields: [outcome, rejectReason]
+        result: outcome
+    - outcomeCheck:
+        switch:
+          - condition: ${outcome == null}
+            raise:
+              code: no_prepare_outcome
+              message: '${"prepare が終わったのに prepareOutcomes/" + execId + " がありません"}'
+          - condition: ${map.get(outcome, ["fields", "outcome", "stringValue"]) == "rejected"}
+            return:
+              runId: ${req.runId}
+              outcome: rejected
+              state: null
+              rejectReason: ${map.get(outcome, ["fields", "rejectReason", "stringValue"])}
+    - readRun:
+        call: get_doc
+        args:
+          name: ${runName}
+          fields: [state, rejectReason, workflowExecution, shards, configGenerations]
+        result: run
+    - runCheck:
+        switch:
+          - condition: ${run == null}
+            raise:
+              code: no_run
+              message: '${"prepare が終わったのに runs/" + req.runId + " がありません"}'
+          # 既にあった run は、それを作った実行が撮るので、ここでは状態を返すだけにする（計画 2.1-3）
+          - condition: ${map.get(run, ["fields", "workflowExecution", "stringValue"]) != execId}
+            return:
+              runId: ${req.runId}
+              outcome: existing
+              state: ${map.get(run, ["fields", "state", "stringValue"])}
+              rejectReason: ${map.get(run, ["fields", "rejectReason", "stringValue"])}
+          - condition: ${map.get(run, ["fields", "state", "stringValue"]) != "active"}
+            return:
+              runId: ${req.runId}
+              outcome: created
+              state: ${map.get(run, ["fields", "state", "stringValue"])}
+              rejectReason: ${map.get(run, ["fields", "rejectReason", "stringValue"])}
+    # shards の status から推し量らないのは、prepare が取ったロックが撮ってよい根拠そのものだから
+    - selectShards:
+        for:
+          value: v
+          in: ${default(map.get(run, ["fields", "shards", "arrayValue", "values"]), [])}
+          steps:
+            - readShardLock:
+                call: get_doc
+                args:
+                  name: ${docs + "locks/" + v.stringValue}
+                  fields: [runId, workflowExecution]
+                result: lock
+            - ownLock:
+                switch:
+                  - condition: ${map.get(lock, ["fields", "runId", "stringValue"]) == req.runId and map.get(lock, ["fields", "workflowExecution", "stringValue"]) == execId}
+                    steps:
+                      - addShard:
+                          assign:
+                            - captureShards: ${list.concat(captureShards, v.stringValue)}
+                            - shardValues: ${list.concat(shardValues, v)}
+    - anyShards:
+        switch:
+          - condition: ${len(captureShards) == 0}
+            next: noShards
+    - capture:
+        parallel:
+          for:
+            value: shardId
+            in: ${captureShards}
+            steps:
+              - siteOf:
+                  assign:
+                    - siteId: ${text.split(shardId, "_")[0]}
+                    - generations: ${map.get(run, ["fields", "configGenerations", "mapValue", "fields", siteId])}
+              - captureSite:
+                  call: capture_site
+                  args:
+                    runId: ${req.runId}
+                    execId: ${execId}
+                    siteId: ${siteId}
+                    shardId: ${shardId}
+                    generation: ${default(map.get(generations, "stringValue"), map.get(generations, "integerValue"))}
+                    jobs: ${jobs}
+                    docs: ${docs}
+    # 枝の except で落ちたシャードを除かないのは、取り込みが、出力があれば取り込み、無ければ「撮影ジョブの失敗」にするため
+    - writeIngestShards:
+        try:
+          call: googleapis.firestore.v1.projects.databases.documents.patch
+          args:
+            name: ${runName}
+            updateMask:
+              fieldPaths: [ingestShards]
+            currentDocument:
+              exists: true
+            body:
+              fields:
+                ingestShards:
+                  arrayValue:
+                    values: ${shardValues}
+        # 同じ値を書くのでやり直しても害が無く、コネクタが patch をやり直さない 500 系の 1 回で、撮り終えた run を失わないため
+        retry:
+          predicate: ${is_retryable_get}
+          max_retries: 5
+          backoff:
+            initial_delay: 2
+            max_delay: 30
+            multiplier: 2
+    - ingest:
+        try:
+          steps:
+            - launchIngest:
+                call: launch
+                args:
+                  job: ${jobs + "vg-ingest"}
+                  argv: ${["ingest", req.runId, execId]}
+                  taskCount: ${len(captureShards)}
+                result: ingestExecution
+            - recordIngest:
+                try:
+                  call: googleapis.firestore.v1.projects.databases.documents.patch
+                  args:
+                    name: ${runName}
+                    updateMask:
+                      fieldPaths: [ingestExecution]
+                    currentDocument:
+                      exists: true
+                    body:
+                      fields:
+                        ingestExecution:
+                          stringValue: ${ingestExecution}
+                    connector_params:
+                      timeout: 10
+                # 待ちを長くせず 1 回の呼び出しに 10 秒の上限を置くのは、取り込みの task が実行名の記録を待つのが 2 分までで、6 回の呼び出しとやり直しの待ち（合計 30 秒）をその中に収めるため
+                retry:
+                  predicate: ${is_retryable_get}
+                  max_retries: 5
+                  backoff:
+                    initial_delay: 2
+                    max_delay: 8
+                    multiplier: 2
+            - waitIngest:
+                call: wait
+                args:
+                  name: ${jobs + "vg-ingest/executions/" + ingestExecution}
+                  intervalSeconds: 30
+                  maxPolls: 240
+        # 取り込みを止められなくても finalize に進むのは、取り込みの task が書く前に run の active を確かめ、外側の unlock も取り込みを取り消さないため（計画 2.1-5）
+        except:
+          as: e
+          steps:
+            - ingestFailed:
+                call: sys.log
+                args:
+                  json:
+                    event: ingest_job_failed
+                    runId: ${req.runId}
+                    error: ${e}
+                  severity: WARNING
+            - ingestRunning:
+                switch:
+                  - condition: ${ingestExecution != null}
+                    steps:
+                      - stopIngest:
+                          try:
+                            call: stop
+                            args:
+                              name: ${jobs + "vg-ingest/executions/" + ingestExecution}
+                          except:
+                            as: se
+                            steps:
+                              - ingestCancelFailed:
+                                  call: sys.log
+                                  args:
+                                    json:
+                                      event: ingest_cancel_failed
+                                      runId: ${req.runId}
+                                      error: ${se}
+                                    severity: ERROR
+    - dedupe:
+        try:
+          call: run_ops
+          args:
+            jobs: ${jobs}
+            argv: ${["cleanup", "--run=" + req.runId, "--exec=" + execId, "--steps=dedupe"]}
+        except:
+          as: e
+          steps:
+            - dedupeFailed:
+                call: sys.log
+                args:
+                  json:
+                    event: dedupe_failed
+                    runId: ${req.runId}
+                    error: ${e}
+                  severity: WARNING
+        next: finalize
+    # Cloud Run Jobs の taskCount は 1 以上なので、撮るシャードが無ければ取り込みを起動しない
+    - noShards:
+        try:
+          call: googleapis.firestore.v1.projects.databases.documents.patch
+          args:
+            name: ${runName}
+            updateMask:
+              fieldPaths: [ingestShards]
+            currentDocument:
+              exists: true
+            body:
+              fields:
+                ingestShards:
+                  arrayValue: {}
+        retry:
+          predicate: ${is_retryable_get}
+          max_retries: 5
+          backoff:
+            initial_delay: 2
+            max_delay: 30
+            multiplier: 2
+    - finalize:
+        call: run_ops
+        args:
+          jobs: ${jobs}
+          argv: ${["finalize", req.runId, execId]}
+    - finalUnread:
+        assign:
+          - final: null
+    # 集計の後に状態を読めないだけなら、run とロックは片付いているので、例外の経路（unlock とアラート）に回さない
+    - readFinal:
+        try:
+          call: get_doc
+          args:
+            name: ${runName}
+            fields: [state, rejectReason]
+          result: final
+        except:
+          as: e
+          steps:
+            - finalReadFailed:
+                call: sys.log
+                args:
+                  json:
+                    event: state_read_failed
+                    runId: ${req.runId}
+                    error: ${e}
+                  severity: WARNING
+    - done:
+        return:
+          runId: ${req.runId}
+          outcome: created
+          state: ${map.get(final, ["fields", "state", "stringValue"])}
+          rejectReason: ${map.get(final, ["fields", "rejectReason", "stringValue"])}
+
+# 枝の例外を外に出すのは、撮影ジョブが動いているかもしれないまま finalize にロックを外させないため。起動を拒まれたときだけは動いていないので、記録して他のサイトの集計に進む（仕様 §5.5、計画 2.1-4）
+capture_site:
+  params: [runId, execId, siteId, shardId, generation, jobs, docs]
+  steps:
+    - init:
+        assign:
+          - job: ${jobs + "vg-cap-" + siteId}
+          - executionName: null
+    - attempt:
+        try:
+          steps:
+            - hasGeneration:
+                switch:
+                  - condition: ${generation == null}
+                    raise:
+                      code: no_config_generation
+                      message: '${"runs/" + runId + " に " + siteId + " の configGenerations がありません"}'
+            - launchCapture:
+                try:
+                  call: launch
+                  args:
+                    job: ${job}
+                    argv: ${["capture", runId, execId, generation]}
+                    taskCount: 1
+                  result: executionName
+                # 408 と 429 を除くのは、要求が受け付けられたかが分からない応答だから
+                except:
+                  as: e
+                  steps:
+                    - launchStatus:
+                        switch:
+                          - condition: ${get_type(map.get(e, "code")) != "integer"}
+                            raise: ${e}
+                          - condition: ${map.get(e, "code") >= 400 and map.get(e, "code") < 500 and not(map.get(e, "code") in [408, 429])}
+                            raise:
+                              code: launch_rejected
+                              message: '${"撮影ジョブの起動を拒まれました: " + job}'
+                              cause: ${e}
+                    - launchError:
+                        raise: ${e}
+            - record:
+                call: record_execution
+                args:
+                  docs: ${docs}
+                  shardId: ${shardId}
+                  runId: ${runId}
+                  execId: ${execId}
+                  siteId: ${siteId}
+                  executionName: ${executionName}
+            # 待たないのは、失敗しても待ちの終わりの dedupe がもう一度拾うため
+            - dedupeSite:
+                try:
+                  call: launch
+                  args:
+                    job: ${jobs + "vg-ops"}
+                    argv: ${["cleanup", "--run=" + runId, "--sites=" + siteId, "--exec=" + execId, "--steps=dedupe"]}
+                    taskCount: 1
+                except:
+                  as: e
+                  steps:
+                    - dedupeSiteFailed:
+                        call: sys.log
+                        args:
+                          json:
+                            event: dedupe_failed
+                            runId: ${runId}
+                            siteId: ${siteId}
+                            error: ${e}
+                          severity: WARNING
+            - waitCapture:
+                call: wait
+                args:
+                  name: ${job + "/executions/" + executionName}
+                  intervalSeconds: 30
+                  maxPolls: 480
+        except:
+          as: e
+          steps:
+            - branchFailed:
+                call: sys.log
+                args:
+                  json:
+                    event: capture_branch_failed
+                    runId: ${runId}
+                    siteId: ${siteId}
+                    error: ${e}
+                  severity: WARNING
+            - cancelSite:
+                try:
+                  call: run_ops
+                  args:
+                    jobs: ${jobs}
+                    argv: ${["cleanup", "--run=" + runId, "--sites=" + siteId, "--exec=" + execId, "--steps=cancel"]}
+                except:
+                  as: ce
+                  steps:
+                    - launched:
+                        switch:
+                          - condition: ${get_type(map.get(e, "code")) != "string"}
+                            raise: ${ce}
+                          - condition: ${map.get(e, "code") != "launch_rejected"}
+                            raise: ${ce}
+                    - cleanupFailed:
+                        call: sys.log
+                        args:
+                          json:
+                            event: cleanup_failed
+                            runId: ${runId}
+                            siteId: ${siteId}
+                            error: ${ce}
+                          severity: ERROR
+
+# ロックと run を確かめずに書かないのは、後始末が先に run を終わらせた後に、残った撮影ジョブの実行名を書き足さないため（フェンシング。計画 2.1-4）。jobExecutions を map ごと書かないのは、同時に書く他の枝の実行名を消さないため
+record_execution:
+  params: [docs, shardId, runId, execId, siteId, executionName]
+  steps:
+    - init:
+        assign:
+          - database: ${text.split(docs, "/documents/")[0]}
+          - lockName: ${docs + "locks/" + shardId}
+          - runName: ${docs + "runs/" + runId}
+          - siteField: {}
+          - tx: null
+          - siteField[siteId]:
+              stringValue: ${executionName}
+    - transaction:
+        try:
+          steps:
+            - attempt:
+                try:
+                  steps:
+                    - resetTransaction:
+                        assign:
+                          - tx: null
+                    - begin:
+                        call: googleapis.firestore.v1.projects.databases.documents.beginTransaction
+                        args:
+                          database: ${database}
+                          body:
+                            options:
+                              readWrite: {}
+                        result: tx
+                    - readLock:
+                        call: get_in_transaction
+                        args:
+                          name: ${lockName}
+                          fields: [runId, workflowExecution]
+                          transaction: ${tx.transaction}
+                        result: lock
+                    - readRun:
+                        call: get_in_transaction
+                        args:
+                          name: ${runName}
+                          fields: [state]
+                          transaction: ${tx.transaction}
+                        result: run
+                    - owner:
+                        switch:
+                          - condition: ${map.get(lock, ["fields", "runId", "stringValue"]) == runId and map.get(lock, ["fields", "workflowExecution", "stringValue"]) == execId and map.get(run, ["fields", "state", "stringValue"]) == "active"}
+                            next: commit
+                    - rollback:
+                        try:
+                          call: googleapis.firestore.v1.projects.databases.documents.rollback
+                          args:
+                            database: ${database}
+                            body:
+                              transaction: ${tx.transaction}
+                        except:
+                          as: re
+                          steps:
+                            - rollbackFailed:
+                                call: sys.log
+                                args:
+                                  json:
+                                    event: rollback_failed
+                                    runId: ${runId}
+                                    error: ${re}
+                                  severity: WARNING
+                    - lost:
+                        raise:
+                          code: lock_lost
+                          message: '${"ロックか run が自分のものではなくなりました: " + shardId}'
+                    - commit:
+                        call: googleapis.firestore.v1.projects.databases.documents.commit
+                        args:
+                          database: ${database}
+                          body:
+                            transaction: ${tx.transaction}
+                            writes:
+                              - update:
+                                  name: ${lockName}
+                                  fields:
+                                    jobExecution:
+                                      stringValue: ${executionName}
+                                updateMask:
+                                  fieldPaths: [jobExecution]
+                                currentDocument:
+                                  exists: true
+                              - update:
+                                  name: ${runName}
+                                  fields:
+                                    jobExecutions:
+                                      mapValue:
+                                        fields: ${siteField}
+                                updateMask:
+                                  fieldPaths: ['${"jobExecutions.`" + siteId + "`"}']
+                                currentDocument:
+                                  exists: true
+                # 失敗したトランザクションを放っておかないのは、読んだロックと run の文書を、期限が切れるまで他の枝と vg-ops に待たせないため
+                except:
+                  as: te
+                  steps:
+                    - abandoned:
+                        switch:
+                          - condition: ${tx == null or get_type(map.get(te, "code")) == "string"}
+                            raise: ${te}
+                    - rollbackAfterError:
+                        try:
+                          call: googleapis.firestore.v1.projects.databases.documents.rollback
+                          args:
+                            database: ${database}
+                            body:
+                              transaction: ${tx.transaction}
+                        except:
+                          as: re
+                          steps:
+                            - rollbackAfterErrorFailed:
+                                call: sys.log
+                                args:
+                                  json:
+                                    event: rollback_failed
+                                    runId: ${runId}
+                                    error: ${re}
+                                  severity: WARNING
+                    - rethrowTransaction:
+                        raise: ${te}
+        # begin から読み直して同じ値を書くのでやり直しても害が無く、1 回の 500 系で動いている撮影ジョブを取り消さないため。lock_lost（自分のものではなくなった）はやり直さない
+        retry:
+          predicate: ${is_retryable_transaction}
+          max_retries: 5
+          backoff:
+            initial_delay: 1
+            max_delay: 16
+            multiplier: 2
+
+is_retryable_transaction:
+  params: [e]
+  steps:
+    - byTags:
+        call: is_connection_error
+        args:
+          e: ${e}
+        result: connection
+    - check:
+        switch:
+          - condition: ${connection}
+            return: true
+          - condition: ${get_type(map.get(e, "code")) != "integer"}
+            return: false
+          - condition: ${map.get(e, "code") in [409, 429, 500, 502, 503, 504]}
+            return: true
+    - other:
+        return: false
+
+get_in_transaction:
+  params: [name, fields, transaction]
+  steps:
+    - get:
+        try:
+          call: googleapis.firestore.v1.projects.databases.documents.get
+          args:
+            name: ${name}
+            transaction: ${transaction}
+            mask:
+              fieldPaths: ${fields}
+          result: doc
+        except:
+          as: e
+          steps:
+            - notFound:
+                switch:
+                  - condition: ${get_type(map.get(e, "code")) != "integer"}
+                    raise: ${e}
+                  - condition: ${map.get(e, "code") == 404}
+                    return: null
+            - rethrow:
+                raise: ${e}
+    - done:
+        return: ${doc}
+
+# 書式だけを確かめる。サイトが設定にあるか、env がそのサイトの environments にあるか、kind: app かは prepare が確かめる（計画 2.1-2）
+validate_input:
+  params: [input]
+  steps:
+    - patterns:
+        assign:
+          - sitePattern: "^[a-z0-9]{1,20}$"
+          - opsKeyPattern: "^ops-[A-Za-z0-9-]{1,66}$"
+          - uiKeyPattern: "^ui-[0-9a-f-]{36}$"
+          - releasePattern: "^[0-9a-f]{40}$"
+          - runIdPattern: "^[A-Za-z0-9-]{1,100}$"
+          - opsTriggeredPattern: '^ops:[^@ \t\n\r\f]+@[^@ \t\n\r\f]+$'
+          - uiTriggeredPattern: '^[^@ \t\n\r\f]+@[^@ \t\n\r\f]+$'
+    # 表に無いキーを拒むのは、gcloud から書き間違えたキーを黙って無視しないため
+    - keySets:
+        assign:
+          - allowedKeys:
+              daily: [kind, env]
+              daily-ops: [kind, env, idempotencyKey, triggeredBy, siteId, acceptShrink]
+              release-before: [kind, siteId, env, idempotencyKey, triggeredBy]
+              release-after: [kind, siteId, env, idempotencyKey, triggeredBy, releaseId, beforeRunId]
+              update-before: [kind, siteId, env, idempotencyKey, triggeredBy]
+              update-after: [kind, siteId, env, idempotencyKey, triggeredBy, beforeRunId]
+              check-daily: [kind, env]
+              unlock: [kind, runId, siteIds, env, assumeNotFoundEnded]
+          - requiredKeys:
+              daily: [kind, env]
+              daily-ops: [kind, env, idempotencyKey, triggeredBy]
+              release-before: [kind, siteId, env, idempotencyKey, triggeredBy]
+              release-after: [kind, siteId, env, idempotencyKey, triggeredBy, releaseId, beforeRunId]
+              update-before: [kind, siteId, env, idempotencyKey, triggeredBy]
+              update-after: [kind, siteId, env, idempotencyKey, triggeredBy, beforeRunId]
+              check-daily: [kind]
+              unlock: [kind]
+    - inputType:
+        switch:
+          - condition: ${get_type(input) != "map"}
+            raise:
+              code: invalid_input
+              message: 入力は JSON のオブジェクトにしてください
+    - values:
+        assign:
+          - kind: ${map.get(input, "kind")}
+          - siteId: ${map.get(input, "siteId")}
+          - siteIds: ${map.get(input, "siteIds")}
+          - env: ${map.get(input, "env")}
+          - key: ${map.get(input, "idempotencyKey")}
+          - triggeredBy: ${map.get(input, "triggeredBy")}
+          - runId: null
+          - sites: null
+    - kindValue:
+        switch:
+          - condition: ${get_type(kind) != "string"}
+            raise:
+              code: invalid_input
+              message: kind を指定してください
+          - condition: ${not(kind in ["daily", "release-before", "release-after", "update-before", "update-after", "check-daily", "unlock"])}
+            raise:
+              code: invalid_input
+              message: '${"kind は daily・release-before・release-after・update-before・update-after・check-daily・unlock のどれかにしてください: " + kind}'
+    - keySet:
+        assign:
+          - keySet: ${if(kind == "daily" and key != null, "daily-ops", kind)}
+    - allowedOnly:
+        for:
+          value: k
+          in: ${keys(input)}
+          steps:
+            - allowed:
+                switch:
+                  - condition: ${not(k in map.get(allowedKeys, keySet))}
+                    raise:
+                      code: invalid_input
+                      message: '${"kind " + kind + " では受け付けないキーです: " + k}'
+    - requiredAll:
+        for:
+          value: k
+          in: ${map.get(requiredKeys, keySet)}
+          steps:
+            - required:
+                switch:
+                  - condition: ${map.get(input, k) == null}
+                    raise:
+                      code: invalid_input
+                      message: '${"kind " + kind + " では必須のキーです: " + k}'
+    - siteIdValue:
+        switch:
+          - condition: ${siteId == null}
+            next: siteIdsValue
+          - condition: ${get_type(siteId) != "string"}
+            raise:
+              code: invalid_input
+              message: siteId は文字列にしてください
+          - condition: ${not(text.match_regex(siteId, sitePattern)) or siteId == "all"}
+            raise:
+              code: invalid_input
+              message: '${"siteId は英小文字と数字の 1〜20 文字（all を除く）にしてください: " + siteId}'
+    - siteIdsValue:
+        switch:
+          - condition: ${siteIds == null}
+            next: envValue
+          - condition: ${get_type(siteIds) != "list"}
+            raise:
+              code: invalid_input
+              message: siteIds はサイト id の配列にしてください
+          - condition: ${len(siteIds) == 0}
+            raise:
+              code: invalid_input
+              message: siteIds は 1 件以上にしてください
+    - siteIdsJoin:
+        assign:
+          - sites: ""
+          - separator: ""
+    - siteIdsEach:
+        for:
+          value: s
+          in: ${siteIds}
+          steps:
+            - siteIdsItem:
+                switch:
+                  - condition: ${get_type(s) != "string"}
+                    raise:
+                      code: invalid_input
+                      message: siteIds の要素は文字列にしてください
+                  - condition: ${not(text.match_regex(s, sitePattern)) or s == "all"}
+                    raise:
+                      code: invalid_input
+                      message: '${"siteIds の要素は英小文字と数字の 1〜20 文字（all を除く）にしてください: " + s}'
+            - siteIdsAppend:
+                assign:
+                  - sites: ${sites + separator + s}
+                  - separator: ","
+    - envValue:
+        switch:
+          - condition: ${env == null}
+            next: keyValue
+          - condition: ${get_type(env) != "string"}
+            raise:
+              code: invalid_input
+              message: env は文字列にしてください
+          - condition: ${not(env in ["prod", "stg"])}
+            raise:
+              code: invalid_input
+              message: '${"env は prod か stg にしてください: " + env}'
+          - condition: ${kind == "daily" and env != "prod"}
+            raise:
+              code: invalid_input
+              message: daily は env prod だけを受け付けます
+          # 本番で撮った release-after が判定の集計に混ざらないため（計画 2.1-1）
+          - condition: ${(kind == "release-before" or kind == "release-after") and env != "stg"}
+            raise:
+              code: invalid_input
+              message: release-before と release-after は env stg だけを受け付けます
+    - keyValue:
+        switch:
+          - condition: ${key == null}
+            next: triggeredByValue
+          - condition: ${get_type(key) != "string"}
+            raise:
+              code: invalid_input
+              message: idempotencyKey は文字列にしてください
+          - condition: ${text.match_regex(key, opsKeyPattern)}
+            next: triggeredByValue
+          - condition: ${kind != "daily" and text.match_regex(key, uiKeyPattern)}
+            next: triggeredByValue
+    - badKey:
+        raise:
+          code: invalid_input
+          message: '${"idempotencyKey は ops-<英数字とハイフン 66 文字まで> か、daily 以外では ui-<uuid> にしてください: " + key}'
+    - triggeredByValue:
+        switch:
+          - condition: ${triggeredBy == null}
+            next: otherValues
+          - condition: ${get_type(triggeredBy) != "string"}
+            raise:
+              code: invalid_input
+              message: triggeredBy は文字列にしてください
+          - condition: ${text.match_regex(key, opsKeyPattern) and text.match_regex(triggeredBy, opsTriggeredPattern)}
+            next: otherValues
+          - condition: ${text.match_regex(key, uiKeyPattern) and text.match_regex(triggeredBy, uiTriggeredPattern)}
+            next: otherValues
+    - badTriggeredBy:
+        raise:
+          code: invalid_input
+          message: triggeredBy は、ops- のキーなら ops:<メール>、ui- のキーなら <メール> にしてください
+    - otherValues:
+        steps:
+          - releaseIdValue:
+              call: check_pattern
+              args:
+                name: releaseId
+                value: ${map.get(input, "releaseId")}
+                pattern: ${releasePattern}
+          - beforeRunIdValue:
+              call: check_pattern
+              args:
+                name: beforeRunId
+                value: ${map.get(input, "beforeRunId")}
+                pattern: ${runIdPattern}
+          - runIdValue:
+              call: check_pattern
+              args:
+                name: runId
+                value: ${map.get(input, "runId")}
+                pattern: ${runIdPattern}
+          - flagsValue:
+              switch:
+                - condition: ${get_type(default(map.get(input, "acceptShrink"), false)) != "boolean"}
+                  raise:
+                    code: invalid_input
+                    message: acceptShrink は true か false にしてください
+                - condition: ${get_type(default(map.get(input, "assumeNotFoundEnded"), false)) != "boolean"}
+                  raise:
+                    code: invalid_input
+                    message: assumeNotFoundEnded は true か false にしてください
+                - condition: ${map.get(input, "acceptShrink") == true and siteId == null}
+                  raise:
+                    code: invalid_input
+                    message: acceptShrink は siteId を指定した daily だけで受け付けます
+    - unlockTarget:
+        switch:
+          - condition: ${kind != "unlock"}
+            next: buildRunId
+          - condition: ${map.get(input, "runId") != null and siteIds == null and env == null}
+            next: buildRunId
+          - condition: ${map.get(input, "runId") == null and siteIds != null and env != null}
+            next: buildRunId
+    - badUnlockTarget:
+        raise:
+          code: invalid_input
+          message: unlock は runId か、siteIds と env の組のどちらか一方を指定してください
+    - buildRunId:
+        switch:
+          - condition: ${kind == "unlock" or kind == "check-daily"}
+            steps:
+              - runIdGiven:
+                  assign:
+                    - runId: ${map.get(input, "runId")}
+          - condition: ${key == null}
+            steps:
+              - runIdDaily:
+                  assign:
+                    - runId: ${"daily-" + text.replace_all(text.substring(time.format(sys.now(), "Asia/Tokyo"), 0, 10), "-", "") + "-1"}
+                    - triggeredBy: system:scheduler
+          - condition: ${text.match_regex(key, opsKeyPattern)}
+            steps:
+              - runIdOps:
+                  assign:
+                    - runId: ${"ops-" + default(siteId, "all") + "-" + text.substring(key, 4, len(key))}
+          - condition: ${true}
+            steps:
+              - runIdUi:
+                  assign:
+                    - runId: ${"ui-" + siteId + "-" + kind + "-" + text.substring(key, 3, len(key))}
+    - normalized:
+        return:
+          kind: ${kind}
+          siteId: ${siteId}
+          sites: ${sites}
+          env: ${env}
+          runId: ${runId}
+          triggeredBy: ${triggeredBy}
+          releaseId: ${map.get(input, "releaseId")}
+          beforeRunId: ${map.get(input, "beforeRunId")}
+          acceptShrink: ${default(map.get(input, "acceptShrink"), false)}
+          assumeNotFoundEnded: ${default(map.get(input, "assumeNotFoundEnded"), false)}
+
+check_pattern:
+  params: [name, value, pattern]
+  steps:
+    - check:
+        switch:
+          - condition: ${value == null}
+            return: null
+          - condition: ${get_type(value) != "string"}
+            raise:
+              code: invalid_input
+              message: ${name + " は文字列にしてください"}
+          - condition: ${not(text.match_regex(value, pattern))}
+            raise:
+              code: invalid_input
+              message: '${name + " の書式が違います: " + value}'
+
+# Cloud Run Jobs は値を返せないので、解放したか（持ち主が動作中で何もしなかったか）を、残ったロックと run の状態で見せる
+unlock_result:
+  params: [req, docs]
+  steps:
+    - init:
+        assign:
+          - state: null
+          - shards: []
+          - locks: {}
+    - target:
+        switch:
+          - condition: ${req.runId == null}
+            next: bySites
+    - readRun:
+        call: get_doc
+        args:
+          name: ${docs + "runs/" + req.runId}
+          fields: [state, shards]
+        result: run
+    - runState:
+        assign:
+          - state: ${map.get(run, ["fields", "state", "stringValue"])}
+    - runShards:
+        for:
+          value: v
+          in: ${default(map.get(run, ["fields", "shards", "arrayValue", "values"]), [])}
+          steps:
+            - runShard:
+                assign:
+                  - shards: ${list.concat(shards, v.stringValue)}
+        next: readLocks
+    - bySites:
+        for:
+          value: s
+          in: ${text.split(req.sites, ",")}
+          steps:
+            - siteShard:
+                assign:
+                  - shards: ${list.concat(shards, s + "_" + req.env)}
+    - readLocks:
+        for:
+          value: shard
+          in: ${shards}
+          steps:
+            - readLock:
+                call: get_doc
+                args:
+                  name: ${docs + "locks/" + shard}
+                  fields: [runId]
+                result: lock
+            - lockHolder:
+                assign:
+                  - locks[shard]: ${map.get(lock, ["fields", "runId", "stringValue"])}
+    - done:
+        return:
+          state: ${state}
+          locks: ${locks}
+
+get_doc:
+  params: [name, fields]
+  steps:
+    - get:
+        try:
+          call: googleapis.firestore.v1.projects.databases.documents.get
+          args:
+            name: ${name}
+            mask:
+              fieldPaths: ${fields}
+          result: doc
+        retry:
+          predicate: ${is_retryable_get}
+          max_retries: 5
+          backoff:
+            initial_delay: 2
+            max_delay: 30
+            multiplier: 2
+        except:
+          as: e
+          steps:
+            - notFound:
+                switch:
+                  - condition: ${get_type(map.get(e, "code")) != "integer"}
+                    raise: ${e}
+                  - condition: ${map.get(e, "code") == 404}
+                    return: null
+            - rethrow:
+                raise: ${e}
+    - done:
+        return: ${doc}
+
+# skip_polling で起動して自分で待つのは、コネクタの既定のタイムアウト（1,800 秒）に待ちの長さを左右されないため
+launch:
+  params: [job, argv, taskCount]
+  steps:
+    - run:
         call: googleapis.run.v2.projects.locations.jobs.run
         args:
-          name: ${jobName}
+          name: ${job}
           body:
             overrides:
               containerOverrides:
-                - args: ${["capture", runId, execId, "0", "--sleep=" + string(sleepSeconds)]}
-              taskCount: 1
+                - args: ${argv}
+              taskCount: ${taskCount}
           connector_params:
             skip_polling: true
         result: operation
-    - executionName:
+    - shortName:
         assign:
           - parts: ${text.split(operation.metadata.name, "/")}
-          - executionName: ${parts[len(parts) - 1]}
-    - writeLock:
-        call: googleapis.firestore.v1.projects.databases.documents.patch
-        args:
-          name: ${lockName}
-          body:
-            fields:
-              runId:
-                stringValue: ${runId}
-              workflowExecution:
-                stringValue: ${execId}
-              jobExecution:
-                stringValue: ${executionName}
-    - initPoll:
+    - done:
+        return: ${parts[len(parts) - 1]}
+
+wait:
+  params: [name, intervalSeconds, maxPolls]
+  steps:
+    - init:
         assign:
           - polls: 0
-    - wait:
-        call: sys.sleep
-        args:
-          seconds: 30
     - poll:
-        call: googleapis.run.v2.projects.locations.jobs.executions.get
-        args:
-          name: ${jobName + "/executions/" + executionName}
-        result: execution
-    - checkDone:
+        try:
+          call: googleapis.run.v2.projects.locations.jobs.executions.get
+          args:
+            name: ${name}
+          result: execution
+        # コネクタの既定の GET の再試行は 500 を含まず、4 時間の待ちの中の 1 回の 500 で動いている Job を取り消さないため
+        retry:
+          predicate: ${is_retryable_get}
+          max_retries: 5
+          backoff:
+            initial_delay: 2
+            max_delay: 60
+            multiplier: 2
+    - check:
         call: is_done
         args:
           execution: ${execution}
@@ -74,41 +1118,175 @@ main:
     - decide:
         switch:
           - condition: ${done}
-            next: releaseLock
-          - condition: ${polls >= 479}
-            next: pollTimeout
+            return: ${execution}
+          - condition: ${polls + 1 >= maxPolls}
+            raise:
+              code: poll_timeout
+              message: '${"待ちの上限に達しました: " + name}'
+    - sleep:
+        call: sys.sleep
+        args:
+          seconds: ${intervalSeconds}
     - countUp:
         assign:
           - polls: ${polls + 1}
-        next: wait
-    - pollTimeout:
-        raise: '${"4 時間待っても撮影ジョブの実行が終わりません: " + executionName}'
-    - releaseLock:
-        call: googleapis.firestore.v1.projects.databases.documents.delete
-        args:
-          name: ${lockName}
-    - finish:
-        return:
-          jobExecution: ${executionName}
-          completionTime: ${map.get(execution, "completionTime")}
-          conditions: ${map.get(execution, "conditions")}
+        next: poll
 
-# 取り消した Execution に completionTime が入るかは公式に記載が無いので、conditions の Completed も見る
+# 送った後に接続が切れたかタイムアウトした要求は、届いたかが分からず、コネクタも GET 以外の要求（POST・PATCH）ではやり直さないので、同じ値を書き直す呼び出し元のためにここでやり直す
+is_connection_error:
+  params: [e]
+  steps:
+    - tagsOf:
+        assign:
+          - tags: ${map.get(e, "tags")}
+    - check:
+        switch:
+          - condition: ${get_type(tags) != "list"}
+            return: false
+          - condition: ${"ConnectionError" in tags or "ConnectionFailedError" in tags or "TimeoutError" in tags}
+            return: true
+    - other:
+        return: false
+
+is_retryable_get:
+  params: [e]
+  steps:
+    - byTags:
+        call: is_connection_error
+        args:
+          e: ${e}
+        result: connection
+    - check:
+        switch:
+          - condition: ${connection}
+            return: true
+          - condition: ${get_type(map.get(e, "code")) != "integer"}
+            return: false
+          - condition: ${map.get(e, "code") in [429, 500, 502, 503, 504]}
+            return: true
+    - other:
+        return: false
+
+# 取り消した Execution に completionTime が入るかは公式に記載が無いので、conditions の Completed も見る。取り消しの途中（executionReason が CANCELLING）は、completionTime や Completed の終わりの状態が先に見えても終わったとみなさない（https://docs.cloud.google.com/run/docs/reference/rest/v2/Condition ）
 is_done:
   params: [execution]
   steps:
-    - byCompletionTime:
-        switch:
-          - condition: ${map.get(execution, "completionTime") != null}
-            return: true
+    - init:
+        assign:
+          - completed: ${map.get(execution, "completionTime") != null}
+          - cancelling: false
     - byConditions:
         for:
           value: c
           in: ${default(map.get(execution, "conditions"), [])}
           steps:
-            - match:
-                switch:
-                  - condition: ${map.get(c, "type") == "Completed" and (map.get(c, "state") == "CONDITION_SUCCEEDED" or map.get(c, "state") == "CONDITION_FAILED")}
-                    return: true
-    - notYet:
-        return: false
+            - readCondition:
+                assign:
+                  - completed: ${completed or (map.get(c, "type") == "Completed" and map.get(c, "state") in ["CONDITION_SUCCEEDED", "CONDITION_FAILED"])}
+                  - cancelling: ${cancelling or map.get(c, "executionReason") == "CANCELLING"}
+    - result:
+        return: ${completed and not(cancelling)}
+
+succeeded:
+  params: [execution]
+  steps:
+    - init:
+        assign:
+          - ok: false
+    - byConditions:
+        for:
+          value: c
+          in: ${default(map.get(execution, "conditions"), [])}
+          steps:
+            - completed:
+                assign:
+                  - ok: ${ok or (map.get(c, "type") == "Completed" and map.get(c, "state") == "CONDITION_SUCCEEDED")}
+    - result:
+        return: ${ok}
+
+# 取り消しの失敗を受けて続けるのは、既に終わっていた実行の取り消しも失敗するためで、終わったかは待ちで確かめる
+stop:
+  params: [name]
+  steps:
+    - cancel:
+        try:
+          call: googleapis.run.v2.projects.locations.jobs.executions.cancel
+          args:
+            name: ${name}
+            body: {}
+            connector_params:
+              skip_polling: true
+        except:
+          as: e
+          steps:
+            - cancelFailed:
+                call: sys.log
+                args:
+                  json:
+                    event: cancel_failed
+                    execution: ${name}
+                    error: ${e}
+                  severity: WARNING
+    - confirm:
+        call: wait
+        args:
+          name: ${name}
+          intervalSeconds: 10
+          maxPolls: 60
+        result: execution
+    - done:
+        return: ${execution}
+
+run_ops:
+  params: [jobs, argv]
+  steps:
+    - launchOps:
+        call: launch
+        args:
+          job: ${jobs + "vg-ops"}
+          argv: ${argv}
+          taskCount: 1
+        result: executionName
+    - waitOps:
+        try:
+          call: wait
+          args:
+            name: ${jobs + "vg-ops/executions/" + executionName}
+            intervalSeconds: 10
+            maxPolls: 1140
+          result: execution
+        # 待ちを諦めたまま vg-ops を動かしておくと、遅れた prepare が後始末の後に run とロックを作るため、止めてから例外を戻す
+        except:
+          as: e
+          steps:
+            - stopOps:
+                try:
+                  call: stop
+                  args:
+                    name: ${jobs + "vg-ops/executions/" + executionName}
+                except:
+                  as: se
+                  steps:
+                    - stopFailed:
+                        call: sys.log
+                        args:
+                          json:
+                            event: stop_failed
+                            execution: ${jobs + "vg-ops/executions/" + executionName}
+                            error: ${se}
+                          severity: ERROR
+            - rethrow:
+                raise: ${e}
+    - checkOps:
+        call: succeeded
+        args:
+          execution: ${execution}
+        result: ok
+    - result:
+        switch:
+          - condition: ${not(ok)}
+            raise:
+              code: ops_failed
+              message: '${"vg-ops の " + argv[0] + " が成功しませんでした: " + executionName}'
+    - done:
+        return: ${executionName}
