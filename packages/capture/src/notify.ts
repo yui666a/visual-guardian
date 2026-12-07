@@ -70,12 +70,15 @@ export const audienceOf = (kind: RunKind): Audience => (BEFORE_KINDS.has(kind) ?
 
 const JOB_FAILED = "撮影ジョブが失敗しました";
 const INGEST_FAILED = "取り込みに失敗しました（撮った画像を結果にできませんでした）";
+// 撮影が成功したかは分からないので「撮った画像を」とは言わない
+const INGEST_UNWRITTEN = "取り込みに失敗しました";
 /** notify: false のサイトでもチャンネルに出す失敗。本システムの失敗で結果が 1 件も届かないため */
-const ALWAYS_POSTED: ReadonlySet<string> = new Set([JOB_FAILED, INGEST_FAILED]);
+const ALWAYS_POSTED: ReadonlySet<string> = new Set([JOB_FAILED, INGEST_FAILED, INGEST_UNWRITTEN]);
 
-/** ingested は取り込みに回したシャードか。回したのに文書が無いのは、取り込みが書かずに落ちたとき（計画 7 章） */
+/** ingested は取り込みに回したシャードか。回したのに ingest が無いのは、取り込みが書かずに落ちたとき（計画 7 章。finalize の集計と同じ条件） */
 function failureReason(s: ShardView | undefined, ingested: boolean): string {
-  if (s === undefined) return ingested ? INGEST_FAILED : JOB_FAILED;
+  if (ingested && s?.ingest === undefined) return INGEST_UNWRITTEN;
+  if (s === undefined) return JOB_FAILED;
   if (s.ingest === "failed") return s.error === "ingest_failed" ? INGEST_FAILED : JOB_FAILED;
   switch (s.status) {
     case "busy":
@@ -319,7 +322,7 @@ export function mattermost(env: MattermostEnv, deps: MattermostDeps): Notifier {
   /** 上げた画像の id。上げられなければ空 */
   const upload = async (images: readonly Uint8Array[]): Promise<readonly string[]> => {
     const form = new FormData();
-    // channel_id を files より前に置くのは、後に置くとサーバーが本文を全てメモリに溜める旧来の方式に落ちるため
+    // channel_id を files より前に置くのは、後に置くとサーバーが本文を先に全て読み溜める旧来の方式に落ちるため
     form.append("channel_id", env.channelId);
     // ファイル名を固定するのは、ページの URL やパスを投稿に出さないため（spec §5.7）
     // new Blob([bytes]) にしないのは、SharedArrayBuffer を背にしうる Uint8Array は BlobPart の型に合わないため（画像は小さいので写す）

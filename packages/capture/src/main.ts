@@ -156,6 +156,8 @@ const resultChangeSchema = z.object({
   images: z.object({ notify: z.string().optional() }).optional(),
 });
 const NOTIFY_IMAGES_MAX = 3;
+// 候補を全て試さないのは、画像が消えていると変化の数だけ GCS を順に呼び、集計の投稿を遅らせるため
+const NOTIFY_IMAGE_TRIES_MAX = 10;
 
 const bundleSchema = z.object({ sites: z.array(siteSchema), mattermostUsers: z.record(z.string(), z.string()) });
 export const parseBundle = (raw: unknown): SitesBundle => bundleSchema.parse(raw);
@@ -235,9 +237,10 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
     });
   };
   /** 候補を順に読み、見つかったものを NOTIFY_IMAGES_MAX 枚まで返す。GCS の例外なら画像を全てやめる（テキストだけで投稿する） */
-  const readNotifyImages = async (paths: readonly string[]): Promise<readonly Uint8Array[]> => {
+  const readNotifyImages = async (candidates: readonly string[]): Promise<readonly Uint8Array[]> => {
+    const paths = candidates.slice(0, NOTIFY_IMAGE_TRIES_MAX);
     const images: Uint8Array[] = [];
-    // map で全てを読まないのは、無い画像を飛ばして次で埋めつつ、変化が数千件でも 3 枚見つかった所で読むのをやめるため
+    // map で全てを読まないのは、無い画像を飛ばして次で埋めつつ、3 枚見つかった所で読むのをやめるため
     try {
       for (const path of paths) {
         if (images.length >= NOTIFY_IMAGES_MAX) break;
@@ -248,6 +251,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
       log("image_upload_failed", { severity: "WARNING", reason: "artifacts_read_failed", count: Math.min(paths.length, NOTIFY_IMAGES_MAX) });
       return [];
     }
+    if (paths.length > 0 && images.length === 0) log("image_upload_failed", { severity: "WARNING", reason: "no_image_found", count: Math.min(paths.length, NOTIFY_IMAGES_MAX) });
     return images;
   };
 
@@ -257,7 +261,8 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
     // 読み取りの誤りに印を付けるのは、送り直しの記録では投稿の失敗と同じ mattermost_post_failed になり、Mattermost を疑わせないため
     const read = await (async () => {
       const summary = summaryViewSchema.parse((await db.collection("runSummaries").doc(runId).get()).data());
-      return { summary, shards: await readShards(runId, run.shards), changes: await readChanges(runId) };
+      // 本人あては「前」の種類だけで、持ち越しも画像も使わないので、読み取りの失敗で投稿を止めないよう読まない
+      return { summary, shards: await readShards(runId, run.shards), changes: audience === "channel" ? await readChanges(runId) : [] };
     })().catch((e: unknown) => {
       throw new Error(`集計の文書を読めません: ${messageOf(e)}`);
     });
@@ -470,7 +475,8 @@ async function realContext(): Promise<ModeContext & Readonly<{ close: () => Prom
     log: jsonLog,
     loadBundle,
     notifier: notifierFromEnv(process.env, { log: jsonLog, loadUsers: async () => parseBundle(await loadBundle()).mattermostUsers }),
-    artifacts: readBucketApi(bucket("artifacts")),
+    // 撮影ジョブと同じ待ちの上限を付けた別の Storage で読むのは、応答の無い読み取りで集計の投稿と check-daily の残りの手順を止めないため
+    artifacts: readBucketApi(new Storage({ projectId: project, timeout: GCS_REQUEST_TIMEOUT_MS, retryOptions: { maxRetries: 3, totalTimeout: GCS_PUT_LIMIT_MS / 1000 } }).bucket(`${project}-artifacts`)),
     webOrigin: webOrigin(process.env),
     imageDigest: process.env["VG_IMAGE_DIGEST"] || undefined,
     close: () => db.terminate(),

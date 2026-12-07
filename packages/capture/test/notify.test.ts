@@ -10,7 +10,8 @@ import {
 // ---- 偽の Mattermost ----
 
 type Received = Readonly<{ method: string; path: string; auth: string | undefined; body: unknown }>;
-type Route = (req: Received) => Readonly<{ status: number; json?: unknown; raw?: string }>;
+// delayMs は応答を遅らせる（クライアントの待ちの上限を、要求を送った後に超えさせるため）
+type Route = (req: Received) => Readonly<{ status: number; json?: unknown; raw?: string; delayMs?: number }>;
 
 const BOT = "b".repeat(26);
 const USER = "u".repeat(26);
@@ -48,7 +49,9 @@ async function fakeMattermost(t: TestContext, route: Route): Promise<Readonly<{ 
       const r: Received = { method: req.method ?? "", path: req.url ?? "", auth: req.headers.authorization, body };
       received.push(r);
       const out = route(r);
-      res.writeHead(out.status, { "Content-Type": "application/json" }).end(out.raw ?? JSON.stringify(out.json ?? {}));
+      const send = () => void res.writeHead(out.status, { "Content-Type": "application/json" }).end(out.raw ?? JSON.stringify(out.json ?? {}));
+      if (out.delayMs === undefined) send();
+      else setTimeout(send, out.delayMs);
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -395,7 +398,9 @@ test("取り込みの失敗は撮影ジョブの失敗と文言を分け、notif
   );
   // 取り込みに回したのに文書が無いシャードは、取り込みが書かずに落ちたもの。回していないものは撮影ジョブの失敗
   const gone = { summary: summary({}, ["corp_prod"]), shards: {} };
-  assert.match(msg({ ...gone, run: run({ ingestShards: ["corp_prod"] }) }) ?? "", /会社HP：取り込みに失敗しました/);
+  assert.match(msg({ ...gone, run: run({ ingestShards: ["corp_prod"] }) }) ?? "", /^会社HP：取り込みに失敗しました$/m);
+  // 文書はあっても ingest が無ければ同じ（finalize の集計と同じ条件）
+  assert.match(msg({ ...gone, shards: { corp_prod: { status: "ok" } }, run: run({ ingestShards: ["corp_prod"] }) }) ?? "", /^会社HP：取り込みに失敗しました$/m);
   assert.match(msg({ ...gone, run: run({ ingestShards: [] }) }) ?? "", /会社HP：撮影ジョブが失敗しました/);
   for (const error of ["no_manifest", "invalid_manifest", undefined]) {
     const text = msg({ summary: summary({}, ["corp_prod"]), shards: { corp_prod: { status: "failed", ingest: "failed", ...(error === undefined ? {} : { error }) } } }) ?? "";
@@ -411,7 +416,8 @@ test("持ち越しの行は、件数に数えた持ち越しの最も古い firs
   assert.match(msg({ summary: s, changes }) ?? "", /^確認待ち 3 件（2 日前から）$/m);
   // JST の 0:00 ちょうどは、その日に数える
   assert.match(msg({ summary: s, changes: [carried("b", "2026-12-05T15:00:00Z")] }) ?? "", /^確認待ち 3 件（1 日前から）$/m);
-  // 同じ JST の日の撮り直しの持ち越し
+  // 同じ JST の日の撮り直しの持ち越しと、時計のずれで run の開始より後になったもの
+  assert.match(msg({ summary: s, changes: [carried("late", "2026-12-07T00:00:00Z")] }) ?? "", /^確認待ち 3 件（今日から）$/m);
   assert.match(msg({ summary: s, changes: [carried("c", "2026-12-06T15:30:00Z")] }) ?? "", /^確認待ち 3 件（今日から）$/m);
   // 持ち越しの result を 1 件も読めなかったとき
   assert.match(msg({ summary: s, changes: [] }) ?? "", /^確認待ち 3 件（前回からの持ち越し）$/m);
@@ -500,16 +506,12 @@ for (const [name, route, reason, timeoutMs] of [
   ["413 を返す", () => ({ status: 413, json: { message: "too large" } }), "files_413", undefined],
   ["201 でも file_infos が読めない", () => ({ status: 201, raw: "not json" }), "files_invalid_response", undefined],
   ["201 でも file_infos の数が足りない", uploaded([FILE_A]), "files_invalid_response", undefined],
-  ["待ちの上限を超える", () => ({ status: 201, json: {} }), "request_failed", 50],
+  ["応答の待ちの上限を超える", () => ({ status: 201, json: {}, delayMs: 200 }), "request_failed", 50],
 ] as const satisfies readonly (readonly [string, Route, string, number | undefined])[]) {
   test(`/files が${name}と、image_upload_failed を出し、file_ids なしのテキストだけで投稿する。ログにトークンと URL を出さない`, async (t) => {
     const mm = await fakeMattermost(t, routes({ "POST /api/v4/files": route }));
     const l = logged();
-    const slow: typeof fetch = async (input, init) => {
-      if (String(input).endsWith("/files")) await new Promise((r) => setTimeout(r, 200));
-      return fetch(input, init);
-    };
-    await mattermost({ url: mm.url, channelId: "chan", token: TOKEN }, { log: l.log, loadUsers: async () => ({}), ...(timeoutMs === undefined ? {} : { fetch: slow, timeoutMs }) }).postChannel("本文", [PNG_A, PNG_B]);
+    await client(mm.url, l.log, {}, timeoutMs).postChannel("本文", [PNG_A, PNG_B]);
     assert.deepEqual(posts(mm.received), [{ channel_id: "chan", message: "本文" }]);
     assert.deepEqual(l.events, [{ event: "image_upload_failed", fields: { severity: "WARNING", reason, count: 2 } }]);
     assert.doesNotMatch(JSON.stringify(l.events), new RegExp(`${TOKEN}|127\\.0\\.0\\.1`));
@@ -536,17 +538,9 @@ test("file_ids 付きの投稿が 5xx なら、届いたかもしれないので
 });
 
 test("file_ids 付きの投稿が待ちの上限を超えたら、届いたかもしれないので投稿し直さず例外になる", async (t) => {
-  const mm = await fakeMattermost(t, routes({ "POST /api/v4/files": uploaded([FILE_A]) }));
-  let postCalls = 0;
-  const slowPosts: typeof fetch = async (input, init) => {
-    if (String(input).endsWith("/posts")) {
-      postCalls++;
-      await new Promise((r) => setTimeout(r, 200));
-    }
-    return fetch(input, init);
-  };
-  await assert.rejects(mattermost({ url: mm.url, channelId: "chan", token: TOKEN }, { log: logged().log, loadUsers: async () => ({}), fetch: slowPosts, timeoutMs: 50 }).postChannel("本文", [PNG_A]));
-  assert.equal(postCalls, 1);
+  const mm = await fakeMattermost(t, routes({ "POST /api/v4/files": uploaded([FILE_A]), "POST /api/v4/posts": () => ({ status: 201, json: { id: "p" }, delayMs: 200 }) }));
+  await assert.rejects(client(mm.url, logged().log, {}, 50).postChannel("本文", [PNG_A]), (e: Error) => e.name === "TimeoutError");
+  assert.equal(posts(mm.received).length, 1);
 });
 
 test("file_ids 付きの投稿が 4xx で、投稿し直したテキストだけの投稿も失敗すると例外になる", async (t) => {

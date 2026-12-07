@@ -409,6 +409,26 @@ emulatorTest("本人あての集計（「前」）には画像を付けず、art
   assert.deepEqual(read, []);
 });
 
+emulatorTest("finalize は、取り込みに回したのにシャードの文書が無いサイトを、取り込みの失敗として投稿する", async (db) => {
+  await seedFinalizable(db, "daily-20261207-1");
+  await db.doc("runs/daily-20261207-1/shards/corp_prod").delete();
+  const w = world(db);
+  assert.equal(await runMode(w.ctx, finalize("daily-20261207-1")), 0);
+  assert.deepEqual(w.posts, [{ to: "channel", message: "昨夜のチェック：見た目の変化はありません\n会社HP：取り込みに失敗しました\nrun: daily-20261207-1" }]);
+});
+
+emulatorTest("finalize は、画像の候補が 1 枚も読めなければ image_upload_failed を出し、試すのは先頭の 10 件まで", async (db) => {
+  await seedFinalizable(db, "daily-20261207-1");
+  const ids = Array.from({ length: 12 }, (_, i) => `p${String(i).padStart(2, "0")}`);
+  for (const id of ids) await db.doc(`runs/daily-20261207-1/results/${id}`).set(changedResult({ images: { notify: notifyPath(id) } }));
+  const read: string[] = [];
+  const w = world(db, { artifacts: { read: async (path) => (read.push(path), { kind: "not_found" }) } });
+  assert.equal(await runMode(w.ctx, finalize("daily-20261207-1")), 0);
+  assert.deepEqual(read, ids.slice(0, 10).map(notifyPath));
+  assert.equal(w.posts[0]?.images, undefined);
+  assert.deepEqual(w.logs.find((l) => l.event === "image_upload_failed")?.fields, { severity: "WARNING", reason: "no_image_found", count: 3 });
+});
+
 // results の status での問い合わせだけを失敗させる（finalize の集計の siteId での問い合わせは通す）
 function failChangeQuery(db: Firestore): Firestore {
   const bind = <T extends object>(target: T, key: string | symbol) => {
