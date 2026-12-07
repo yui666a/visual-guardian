@@ -222,7 +222,7 @@ const KEYS: Record<string, { allowed: string[]; required: string[] }> = {
   unlock: { allowed: ["kind", "runId", "siteIds", "env", "assumeNotFoundEnded"], required: ["kind"] },
 };
 
-test("種類ごとに受け付けるキーと必須のキーが、計画 2.1-1 の入力の決まりと一致する", () => {
+test("種類ごとに受け付けるキーと必須のキーは、計画 2.1-1 の必須の決まりに、使わないキーを拒む決め（キーの無い daily は siteId を受け付けず、release-*・update-* は siteId を必須にする）を足したもの", () => {
   const assigned = Object.assign({}, ...bodies("validate_input").flatMap(({ step, body }) => (step === "keySets" ? asList(body.assign) : []))) as Obj;
   const sorted = (m: unknown): Record<string, string[]> =>
     Object.fromEntries(Object.entries(asObj(m)).map(([k, v]) => [k, asList(v).map(String).sort()]));
