@@ -386,9 +386,25 @@ P1・P2 を apply 済みの環境に、P3 の Terraform（IAP の付与、監査
    - 次の箇条の段 D の確認より先に、デプロイから 1 時間以上置いてから（gcloud が借りたトークンを使い回すと、新しい借用の記録が出ないため）、`gcloud projects describe vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` を 1 回流し、「監査ログを見る」で、デプロイの完了より後の時刻の `vg-tf-admin` への `GenerateAccessToken` の行が 1 件以上あること（監査の設定と sink は同じ apply で作られるので、デプロイそのものの借用は記録されないことがあるため）
    - 2 章の段 D の Policy Analyzer の問い（組織管理者に依頼）と「Policy Analyzer で見えないもの」を 1 回流すこと（段 D は P3 より前に済んでいるため）。managed folder の一覧に入れ子の `<サイト>/in/` と `<サイト>/out/` が出ることも見ます（出なければ、段 D のこの確認は上のフォルダしか見ていないことになります）
 
+### 最初の撮影の結果を基準画像にする
+
+P3 の結果画面を入れた後に行います。基準画像が無いあいだの毎日の見守りでは、全ページが「新しいページ」になります。承認するのは、この手順のために撮った run です（古い run を承認すると、翌朝はその古い画像と比べるので変化が出ます。P2 の完了条件を確かめた run は、壊した URL などで一部のページが欠けています）。
+
+1. 運用チームが、`gcloud workflows execute vg-run --location=asia-northeast1 --project=vg-example-123456 --data='{"kind":"daily","env":"prod","idempotencyKey":"ops-baseline-<日付>","triggeredBy":"ops:<実行者のメール>"}'` で全サイトを撮ります（run は `ops-all-baseline-<日付>`。`execute` は終わるまで待ちません）。
+2. 集計の投稿の `結果:` のリンクから、その run のチェック結果の画面（`/runs/<runId>`）を開き、サイトごとの「新しいページ」の「全て選ぶ」で選んで「選んだ結果を承認する」を押します。画面が 100 件ずつに分けて順に送り、進み具合と、記録できなかった結果の一覧を出します。承認した人は IAP の利用者として記録され、監査ログに残ります。P3 のデプロイの後の最初の承認なら、「監査ログを見る」で `approval` の行が出ることも確かめます。
+3. 承認し終えたら、デプロイ担当に伝え、下の「毎日の見守り（`vg-daily`）を動かす」に進んでもらいます。
+
+- 投稿に「撮影ジョブが失敗しました」などの失敗の行があるサイトは、結果が一覧に出ません。計画 9 章のとおり、そのサイトを `ops-` のキーで撮り直し（`siteId` を指定した `daily`）、撮り直した run で承認します
+- 確認できなかったページ（`unconfirmed`）は、次の毎日の見守り（`ops-` のキーで撮り直した run か、`vg-daily` を動かした後の最初の朝の run）で新しいページとして出るので、その run で同じように承認します
+- 「途中で止まりました」と出たら、10 分待ってから画面を開き直し、承認済みの印が付いていない結果をもう一度選んで送ります（承認済みの結果にはチェックボックスが出ません。止まった要求の分は、画面に出なくてもサーバーが処理を続けていることがあり、すぐに送り直すと次の「先に別の判断」になります）
+- 送り終わるまで画面を閉じません（100 件ずつ順に送るので、閉じると残りは送られません。iPhone の Safari は閉じるときに引き止めません）
+- チェックボックスが出ないサイトは、画像の保存期間が過ぎています。`ops-` のキーでそのサイトを撮り直し、撮り直した run で承認します
+- 「先に別の判断が記録されています」と出た結果は、ほかの人か、止まる前の自分の送信が先に判断しています。開き直して、印の人と時刻を確かめます
+- 「より新しい結果で基準が更新されています」と出た結果は、開き直しても承認できません。次の毎日の見守りが今の基準と比べるので、そこで確かめます
+
 ### 毎日の見守り（`vg-daily`）を動かす
 
-`vg-daily` は Terraform の変数 `daily_paused`（既定 `true`）で止めてあります。最初の撮影で基準画像を作ってから（計画 P2）、次の手順で動かします。
+`vg-daily` は Terraform の変数 `daily_paused`（既定 `true`）で止めてあります。最初の撮影の結果を基準画像にしてから（上の「最初の撮影の結果を基準画像にする」。P3 の結果画面が要ります）、次の手順で動かします。それより前に動かすと、毎朝全ページが「新しいページ」として届きます。
 
 1. デプロイ担当の 2 名とも、手元の `infra/terraform.tfvars` に `daily_paused = false` を書きます。片方だけ書くと、もう 1 人のデプロイで既定の `true` に戻り、`vg-daily` が止まります。`vg-check-daily` を動かす P4 までは `daily_overdue` も出ないので、止まったことに気づく手がかりは朝の投稿が来ないことだけです。
 2. `scripts/deploy.sh --infra-only` で反映します。表示される `terraform plan` に `vg-daily` の `paused` の変更が出るのは、`daily_paused` を変えたときと、`gcloud` で Scheduler を一時停止・再開したままのときだけです。`daily_paused` を変えていないのに `paused` の変更が出たら、向きにかかわらず `yes` を押さずに止め、2 名の `terraform.tfvars` の `daily_paused` が意図どおり揃っているか（片方に書き忘れていないか）と、誰がなぜ `gcloud` で止めた・動かしたかを確かめます。
@@ -451,18 +467,6 @@ gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-1234
 
 その日の毎日の見守りが集計済みになる前（`vg-daily` を動かす前を含む）に起動すると、通知チャンネルに「今朝のチェックが完了していません」が投稿されます。P2 の完了条件の確認で起動するときは、チャンネルに先に断っておきます。
 
-#### 最初の撮影の結果を基準画像にする（`dev-adopt`。P3 の画面ができるまで）
-
-初回の毎日の見守りでは全ページが「新しいページ」になります。採用する run は、通知チャンネルの集計の投稿の最後の行 `run: <runId>` で分かります。その投稿に「撮影ジョブが失敗しました」などの失敗の行があるサイトのページは採用されない（件数だけが出る）ので、そのサイトは下の撮り直しの後に採用します。それ以外のサイトは、デプロイ担当が手元で次を実行し、その run の新しいページの画像を基準画像の 1 版目にします。人のアカウントは Firestore に書けないので、`vg-tf-admin` を借ります。2 回実行しても、既にある基準画像は飛ばすので同じ結果になります。途中で止まったら、同じ `--run` で実行し直します（写しだけが残った画像を、別の run の結果として記録しないため）。同じ理由で、2 人で別の run を同時に採用しません。初回に確認できなかったページ（`unconfirmed`）は、翌朝に新しいページとして出るので、その run でもう一度実行します。`baselineKey` か `images.shot` で止まったときは、取り込みの不具合として報告し、実行し直しません（何度実行しても同じ所で止まります）。「既にあり、中身が違います」で止まったときは、画像だけが残っています。原因は 2 つあり、別の run の dev-adopt が写した後に止まった場合は、その run を同じ `--run` で実行し直します。承認（P3）が作って記録せずに残した孤児の場合（どちらか分からない場合も含む）は、`baselines/<baselineKey>` の文書が無く、作ってから 1 時間を過ぎていることを確かめて、`gcloud storage rm gs://vg-example-123456-baselines/<パス> --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で消してから実行し直します。取り込みに失敗したシャードの新しいページは採用しない（件数だけを出す）ので、計画 9 章のとおり、そのサイトを `ops-` のキーで撮り直し（`siteId` を指定した `daily`）、撮り直した run で実行します。
-
-実行する前に、main の最新を取り、CI が通っていることを確かめ、`pnpm install --frozen-lockfile` で依存を揃えます（`vg-tf-admin` の権限で動くので、レビューを経たコードだけを動かすため。`scripts/deploy.sh` と同じ前提）。`approvedBy` に残るのは `--by` に書いた値（本人の申告）です。P3 の Terraform を入れた後は、誰がいつ `vg-tf-admin` を借りたかが監査ログに残ります（下の「監査ログを見る」）が、借りた後に Firestore・GCS に何を書いたかは残りません（Firestore・GCS の Data Access の監査ログは有効にしていないため）。`--by` には必ず自分のメールを書きます。
-
-```sh
-node packages/capture/src/ops.ts dev-adopt --project vg-example-123456 \
-  --impersonate vg-tf-admin@vg-example-123456.iam.gserviceaccount.com \
-  --by <実行者のメール> --run <runId（例: daily-20261207-1）>
-```
-
 #### vg-ops のログの event
 
 計画 4 章のアラートのうち、vg-ops とその周りで受けるものと、最初に見るものです。
@@ -521,11 +525,13 @@ issue に残すのは、コレクションと理由のコードと `audit_resend
 
 #### vg-web のログの event
 
-次の event は独自のアラートを持ちません。利用者からの問い合わせを受けたら、vg-web のログを `jsonPayload.event="<event>"` で探します。
+次の event は独自のアラートを持ちません。利用者からの問い合わせを受けたら、vg-web のログを `jsonPayload.event="<event>"` で探します。`baseline_orphans_exhausted`・`audit_emit_failed`・`decision_failed` は、画面で承認・差し戻し・確認不要を記録したとき（vg-web が `decide` を呼んだとき）に出ます。
 
 | event | 意味 | 最初に見るもの |
 |---|---|---|
-| `baseline_orphans_exhausted` | 承認で基準画像の次の版のファイルを作ろうとして、既にあるファイル（前に落ちた承認の孤児）に 5 つ続けて当たった（`baselineKey`、`skipped` に飛ばしたファイルのパスと作成時刻）。同じ結果の承認が何度押しても失敗する、という問い合わせで見つかる | 同じ鍵の承認が 6 件以上同時に進んでいたのでなければ、承認し直しても直らない。`skipped` のファイルのうち、作ってから 1 時間を過ぎたものを、デプロイ担当が `gcloud storage rm gs://vg-example-123456-baselines/<パス> --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で消してから承認し直す。1 時間を過ぎていないものがあれば、過ぎるまで待つ（待つ間に承認し直しても直らない）。承認は、ファイルを作ってから 10 分を超えた試行では書かないので、1 時間を過ぎたファイルを指す版が後からコミットされることはない。消すのは `skipped` に出たパスだけ（パスにはサイト id が入るので、issue には書かない）。消す前に Console で `baselines/<baselineKey>` の `version`・`object` を確かめ、`object` と同じパスと、`version` 以下の番号のパスは除く（`skipped` を記録した後に、同時に進んでいた承認がそのファイルを現行の版にしていることがあるため）。作成時刻が `unknown` のパスは既に消えているので触らない。`skipped` には、写しの応答が失われてクライアントがやり直したときの、承認自身が作ったファイルが入ることもある（それも孤児なので同じ条件で消してよい）。`dev-adopt` を動かしているあいだは消さない（412 の既存のファイルを採ることがあるため） |
+| `baseline_orphans_exhausted` | 承認で基準画像の次の版のファイルを作ろうとして、既にあるファイル（前に落ちた承認の孤児）に 5 つ続けて当たった（`baselineKey`、`skipped` に飛ばしたファイルのパスと作成時刻）。同じ結果の承認が何度押しても失敗する、という問い合わせで見つかる | 同じ鍵の承認が 6 件以上同時に進んでいたのでなければ、承認し直しても直らない。`skipped` のファイルのうち、作ってから 1 時間を過ぎたものを、デプロイ担当が `gcloud storage rm gs://vg-example-123456-baselines/<パス> --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で消してから承認し直す。1 時間を過ぎていないものがあれば、過ぎるまで待つ（待つ間に承認し直しても直らない）。承認は、ファイルを作ってから 10 分を超えた試行では書かないので、1 時間を過ぎたファイルを指す版が後からコミットされることはない。消すのは `skipped` に出たパスだけ（パスにはサイト id が入るので、issue には書かない）。消す前に Console で `baselines/<baselineKey>` の `version`・`object` を確かめ、`object` と同じパスと、`version` 以下の番号のパスは除く（`skipped` を記録した後に、同時に進んでいた承認がそのファイルを現行の版にしていることがあるため）。作成時刻が `unknown` のパスは既に消えているので触らない。`skipped` には、写しの応答が失われてクライアントがやり直したときの、承認自身が作ったファイルが入ることもある（それも孤児なので同じ条件で消してよい） |
+| `decision_failed`（ERROR） | 判断の記録の途中で例外になった（`runId`、`scope`、`resultId`（ID の形でなければ null）、一括承認なら要求の中の `index`、`message`）。画面には「記録できたか確かめられませんでした」と出る | 記録できたかは、比較の画面 `/runs/<runId>/results/<resultId>` の判断の記録で確かめる。`message` が Firestore・GCS の一時的な失敗なら、利用者に開き直して送り直してもらう。`message` が「結果の baselineKey（…）が」で始まるなら取り込みの不具合で、送り直しても直らないので issue にする（結果の ID とサイトは issue に書かない） |
+| `origin_rejected`（WARNING） | 状態を変える要求の `Origin` が画面自身の origin（`https://<Host>`）と違ったので 403 にした（`origin`、`host`、`path`） | 利用者が「この操作は受け付けられません」と言うときは、`host` が開いた run.app の URL か、`origin` が `null` でないかを見る。外のサイトが利用者のブラウザから送らせても出るので、アラートにはしない |
 | `audit_emit_failed`（WARNING） | 承認は記録できたが、直後の監査ログの 1 行を出せなかったか、出した後に印（`auditPending`）を外せなかった（`auditId` 付き）。印が残る（出した後なら、出し直しで同じ承認がもう 1 行出る） | 対処は要らない。次の完了確認が `reemitted: true` 付きで出し直す（P4 までは手で起動した完了確認だけ）。同じ日に何件も出ていれば、`error` で切り分ける。`schema_mismatch`・`audit_id_mismatch` なら、書いた文書が読み取りのスキーマに合わないコードの不具合。それ以外なら Firestore の一時的な障害か stdout への書き出し（その間の承認は `reemitted` の行だけで監査ログに入る） |
 
 #### 承認したのに基準が変わらない

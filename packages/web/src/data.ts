@@ -51,6 +51,10 @@ export const summaryViewSchema = z.object({
 });
 export type SummaryView = z.output<typeof summaryViewSchema>;
 
+/** サイトの画像の期限。hasOwn で引くのは、サイト id が constructor などのときに Object.prototype の値を期限として読まないため */
+export const expiresAtOf = (summary: SummaryView | undefined, siteId: string): Timestamp | undefined =>
+  summary !== undefined && Object.hasOwn(summary.imagesExpireAt, siteId) ? summary.imagesExpireAt[siteId] : undefined;
+
 const text = z.string();
 const listUrl = z.object({ method: text, url: text });
 const healthIssueView = z.discriminatedUnion("cause", [
@@ -100,21 +104,24 @@ const LIST_FIELDS = Object.keys(resultListSchema.shape);
 export type ResultListView = z.output<typeof resultListSchema>;
 export type ResultRow = Readonly<{ id: string; result: ResultListView }>;
 
+/**
+ * 必須にするのは decide が判断の一覧に数える欄（approvals.ts の decisionReadSchema と同じ）だけで、表示の欄は読めなくても行を残す。
+ * 表示の欄で行を外すと、画面が送る expectedLatest（最新の判断）が decide の数える最新と違い、その対象に二度と判断を記録できなくなるため
+ */
 export const approvalViewSchema = z.object({
-  auditId: text,
-  runId: text,
   resultId: text.optional(),
   scope: scopeSchema,
-  decision: decisionSchema,
-  comment: text,
-  userEmail: text,
   at: timestamp,
-  baselineVersionFrom: z.number().int().optional(),
   baselineVersionTo: z.number().int().optional(),
+  decision: decisionSchema.optional().catch(undefined),
+  comment: text.catch(""),
+  userEmail: text.catch(""),
+  baselineVersionFrom: z.number().int().optional().catch(undefined),
   // approve 側で理由が増えても履歴を出せるよう、列挙で絞らない（画面は知らない理由の文を出さない）
-  baselineKept: text.optional(),
+  baselineKept: text.optional().catch(undefined),
 });
-export type ApprovalRow = z.output<typeof approvalViewSchema>;
+/** auditId は文書 ID */
+export type ApprovalRow = z.output<typeof approvalViewSchema> & Readonly<{ auditId: string }>;
 
 // ---- 読み取りの差し替え口 ----
 
@@ -132,7 +139,7 @@ export type WebData = Readonly<{
   results(page: RunPage): Promise<readonly ResultRow[]>;
   /** 無いか形が崩れていれば undefined（崩れていれば警告を出す。一覧の欄だけが正しい文書で比較の画面を 500 にしないため） */
   result(runId: string, resultId: string): Promise<ResultView | undefined>;
-  /** `at` の新しい順 */
+  /** `at` の新しい順。auditId は文書 ID */
   approvals(runId: string): Promise<readonly ApprovalRow[]>;
   /** 読めなければ undefined（画面はサイト id で続ける） */
   sites(): Promise<readonly SiteConfig[] | undefined>;
@@ -199,7 +206,11 @@ export function firestoreData(db: Firestore, sites: () => Promise<readonly SiteC
     },
     async approvals(runId) {
       const snap = await db.collection("approvals").where("runId", "==", runId).orderBy("at", "desc").get();
-      return snap.docs.flatMap((d) => parseOrWarn(approvalViewSchema, d, warn) ?? []);
+      // 欄の auditId を読まないのは、偽の文書が欄で別の判断の ID を名乗り、画面が送る expectedLatest（最新の判断）を取り違えないため
+      return snap.docs.flatMap((d) => {
+        const a = parseOrWarn(approvalViewSchema, d, warn);
+        return a === undefined ? [] : [{ ...a, auditId: d.id }];
+      });
     },
     sites,
   };

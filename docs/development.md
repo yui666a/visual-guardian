@@ -51,7 +51,6 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `shared/src/approvals.ts` | 承認・差し戻し・確認不要の判定（純粋関数）と記録（基準画像の CAS、ファイルの写し）、最新の判断、監査ログの 1 行と出し直し、baselines・artifacts の差し替え口と本物の実装 | Firestore、GCS、標準出力 |
 | `capture/src/main.ts` | v1 の Job の入口。モードの振り分け（prepare・capture・ingest・finalize・check-daily・unlock・cleanup）、引数の検証、GCP のクライアントの組み立て、`--self-check` | Firestore、GCS、Workflows・Cloud Run の API、Mattermost、ブラウザ、標準出力 |
 | `capture/src/notify.ts` | Mattermost への投稿（通知チャンネルと本人あての DM）と、集計・拒否・止まりましたの文の組み立て | 通信する |
-| `capture/src/ops.ts` | 手元で使うコマンド（P2 は、デプロイ担当が使う `dev-adopt`。P3 で `dev-adopt` を削除する） | Firestore、GCS、標準出力 |
 | `capture/src/urls.ts` | サイトマップの取得と解析、撮る URL の選び方 | 通信する |
 | `capture/src/browser.ts` | ブラウザの起動と、書き込みの通信を止める設定。撮影の引数の型（`ShootSite`） | ブラウザ |
 | `capture/src/shoot.ts` | 1 ページずつ開いて安定するまで撮る | ブラウザ |
@@ -67,11 +66,11 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `capture/src/poc/notify.ts` | 通知の文と終了コード、Mattermost への投稿 | 通信する、標準出力 |
 | `capture/src/poc/cli.ts` | コマンドの入口（`run`・`adopt`・`config check`・`config build`） | ファイルを読み書きする、ブラウザ、通信する、標準出力 |
 | `stub/stub.js` | 最初の構築で Cloud Run の Job と service を作るためのスタブ（イメージだけで使う） | 通信を受ける、標準出力 |
-| `web/src/app.ts` | 画面の入口（IAP の検証の後に、トップ・チェック結果・比較の画面と画像の中継を返す。`--self-check`） | 通信を受ける、標準出力 |
+| `web/src/app.ts` | 画面の入口（IAP の検証の後に、トップ・チェック結果・比較の画面と画像の中継を返す。状態を変える要求の `Origin` の検査と、判断の記録・一括承認の受け口。`--self-check`） | 通信を受ける、Firestore、GCS、標準出力 |
 | `web/src/iap.ts` | IAP の JWT の検証と、公開鍵の取得・キャッシュ | 通信する |
 | `web/src/data.ts` | 画面が読む Firestore・GCS・サイト設定の口と、読む欄のスキーマ | Firestore、GCS |
 | `web/src/views.ts` | 画面の HTML と文言（`hono/html`。エスケープを外す書き方は使わない） | 無し |
-| `web/src/static.ts` | 画面の CSS と、比較の画面のスライダーのスクリプト | 無し |
+| `web/src/static.ts` | 画面の CSS と、画面のスクリプト（スライダー、一括承認の送信、判断のフォームの二度押しの防止と書きかけの保存） | 無し |
 
 テストは各パッケージの `test/` に置く（`capture/test/poc/` は `src/poc/` のテスト）。
 

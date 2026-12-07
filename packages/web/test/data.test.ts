@@ -243,6 +243,23 @@ emulatorTest("approvals は run の判断を at の新しい順に返し、形�
   assert.deepEqual(w.seen, ["web_malformed_doc"]);
 });
 
+emulatorTest("approvals の行の auditId は、文書の欄ではなく文書 ID", async (db) => {
+  await seed(db, { "approvals/doc-id": approvalDoc({ auditId: "forged" }) });
+  assert.deepEqual((await data(db).approvals(RUN)).map((r) => r.auditId), ["doc-id"]);
+});
+
+emulatorTest("decide が数える欄（scope・resultId・at・baselineVersionTo）が読めれば、表示の欄が読めない文書も行にする", async (db) => {
+  const { auditId: _a, userEmail: _u, ...noEmail } = approvalDoc();
+  await seed(db, {
+    "approvals/no-email": noEmail,
+    "approvals/odd": approvalDoc({ decision: "escalate", comment: 1, at: T0 }),
+  });
+  const w = warnings();
+  const rows = await data(db, w.warn).approvals(RUN);
+  assert.deepEqual(rows.map((r) => [r.auditId, r.userEmail, r.decision, r.comment]), [["no-email", "", "approve", ""], ["odd", "dev@example.com", undefined, ""]]);
+  assert.deepEqual(w.seen, []);
+});
+
 emulatorTest("result は 1 件の結果を返し、無ければ undefined、形が崩れていれば警告を出して undefined", async (db) => {
   const w = warnings();
   await seed(db, {

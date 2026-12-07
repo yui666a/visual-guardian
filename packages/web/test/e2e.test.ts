@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, sign } from "node:crypto";
+import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { Readable } from "node:stream";
-import type { Firestore } from "@google-cloud/firestore";
+import { Timestamp, type Firestore } from "@google-cloud/firestore";
 import { serve } from "@hono/node-server";
 import { Result } from "@praha/byethrow";
-import { chromium, type Browser } from "playwright";
+import { decide, decideBatch, resendAuditLogs, type ApprovalDeps, type AuditLog, type CopyResult } from "@vg/shared/approvals";
+import { baselineObjectPath, pageKey, resultId, type PageRef } from "@vg/shared/models";
+import { chromium, type Browser, type Page } from "playwright";
 import { emulatorTest } from "../../shared/test/emulator.ts";
 import { createApp } from "../src/app.ts";
 import { firestoreData, streamBlobs, type Blobs } from "../src/data.ts";
 import { IAP_ISSUER, IAP_JWT_HEADER, keyStoreFromEnv, verifyIap } from "../src/iap.ts";
-import { resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T1 } from "./fixtures.ts";
+import { resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1 } from "./fixtures.ts";
 
 const AUDIENCE = "/projects/123456/locations/asia-northeast1/services/vg-web";
 const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
@@ -87,18 +89,47 @@ const objects: Readonly<Record<string, StoredObject>> = {
   "artifacts/public/runs/r/e/evil.html": { body: Buffer.from("<script>alert(1)</script>"), contentType: "text/html" },
 };
 
+/** 判断の記録の口。GCS は偽物（artifacts は objects にあるか、baselines は写した名前と generation を覚える） */
+function approvalDeps(db: Firestore, stored: Readonly<Record<string, StoredObject>>, log: AuditLog): ApprovalDeps {
+  const baselines = new Map<string, string>();
+  let generation = 1000;
+  return {
+    db,
+    now: () => new Date(),
+    newAuditId: randomUUID,
+    artifacts: { exists: async (path) => stored[`artifacts/${path}`] !== undefined },
+    baselines: {
+      copyFromArtifacts: async (src, dst): Promise<CopyResult> => {
+        if (stored[`artifacts/${src}`] === undefined) return { kind: "source_missing" };
+        if (baselines.has(dst)) return { kind: "exists", createdAt: new Date() };
+        const g = String(generation++);
+        baselines.set(dst, g);
+        return { kind: "created", generation: g, createdAt: new Date() };
+      },
+    },
+    log,
+  };
+}
+
+type WebOptions = Readonly<{ seed?: (db: Firestore) => Promise<void>; objects?: Readonly<Record<string, StoredObject>>; log?: AuditLog }>;
+
 /** emulator のデータベースに固定のデータを入れ、web をこのプロセスの中で起動して、Chromium で開く */
-async function withWeb(db: Firestore, fn: (base: string, browser: Browser) => Promise<void>): Promise<void> {
-  await seed(db);
+async function withWeb(db: Firestore, fn: (base: string, browser: Browser) => Promise<void>, opts: WebOptions = {}): Promise<void> {
+  await (opts.seed ?? seed)(db);
+  const stored = opts.objects ?? objects;
+  const approvals = approvalDeps(db, stored, opts.log ?? (() => {}));
   // 鍵は本番と同じ環境変数の口（VG_IAP_PUBLIC_KEYS）から読む
   const store = Result.unwrap(keyStoreFromEnv({ VG_IAP_PUBLIC_KEYS: JSON.stringify(keys) }, () => {}));
   const app = createApp({
     data: firestoreData(db, async () => [site], () => {}),
-    blobs: memoryBlobs(objects),
+    blobs: memoryBlobs(stored),
     verify: (token) => verifyIap(token, { audience: AUDIENCE, keys: store }),
     // 画像の期限（imagesExpireAt）を固定のデータに合わせる。実際の時刻にすると、期限の日を過ぎたら画像が出なくなる
     now: () => T1.toMillis(),
     warn: () => {},
+    decide: (by, input) => decide(approvals, by, input),
+    decideBatch: (by, inputs) => decideBatch(approvals, by, inputs),
+    scheme: "http",
   });
   const server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" });
   let browser: Browser | undefined;
@@ -197,4 +228,297 @@ emulatorTest("IAP の JWT が無い要求は、画面にも中継にも 401 を�
       assert.equal((await ctx.request.get(`${base}${path}`)).status(), 401, path);
     }
   });
+});
+
+// ---- 判断の記録（計画 7 章の承認の行） ----
+
+const A_RUN = "daily-20261202-1";
+const DAY_MS = 24 * 60 * 60 * 1000;
+const refOf = (url: string): PageRef => ({ siteId: "corp", env: "prod", role: "anon", viewport: "desktop", pageKey: pageKey(url) });
+/** 結果の ID と baselineKey は URL から作った pageKey で組む（decide が鍵を照合するため） */
+const idOf = (url: string): string => resultId(refOf(url));
+const CHANGED_URL = "https://www.example.com/changed-a";
+const NEW_URL = "https://www.example.com/new-b";
+const MISSING_URL = "https://www.example.com/missing-c";
+const shotOf = (url: string) => `public/runs/${A_RUN}/e/${pageKey(url)}.png`;
+
+function approvalObjects(urls: readonly string[]): Record<string, StoredObject> {
+  const png = { body: PNG, contentType: "image/png" };
+  return Object.fromEntries([
+    ...urls.map((u) => [`artifacts/${shotOf(u)}`, png] as const),
+    ["artifacts/public/runs/a/e/base.png", png],
+    ["artifacts/public/runs/a/e/diff.png", png],
+  ]);
+}
+
+/** newUrls の new と、変化あり（注意ありにも入る）・見つからなくなったページを 1 件ずつ持つ毎日の見守り。画像の期限は実際の時刻から 30 日後（decide はサーバーの時刻で比べるため） */
+const approvalSeed = (newUrls: readonly string[]) => async (db: Firestore): Promise<void> => {
+  const ids = [CHANGED_URL, MISSING_URL, ...newUrls].map(idOf);
+  const baseline = (url: string) => ({ url, version: 1, retired: false, updatedAt: T0, object: baselineObjectPath(refOf(url), 1), generation: "1", approvedBy: "dev@example.com", sourceResultPath: "x" });
+  const docs: Record<string, Record<string, unknown>> = {
+    [`runs/${A_RUN}`]: runDoc(),
+    [`runSummaries/${A_RUN}`]: summaryDoc({ needsDecision: { visual: ids, health: [idOf(CHANGED_URL)], unconfirmed: [] }, imagesExpireAt: { corp: Timestamp.fromMillis(Date.now() + 30 * DAY_MS) } }),
+    [`runs/${A_RUN}/shards/corp_prod`]: shardDoc(),
+    [`runs/${A_RUN}/results/${idOf(CHANGED_URL)}`]: resultDoc({
+      status: "changed", url: CHANGED_URL, baselineKey: idOf(CHANGED_URL), baselineVersion: 1,
+      images: { shot: shotOf(CHANGED_URL), base: "public/runs/a/e/base.png", diff: "public/runs/a/e/diff.png" },
+    }),
+    [`runs/${A_RUN}/results/${idOf(MISSING_URL)}`]: resultDoc({ status: "missing", url: MISSING_URL, baselineKey: idOf(MISSING_URL), baselineVersion: 1, images: {} }),
+    [`baselines/${idOf(CHANGED_URL)}`]: baseline(CHANGED_URL),
+    [`baselines/${idOf(MISSING_URL)}`]: baseline(MISSING_URL),
+    ...Object.fromEntries(newUrls.map((u) => [`runs/${A_RUN}/results/${idOf(u)}`, (() => {
+      const { baselineVersion: _v, ...doc } = resultDoc({ status: "new", url: u, baselineKey: idOf(u), images: { shot: shotOf(u) } });
+      return doc;
+    })()])),
+  };
+  const writer = db.bulkWriter();
+  for (const [path, data] of Object.entries(docs)) void writer.set(db.doc(path), data);
+  await writer.close();
+};
+
+const approvalsOf = async (db: Firestore) => (await db.collection("approvals").get()).docs;
+const noticeOf = async (page: Page) => (await page.locator("[data-notice]").innerText()).trim();
+/** app.js が動き終えた（done を URL から外した）ところまで待つ */
+const scriptRan = (page: Page) => page.waitForURL((u) => !u.searchParams.has("done"));
+const visualForm = (page: Page) => page.locator('form[aria-labelledby="h-visual"]');
+
+emulatorTest("変化ありを承認すると基準の版が上がり、IAP の利用者で記録され、監査ログの行が出る", async (db) => {
+  const logs: { event: string; fields: Readonly<Record<string, unknown>> }[] = [];
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    await page.goto(`${base}/runs/${A_RUN}/results/${idOf(CHANGED_URL)}`);
+    await visualForm(page).getByRole("button", { name: "承認する" }).click();
+    await page.locator('[data-notice="recorded"]').waitFor();
+    assert.equal(await noticeOf(page), "記録しました");
+    await scriptRan(page);
+    assert.match(await page.locator("main").innerText(), /基準の画像を更新しました（版 2）/);
+    assert.equal((await db.doc(`baselines/${idOf(CHANGED_URL)}`).get()).get("version"), 2);
+    const [a] = await approvalsOf(db);
+    assert.deepEqual([a?.get("userSub"), a?.get("userEmail"), a?.get("decision"), a?.get("baselineVersionTo")], ["accounts.google.com:1", "dev@example.com", "approve", 2]);
+    assert.deepEqual(logs.filter((l) => l.event === "approval").map((l) => l.fields["auditId"]), [a?.id]);
+  }, { seed: approvalSeed([]), objects: approvalObjects([CHANGED_URL]), log: (event, fields) => void logs.push({ event, fields }) });
+});
+
+emulatorTest("2 つのタブで同じ結果を開き、片方で承認した後にもう片方で承認すると「古くなりました」になり、記録は 1 件", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const ctx = await signedIn(browser);
+    const [first, second] = [await ctx.newPage(), await ctx.newPage()];
+    for (const p of [first, second]) await p.goto(`${base}/runs/${A_RUN}/results/${idOf(CHANGED_URL)}`);
+    await visualForm(first).getByRole("button", { name: "承認する" }).click();
+    await first.locator('[data-notice="recorded"]').waitFor();
+    await visualForm(second).getByRole("button", { name: "承認する" }).click();
+    await second.locator('[data-notice="stale_latest"]').waitFor();
+    assert.match(await noticeOf(second), /この結果は古くなりました/);
+    assert.equal((await approvalsOf(db)).length, 1);
+  }, { seed: approvalSeed([]), objects: approvalObjects([CHANGED_URL]) });
+});
+
+emulatorTest("101 件の新しいページを「全て選ぶ」で一括承認すると、100 件と 1 件の 2 回に分けて送り、全て基準の画像になる", async (db) => {
+  const urls = Array.from({ length: 101 }, (_, i) => `https://www.example.com/new-${i}`);
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    const sizes: number[] = [];
+    page.on("request", (r) => {
+      if (r.url().endsWith("/decisions/batch")) sizes.push((r.postDataJSON() as { items: unknown[] }).items.length);
+    });
+    await page.goto(`${base}/runs/${A_RUN}`);
+    await page.getByRole("checkbox", { name: "新しいページ（会社 HP）を全て選ぶ" }).check();
+    await page.getByRole("button", { name: "選んだ結果を承認する" }).click();
+    await page.getByText("101 件のうち 101 件を記録しました").waitFor({ timeout: 90_000 });
+    assert.deepEqual(sizes, [100, 1]);
+    const created = await db.collection("baselines").get();
+    assert.equal(created.docs.filter((d) => urls.map(idOf).includes(d.id) && d.get("version") === 1).length, 101);
+  }, { seed: approvalSeed(urls), objects: approvalObjects(urls) });
+});
+
+emulatorTest("100 件ちょうどの一括承認は 1 回で送る", async (db) => {
+  const urls = Array.from({ length: 100 }, (_, i) => `https://www.example.com/new-${i}`);
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    const sizes: number[] = [];
+    page.on("request", (r) => {
+      if (r.url().endsWith("/decisions/batch")) sizes.push((r.postDataJSON() as { items: unknown[] }).items.length);
+    });
+    await page.goto(`${base}/runs/${A_RUN}`);
+    await page.getByRole("checkbox", { name: "新しいページ（会社 HP）を全て選ぶ" }).check();
+    await page.getByRole("button", { name: "選んだ結果を承認する" }).click();
+    await page.getByText("100 件のうち 100 件を記録しました").waitFor({ timeout: 90_000 });
+    assert.deepEqual(sizes, [100]);
+  }, { seed: approvalSeed(urls), objects: approvalObjects(urls) });
+});
+
+emulatorTest("差し戻した結果を一括承認すると、差し戻しの判断を expectedLatest にして送り、記録できる", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    await page.goto(`${base}/runs/${A_RUN}/results/${idOf(NEW_URL)}`);
+    await visualForm(page).getByRole("button", { name: "差し戻す" }).click();
+    await page.locator('[data-notice="recorded"]').waitFor();
+    const [rejected] = await approvalsOf(db);
+    const sent: unknown[] = [];
+    page.on("request", (r) => {
+      if (r.url().endsWith("/decisions/batch")) sent.push(...(r.postDataJSON() as { items: unknown[] }).items);
+    });
+    await page.goto(`${base}/runs/${A_RUN}`);
+    await page.getByRole("checkbox", { name: `選ぶ：${NEW_URL}（ログインなし・PC）` }).check();
+    await page.getByRole("button", { name: "選んだ結果を承認する" }).click();
+    await page.getByText("1 件のうち 1 件を記録しました").waitFor();
+    assert.deepEqual(sent, [{ resultId: idOf(NEW_URL), expectedLatest: rejected?.id }]);
+  }, { seed: approvalSeed([NEW_URL]), objects: approvalObjects([NEW_URL]) });
+});
+
+emulatorTest("新しいページの承認で基準の画像が版 1 ででき、見つからなくなったページの承認で基準の画像が外れる", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    await page.goto(`${base}/runs/${A_RUN}/results/${idOf(NEW_URL)}`);
+    await visualForm(page).getByRole("button", { name: "承認する" }).click();
+    await page.locator('[data-notice="recorded"]').waitFor();
+    const created = await db.doc(`baselines/${idOf(NEW_URL)}`).get();
+    assert.deepEqual([created.get("version"), created.get("retired"), created.get("object")], [1, false, baselineObjectPath(refOf(NEW_URL), 1)]);
+    await page.goto(`${base}/runs/${A_RUN}/results/${idOf(MISSING_URL)}`);
+    await visualForm(page).getByRole("button", { name: "承認する" }).click();
+    await page.locator('[data-notice="recorded"]').waitFor();
+    const retired = await db.doc(`baselines/${idOf(MISSING_URL)}`).get();
+    assert.deepEqual([retired.get("version"), retired.get("retired")], [2, true]);
+    const text = await page.locator("main").innerText();
+    assert.match(text, /基準の画像から外しました/);
+    assert.match(text, /基準の画像は外しました。ページが戻ると『新しいページ』として出ます/);
+    assert.equal(await visualForm(page).count(), 0, "外した結果には見た目のフォームを出さない");
+  }, { seed: approvalSeed([NEW_URL]), objects: approvalObjects([NEW_URL]) });
+});
+
+emulatorTest("Origin が違う POST と Origin の無い POST は、フォームも一括承認も 403 で、何も記録しない", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const ctx = await signedIn(browser);
+    const form = { scope: "visual", resultId: idOf(CHANGED_URL), decision: "approve", comment: "", expectedLatest: "" };
+    const batch = JSON.stringify({ items: [{ resultId: idOf(CHANGED_URL), expectedLatest: null }] });
+    for (const headers of [{ origin: "https://evil.example.com" }, {}] as Record<string, string>[]) {
+      assert.equal((await ctx.request.post(`${base}/runs/${A_RUN}/decisions`, { form, headers, maxRedirects: 0 })).status(), 403, JSON.stringify(headers));
+      assert.equal((await ctx.request.post(`${base}/runs/${A_RUN}/decisions/batch`, { data: batch, headers: { ...headers, "content-type": "application/json" } })).status(), 403, JSON.stringify(headers));
+    }
+    assert.equal((await approvalsOf(db)).length, 0);
+  }, { seed: approvalSeed([]), objects: approvalObjects([CHANGED_URL]) });
+});
+
+emulatorTest("監査ログの 1 行を出す前に止めた承認は auditPending のまま残り、check-daily の出し直しで reemitted 付きで出て外れる", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    await page.goto(`${base}/runs/${A_RUN}/results/${idOf(CHANGED_URL)}`);
+    await visualForm(page).getByRole("button", { name: "承認する" }).click();
+    await page.locator('[data-notice="recorded"]').waitFor();
+  }, {
+    seed: approvalSeed([]),
+    objects: approvalObjects([CHANGED_URL]),
+    log: (event) => {
+      if (event === "approval") throw new Error("stdout に書けませんでした");
+    },
+  });
+  const [a] = await approvalsOf(db);
+  assert.equal(a?.get("auditPending"), true);
+  // check-daily の手順 5 が呼ぶ関数（呼ぶことは capture の ops-modes.test.ts が確かめている）
+  const lines: { event: string; fields: Readonly<Record<string, unknown>> }[] = [];
+  await resendAuditLogs({ db, log: (event, fields) => void lines.push({ event, fields }) });
+  const line = lines.find((l) => l.event === "approval");
+  assert.deepEqual([line?.fields["auditId"], line?.fields["reemitted"]], [a?.id, true]);
+  assert.equal((await db.doc(`approvals/${a?.id}`).get()).get("auditPending"), false);
+});
+
+emulatorTest("一括承認の要求が 200 以外を返すか、通信に失敗するか、応答の形が崩れていると、「途中で止まりました」を出す", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    for (const fail of ["status", "abort", "shape"] as const) {
+      const page = await (await signedIn(browser)).newPage();
+      await page.route("**/decisions/batch", (route) =>
+        fail === "abort" ? route.abort() : fail === "status" ? route.fulfill({ status: 500, json: { recorded: 1, stale: 0, items: [] } }) : route.fulfill({ status: 200, json: { recorded: "x", stale: 0, items: [] } }));
+      await page.goto(`${base}/runs/${A_RUN}`);
+      await page.getByRole("checkbox", { name: `選ぶ：${NEW_URL}（ログインなし・PC）` }).check();
+      await page.getByRole("button", { name: "選んだ結果を承認する" }).click();
+      await page.getByText("途中で止まりました（0 / 1 件まで送りました）").waitFor();
+      await page.close();
+    }
+    assert.equal((await approvalsOf(db)).length, 0);
+  }, { seed: approvalSeed([NEW_URL]), objects: approvalObjects([NEW_URL]) });
+});
+
+emulatorTest("判断を送ったら押したボタンが無効になり、続けて別のフォームのボタンを押しても送らず、先に押した判断だけが記録される", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    let posts = 0;
+    await page.route("**/decisions", async (route) => {
+      posts++;
+      await new Promise((r) => setTimeout(r, 1_000));
+      await route.continue();
+    });
+    await page.goto(`${base}/runs/${A_RUN}/results/${idOf(CHANGED_URL)}`);
+    // 同じタスクで 2 つのフォームを続けて送ると、防止が無ければ後の送信が先の送信の遷移を置き換えて、後の判断だけが記録される
+    // （HTML の plan to navigate）。locator.click は遷移の確定まで待つので、DOM の click で押す
+    const disabled = await page.evaluate(async () => {
+      const button = (form: string, value: string) => {
+        const b = document.querySelector(`form[aria-labelledby="${form}"] button[value="${value}"]`);
+        if (!(b instanceof HTMLButtonElement)) throw new Error(`${form} の ${value} のボタンがありません`);
+        return b;
+      };
+      button("h-visual", "reject").click();
+      button("h-health", "approve").click();
+      await new Promise((r) => setTimeout(r, 50));
+      return button("h-visual", "reject").disabled;
+    });
+    assert.equal(disabled, true, "送った後は押したボタンを無効にする");
+    await page.locator('[data-notice="recorded"]').waitFor();
+    assert.equal(posts, 1);
+    assert.deepEqual((await approvalsOf(db)).map((d) => [d.get("scope"), d.get("decision")]), [["visual", "reject"]]);
+  }, { seed: approvalSeed([]), objects: approvalObjects([CHANGED_URL]) });
+});
+
+emulatorTest("古くなって戻った画面には書いたコメントを戻し、記録できたら送ったフォームの分だけを消し、送った後でない画面には戻さない", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const ctx = await signedIn(browser);
+    const [first, second] = [await ctx.newPage(), await ctx.newPage()];
+    const health = (p: Page) => p.locator('form[aria-labelledby="h-health"]');
+    const url = `${base}/runs/${A_RUN}/results/${idOf(CHANGED_URL)}`;
+    for (const p of [first, second]) await p.goto(url);
+    await health(first).getByRole("button", { name: "承認する" }).click();
+    await first.locator('[data-notice="recorded"]').waitFor();
+    await visualForm(second).getByRole("textbox").fill("見た目の書きかけ");
+    await health(second).getByRole("textbox").fill("API の 500 は既知です");
+    await health(second).getByRole("button", { name: "確認不要にする" }).click();
+    await second.locator('[data-notice="stale_latest"]').waitFor();
+    await scriptRan(second);
+    assert.equal(await health(second).getByRole("textbox").inputValue(), "API の 500 は既知です", "古くなって戻ったら欄に戻す");
+    assert.equal(await visualForm(second).getByRole("textbox").inputValue(), "見た目の書きかけ", "送らなかったフォームの書きかけも戻す");
+    await health(second).getByRole("button", { name: "確認不要にする" }).click();
+    await second.locator('[data-notice="recorded"]').waitFor();
+    await scriptRan(second);
+    assert.equal(await health(second).getByRole("textbox").inputValue(), "", "記録できたフォームの分は消す");
+    assert.equal(await visualForm(second).getByRole("textbox").inputValue(), "見た目の書きかけ", "ほかのフォームの書きかけは残す");
+    await second.goto(url);
+    assert.equal(await visualForm(second).getByRole("textbox").inputValue(), "", "送った後でない画面には書きかけを戻さない");
+    assert.deepEqual((await approvalsOf(db)).map((d) => [d.get("decision"), d.get("comment")]).sort(), [["approve", ""], ["waive", "API の 500 は既知です"]]);
+  }, { seed: approvalSeed([]), objects: approvalObjects([CHANGED_URL]) });
+});
+
+emulatorTest("一括承認の結果は、古くなった・記録できなかった・確かめられなかった件数と、文のある結果の名前と文の一覧を出す", async (db) => {
+  const urls = ["https://www.example.com/n0", "https://www.example.com/n1", "https://www.example.com/n2", "https://www.example.com/n3"];
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    await page.route("**/decisions/batch", (route) => route.fulfill({
+      status: 200,
+      json: {
+        recorded: 1, stale: 1,
+        items: [
+          { index: 0, kind: "recorded", text: "" },
+          { index: 1, kind: "failed", text: "古い" },
+          { index: 2, kind: "failed", text: "期限" },
+          { index: 3, kind: "unknown", text: "不明" },
+          { index: "length", kind: "failed", text: "形の崩れた番号" },
+        ],
+      },
+    }));
+    await page.goto(`${base}/runs/${A_RUN}`);
+    await page.getByRole("checkbox", { name: "新しいページ（会社 HP）を全て選ぶ" }).check();
+    await page.getByRole("button", { name: "選んだ結果を承認する" }).click();
+    await page.getByText("4 件のうち 1 件を記録しました（古くなった 1 件、記録できなかった 1 件、記録できたか確かめられなかった 1 件）").waitFor();
+    // 名前は送った順（画面のチェックボックスの並び）の index で引く
+    const sent = await page.locator(`input[data-pick][data-section="corp:new"]`).evaluateAll((els) => els.map((e) => (e instanceof HTMLInputElement ? (e.dataset["name"] ?? "") : "")));
+    assert.deepEqual(await page.locator("[data-batch-items] li").allInnerTexts(), [`${sent[1]}：古い`, `${sent[2]}：期限`, `${sent[3]}：不明`, "：形の崩れた番号"]);
+    assert.deepEqual([...sent].sort(), urls.map((u) => `${u}（ログインなし・PC）`).sort());
+  }, { seed: approvalSeed(urls), objects: approvalObjects(urls) });
 });

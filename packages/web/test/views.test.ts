@@ -9,6 +9,7 @@ import {
 import {
   isBroadSelector, pendingFor, REJECT_TEXT, resultPage, runPage, sections, shardReasonText, siteStatus, topPage, UNCONFIRMED_TEXT,
 } from "../src/views.ts";
+import { APP_JS } from "../src/static.ts";
 import { approvalDoc, biz, LATER, resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1 } from "./fixtures.ts";
 
 const render = async (v: unknown): Promise<string> => String(await v);
@@ -21,7 +22,10 @@ const page = (over: Readonly<{ run?: Record<string, unknown>; summary?: Record<s
   shards: Object.fromEntries(Object.entries(over.shards ?? { corp_prod: shardDoc() }).map(([k, v]) => [k, shardViewSchema.parse(v)])),
 });
 const row = (id: string, over: Record<string, unknown> = {}): Readonly<{ id: string; result: ResultView }> => ({ id, result: resultViewSchema.parse(resultDoc(over)) });
-const approval = (over: Record<string, unknown> = {}): ApprovalRow => approvalViewSchema.parse(approvalDoc(over));
+const approval = (over: Record<string, unknown> = {}): ApprovalRow => {
+  const doc = approvalDoc(over);
+  return { ...approvalViewSchema.parse(doc), auditId: doc.auditId };
+};
 
 const ID = { changed: rid("corp", "c000000000000001"), news: rid("corp", "c000000000000002"), missing: rid("corp", "c000000000000003"), quietAttention: rid("corp", "c000000000000004"), unconfirmed: rid("corp", "c000000000000005"), quiet: rid("corp", "c000000000000006"), captured: rid("corp", "c000000000000007") };
 
@@ -43,17 +47,18 @@ describe("sections", () => {
 describe("runPage", () => {
   test("注意ありは needsDecision.health で決め、一覧が上限で空になった結果も「注意あり」の節に出す", async () => {
     const rows = [row(ID.quietAttention, { healthIssues: [], healthIssuesTotal: 0 }), row(ID.quiet)];
-    const out = await render(runPage({ page: page({ summary: { needsDecision: { visual: [], health: [ID.quietAttention], unconfirmed: [] } } }), results: rows, approvals: [], sites: [site] }));
+    const out = await render(runPage({ now: T1.toMillis(), page: page({ summary: { needsDecision: { visual: [], health: [ID.quietAttention], unconfirmed: [] } } }), results: rows, approvals: [], sites: [site] }));
     assert.match(out, /<h3>注意あり（1 件）<\/h3>/);
     assert.match(out, /<details><summary>異常なし・撮影済み（1 件）<\/summary>/);
   });
 
   test("確認待ちは、そのサイトの visual と health の重複を除いた数", () => {
-    assert.equal(pendingFor("corp", { visual: [ID.changed, rid("biz")], health: [ID.changed, ID.quietAttention] }), 2);
+    assert.equal(pendingFor("corp", { visual: [ID.changed, rid("biz")], health: [ID.changed, ID.quietAttention] }, new Map()), 2);
   });
 
   test("集計に数えないシャードのサイトには、確認待ちの件数の代わりに確認していないことを出す", async () => {
     const out = await render(runPage({
+      now: T1.toMillis(),
       page: page({ run: { siteIds: ["corp", "biz"], shards: ["corp_prod", "biz_prod"], ingestShards: ["corp_prod", "biz_prod"] }, shards: { corp_prod: shardDoc(), biz_prod: shardDoc({ status: "failed", ingest: "failed", error: "ingest_failed" }) } }),
       results: [], approvals: [], sites: [site, biz],
     }));
@@ -64,33 +69,34 @@ describe("runPage", () => {
     // busy のシャード（取り込みに回さない）と、シャードの文書が無いサイトも同じ
     const cases: Record<string, Record<string, unknown>>[] = [{ corp_prod: shardDoc(), biz_prod: { status: "busy" } }, { corp_prod: shardDoc() }];
     for (const shards of cases) {
-      const other = await render(runPage({ page: page({ run: { siteIds: ["corp", "biz"], shards: ["corp_prod", "biz_prod"], ingestShards: ["corp_prod"] }, shards }), results: [], approvals: [], sites: [site, biz] }));
+      const other = await render(runPage({ now: T1.toMillis(), page: page({ run: { siteIds: ["corp", "biz"], shards: ["corp_prod", "biz_prod"], ingestShards: ["corp_prod"] }, shards }), results: [], approvals: [], sites: [site, biz] }));
       assert.match(other.slice(other.indexOf("<h2>業務システム</h2>")), /撮影できなかったため確認していません/, JSON.stringify(shards));
     }
   });
 
   test("afterDeployment があれば「リリース（SHA）の後の最初のチェック」を出す", async () => {
     const sha = "a".repeat(40);
-    assert.match(await render(runPage({ page: page({ run: { afterDeployment: sha } }), results: [], approvals: [], sites: [site] })), new RegExp(`リリース（${sha}）の後の最初のチェック`));
+    assert.match(await render(runPage({ now: T1.toMillis(), page: page({ run: { afterDeployment: sha } }), results: [], approvals: [], sites: [site] })), new RegExp(`リリース（${sha}）の後の最初のチェック`));
   });
 
   test("拒否された run には理由の文言と次の操作、no_valid_before には満たさなかった条件と条件ごとの案内を出す", async () => {
-    const out = await render(runPage({ page: page({ run: { state: "rejected", rejectReason: "no_valid_before", failedCondition: "same_version" }, summary: null }), results: [], approvals: [], sites: [site] }));
+    const out = await render(runPage({ now: T1.toMillis(), page: page({ run: { state: "rejected", rejectReason: "no_valid_before", failedCondition: "same_version" }, summary: null }), results: [], approvals: [], sites: [site] }));
     assert.match(out, /組にできる「前」がありません/);
     assert.match(out, /満たさなかった条件：「前」を撮ったときに STG に今回の版が既に入っていた/);
     assert.match(out, /同じ「前」で正しい SHA を入れて押し直してください。入力が正しければ、STG を前の版に戻して「デプロイ前を撮る」から行ってください/);
-    const unknown = await render(runPage({ page: page({ run: { state: "rejected", rejectReason: "no_valid_before", failedCondition: "brand_new" }, summary: null }), results: [], approvals: [], sites: [site] }));
+    const unknown = await render(runPage({ now: T1.toMillis(), page: page({ run: { state: "rejected", rejectReason: "no_valid_before", failedCondition: "brand_new" }, summary: null }), results: [], approvals: [], sites: [site] }));
     assert.match(unknown, /満たさなかった条件：brand_new/);
     assert.match(unknown, /条件に応じて「前」を撮り直してください/);
   });
 
   test("version_mismatch には STG が返した版を、no_valid_before には「前」の版と入力した SHA を出す", async () => {
-    const mismatch = (observed: string) => render(runPage({ page: page({ run: { kind: "release-after", env: "stg", shards: ["corp_stg"], state: "rejected", rejectReason: "version_mismatch" }, summary: null }), results: [], approvals: [], sites: [site], versions: { observed } }));
+    const mismatch = (observed: string) => render(runPage({ now: T1.toMillis(), page: page({ run: { kind: "release-after", env: "stg", shards: ["corp_stg"], state: "rejected", rejectReason: "version_mismatch" }, summary: null }), results: [], approvals: [], sites: [site], versions: { observed } }));
     assert.match(await mismatch("b".repeat(40)), new RegExp(`STG が返した版：<code>${"b".repeat(40)}</code>`));
     assert.match(await mismatch("unreadable"), /STG が返した版：<code>読めない値<\/code>/);
-    const noRecord = await render(runPage({ page: page({ run: { kind: "release-after", env: "stg", shards: ["corp_stg"], state: "rejected", rejectReason: "version_mismatch" }, summary: null }), results: [], approvals: [], sites: [site] }));
+    const noRecord = await render(runPage({ now: T1.toMillis(), page: page({ run: { kind: "release-after", env: "stg", shards: ["corp_stg"], state: "rejected", rejectReason: "version_mismatch" }, summary: null }), results: [], approvals: [], sites: [site] }));
     assert.match(noRecord, /STG が返した版：<code>読めない値<\/code>/, "取り込みの前に拒否されて記録が無いときも出す");
     const noBefore = await render(runPage({
+      now: T1.toMillis(),
       page: page({ run: { kind: "release-after", env: "stg", shards: ["corp_stg"], state: "rejected", rejectReason: "no_valid_before", failedCondition: "same_version", releaseId: "c".repeat(40) }, summary: null }),
       results: [], approvals: [], sites: [site], versions: { before: "c".repeat(40) },
     }));
@@ -98,13 +104,13 @@ describe("runPage", () => {
   });
 
   test("更新前後チェックの「後」で「前」が期限切れなら、「前」を撮り直せないことを環境ごとに案内する", async () => {
-    const at = async (env: string) => render(runPage({ page: page({ run: { kind: "update-after", env, shards: [`corp_${env}`], state: "rejected", rejectReason: "no_valid_before", failedCondition: "expired" }, summary: null }), results: [], approvals: [], sites: [site] }));
+    const at = async (env: string) => render(runPage({ now: T1.toMillis(), page: page({ run: { kind: "update-after", env, shards: [`corp_${env}`], state: "rejected", rejectReason: "no_valid_before", failedCondition: "expired" }, summary: null }), results: [], approvals: [], sites: [site] }));
     assert.match(await at("prod"), /WP は更新済みなので、今から「前」を撮っても比べられません。次の毎日の見守りで確認されます/);
     assert.match(await at("stg"), /更新済みなので「前」を撮り直せません/);
   });
 
   test("running の「（「前」はそのまま使えます）」は「後」の run にだけ付ける", async () => {
-    const at = (kind: string) => render(runPage({ page: page({ run: { kind, env: "stg", shards: ["corp_stg"], state: "rejected", rejectReason: "running" }, summary: null }), results: [], approvals: [], sites: [site] }));
+    const at = (kind: string) => render(runPage({ now: T1.toMillis(), page: page({ run: { kind, env: "stg", shards: ["corp_stg"], state: "rejected", rejectReason: "running" }, summary: null }), results: [], approvals: [], sites: [site] }));
     assert.match(await at("release-after"), /終わってから押し直してください（「前」はそのまま使えます）/);
     const before = await at("release-before");
     assert.match(before, /終わってから押し直してください/);
@@ -112,22 +118,22 @@ describe("runPage", () => {
   });
 
   test("失敗した run にも、実行全体の確認不要の履歴を出す", async () => {
-    const out = await render(runPage({ page: page({ run: { kind: "release-after", env: "stg", shards: ["corp_stg"], state: "failed", failReason: "error" }, summary: null }), results: [], approvals: [approval({ scope: "run", resultId: undefined, decision: "waive", comment: "C で修正済み" })], sites: [site] }));
+    const out = await render(runPage({ now: T1.toMillis(), page: page({ run: { kind: "release-after", env: "stg", shards: ["corp_stg"], state: "failed", failReason: "error" }, summary: null }), results: [], approvals: [approval({ scope: "run", resultId: undefined, decision: "waive", comment: "C で修正済み" })], sites: [site] }));
     assert.match(out, /実行全体の確認不要/);
     assert.match(out, /C で修正済み/);
   });
 
   test("一覧の行に、確認できなかった理由と「前回から続いている違い」を出す", async () => {
-    const out = await render(runPage({ page: page(), results: [row(ID.unconfirmed, { status: "unconfirmed", unconfirmedReason: "denied" }), row(ID.changed, { status: "changed", carriedFrom: "daily-20261130-1" })], approvals: [], sites: [site] }));
+    const out = await render(runPage({ now: T1.toMillis(), page: page(), results: [row(ID.unconfirmed, { status: "unconfirmed", unconfirmedReason: "denied" }), row(ID.changed, { status: "changed", carriedFrom: "daily-20261130-1" })], approvals: [], sites: [site] }));
     assert.match(out, /アクセスを拒否されました（403）/);
     assert.match(out, /前回から続いている違い/);
   });
 
   test("撮影中と失敗の run には一覧を出さない", async () => {
-    const active = await render(runPage({ page: page({ run: { state: "active" }, summary: null }), results: [row(ID.quiet)], approvals: [], sites: [site] }));
+    const active = await render(runPage({ now: T1.toMillis(), page: page({ run: { state: "active" }, summary: null }), results: [row(ID.quiet)], approvals: [], sites: [site] }));
     assert.match(active, /撮影中です/);
     assert.doesNotMatch(active, /異常なし・撮影済み/);
-    assert.match(await render(runPage({ page: page({ run: { state: "failed", failReason: "timeout" }, summary: null }), results: [], approvals: [], sites: [site] })), /時間内に終わりませんでした/);
+    assert.match(await render(runPage({ now: T1.toMillis(), page: page({ run: { state: "failed", failReason: "timeout" }, summary: null }), results: [], approvals: [], sites: [site] })), /時間内に終わりませんでした/);
   });
 
   test("撮影できなかった部分を、シャードの状態から決めた理由で出し、通信の一覧のダウンロードを出す", async () => {
@@ -136,7 +142,7 @@ describe("runPage", () => {
       summary: { failedShards: ["biz_prod"], perSite: {} },
       shards: { corp_prod: shardDoc({ requestLogPath: "public/runs/r/e/requests/corp_prod.ndjson" }), biz_prod: shardDoc({ status: "sitemap_failed", error: "fetch_failed", ingest: undefined }) },
     });
-    const out = await render(runPage({ page: p, results: [], approvals: [], sites: [site, biz] }));
+    const out = await render(runPage({ now: T1.toMillis(), page: p, results: [], approvals: [], sites: [site, biz] }));
     assert.match(out, /業務システム（本番）：撮影の結果を取り込めませんでした/, "サイト名と環境で出し、ingestShards にあり ingest が無ければ取り込みの失敗");
     assert.doesNotMatch(out, /biz_prod/);
     assert.match(out, /href="\/files\/artifacts\/public\/runs\/r\/e\/requests\/corp_prod\.ndjson"/);
@@ -153,7 +159,7 @@ describe("runPage", () => {
     assert.deepEqual(RUN_KIND_NAMES, expected);
     for (const [kind, name] of Object.entries(expected)) {
       const env = kind.startsWith("release") ? "stg" : "prod";
-      const out = await render(runPage({ page: page({ run: { kind, env, shards: [`corp_${env}`] }, summary: null }), results: [], approvals: [], sites: [site] }));
+      const out = await render(runPage({ now: T1.toMillis(), page: page({ run: { kind, env, shards: [`corp_${env}`] }, summary: null }), results: [], approvals: [], sites: [site] }));
       assert.ok(out.includes(`<h1>${name}</h1>`), kind);
     }
   });
@@ -377,6 +383,12 @@ describe("resultPage", () => {
       assert.ok(out.indexOf("差し戻し") < out.indexOf("<strong>承認"), "新しい順");
     });
 
+    test("種類を読めない判断は「判断（種類を読めません）」、メールが空なら「—」と出し、baselineVersionTo があれば基準の更新を添える", async () => {
+      const out = await view(row(ID.changed, { status: "changed" }), { summary: needs, approvals: [approval({ resultId: ID.changed, decision: undefined, userEmail: "", baselineVersionTo: 4 })] });
+      assert.match(out, /<strong>判断（種類を読めません）<\/strong> <span class="note">—・/);
+      assert.match(out, /基準の画像を更新しました（版 4）/);
+    });
+
     test("コメントはエスケープし、改行を保つ（white-space: pre-wrap）", async () => {
       const out = await view(row(ID.changed), { summary: needs, approvals: [approval({ resultId: ID.changed, comment: "1 行目\n<script>alert(1)</script>" })] });
       assert.match(out, /<p class="comment">1 行目\n&lt;script&gt;alert\(1\)&lt;\/script&gt;<\/p>/);
@@ -387,14 +399,19 @@ describe("resultPage", () => {
       assert.match(await view(row(ID.changed, { status: "changed" }), { summary: needs, approvals: [a({ baselineVersionFrom: 1, baselineVersionTo: 2 })] }), /基準の画像を更新しました（版 2）/);
       const missingNeeds = { needsDecision: { visual: [ID.missing], health: [], unconfirmed: [] } };
       assert.match(await view(row(ID.missing, { status: "missing" }), { summary: missingNeeds, approvals: [approval({ resultId: ID.missing, baselineVersionTo: 3 })] }), /基準の画像から外しました/);
-      for (const kept of ["before_mismatch", "advanced"]) {
-        assert.match(await view(row(ID.changed), { summary: needs, approvals: [a({ baselineKept: kept })] }), /更新前の時点で基準の画像と違っていたため/, kept);
-      }
-      for (const kept of ["exists", "missing_after", "something_new"]) {
+      assert.match(await view(row(ID.changed), { summary: needs, approvals: [a({ baselineKept: "before_mismatch" })] }), /更新前の時点で基準の画像と違っていたため、基準は更新しません/);
+      assert.match(await view(row(ID.changed), { summary: needs, approvals: [a({ baselineKept: "advanced" })] }), /「前」を撮った後に基準の画像が更新されていたため、基準は更新しません/);
+      for (const kept of ["exists", "missing_after", "something_new", "constructor", "toString"]) {
         assert.doesNotMatch(await view(row(ID.changed), { summary: needs, approvals: [a({ baselineKept: kept })] }), /基準の画像を|基準は更新しません/, kept);
       }
     });
   });
+});
+
+test("app.js は DOM に HTML として解釈させる書き方を使わない", () => {
+  for (const api of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "DOMParser", "createContextualFragment", "setHTMLUnsafe", "setHTML", "parseHTMLUnsafe", "srcdoc"]) {
+    assert.ok(!APP_JS.includes(api), api);
+  }
 });
 
 test("src は hono/html から html だけを import し、エスケープを外す書き方（raw、isEscaped、動的な import）を使わない", async () => {
@@ -411,4 +428,168 @@ test("src は hono/html から html だけを import し、エスケープを外
 test("区切りが空・.・.. のパスの画像とダウンロードは出さない", async () => {
   const out = await view(row(ID.changed, { status: "changed" }), { images: { after: { bucket: "artifacts", path: "public/../x.png" }, diff: { bucket: "artifacts", path: "public//x.png" } } });
   assert.doesNotMatch(out, /\/files\//);
+});
+
+describe("判断のフォームと一括承認", () => {
+  const needsAll = { needsDecision: { visual: [ID.changed], health: [ID.changed], unconfirmed: [ID.changed] } };
+  const forms = (out: string) => [...out.matchAll(/<form method="post" action="\/runs\/daily-20261201-1\/decisions"[\s\S]*?<\/form>/g)].map((m) => m[0]);
+  const buttons = (f: string) => [...f.matchAll(/name="decision" value="(\w+)"/g)].map((m) => m[1]);
+  const hidden = (f: string, name: string) => new RegExp(`name="${name}" value="([^"]*)"`).exec(f)?.[1];
+
+  test("比較の画面は needsDecision の scope ごとにフォームを出し、見た目は承認・差し戻し、注意ありは承認・差し戻し・確認不要、確認できなかったは理由必須の確認不要", async () => {
+    const out = await view(row(ID.changed, { status: "changed" }), { summary: needsAll });
+    const [visual, health, unconfirmed] = forms(out);
+    assert.deepEqual([visual, health, unconfirmed].map((f) => [hidden(f ?? "", "scope"), hidden(f ?? "", "resultId"), buttons(f ?? "")]), [
+      ["visual", ID.changed, ["approve", "reject"]],
+      ["health", ID.changed, ["approve", "reject", "waive"]],
+      ["unconfirmed", ID.changed, ["waive"]],
+    ]);
+    assert.match(unconfirmed ?? "", /maxlength="1000" rows="2" required/);
+    assert.doesNotMatch(visual ?? "", /required/);
+  });
+
+  test("expectedLatest は、その scope の最新の判断（at が新しいもの）の文書 ID で、判断が無ければ空", async () => {
+    const rows = [
+      approval({ auditId: "old", resultId: ID.changed, decision: "reject", at: T0 }),
+      approval({ auditId: "new", resultId: ID.changed, decision: "reject", at: T1 }),
+      approval({ auditId: "h1", resultId: ID.changed, scope: "health", at: T0 }),
+    ];
+    const [visual, health, unconfirmed] = forms(await view(row(ID.changed, { status: "changed" }), { summary: needsAll, approvals: rows }));
+    assert.deepEqual([visual, health, unconfirmed].map((f) => hidden(f ?? "", "expectedLatest")), ["new", "h1", ""]);
+  });
+
+  test("見た目のフォームは、基準にした結果には §5.5 の文（missing なら外した文）、画像の期限の後には期限切れの文に替える", async () => {
+    const needs = { needsDecision: { visual: [ID.changed, ID.missing], health: [], unconfirmed: [] } };
+    const baselined = await view(row(ID.changed, { status: "changed" }), { summary: needs, approvals: [approval({ resultId: ID.changed, baselineVersionTo: 2 })] });
+    assert.equal(forms(baselined).length, 0);
+    assert.match(baselined, /既に基準にしました。基準の画像は戻せません/);
+    const retired = await view(row(ID.missing, { status: "missing" }), { summary: needs, approvals: [approval({ resultId: ID.missing, baselineVersionTo: 2 })] });
+    assert.match(retired, /基準の画像は外しました。ページが戻ると『新しいページ』として出ます/);
+    const expired = await view(row(ID.changed, { status: "changed" }), { summary: { ...needs, imagesExpireAt: { corp: T1 } }, now: T1.toMillis() });
+    assert.equal(forms(expired).length, 0);
+    assert.match(expired, /画像の保存期間が過ぎています。撮り直してください/);
+    const kept = await view(row(ID.changed, { status: "changed" }), { summary: needs, approvals: [approval({ resultId: ID.changed, baselineKept: "before_mismatch" })] });
+    assert.equal(forms(kept).length, 1, "基準を更新しなかった承認の後は、差し戻しを記録できる");
+  });
+
+  test("そのサイトの画像の期限が無い結果には見た目のフォームを出さず（decide が拒むため）、画像は出す", async () => {
+    const out = await view(row(ID.changed, { status: "changed" }), {
+      summary: { needsDecision: { visual: [ID.changed], health: [], unconfirmed: [] }, imagesExpireAt: {} },
+      images: { after: { bucket: "artifacts", path: "a.png" } },
+    });
+    assert.equal(forms(out).length, 0);
+    assert.match(out, /画像の保存期間が過ぎています。撮り直してください/);
+    assert.match(out, /src="\/files\/artifacts\/a\.png"/);
+  });
+
+  test("種類を読めない判断でも baselineVersionTo があれば、チェックボックスを付けない", async () => {
+    const out = await render(runPage({
+      now: T1.toMillis(),
+      page: page({ summary: { needsDecision: { visual: [ID.news], health: [], unconfirmed: [] } } }),
+      results: [row(ID.news, { status: "new" })],
+      approvals: [approval({ resultId: ID.news, decision: undefined, baselineVersionTo: 1 })],
+      sites: [site],
+    }));
+    assert.doesNotMatch(out, /data-pick/);
+  });
+
+  test("done のコードの文をページの先頭に出し、知らないコードと Object.prototype の名前では何も出さない", async () => {
+    const r = row(ID.changed, { status: "changed" });
+    const done = (code: string) => render(resultPage({ page: page({ summary: needsAll }), id: r.id, result: r.result, images: {}, approvals: [], sites: [site], now: T1.toMillis(), done: code }));
+    assert.match(await done("stale_baseline"), /<p class="box warn" role="status" data-notice="stale_baseline">この結果は古くなりました。より新しい結果で基準が更新されています/);
+    for (const code of ["nope", "constructor", "__proto__", "toString"]) assert.doesNotMatch(await done(code), /role="status"/, code);
+    assert.match(await render(runPage({ now: T1.toMillis(), page: page(), results: [], approvals: [], sites: [site], done: "recorded" })), /<p class="box" role="status" data-notice="recorded">記録しました/);
+  });
+
+  test("チェック結果の画面は、見た目の判断が要り、最新が承認でなく、期限の内の結果にだけチェックボックスを付け、最新の判断を人と時刻付きの印で出す", async () => {
+    const other = rid("corp", "c000000000000009");
+    const rows = [row(ID.changed, { status: "changed" }), row(ID.news, { status: "new" }), row(ID.missing, { status: "missing" }), row(other, { status: "new" })];
+    const approvals = [
+      approval({ auditId: "r1", resultId: ID.changed, decision: "reject", userEmail: "bob@example.com" }),
+      approval({ auditId: "a1", resultId: ID.news }),
+    ];
+    const summary = { needsDecision: { visual: [ID.changed, ID.news, ID.missing], health: [], unconfirmed: [] } };
+    const out = await render(runPage({ now: T1.toMillis(), page: page({ summary }), results: rows, approvals, sites: [site] }));
+    const picks = [...out.matchAll(/<input type="checkbox" data-js hidden data-pick data-section="([^"]+)" value="([^"]+)" data-name="[^"]*"( data-expected="([^"]*)")?/g)].map((m) => [m[1], m[2], m[4]]);
+    assert.deepEqual(picks, [["corp:changed", ID.changed, "r1"], ["corp:missing", ID.missing, undefined]], "承認済み・needsDecision に無い結果には付けず、判断が無ければ data-expected を付けない");
+    assert.match(out, /差し戻し（bob@example\.com・2026\/12\/01 03:40）/);
+    assert.match(out, /承認済み（dev@example\.com・/);
+    assert.match(out, /<h3>変化あり（1 件）<\/h3><p data-js hidden><label><input type="checkbox" data-select-all="corp:changed" aria-label="変化あり（会社 HP）を全て選ぶ"> 全て選ぶ<\/label><\/p>/);
+    assert.match(out, /data-name="https:\/\/www\.example\.com\/（ログインなし・PC）"[^>]*aria-label="選ぶ：https:\/\/www\.example\.com\/（ログインなし・PC）"/, "名前にロールと画面幅を入れる");
+    assert.match(out, /承認すると、選んだ画像を基準の画像にします（見つからなくなったページは基準の画像を外します）。戻せません/);
+    assert.doesNotMatch(out, /data-select-all="corp:new"/, "選べる結果の無い節には出さない");
+    assert.match(out, /<section class="box" data-js hidden data-batch="\/runs\/daily-20261201-1\/decisions\/batch">/);
+    assert.match(out, /<script src="\/static\/app\.js" defer><\/script>/);
+    const expired = await render(runPage({ now: T1.toMillis(), page: page({ summary: { ...summary, imagesExpireAt: { corp: T1 } } }), results: rows, approvals, sites: [site] }));
+    assert.doesNotMatch(expired, /data-pick|data-batch=/, "期限の後はチェックボックスも一括承認の欄も出さない");
+  });
+
+  test("実行全体の確認不要のフォームは、終わりの状態でサイトが 1 つの release-after・update-after にだけ出す", async () => {
+    const at = (run: Record<string, unknown>) => render(runPage({ now: T1.toMillis(), page: page({ run: { env: "stg", shards: ["corp_stg"], ...run }, summary: null }), results: [], approvals: [], sites: [site] }));
+    const hasForm = (out: string) => /name="scope" value="run"/.test(out);
+    for (const state of ["finalized", "notified", "failed"]) {
+      for (const kind of ["release-after", "update-after"]) assert.ok(hasForm(await at({ kind, state })), `${kind} ${state}`);
+    }
+    assert.match(await at({ kind: "release-after", state: "failed" }), /理由（必須）[\s\S]*required[\s\S]*value="waive"/);
+    for (const run of [{ kind: "daily", state: "finalized", env: "prod", shards: ["corp_prod"] }, { kind: "release-before", state: "finalized" }, { kind: "release-after", state: "active" }, { kind: "release-after", state: "rejected" }, { kind: "release-after", state: "finalized", siteIds: ["corp", "biz"], shards: ["corp_stg", "biz_stg"] }]) {
+      assert.ok(!hasForm(await at(run)), JSON.stringify(run));
+    }
+  });
+
+  test("見た目のフォームの前に、承認で基準の画像に起きることを run の種類・環境・status で出す", async () => {
+    const needs = { needsDecision: { visual: [ID.changed], health: [], unconfirmed: [] } };
+    const at = (run: Record<string, unknown>, status: string) => {
+      const r = row(ID.changed, { status, env: run["env"] ?? "prod" });
+      return render(resultPage({ page: page({ run, summary: needs }), id: r.id, result: r.result, images: {}, approvals: [], sites: [site], now: T1.toMillis() }));
+    };
+    assert.match(await at({}, "changed"), /承認すると、この画像を基準の画像にします（戻せません）/);
+    assert.match(await at({}, "new"), /承認すると、この画像を基準の画像にします（戻せません）/);
+    assert.match(await at({ kind: "update-after" }, "changed"), /承認すると、条件を満たせばこの画像を基準の画像にします（戻せません）/);
+    assert.match(await at({}, "missing"), /承認すると、基準の画像を外します（戻せません）/);
+    assert.match(await at({ kind: "update-after" }, "new"), /承認すると、条件を満たせばこの画像を基準の画像にします（戻せません）/);
+    assert.match(await at({ kind: "update-after" }, "missing"), /承認しても基準の画像は外しません/);
+    assert.match(await at({ kind: "update-after", env: "stg", shards: ["corp_stg"] }, "changed"), /承認しても基準の画像は変えません/);
+    assert.match(await at({ kind: "release-after", env: "stg", shards: ["corp_stg"] }, "changed"), /承認しても基準の画像は変えません/);
+  });
+
+  test("一括承認の欄の説明は、毎日の見守り・本番の更新前後チェック・それ以外で分ける", async () => {
+    const at = async (run: Record<string, unknown>) => {
+      const r = row(ID.news, { status: "new", env: run["env"] ?? "prod" });
+      return render(runPage({ now: T1.toMillis(), page: page({ run, summary: { needsDecision: { visual: [ID.news], health: [], unconfirmed: [] } }, shards: { [`corp_${String(run["env"] ?? "prod")}`]: shardDoc() } }), results: [r], approvals: [], sites: [site] }));
+    };
+    assert.match(await at({ kind: "update-after" }), /承認すると、条件を満たせば選んだ画像を基準の画像にします（見つからなくなったページは外しません）。戻せません/);
+    for (const run of [{ kind: "release-after", env: "stg", shards: ["corp_stg"] }, { kind: "update-after", env: "stg", shards: ["corp_stg"] }]) {
+      assert.match(await at(run), /data-batch=[\s\S]*承認しても基準の画像は変えません/, run.kind);
+    }
+  });
+
+  test("各フォームは scope の見出しを名前にし、注意ありのコメント欄は確認不要に理由が要ることを名前で示す", async () => {
+    const out = await view(row(ID.changed, { status: "changed" }), { summary: needsAll });
+    for (const scope of ["visual", "health", "unconfirmed"]) assert.match(out, new RegExp(`<h3 id="h-${scope}">[\\s\\S]*?aria-labelledby="h-${scope}"`), scope);
+    assert.match(forms(out)[1] ?? "", /コメント（確認不要にするときは必須）/);
+  });
+
+  test("実行全体の確認不要のフォームの expectedLatest は、run の判断の最新の文書 ID", async () => {
+    const approvals = [approval({ auditId: "r-old", scope: "run", resultId: undefined, decision: "waive", comment: "x", at: T0 }), approval({ auditId: "r-new", scope: "run", resultId: undefined, decision: "waive", comment: "y", at: T1 })];
+    const out = await render(runPage({ now: T1.toMillis(), page: page({ run: { kind: "release-after", env: "stg", shards: ["corp_stg"] }, summary: null }), results: [], approvals, sites: [site] }));
+    assert.match(out, /name="scope" value="run">[\s\S]*?name="expectedLatest" value="r-new"/);
+  });
+
+  test("チェックボックスの属性に出す URL の \" はエスケープする", async () => {
+    const r = row(ID.news, { status: "new", url: 'https://www.example.com/"><script>x</script>' });
+    const out = await render(runPage({ now: T1.toMillis(), page: page({ summary: { needsDecision: { visual: [ID.news], health: [], unconfirmed: [] } } }), results: [r], approvals: [], sites: [site] }));
+    assert.match(out, /data-name="https:\/\/www\.example\.com\/&quot;&gt;&lt;script&gt;x&lt;\/script&gt;（/);
+    assert.doesNotMatch(out, /<script>x/);
+  });
+
+  test("確認待ちの数は、見た目は最新が承認、注意ありは承認か確認不要のときだけ外し、差し戻しは残す", () => {
+    const needs = { visual: [ID.changed, ID.news, ID.missing], health: [ID.changed, ID.quietAttention, ID.unconfirmed] };
+    const latest = new Map([
+      [`visual:${ID.changed}`, approval({ resultId: ID.changed })],
+      [`visual:${ID.news}`, approval({ resultId: ID.news, decision: "reject" })],
+      [`health:${ID.changed}`, approval({ resultId: ID.changed, scope: "health", decision: "waive", comment: "既知" })],
+      [`health:${ID.quietAttention}`, approval({ resultId: ID.quietAttention, scope: "health", decision: "reject" })],
+    ]);
+    assert.equal(pendingFor("corp", needs, latest), 4, "news（差し戻し）・missing（判断無し）・quietAttention（差し戻し）・unconfirmed（判断無し）");
+  });
 });

@@ -546,13 +546,12 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
   - `infra/workflows/vg-run.yaml`: 2.1 の手順（サイトごとの撮影ジョブを `parallel` で起動して待つ分岐、枝ごとの `except` での `cleanup --sites`、ingest の起動と待ち、`prereject` のシャードの扱い、撮るシャードが 0 件のときに capture を飛ばす分岐、`skip_polling` での起動と実行名の記録、`executions.get` のポーリング、ロックを取った後の拒否での後始末を含む）
   - `capture/src/notify.ts`: テキストの投稿だけ（§5.7 の各行と、撮影ジョブ自体の失敗）
   - `capture/test/`: 7 章のフィクスチャのテストと、書き込みを止めるテスト
-  - `vg-daily` の Scheduler の停止を外す（デプロイ担当が Terraform の変数で行う。`vg-check-daily` は P4 まで止めたまま）
+  - `vg-daily` の Scheduler の停止を外す準備（デプロイ担当が Terraform の変数で行う。外すのは P3 の画面で最初の撮影の結果を基準画像にした後。`vg-check-daily` は P4 まで止めたまま）
 - **完了条件**
   - 手動で起動（`gcloud workflows run vg-run --location=asia-northeast1 --data='{"kind":"daily","env":"prod"}'`）すると、次のようになる
     - 初回は全ページが `new` になる
     - `runs/daily-*-1` と `runSummaries/daily-*-1` ができる
     - GCS に 3.2 の形式で画像が置かれる
-  - P3 の画面ができるまでは、`new` を基準にする処理を、テスト用のスクリプト（`node packages/capture/src/ops.ts dev-adopt --run <id>`。P3 で削除する）で行う。Firestore に書くので、デプロイ担当の 2 名が `vg-tf-admin` を借りて実行する。その翌朝、Scheduler からの実行で「異常なし」が届く
   - 同じキーでもう一度起動すると、何も起きない。運用チームのキー（`ops-...`）で起動すると、新しい run として撮り直す
   - capture の途中で 1 つの task の Job を落とすと、finalize が走り、そのシャードが「撮影ジョブの失敗」として集計・通知され、run は `notified` になり、ロックが解放される
   - Workflows の実行が動いているあいだに同じキーで起動すると、「実行中です」で終わり、動いている実行には何も起きない
@@ -606,7 +605,6 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
     - 監査ログを出す前に止めた承認が、check-daily で出し直される
     - artifacts に `contentType: text/html` で置いた `.png` と `.ndjson` を中継しても、`image/png`・`application/x-ndjson`（attachment）で、`X-Content-Type-Options: nosniff` と `Content-Security-Policy: sandbox` 付きで返る。それ以外の拡張子は 404 になる
     - コンソールメッセージに `<img src=x onerror=alert(1)>` と `javascript:alert(1)` を含む結果を表示しても、スクリプトが動かず、文字列として出る。`javascript:` の URL はリンクにならない。画面の応答に `Content-Security-Policy`（`script-src 'self'`）が付く
-  - P2 の `dev-adopt` を削除する
 - **完了条件**
   - `web/test/e2e.test.ts` が GitHub Actions で通る
   - 組織外のアカウントや、ログインしていないブラウザで run.app の URL を開くと、拒否されるか Google のログインに飛ぶ。`users_group` にも運用チームのグループにもいない組織のアカウントは拒否される
@@ -617,6 +615,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
   - `vg-tf-admin` を借りた `gcloud` の操作の後、`vg-audit` に借りた人のメールが付いた `GenerateAccessToken` の記録が出る
   - runbook 段 D の Policy Analyzer の結果が期待の一覧と一致し、デプロイ担当・バケット・Job・シークレットへの付与が結果に出る。段 D の「Policy Analyzer で見えないもの」の確認を、P3 のデプロイの後に 1 回流す（既に動いている環境では段 D が済んでいるため。runbook 4 章「P3（IAP と監査ログ）を動いている環境に入れる」）。managed folder の一覧に入れ子の `<サイト>/in/` と `<サイト>/out/` が出る（段 D のこの確認が上のフォルダだけを見ていないこと）
   - スマホの実機で、比較画面を操作できる
+  - runbook「最初の撮影の結果を基準画像にする」の run の `new` を画面で一括承認し、`vg-daily` を動かすと、翌朝の Scheduler からの実行で「異常なし」が届く
 
 ### P4 WP の全サイトへの展開と、試験運用の開始（3 人日、依存 P3）
 
@@ -625,7 +624,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
   - `config/sites/*.yaml`: WP の全サイトを追加する。本番は PC とスマホで撮り、サイトによってはタブレットも撮る。シークレットを使うサイトは、先にシークレットを手で作る
   - スマホの条件: 390px、`isMobile`、`hasTouch`、deviceScaleFactor 1
   - Terraform: 監視、予算。Scheduler `vg-check-daily` は P1 で停止したまま作ってあり、`infra/main.tf` で `paused` を `true` に固定しているので、次の項ではこの固定を `vg-daily` の `daily_paused` と同じく変数にして外す（`gcloud scheduler jobs resume` で外すと、次のデプロイで止まり直すため）
-  - `vg-check-daily` の Scheduler の `paused` を外す（`vg-daily` は P2 で外してある）
+  - `vg-check-daily` の Scheduler の `paused` を外す（`vg-daily` は P3 で最初の撮影の結果を基準画像にした後に外してある）
   - `vg rediff`（9 章）
   - `docs/runbook.md`: シークレットの作り方（`vg-origin` を付ける）、サイトの追加（`deploy.sh --infra-only` でサイトの撮影ジョブとサービスアカウントを作ってから `--config-only`。その後 spec 7 章の手順 6 のコマンドで初回を撮る）、STG の通信確認（6 章）、パスワードの更新、基盤の更新、ロックの解放、試験運用の記録の付け方、ページが正当に半分以上減ったときの縮小の受け入れ（9 章の `acceptShrink` の撮り直し → 「見つからなくなったページ」を一括承認）、URL が 5,000 件を超えて `too_many_urls` になったサイトは `exclude` で絞ること、ignore や閾値を変える設定を同期したときの撮り直し（基準画像は旧設定で撮ったものなので、`deploy.sh --config-only` の後に `ops-` キーで毎日の見守りを撮り直し、出た変化を一括承認する）
   - 通知先を、変数 `mattermost_channel_id` で、運用チーム専用のチャンネルにする
