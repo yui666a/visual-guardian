@@ -2,9 +2,9 @@ import { Timestamp } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { configHash, type Env, type SiteConfig } from "@vg/shared/config";
 import type { FailedCondition, RejectReason } from "@vg/shared/models";
-import { beforeCondition, FAILED_CONDITION_TEXT } from "@vg/shared/release";
+import { beforeCondition, FAILED_CONDITION_TEXT, retakeOffer, type BeforeDocs, type SiteConfigNow } from "@vg/shared/release";
 import { html } from "hono/html";
-import type { BeforeDocsView, RunView } from "./data.ts";
+import type { BeforeDocsView, ResultRow, RunPage, RunView } from "./data.ts";
 import { ENV_TEXT, layout, REJECT_TEXT, runPath, STATE_TEXT, updateAfterExpiredNext, when } from "./views.ts";
 
 type Html = ReturnType<typeof html>;
@@ -123,4 +123,75 @@ ${requestedFailed === undefined ? "" : html`<p class="warn">指定した「前�
 ${afterForm}</section>
 <h2>撮った「前」</h2>
 ${listed.length === 0 ? html`<p>まだありません。</p>` : list}`);
+}
+
+// ---- チェック結果の画面に足すもの（spec §5.1、計画 2.3） ----
+
+export type RunExtrasInput = Readonly<{
+  page: RunPage;
+  results: readonly ResultRow[];
+  sites: readonly SiteConfig[] | undefined;
+  /** update-after の「前」。読み取りに失敗したら unreadable */
+  before: BeforeDocsView | "unreadable" | undefined;
+  now: number;
+}>;
+
+const configNow = (sites: readonly SiteConfig[] | undefined, siteId: string | undefined): SiteConfigNow => {
+  if (sites === undefined) return { kind: "unreadable" };
+  const site = sites.find((s) => s.id === siteId);
+  return site === undefined ? { kind: "missing" } : { kind: "ok", configHash: configHash(site) };
+};
+
+const updatePath = (siteId: string, env: Env, query: string): string => `/sites/${encodeURIComponent(siteId)}/update?env=${env}${query}`;
+
+/** 更新前後チェックの「前」の撮影中・完了の表示 */
+function updateBeforeBlock(input: RunExtrasInput, siteId: string): Html | "" {
+  const { run, summary } = input.page;
+  if (run.state === "active") return html`<p class="box warn">撮影中です。終わるまで更新しないでください。</p>`;
+  if (run.state !== "finalized" && run.state !== "notified") return "";
+  const config = configNow(input.sites, siteId);
+  const site = input.sites?.find((s) => s.id === siteId);
+  const failed: FailedCondition | "unreadable" | undefined =
+    config.kind === "unreadable" ? "unreadable" : config.kind === "missing" || site === undefined ? "config_mismatch" : updatePairing(site, run.env, { run, summary }, input.now);
+  const unconfirmed = summary !== undefined && Object.hasOwn(summary.perSite, siteId) ? summary.perSite[siteId]?.unconfirmed : undefined;
+  const facts = html`<p>確認できなかったページ：${unconfirmed ?? "—"} 件／有効期限：${run.completedAt === undefined ? "—" : when(Timestamp.fromMillis(run.completedAt.toMillis() + DAY_MS))}</p>`;
+  if (failed === "unreadable") return html`<section class="box warn"><p>「後」と組にできるかを確かめられませんでした。開き直してください。</p>${facts}</section>`;
+  if (failed !== undefined) {
+    return html`<section class="box warn"><p><strong>この撮影は使えません。更新せずに撮り直してください。</strong></p><p>満たさなかった条件：${FAILED_CONDITION_TEXT[failed]}</p>${facts}</section>`;
+  }
+  return html`<section class="box"><p><strong>「後」と組にできます。</strong></p>${facts}<p><a href="${updatePath(siteId, run.env, `&before=${encodeURIComponent(input.page.id)}`)}">更新後を撮って比べる</a></p></section>`;
+}
+
+/** 更新前後チェックの「後」の「同じ『前』で撮り直す」。release-after は、記録（latest）を読むリリース前チェックの画面が出す */
+function retakeBlock(input: RunExtrasInput, siteId: string): Html | "" {
+  const { page } = input;
+  const run = page.run;
+  const reasons = new Map(input.results.map((r) => [r.id, r.result.unconfirmedReason]));
+  const before: BeforeDocs | "unreadable" | "malformed" =
+    input.before === undefined ? { run: undefined, summary: undefined }
+    : input.before === "unreadable" ? "unreadable"
+    : input.before.run === "malformed" ? "malformed"
+    : { run: input.before.run, summary: input.before.summary === "malformed" ? undefined : input.before.summary };
+  const offer = retakeOffer(run, configNow(input.sites, siteId), page.summary, reasons, before, undefined, new Date(input.now));
+  switch (offer.kind) {
+    case "none":
+      return "";
+    case "offer":
+      return html`<section class="box"><p>撮影できなかった部分か、確認できなかったページがあります。</p>
+<p><a href="${updatePath(siteId, run.env, `&before=${encodeURIComponent(run.beforeRunId ?? "")}&retake=1`)}">同じ「前」で撮り直す</a></p></section>`;
+    case "unreadable":
+      return html`<p class="box warn">「前」の状態を確かめられませんでした。開き直してください。</p>`;
+    case "blocked":
+      return html`<section class="box warn"><p>同じ「前」では撮り直せません（満たさなかった条件：${FAILED_CONDITION_TEXT[offer.condition]}）。</p>
+${offer.condition === "expired" ? html`<p>次にすること：${updateAfterExpiredNext(run.env)}</p>` : ""}</section>`;
+  }
+}
+
+export function runExtras(input: RunExtrasInput): Html | "" {
+  const run = input.page.run;
+  const [siteId, ...others] = run.siteIds;
+  if (siteId === undefined || others.length > 0) return "";
+  if (run.kind === "update-before") return updateBeforeBlock(input, siteId);
+  if (run.kind === "update-after") return retakeBlock(input, siteId);
+  return "";
 }

@@ -17,12 +17,12 @@ import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
   cachedSites, expiresAtOf, firestoreData, gcsBlobs, isCountableResult, loadActiveSites,
-  type Blobs, type ResultView, type RunPage, type SummaryView, type WebData, type Warn,
+  type BeforeDocsView, type Blobs, type ResultView, type RunPage, type SummaryView, type WebData, type Warn,
 } from "./data.ts";
 import { AUDIENCE_PATTERN, IAP_JWT_HEADER, keyStoreFromEnv, verifyIap, type IapError, type IapUser } from "./iap.ts";
 import { REGION, runIdOf, WORKFLOW, workflowsLauncher, type ExecutionState, type Launcher, type LaunchInput } from "./launch.ts";
 import { APP_CSS, APP_JS } from "./static.ts";
-import { pendingPage, updatePage, updatePairing, type BeforeEntry, type Pending } from "./update-views.ts";
+import { pendingPage, runExtras, updatePage, updatePairing, type BeforeEntry, type Pending } from "./update-views.ts";
 import {
   isDone, keptText, NOTICE_TEXT, notFoundPage, pendingFor, resultPage, runPage, siteStatus, topPage,
   type ImageRef, type LatestDecisions, type NoticeCode, type RejectVersions, type SiteStatus,
@@ -160,6 +160,17 @@ async function rejectVersions(data: WebData, warn: Warn, p: RunPage): Promise<Re
 }
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+/** 「同じ『前』で撮り直す」を決めるための、集計済みの update-after の「前」。読み取りの失敗は unreadable（ボタンを出さずに開き直しを案内する） */
+async function updateAfterBefore(data: WebData, warn: Warn, p: RunPage): Promise<BeforeDocsView | "unreadable" | undefined> {
+  if (p.run.kind !== "update-after" || !isDone(p)) return undefined;
+  const id = p.run.beforeRunId;
+  if (id === undefined || !BEFORE_RUN_ID_PATTERN.test(id)) return undefined;
+  return data.beforeDocs(id).catch((e: unknown) => {
+    warn("web_before_unreadable", { severity: "WARNING", beforeRunId: id, message: messageOf(e) });
+    return "unreadable" as const;
+  });
+}
 
 // SUCCEEDED を含めるのは、vg-run は prepare の例外の後も後始末の経路で値を返して成功で終わるため
 const ENDED: ReadonlySet<string> = new Set(["SUCCEEDED", "FAILED", "CANCELLED"]);
@@ -333,8 +344,11 @@ export function createApp(deps: AppDeps): Hono<Env> {
       if (pending === "run") return c.redirect(`/runs/${runId}`, 303);
       return pending === undefined ? page(c, notFoundPage(), 404) : page(c, pendingPage(pending));
     }
-    const [results, approvals, sites, versions] = await Promise.all([isDone(p) ? data.results(p) : [], data.approvals(runId), data.sites(), rejectVersions(data, deps.warn, p)]);
-    return page(c, runPage({ page: p, results, approvals, sites, versions, now: deps.now(), done: c.req.query("done") }));
+    const [results, approvals, sites, versions, before] = await Promise.all([
+      isDone(p) ? data.results(p) : [], data.approvals(runId), data.sites(), rejectVersions(data, deps.warn, p), updateAfterBefore(data, deps.warn, p),
+    ]);
+    const extra = runExtras({ page: p, results, sites, before, now: deps.now() });
+    return page(c, runPage({ page: p, results, approvals, sites, versions, now: deps.now(), done: c.req.query("done"), extra }));
   });
 
   app.get("/runs/:runId/results/:resultId", async (c) => {

@@ -1,7 +1,7 @@
 import type { Timestamp } from "@google-cloud/firestore";
 import type { Env, SiteConfig, Viewport } from "@vg/shared/config";
 import {
-  RUN_KIND_NAMES, shardId, type ApprovalScope, type Decision, type FailedCondition, type FailReason, type RejectReason, type RunState, type ShardError, type UnconfirmedReason,
+  RUN_KIND_NAMES, shardId, type ApprovalScope, type Decision, type FailedCondition, type FailReason, type RejectReason, type RunKind, type RunState, type ShardError, type UnconfirmedReason,
 } from "@vg/shared/models";
 import { COMMENT_MAX_CODE_POINTS, decisionTargetKey, latestDecisions, touchesBaseline, WAIVABLE_RUN_KINDS, WAIVABLE_RUN_STATES, type BaselineKeptReason } from "@vg/shared/approvals";
 import { isCandidateSelector } from "@vg/shared/manifest";
@@ -390,6 +390,23 @@ function approveEffectText(run: RunRow["run"], status: ResultView["status"] | "b
 }
 
 /** 更新前後チェックの「後」で「前」が期限切れのときは、WP は更新済みで「前」を撮り直せない（§5.1） */
+/**
+ * 満たさなかった組の条件ごとの次にすること（計画 3.1 の拒否の表）。「前」を撮り直す案内を「後」の種類で分けるのは、
+ * 更新前後チェックは更新済みで「前」を撮り直せず、リリース前チェックは STG に今回の版が入っていてそのまま撮ると same_version になるため
+ */
+function conditionNext(kind: RunKind, env: Env, cond: string): string | undefined {
+  if (cond === "not_finished") return "「前」の撮影が終わるのを待ってから、同じ「前」を選んで押し直してください";
+  if (cond === "not_found" || cond === "site_env_mismatch" || cond === "kind_mismatch") return "組にする「前」を選び直してください";
+  if (kind === "update-after") {
+    if (cond === "expired") return updateAfterExpiredNext(env);
+    if (cond === "failed_shards" || cond === "before_failed" || cond === "config_mismatch") return `更新の前なら「更新前を撮る」から撮り直してください。更新済みなら、${updateAfterExpiredNext(env)}`;
+  }
+  if (kind === "release-after" && (cond === "expired" || cond === "failed_shards" || cond === "before_failed" || cond === "config_mismatch" || cond === "digest_mismatch")) {
+    return "STG を前の版に戻して「デプロイ前を撮る」から行ってください";
+  }
+  return CONDITION_NEXTS.get(cond);
+}
+
 export const updateAfterExpiredNext = (env: Env): string =>
   env === "prod" ? "WP は更新済みなので、今から「前」を撮っても比べられません。次の毎日の見守りで確認されます" : "更新済みなので「前」を撮り直せません";
 
@@ -404,7 +421,7 @@ function rejectBlock(run: RunRow["run"], versions: RejectVersions): Html {
   const t = REJECT_TEXT[reason];
   const cond = run.failedCondition;
   const condText = cond === undefined ? undefined : (CONDITION_TEXTS.get(cond) ?? cond);
-  const condNext = cond === "expired" && run.kind === "update-after" ? updateAfterExpiredNext(run.env) : cond === undefined ? undefined : CONDITION_NEXTS.get(cond);
+  const condNext = cond === undefined ? undefined : conditionNext(run.kind, run.env, cond);
   // 「後」が拒否されたときだけ、撮ってある「前」をそのまま使える（「前」自身が拒否されたときは使える「前」が無い）
   const next = reason === "running" && run.kind.endsWith("-after") ? `${t.next}（「前」はそのまま使えます）` : t.next;
   return html`<section class="box warn"><p><strong>${t.text}</strong></p>
@@ -436,6 +453,8 @@ export function runPage(input: Readonly<{
   versions?: RejectVersions;
   now: number;
   done?: string;
+  /** 種類ごとの表示（更新前後チェックの「前」の完了、「同じ『前』で撮り直す」） */
+  extra?: Html | "";
 }>): Html {
   const { page, sites } = input;
   const run = page.run;
@@ -475,7 +494,8 @@ ${noticeBlock(input.done)}
 <dt>起動した人</dt><dd>${run.triggeredBy}</dd>
 <dt>状態</dt><dd>${STATE_TEXT[run.state]}</dd>
 </dl>
-${run.siteIds.flatMap((id) => (run.afterDeployment !== undefined && Object.hasOwn(run.afterDeployment, id) ? [html`<p class="box">${siteName(sites, id)}：リリース（${run.afterDeployment[id]}）の後の最初のチェック</p>`] : []))}`;
+${run.siteIds.flatMap((id) => (run.afterDeployment !== undefined && Object.hasOwn(run.afterDeployment, id) ? [html`<p class="box">${siteName(sites, id)}：リリース（${run.afterDeployment[id]}）の後の最初のチェック</p>`] : []))}
+${input.extra ?? ""}`;
 
   const body = (() => {
     switch (run.state) {
