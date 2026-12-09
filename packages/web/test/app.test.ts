@@ -720,6 +720,7 @@ describe("チェックの起動", () => {
       ["corp", { kind: "update-before", env: "prod", key: KEY, beforeRunId: BEFORE }],
       ["corp", { kind: "update-after", env: "prod", key: KEY }],
       ["corp", { kind: "update-after", env: "prod", key: KEY, beforeRunId: "a/b" }],
+      ["corp", { kind: "update-after", env: "prod", key: KEY, beforeRunId: "x".repeat(101) }],
       ["corp", { kind: "release-before", env: "prod", key: KEY }],
       ["corp", { kind: "daily", env: "prod", key: KEY }],
       ["corp", { kind: "update-before", env: "stg", key: KEY }],
@@ -768,6 +769,22 @@ describe("起動した直後（run がまだ無い）の画面", () => {
     const out = await res.text();
     assert.match(out, /本システムのデプロイ中です/);
     assert.match(out, /次にすること：しばらくおいて押し直してください/);
+  });
+
+  test("run が既にあっても、この実行の prepare が拒否していれば（同じキーで環境の違う要求）拒否を出し、拒否の理由が無ければ理由なしの文", async () => {
+    const docs: Docs = { runs: { [PENDING]: baseDocs.runs[RUN] ?? assert.fail() }, outcomes: { "exec-1": outcome({ outcome: "rejected", rejectReason: "key_conflict" }), "exec-2": outcome({ outcome: "rejected" }), "exec-3": outcome({ outcome: "existing" }) } };
+    const h = harness(docs);
+    assert.match(await (await h.get(`/runs/${PENDING}?exec=exec-1`)).text(), /同じ操作が別の内容で既に受け付けられています/);
+    assert.match(await (await h.get(`/runs/${PENDING}?exec=exec-2`)).text(), /<p>受け付けられませんでした。<\/p>/);
+    assert.match(await (await h.get(`/runs/${PENDING}?exec=exec-3`)).text(), /<h1>毎日の見守り<\/h1>/);
+  });
+
+  test("prepare が既にある run を返していれば（existing）、run の画面へ移す", async () => {
+    const h = harness({ ...baseDocs, outcomes: { "exec-1": outcome({ outcome: "existing" }) } });
+    const run = h.data.run;
+    let calls = 0;
+    Object.assign(h.data, { run: async (id: string) => (id === PENDING && calls++ === 0 ? undefined : run(id === PENDING ? RUN : id)) });
+    assert.equal((await h.get(`/runs/${PENDING}?exec=exec-1`)).headers.get("location"), `/runs/${PENDING}`);
   });
 
   test("prepare の結果の runId がパスと違えば 404", async () => {

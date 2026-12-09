@@ -318,11 +318,17 @@ export function createApp(deps: AppDeps): Hono<Env> {
   app.get("/runs/:runId", async (c) => {
     const runId = c.req.param("runId");
     if (!ID_PATTERN.test(runId)) return page(c, notFoundPage(), 404);
+    const exec = c.req.query("exec");
+    const execId = exec !== undefined && ID_PATTERN.test(exec) ? exec : undefined;
     const p = await data.run(runId);
+    // run があっても拒否を先に見るのは、同じキーで環境だけを変えて送った要求（key_conflict）で、既にある別の run の画面を出さないため
+    if (p !== undefined && execId !== undefined) {
+      const outcome = await data.prepareOutcome(execId);
+      if (outcome?.runId === runId && outcome.outcome === "rejected") return page(c, pendingPage({ kind: "rejected", reason: outcome.rejectReason }));
+    }
     if (p === undefined) {
-      const exec = c.req.query("exec");
-      if (exec === undefined || !ID_PATTERN.test(exec)) return page(c, notFoundPage(), 404);
-      const pending = await pendingOf(runId, exec);
+      if (execId === undefined) return page(c, notFoundPage(), 404);
+      const pending = await pendingOf(runId, execId);
       if (pending === "run") return c.redirect(`/runs/${runId}`, 303);
       return pending === undefined ? page(c, notFoundPage(), 404) : page(c, pendingPage(pending));
     }
