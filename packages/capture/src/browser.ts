@@ -1,3 +1,4 @@
+import { BlockList, isIP } from "node:net";
 import { chromium, devices, type Browser, type BrowserContext, type Request as PwRequest } from "playwright";
 import { FIXED_TIME } from "@vg/shared/capture-input";
 import { VIEWPORTS, type EnvironmentConfig, type SiteConfig, type Viewport } from "@vg/shared/config";
@@ -24,7 +25,7 @@ const TRACKER_HOSTS = [
 ];
 const TRACKER_PATHS = ["/gtag/js", "/gtm.js", "/analytics.js", "/collect", "/g/collect", "/j/collect"];
 
-export type Blocked = { url: string; method: string; kind: "write" | "tracker" | "websocket" };
+export type Blocked = { url: string; method: string; kind: "write" | "tracker" | "websocket" | "internal" | "navigation" };
 
 /** ページごとに入れ替える、止めた通信の記録先。 */
 export type NetLog = { blocked: Blocked[]; aborted: WeakSet<PwRequest> };
@@ -52,6 +53,40 @@ export function isTracker(url: string, block: ShootSite["block"]): boolean {
   }
   return hostMatches(u.hostname, [...TRACKER_HOSTS, ...block.hosts])
     || [...TRACKER_PATHS, ...block.paths].some((p) => u.pathname === p || u.pathname.startsWith(p.endsWith("/") ? p : p + "/"));
+}
+
+const METADATA_HOSTS = new Set(["metadata.google.internal", "metadata"]);
+const subnets = (list: readonly (readonly [string, number, "ipv4" | "ipv6"])[]) => {
+  const b = new BlockList();
+  for (const [net, prefix, family] of list) b.addSubnet(net, prefix, family);
+  return b;
+};
+// IPv4 の規則は IPv4 射影の IPv6（[::ffff:a9fe:a9fe]）にも当たる。10 進・16 進の IPv4 は URL が 169.254.169.254 の形に直す
+const INTERNAL = subnets([
+  ["0.0.0.0", 8, "ipv4"], ["10.0.0.0", 8, "ipv4"], ["169.254.0.0", 16, "ipv4"], ["172.16.0.0", 12, "ipv4"], ["192.168.0.0", 16, "ipv4"],
+  ["::", 128, "ipv6"], ["fe80::", 10, "ipv6"], ["fc00::", 7, "ipv6"],
+]);
+const LOOPBACK = subnets([["127.0.0.0", 8, "ipv4"], ["::1", 128, "ipv6"]]);
+
+const isLoopbackHost = (host: string) => {
+  const ip = host.replace(/^\[(.*)\]$/, "$1");
+  const family = isIP(ip);
+  return host === "localhost" || host.endsWith(".localhost") || (family !== 0 && LOOPBACK.check(ip, family === 4 ? "ipv4" : "ipv6"));
+};
+
+/**
+ * メタデータサーバー・リンクローカル・プライベート・ループバックの宛先か。名前で引くのはメタデータサーバーと localhost だけで、
+ * 名前の解決の結果（DNS リバインディング）は route から見えないので扱わない。
+ * allowLoopback は、撮るサイトそのものが手元（localhost）にあるときに、手元の別のポートの通信を通すため
+ */
+export function isInternalUrl(url: string, allowLoopback: boolean): boolean {
+  if (!URL.canParse(url)) return false;
+  const host = new URL(url).hostname.replace(/\.$/, "");
+  if (METADATA_HOSTS.has(host)) return true;
+  if (isLoopbackHost(host)) return !allowLoopback;
+  const ip = host.replace(/^\[(.*)\]$/, "$1");
+  const family = isIP(ip);
+  return family !== 0 && INTERNAL.check(ip, family === 4 ? "ipv4" : "ipv6");
 }
 
 function isMainDocument(request: PwRequest): boolean {
@@ -95,6 +130,7 @@ export async function newContext(
   });
   const log: NetLog = { blocked: [], aborted: new WeakSet() };
   const baseOrigin = new URL(site.baseUrl).origin;
+  const allowLoopback = isLoopbackHost(new URL(site.baseUrl).hostname);
   let loginTarget: URL | null = null;
   const gate: Gate = {
     openLogin(url) {
@@ -117,9 +153,21 @@ export async function newContext(
     const method = request.method();
     const url = request.url();
     const entry = { method, url: listUrl(url) };
+    // 本文を別の origin へ移すのを止めるのは、移った先で同じ origin の fetch としてメタデータサーバーに届かせない（DNS リバインディング）ため。
+    // goto の転送の先は route を通らないので、転送で移ったページはこれまでどおり off_origin になる。
+    // 本文の遷移を blockedbyclient で止めないのは、Chromium がエラーページに切り替え、撮るページの文書が消えるため（aborted は切り替えない）
+    const mainDocument = isMainDocument(request);
+    const guard = isInternalUrl(url, allowLoopback) ? "internal" : mainDocument && URL.canParse(url) && new URL(url).origin !== baseOrigin ? "navigation" : null;
+    if (guard !== null) {
+      log.blocked.push({ url, method, kind: guard });
+      log.aborted.add(request);
+      await route.abort(mainDocument ? "aborted" : "blockedbyclient").catch(() => {});
+      opts.onRequest?.({ ...entry, decision: "blocked", reason: guard });
+      return;
+    }
     // 解析タグの一覧は、撮るページの本文の文書には当てない（/collect のような名前の固定ページを撮れるように）。iframe の文書には当てる。
     // メソッドで分けずに先に当てるのは、block に書いた第一者の計測の POST を「注意あり」の write にしないため
-    const kind = !isMainDocument(request) && isTracker(url, site.block) ? "tracker" : method === "GET" || method === "HEAD" ? null : "write";
+    const kind = !mainDocument && isTracker(url, site.block) ? "tracker" : method === "GET" || method === "HEAD" ? null : "write";
     if (kind === "write" && method === "POST") {
       if (isLoginTarget(url)) {
         opts.onRequest?.({ ...entry, decision: "allowed", reason: "login" });

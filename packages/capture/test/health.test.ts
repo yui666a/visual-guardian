@@ -18,15 +18,19 @@ const http = (url: string, resourceType: string, status: number, method = "GET")
 const failed = (url: string, resourceType: string, errorText = "net::ERR_CONNECTION_REFUSED"): FailedResource => ({ cause: "request_failed", method: "GET", url, resourceType, errorText });
 const issuesOf = (failedList: FailedResource[], blocked: Blocked[] = []) => healthIssues({ failed: failedList, blocked }, site);
 
-test("止めた書き込みと WebSocket は原因になり、解析タグ・block で止めたものはならない", () => {
+test("止めた書き込み・WebSocket・内部の宛先・別のサイトへの移動は原因になり、解析タグ・block で止めたものはならない", () => {
   const blocked: Blocked[] = [
     { url: `${BASE}form`, method: "POST", kind: "write" },
     { url: "wss://www.example.com/ws", method: "WEBSOCKET", kind: "websocket" },
     { url: "https://www.google-analytics.com/g/collect", method: "POST", kind: "tracker" },
+    { url: "http://169.254.169.254/computeMetadata/v1/", method: "GET", kind: "internal" },
+    { url: "https://other.example.net/", method: "GET", kind: "navigation" },
   ];
   assert.deepEqual(issuesOf([], blocked), [
     { cause: "blocked", reason: "write", method: "POST", url: `${BASE}form` },
     { cause: "blocked", reason: "websocket", method: "WEBSOCKET", url: "wss://www.example.com/ws" },
+    { cause: "blocked", reason: "internal", method: "GET", url: "http://169.254.169.254/computeMetadata/v1/" },
+    { cause: "blocked", reason: "navigation", method: "GET", url: "https://other.example.net/" },
   ]);
 });
 
