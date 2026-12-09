@@ -544,5 +544,5 @@ test("ERROR のログに出すのは、workflow_error と、後始末・取り�
 
 test("Workflows が予約している env を変数名に使わない", () => {
   // 予約語は公式に一覧が無いので、デプロイの構文検査で拒まれた名前をここで止める
-  assert.doesNotMatch(source, /^\s+- env:/m);
+  assert.doesNotMatch(source, /^\s+(- env:|(as|result|value): env\s*$)/m);
 });
