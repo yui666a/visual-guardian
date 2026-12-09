@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { type SpawnSyncReturns, spawnSync } from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -140,6 +140,58 @@ test("Terraform の override ファイルがあれば、git が無視してい�
   assert.equal(r.status, 1);
   assert.match(r.stderr, /backend_override\.tf/);
   assert.deepEqual(fsCalls(r), []);
+});
+
+test("git が無視している設定の YAML があれば、どのモードでも設定を組み立てる前・ロックを取る前に、ファイルと複製の節を出して止める", () => {
+  for (const mode of [[], ["--config-only"], ["--infra-only"]]) {
+    for (const file of ["config/sites/a.yaml", "config/sites/sub/b.yml"]) {
+      const r = deploy(mode, { STUB_IGNORED: `config/trial-log.md\n${file}\n` });
+      assert.equal(r.status, 1, `${mode} ${file}`);
+      assert.ok(r.stderr.includes(file), r.stderr);
+      assert.ok(!r.stderr.includes("trial-log.md"), r.stderr);
+      assert.match(r.stderr, /運用する組織の複製/);
+      assert.equal(indexOf(r, "pnpm vg config build"), -1);
+      assert.deepEqual(fsCalls(r), []);
+    }
+    const listed = deploy(mode, {});
+    const ls = listed.log.findIndex((l) => l.startsWith("git ") && l.includes(" ls-files "));
+    assert.ok(ls >= 0 && ls < indexOf(listed, "pnpm vg config build"), `${mode}`);
+  }
+});
+
+test("git が無視しているのが YAML 以外だけなら止めず、git ls-files が失敗したら止める", () => {
+  const other = deploy([], { STUB_IGNORED: "config/trial-log.md\nconfig/sites/.DS_Store\n", STUB_ACTIVE: "old" });
+  assert.equal(other.status, 0, other.stderr);
+  const failed = deploy([], { STUB_LS_FILES_FAIL: "1" });
+  assert.notEqual(failed.status, 0);
+  assert.equal(indexOf(failed, "pnpm vg config build"), -1);
+  assert.deepEqual(fsCalls(failed), []);
+});
+
+test("無視された設定の確認は、本物の git で、無視された YAML（サブディレクトリ・非 ASCII・引用符を含む名前）だけを拾い、追跡しているものと YAML 以外を拾わない", () => {
+  const line = readFileSync(join(SCRIPTS, "deploy.sh"), "utf8")
+    .split("\n")
+    .find((l) => l.startsWith("ignored=$("));
+  assert.ok(line);
+  const repo = mkdtempSync(join(tmpdir(), "vg-ignored-"));
+  const home = mkdtempSync(join(tmpdir(), "vg-ignored-home-"));
+  const env = { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: home, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+  const git = (...args: string[]) => {
+    const r = spawnSync("git", args, { cwd: repo, encoding: "utf8", env });
+    assert.equal(r.status, 0, r.stderr);
+  };
+  git("init", "-q");
+  copyFileSync(join(SCRIPTS, "..", ".gitignore"), join(repo, ".gitignore"));
+  mkdirSync(join(repo, "config", "sites", "sub"), { recursive: true });
+  const picked = ["config/sites/a.yaml", "config/sites/sub/b.yml", "config/mattermost-users.yaml", "config/sites/あ.yaml", 'config/sites/a"b.yaml'];
+  for (const f of [...picked, "config/sites/.DS_Store", "config/trial-log.md", "config/sites/example.yaml", "config/sites/c.yaml"]) writeFileSync(join(repo, f), "");
+  git("add", "config/sites/example.yaml");
+  git("add", "-f", "config/sites/c.yaml");
+  for (const extra of [{}, { GIT_GLOB_PATHSPECS: "1" }, { GIT_LITERAL_PATHSPECS: "1" }] as Record<string, string>[]) {
+    const r: SpawnSyncReturns<string> = spawnSync("bash", ["-c", `set -euo pipefail\n${line}\nprintf '%s' "$ignored"`], { cwd: repo, encoding: "utf8", env: { ...env, ...extra } });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(r.stdout.split("\n").sort(), [...picked].sort(), JSON.stringify(extra));
+  }
 });
 
 test("設定に誤りがあれば（vg config build の失敗）、ロックを取る前に止める", () => {

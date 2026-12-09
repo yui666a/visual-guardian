@@ -103,6 +103,11 @@ done
 # 同じ理由で、シェルに残った Terraform の環境変数（別の workspace・state・変数・引数を読ませる）も止める
 tf_env=$(env | sed -nE 's/^(TF_VAR_[^=]*|TF_CLI_ARGS[^=]*|TF_WORKSPACE|TF_DATA_DIR|TF_CLI_CONFIG_FILE)=.*/\1/p' | tr '\n' ' ')
 [[ -z $tf_env ]] || die "環境変数 ${tf_env}があります。Terraform だけが読むので、unset してから実行してください"
+# 上の git status で済ませないのは、無視されたファイルを出さず、git add -f を付け忘れたサイト設定や古い clone に残った設定がレビューを経ずにデプロイされるため。
+# -z にするのは、特殊な文字の名前が引用符でくくられて拡張子の grep をすり抜けないため。glob の pathspec にしないのは、GIT_*_PATHSPECS で * の意味が変わるため
+ignored=$(git ls-files -z --others --ignored --exclude-standard -- config/ | tr '\0' '\n' | { grep -E '\.ya?ml$' || [[ $? == 1 ]]; })
+[[ -z $ignored ]] || die "git が無視している設定ファイルがあります: ${ignored//$'\n'/ }
+運用する組織の複製で git add -f して PR でレビューしてから実行してください（docs/runbook.md の「運用する組織の複製」）"
 tmp=$(mktemp -d)
 token=
 docker_logged_in=0

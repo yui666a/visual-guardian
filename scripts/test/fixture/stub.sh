@@ -21,6 +21,10 @@ case $cmd in
     case $1 in
       rev-parse) [[ $2 == HEAD || $2 == --short=12 ]] && echo "${STUB_HEAD:-c0ffee}" || echo c0ffee ;;
       status) printf '%s' "${STUB_DIRTY:-}" ;;
+      ls-files)
+        [[ -z ${STUB_LS_FILES_FAIL:-} ]] || exit 128
+        printf '%s' "${STUB_IGNORED:-}" | tr '\n' '\0'
+        ;;
     esac
     ;;
   uuidgen) echo ABCDEF-0001 ;;
