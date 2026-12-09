@@ -476,7 +476,7 @@ P3 の結果画面を入れた後に行います。基準画像が無いあい�
 
 途絶のアラートポリシーを変える apply（`alert_emails` の変更、upstream の取り込みなど）の後は、次に 1 点書かれるまで途絶の条件が成り立ちません。同じ apply で片方の書き忘れにより `vg-check-daily` が止まると気づけないので、そうした apply の後は `vg-check-daily` の `state` を確かめます。
 
-デプロイ担当を替えるときと、端末を作り直して `terraform.tfvars` を例から写したときも、`daily_paused`・`check_daily_paused`・`alert_emails`・`budget` に今の 2 名と同じ値を書きます。例のままでは既定の `true` になり、動かしている Scheduler が次のデプロイで止まります（`budget` は既定の USD に戻り、請求先アカウントの通貨と違えば apply が予算で止まります）。
+デプロイ担当を替えるときと、端末を作り直して `terraform.tfvars` を例から写したときも、`daily_paused`・`check_daily_paused`・`alert_emails`・`billing_account`・`budget` に今の 2 名と同じ値を書きます。例のままでは既定の `true` になり、動かしている Scheduler が次のデプロイで止まります（`budget` は既定の USD に戻り、請求先アカウントの通貨と違えば apply が予算で止まります）。
 
 ### Scheduler を止めて試し、再開する
 
@@ -669,7 +669,7 @@ gcloud logging read 'protoPayload.serviceName="secretmanager.googleapis.com"' --
 
 ### デプロイ担当を替える
 
-1. 2 名とも、手元の `infra/terraform.tfvars` の `deployers` を新しい顔ぶれに替えます。片方だけ替えると、もう 1 人のデプロイで外した人の権限が付け直されます。新しい担当の tfvars には、`daily_paused`・`check_daily_paused`・`alert_emails`・`budget` に今の担当と同じ値を書きます。外した人の個人のアドレスが `alert_emails` にあれば、「通知の先を替える」で替えます。`create_project = false` の環境では、`gcloud billing projects describe` でプロジェクトの請求先が `billing_account` と同じかも確かめます（付け替えられると、予算は一度も鳴りません）。
+1. 2 名とも、手元の `infra/terraform.tfvars` の `deployers` を新しい顔ぶれに替えます。片方だけ替えると、もう 1 人のデプロイで外した人の権限が付け直されます。新しい担当の tfvars には、`daily_paused`・`check_daily_paused`・`alert_emails`・`billing_account`・`budget` に今の担当と同じ値を書きます。外した人の個人のアドレスが `alert_emails` にあれば、「通知の先を替える」で替えます。`create_project = false` の環境では、`gcloud billing projects describe` でプロジェクトの請求先が `billing_account` と同じかも確かめます（付け替えられると、予算は一度も鳴りません）。
 2. `scripts/deploy.sh --infra-only` で反映します。
 3. 外した人が `vg-tf-admin` を借りられないことと、どの SA にも利用者が作った鍵と知らない主体への付与（`serviceAccountTokenCreator`・`serviceAccountUser`）が無いことを確かめます（owner を借りていたあいだは、全ての SA の鍵を作り、借りる権限を付けられたため）。
 
