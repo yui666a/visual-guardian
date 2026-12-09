@@ -267,13 +267,15 @@ test("Basic 認証の環境では、シークレットを baseUrl の origin で
   // 安定を確かめるためにページを開き直すので、POST はページを開いた回数だけ届く。401 を受けて送り直した認証の無い要求は無い
   const posts = basicSeen.filter((s) => s.path === "/basic-post").map((s) => s.authorization);
   assert.ok(posts.length > 0 && posts.every((a) => a === basic), `許した POST は 401 を待たずに認証を付けて届く: ${JSON.stringify(posts)}`);
-  assert.ok(basicSeen.filter((s) => s.path === "/basic-other.png").every((s) => s.authorization === null), "別の origin には送らない");
+  const other = basicSeen.filter((s) => s.path === "/basic-other.png");
+  assert.ok(other.length > 0 && other.every((s) => s.authorization === null), `別の origin には送らない: ${JSON.stringify(other)}`);
 });
 
 test("Basic 認証のシークレットが読めない・vg-origin が合わない・口が無いときは、何も書かずに basic_auth_failed を返し、値をログに出さない", async (t) => {
   const cases: [string, Partial<CaptureJobArgs>][] = [
     ["vg-origin が合わない", { secrets: fakeSecrets(Result.fail({ kind: "origin_mismatch", name: "vg-t-prod-basic" })).secrets }],
     ["読めない", { secrets: fakeSecrets(Result.fail({ kind: "unreadable", name: "vg-t-prod-basic" })).secrets }],
+    ["値の形が違う", { secrets: fakeSecrets(Result.fail({ kind: "invalid_value", name: "vg-t-prod-basic" })).secrets }],
     ["口が無い", {}],
   ];
   for (const [name, extra] of cases) {

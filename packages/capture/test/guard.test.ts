@@ -61,6 +61,16 @@ const PAGES = {
   "/e599": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(599); r.end(); },
   "/e600": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(600); r.end(); },
   "/odd-status.html": (_q: IncomingMessage, r: ServerResponse) => html(r, `<img src="/odd.png"><script>fetch("/e599"); fetch("/e600")</script>`),
+  // 別の origin から埋め込まれ、クエリの to に、許したパスへの POST とログインの送信先への POST を送る
+  "/xorigin-post.html": (q: IncomingMessage, r: ServerResponse) => {
+    const to = new URL(q.url ?? "/", "http://x").searchParams.get("to") ?? "";
+    html(r, `<script>
+      Promise.all([
+        fetch(${JSON.stringify(to)} + "ajax", { method: "POST", mode: "no-cors", credentials: "omit", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "action=search" }).catch(() => {}),
+        fetch(${JSON.stringify(to)} + "session", { method: "POST", mode: "no-cors", body: "user=a&password=p" }).catch(() => {}),
+      ]).then(() => parent.postMessage("sent", "*"));
+    </script>`);
+  },
   // 読み込みの後に、ページの JS がトップレベルを別の origin（127.0.0.1）へ移そうとする
   "/jump.html": (_q: IncomingMessage, r: ServerResponse) => html(r, `<h1>jump</h1><script>
     addEventListener("load", () => { location.href = location.href.replace("localhost", "127.0.0.1").replace("/jump.html", "/jumped"); });
@@ -193,6 +203,18 @@ test("許した POST の送信が接続の失敗で終わると、ページに�
 await fetch(r === "failed" ? "/whoami" : "/sink");`);
   assert.deepEqual(got.map((g) => g.path), ["/whoami"], "ページの fetch は失敗で返る");
   assert.deepEqual(entries.filter((e) => e.method === "POST").map((e) => [e.decision, e.reason]), [["allowed", "allow_post"]]);
+});
+
+test("別の origin から埋め込まれたフレームが出した POST は、許したパスとログインの送信先でも通さない", async () => {
+  const cross = new URL(`/xorigin-post.html?to=${encodeURIComponent(fx.baseUrl)}`, fx.baseUrl.replace("localhost", "127.0.0.1")).href;
+  const { got, entries } = await during(`await new Promise((r) => {
+    addEventListener("message", r, { once: true });
+    const f = document.createElement("iframe"); f.src = ${JSON.stringify(cross)}; document.body.append(f);
+  });`, { login: "/session" });
+  assert.deepEqual(got, []);
+  assert.deepEqual(entries.filter((e) => e.method === "POST").map((e) => [new URL(e.url).pathname, e.decision, e.reason]).sort(), [
+    ["/ajax", "blocked", "write"], ["/session", "blocked", "write"],
+  ]);
 });
 
 test("許可したパスやログインの送信先でも、POST 以外の書き込みと、UTF-8 として読めない本文は届かない", async () => {
