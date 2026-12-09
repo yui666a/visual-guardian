@@ -1,7 +1,7 @@
 import { Result } from "@praha/byethrow";
 import { decisionTargetKey, latestDecisions, type DecisionRow } from "./approvals.ts";
 import type { Env } from "./config.ts";
-import type { Decision, Deployment, DeploymentGuard, FailedCondition, Run, RunSummary, Timestamp } from "./models.ts";
+import type { Decision, Deployment, DeploymentGuard, FailedCondition, Run, RunSummary, Timestamp, UnconfirmedReason } from "./models.ts";
 
 // ---- 組の条件（計画 2.3、spec §5.1） ----
 
@@ -48,6 +48,54 @@ export function pairCondition(after: AfterTarget, before: BeforeDocs, latest: La
   if (Result.isFailure(r)) return r;
   if (after.kind === "release-after" && before.run?.stgVersionBefore === after.releaseId) return Result.fail("same_version");
   return Result.succeed();
+}
+
+/** 満たさなかった組の条件の文言（計画 3.1。画面と拒否の投稿で使う） */
+export const FAILED_CONDITION_TEXT = {
+  site_env_mismatch: "サイト・環境が違う",
+  kind_mismatch: "種類が対にならない",
+  not_found: "指定した「前」が無い",
+  before_failed: "「前」が撮影できなかった・受け付けられなかった",
+  not_finished: "「前」がまだ撮影中",
+  failed_shards: "撮影できなかった部分がある",
+  expired: "期限切れ",
+  config_mismatch: "設定の違い",
+  digest_mismatch: "イメージの違い",
+  same_version: "「前」を撮ったときに STG に今回の版が既に入っていた",
+  deployed_since_before: "撮った後に本番に別の版が出た「前」",
+} as const satisfies Record<FailedCondition, string>;
+
+// ---- 同じ「前」で撮り直す（計画 2.3） ----
+
+export type RetakeAfter = Pick<Run, "kind" | "state" | "siteIds" | "env" | "imageDigest">;
+export type RetakeSummary = Pick<RunSummary, "failedShards"> & Readonly<{ needsDecision: Pick<RunSummary["needsDecision"], "unconfirmed"> }>;
+/** 画面が読んだ今のサイト設定。missing はサイトが設定に無いとき */
+export type SiteConfigNow = Readonly<{ kind: "ok"; configHash: string } | { kind: "unreadable" } | { kind: "missing" }>;
+export type RetakeOffer = Readonly<{ kind: "none" } | { kind: "offer" } | { kind: "unreadable" } | { kind: "blocked"; condition: FailedCondition }>;
+
+/**
+ * 「同じ『前』で撮り直す」を出すか。reasons は確認できなかった結果の理由（読めた結果だけ）で、無い ID は no_before でないとして扱う
+ * （読めなかった結果でボタンを消さないため）。「前」の条件は今の設定と時計で確かめ直す
+ */
+export function retakeOffer(
+  after: RetakeAfter,
+  config: SiteConfigNow,
+  summary: RetakeSummary | undefined,
+  reasons: ReadonlyMap<string, UnconfirmedReason | undefined>,
+  before: BeforeDocs | "unreadable",
+  latest: LatestDeployment,
+  now: Date,
+): RetakeOffer {
+  const [siteId, ...others] = after.siteIds;
+  if ((after.kind !== "update-after" && after.kind !== "release-after") || (after.state !== "finalized" && after.state !== "notified")) return { kind: "none" };
+  if (siteId === undefined || others.length > 0 || summary === undefined) return { kind: "none" };
+  const { failedShards } = summary;
+  const { unconfirmed } = summary.needsDecision;
+  if (failedShards.length === 0 && unconfirmed.every((id) => reasons.get(id) === "no_before")) return { kind: "none" };
+  if (config.kind === "unreadable" || before === "unreadable") return { kind: "unreadable" };
+  if (config.kind === "missing") return { kind: "blocked", condition: "config_mismatch" };
+  const r = beforeCondition({ kind: after.kind, siteId, env: after.env, configHash: config.configHash, imageDigest: after.imageDigest }, before, latest, now);
+  return Result.isFailure(r) ? { kind: "blocked", condition: r.error } : { kind: "offer" };
 }
 
 // ---- 結果の状態（計画 2.5・3.1「結果の状態」） ----

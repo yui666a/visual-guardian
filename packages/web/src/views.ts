@@ -5,6 +5,7 @@ import {
 } from "@vg/shared/models";
 import { COMMENT_MAX_CODE_POINTS, decisionTargetKey, latestDecisions, touchesBaseline, WAIVABLE_RUN_KINDS, WAIVABLE_RUN_STATES, type BaselineKeptReason } from "@vg/shared/approvals";
 import { isCandidateSelector } from "@vg/shared/manifest";
+import { FAILED_CONDITION_TEXT } from "@vg/shared/release";
 import { countable } from "@vg/shared/store";
 import { html } from "hono/html";
 import { expiresAtOf, type ApprovalRow, type BucketName, type ResultRow, type ResultView, type RunPage, type RunRow, type ShardView } from "./data.ts";
@@ -34,19 +35,6 @@ export const REJECT_TEXT = {
   unknown_target: { text: "このサイト・環境ではこのチェックを使えません", next: "サイト・環境を選び直してください（WP は更新前後チェックを使います）" },
 } as const satisfies Record<RejectReason, { text: string; next: string }>;
 
-export const FAILED_CONDITION_TEXT = {
-  site_env_mismatch: "サイト・環境が違う",
-  kind_mismatch: "種類が対にならない",
-  not_found: "指定した「前」が無い",
-  before_failed: "「前」が撮影できなかった・受け付けられなかった",
-  not_finished: "「前」がまだ撮影中",
-  failed_shards: "撮影できなかった部分がある",
-  expired: "期限切れ",
-  config_mismatch: "設定の違い",
-  digest_mismatch: "イメージの違い",
-  same_version: "「前」を撮ったときに STG に今回の版が既に入っていた",
-  deployed_since_before: "撮った後に本番に別の版が出た「前」",
-} as const satisfies Record<FailedCondition, string>;
 
 const FAILED_CONDITION_NEXT: Partial<Record<FailedCondition, string>> = {
   same_version: "入力の誤りなら、同じ「前」で正しい SHA を入れて押し直してください。入力が正しければ、STG を前の版に戻して「デプロイ前を撮る」から行ってください",
