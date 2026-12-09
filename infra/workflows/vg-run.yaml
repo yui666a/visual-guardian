@@ -740,7 +740,7 @@ validate_input:
           - kind: ${map.get(input, "kind")}
           - siteId: ${map.get(input, "siteId")}
           - siteIds: ${map.get(input, "siteIds")}
-          - env: ${map.get(input, "env")}
+          - envName: ${map.get(input, "env")}
           - key: ${map.get(input, "idempotencyKey")}
           - triggeredBy: ${map.get(input, "triggeredBy")}
           - runId: null
@@ -829,22 +829,22 @@ validate_input:
                   - separator: ","
     - envValue:
         switch:
-          - condition: ${env == null}
+          - condition: ${envName == null}
             next: keyValue
-          - condition: ${get_type(env) != "string"}
+          - condition: ${get_type(envName) != "string"}
             raise:
               code: invalid_input
               message: env は文字列にしてください
-          - condition: ${not(env in ["prod", "stg"])}
+          - condition: ${not(envName in ["prod", "stg"])}
             raise:
               code: invalid_input
-              message: '${"env は prod か stg にしてください: " + env}'
-          - condition: ${kind == "daily" and env != "prod"}
+              message: '${"env は prod か stg にしてください: " + envName}'
+          - condition: ${kind == "daily" and envName != "prod"}
             raise:
               code: invalid_input
               message: daily は env prod だけを受け付けます
           # 本番で撮った release-after が判定の集計に混ざらないため（計画 2.1-1）
-          - condition: ${(kind == "release-before" or kind == "release-after") and env != "stg"}
+          - condition: ${(kind == "release-before" or kind == "release-after") and envName != "stg"}
             raise:
               code: invalid_input
               message: release-before と release-after は env stg だけを受け付けます
@@ -918,9 +918,9 @@ validate_input:
         switch:
           - condition: ${kind != "unlock"}
             next: buildRunId
-          - condition: ${map.get(input, "runId") != null and siteIds == null and env == null}
+          - condition: ${map.get(input, "runId") != null and siteIds == null and envName == null}
             next: buildRunId
-          - condition: ${map.get(input, "runId") == null and siteIds != null and env != null}
+          - condition: ${map.get(input, "runId") == null and siteIds != null and envName != null}
             next: buildRunId
     - badUnlockTarget:
         raise:
@@ -954,7 +954,7 @@ validate_input:
           kind: ${kind}
           siteId: ${siteId}
           sites: ${sites}
-          env: ${env}
+          env: ${envName}
           runId: ${runId}
           triggeredBy: ${triggeredBy}
           releaseId: ${map.get(input, "releaseId")}
