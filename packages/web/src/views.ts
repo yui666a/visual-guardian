@@ -500,8 +500,8 @@ ${input.extra ?? ""}`;
   const body = (() => {
     switch (run.state) {
       case "active":
-        // 種類ごとの表示が撮影中を出すときは重ねて出さない
-        return input.extra ? "" : html`<p>撮影中です。</p>`;
+        // update-before は種類ごとの表示（extra）が「終わるまで更新しない」を添えて撮影中を出すので、重ねて出さない
+        return run.kind === "update-before" && input.extra ? "" : html`<p>撮影中です。</p>`;
       case "rejected":
         return rejectBlock(run, input.versions ?? {});
       case "failed":
