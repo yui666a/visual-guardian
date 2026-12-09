@@ -227,7 +227,7 @@ test("アラートにする event と生存の event は、コードがログを
 test("ログ一致のアラートは、全ての宛先に 5 分おきまで通知し、30 分で閉じ、開いたときだけ通知する。説明に外から来る値を差し込まない", () => {
   const src = tf("monitoring.tf");
   const policy = block(src, 'resource "google_monitoring_alert_policy" "log_match"');
-  assert.match(policy, /for_each\s*=\s*local\.log_alerts/);
+  assert.match(policy, /^\s*for_each\s*=\s*local\.log_alerts$/m);
   assert.match(policy, /filter\s*=\s*each\.value/);
   assert.match(policy, /notification_rate_limit \{\s*period\s*=\s*"300s"\s*\}/);
   assert.match(policy, /auto_close\s*=\s*"1800s"/);
@@ -284,6 +284,8 @@ test("予算はこのプロジェクトだけに限り、変数 budget の金額
   assert.match(budget, /units\s*=\s*tostring\(var\.budget\.units\)/);
   assert.deepEqual([...budget.matchAll(/threshold_percent\s*=\s*([0-9.]+)/g)].map((m) => Number(m[1])), [0.5, 0.9, 1]);
   assert.doesNotMatch(budget, /^\s*disable_default_iam_recipients\s*=/m);
+  // 月の実際の支出で数える（既定の CURRENT_SPEND と月）ことを変えない
+  assert.doesNotMatch(budget, /^\s*(spend_basis|calendar_period)\s*=|custom_period/m);
 });
 
 test("alert_emails は既定を持たず null を受け付けず、1〜5 件のメールの形だけを通す。budget は既定が USD 50、billing_account は常に検証する", () => {
@@ -291,8 +293,7 @@ test("alert_emails は既定を持たず null を受け付けず、1〜5 件の�
   const emails = block(variables, 'variable "alert_emails"');
   assert.doesNotMatch(emails, /^\s*default\s*=/m);
   assert.match(emails, /nullable\s*=\s*false/);
-  assert.match(emails, /length\(var\.alert_emails\) >= 1 && length\(var\.alert_emails\) <= 5 && alltrue\(\[for e in var\.alert_emails : can\(regex\(/);
-  const condition = /can\(regex\("(.*)", e\)\)/.exec(emails);
+  const condition = /^\s*condition\s*=\s*length\(var\.alert_emails\) >= 1 && length\(var\.alert_emails\) <= 5 && alltrue\(\[for e in var\.alert_emails : can\(regex\("(.*)", e\)\)\]\)$/m.exec(emails);
   assert.ok(condition);
   const source = condition[1].replaceAll("\\\\", "\\");
   assert.doesNotMatch(source, /\\[sSdDwWbB]/, "JavaScript と RE2 で意味が違う文字クラスを使わない");
