@@ -321,13 +321,15 @@ emulatorTest("befores はそのサイト・環境・種類の「前」を新し�
   assert.deepEqual((await data(db).befores("update-before", "corp", "prod", 2)).map((r) => r.id), ["b2"]);
 });
 
-emulatorTest("beforeDocs は run と集計を読み、無ければ undefined、形が崩れていれば malformed", async (db) => {
+emulatorTest("beforeDocs は run と集計を読み、無ければ undefined、形が崩れていれば malformed（集計は failedShards が読めれば件数を省いて読む）", async (db) => {
   await seed(db, { "runs/ok": runDoc({ kind: "update-before" }), "runSummaries/ok": summaryDoc(), "runs/bad": { kind: "update-before" }, "runSummaries/bad": { failedShards: "x" } });
   const ok = await data(db).beforeDocs("ok");
   assert.equal(typeof ok.run === "object" && ok.run.kind, "update-before");
   assert.deepEqual(typeof ok.summary === "object" && ok.summary.failedShards, []);
   assert.deepEqual(await data(db).beforeDocs("bad"), { run: "malformed", summary: "malformed" });
   assert.deepEqual(await data(db).beforeDocs("none"), { run: undefined, summary: undefined });
+  await seed(db, { "runs/old": runDoc({ kind: "update-before" }), "runSummaries/old": { failedShards: [], perSite: "古い形" } });
+  assert.deepEqual((await data(db).beforeDocs("old")).summary, { failedShards: [] });
 });
 
 emulatorTest("afterRunsOf はその「前」を比較元にした run の種類と状態を返す", async (db) => {

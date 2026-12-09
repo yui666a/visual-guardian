@@ -148,8 +148,11 @@ function fakeData(docs: Docs, opts: Readonly<{ failSite?: string; sites?: readon
       const d = docs.runs[id];
       if (d === undefined) return { run: undefined, summary: undefined };
       const run = runViewSchema.safeParse(d.run);
-      const summary = d.summary === undefined ? undefined : summaryViewSchema.safeParse(d.summary);
-      return { run: run.success ? run.data : "malformed", summary: summary === undefined ? undefined : summary.success ? summary.data : "malformed" };
+      // 本物と同じく、組の条件に使う failedShards だけを厳しく読む
+      const fs = d.summary?.["failedShards"];
+      const perSite = summaryViewSchema.safeParse(d.summary).data?.perSite;
+      const summary = d.summary === undefined ? undefined : Array.isArray(fs) ? { failedShards: fs.map(String), ...(perSite === undefined ? {} : { perSite }) } : "malformed";
+      return { run: run.success ? run.data : "malformed", summary };
     },
     afterRunsOf: async (beforeRunId) => {
       reads.push(`afterRunsOf ${beforeRunId}`);
@@ -891,7 +894,7 @@ describe("更新前後チェックの画面", () => {
       },
     };
     const { out } = await open(docs);
-    const notices = [...out.matchAll(/value="(b\d)" required(?: checked)?>[^<]*<\/label>(<br><span class="warn">([^<]+)<\/span>)?/g)].map((m) => [m[1], m[3]]);
+    const notices = [...out.matchAll(/value="(b\d)" required(?: checked)?(?: aria-describedby="notice-\1")?>[^<]*<\/label>(<br><span class="warn" id="notice-\1">([^<]+)<\/span>)?/g)].map((m) => [m[1], m[3]]);
     assert.deepEqual(notices, [["b3", undefined], ["b2", undefined], ["b1", "この「前」は既に別の更新の比較に使われています。間の更新で起きた変化を見逃すおそれがあります"]]);
   });
 
@@ -899,8 +902,8 @@ describe("更新前後チェックの画面", () => {
     const docs: Docs = { runs: { b1: before(3), b2: before(2), a1: after("b1"), a2: after("b2") } };
     const { out } = await open(docs, "&before=b1&retake=1");
     assert.deepEqual(checked(out), ["b1"]);
-    assert.match(out, /value="b1" required checked>[^<]*<\/label><br><span class="warn">撮り直しなら問題ありません。別の更新の後なら「更新前を撮る」から<\/span>/);
-    assert.match(out, /value="b2" required>[^<]*<\/label><br><span class="warn">この「前」は既に別の更新の比較に使われています/);
+    assert.match(out, /value="b1" required checked aria-describedby="notice-b1">[^<]*<\/label><br><span class="warn" id="notice-b1">撮り直しなら問題ありません。別の更新の後なら「更新前を撮る」から<\/span>/);
+    assert.match(out, /value="b2" required aria-describedby="notice-b2">[^<]*<\/label><br><span class="warn" id="notice-b2">この「前」は既に別の更新の比較に使われています/);
   });
 
   test("?before の「前」が組にできれば既定にし、組にできない・形が違えば既定を空にして満たさなかった条件を出す", async () => {
@@ -909,9 +912,13 @@ describe("更新前後チェックの画面", () => {
     const expired = (await open(docs, "&before=old")).out;
     assert.deepEqual(checked(expired), []);
     assert.deepEqual(radios(expired), ["b2", "b1"]);
-    assert.match(expired, /指定した「前」は組にできません（満たさなかった条件: 期限切れ）/);
-    assert.match((await open(docs, "&before=a%2Fb")).out, /指定した「前」は組にできません（満たさなかった条件: 指定した「前」が無い）/);
-    assert.match((await open(docs, "&before=gone")).out, /指定した「前」は組にできません（満たさなかった条件: 指定した「前」が無い）/);
+    assert.match(expired, /指定した「前」は組にできません（満たさなかった条件: 期限切れ）。WP は更新済みなので、今から「前」を撮っても比べられません。次の毎日の見守りで確認されます/);
+    for (const q of ["&before=a%2Fb", "&before=gone"]) {
+      const out = (await open(docs, q)).out;
+      assert.match(out, /指定した「前」は組にできません（満たさなかった条件: 指定した「前」が無い）/, q);
+      assert.deepEqual(checked(out), [], q);
+      assert.doesNotMatch(out, /<td>gone<\/td>/, q);
+    }
   });
 
   test("一覧の 10 件の外の「前」を ?before で指定すると、ID で読んで先頭の既定にする", async () => {
@@ -928,7 +935,27 @@ describe("更新前後チェックの画面", () => {
     const { res, out } = await open(docs, "&before=bad");
     assert.equal(res.status, 200);
     assert.match(out, /指定した「前」は組にできません（満たさなかった条件: 「前」が撮影できなかった・受け付けられなかった）/);
-    assert.match(out, /<td>bad<\/td><td colspan="4">読めませんでした<\/td>/);
+    assert.deepEqual(radios(out), ["b1"]);
+  });
+
+  test("撮影中の「前」しか無ければ、撮り直しより先に終わるのを待つよう案内する", async () => {
+    const { out } = await open({ runs: { b1: before(1, { state: "active" }) } });
+    assert.match(out, /組にできる「前」がありません。撮影中の「前」は、終わるのを待ってから開き直してください。更新の前なら/);
+  });
+
+  test("一覧の外の ?before の「前」だけが組にできるときも、フォームを出してそれを既定にし、表には出さない", async () => {
+    const runs: Record<string, ReturnType<typeof before>> = {};
+    for (let i = 0; i < 10; i++) runs[`x${i}`] = before(1 + i, { state: "failed" });
+    runs["ok"] = before(20);
+    const { out } = await open({ runs }, "&before=ok");
+    assert.deepEqual(radios(out), ["ok"]);
+    assert.deepEqual(checked(out), ["ok"]);
+    assert.doesNotMatch(out, /href="\/runs\/ok"/);
+  });
+
+  test("組にできない「前」の行には有効期限を出さない", async () => {
+    const { out } = await open({ runs: { b1: before(1, {}, { failedShards: ["corp_prod"] }) } });
+    assert.match(out, /組にできません（撮影できなかった部分がある）<\/td><td>—<\/td>/);
   });
 
   test("サイト・環境が設定に無ければ 404、設定を読めなければ 503", async () => {

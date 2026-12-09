@@ -49,6 +49,7 @@ export const summaryViewSchema = z.object({
   failedShards: z.array(z.string()),
 });
 export type SummaryView = z.output<typeof summaryViewSchema>;
+const beforeSummarySchema = z.object({ failedShards: z.array(z.string()) });
 
 /** サイトの画像の期限。hasOwn で引くのは、サイト id が constructor などのときに Object.prototype の値を期限として読まないため */
 export const expiresAtOf = (summary: SummaryView | undefined, siteId: string): Timestamp | undefined =>
@@ -152,7 +153,9 @@ export type WebData = Readonly<{
   afterRunsOf(beforeRunId: string): Promise<readonly Readonly<{ kind: string; state: string }>[]>;
 }>;
 
-export type BeforeDocsView = Readonly<{ run: RunView | "malformed" | undefined; summary: SummaryView | "malformed" | undefined }>;
+/** 集計は組の条件に使う failedShards だけを厳しく読み、件数の表示（perSite）は読めなければ省く（prepare と同じ欄で組にできるかを決めるため） */
+export type BeforeSummaryView = Readonly<{ failedShards: readonly string[]; perSite?: SummaryView["perSite"] }>;
+export type BeforeDocsView = Readonly<{ run: RunView | "malformed" | undefined; summary: BeforeSummaryView | "malformed" | undefined }>;
 
 export type Warn = (event: string, fields: Readonly<Record<string, unknown>>) => void;
 
@@ -227,7 +230,9 @@ export function firestoreData(db: Firestore, sites: () => Promise<readonly SiteC
     async beforeDocs(runId) {
       const [runSnap, summarySnap] = await Promise.all([runs.doc(runId).get(), db.collection("runSummaries").doc(runId).get()]);
       const lenient = <T>(schema: z.ZodType<T>, snap: DocumentSnapshot): T | "malformed" | undefined => (snap.exists ? (parseOrWarn(schema, snap, warn) ?? "malformed") : undefined);
-      return { run: lenient(runViewSchema, runSnap), summary: lenient(summaryViewSchema, summarySnap) };
+      const summary = lenient(beforeSummarySchema, summarySnap);
+      const perSite = summarySnap.exists ? z.object({ perSite: z.record(z.string(), countsSchema) }).safeParse(summarySnap.data()).data?.perSite : undefined;
+      return { run: lenient(runViewSchema, runSnap), summary: summary === undefined || summary === "malformed" ? summary : { ...summary, ...(perSite === undefined ? {} : { perSite }) } };
     },
     async afterRunsOf(beforeRunId) {
       const snap = await runs.where("beforeRunId", "==", beforeRunId).select("kind", "state").get();

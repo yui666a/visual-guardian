@@ -5,7 +5,7 @@ import type { FailedCondition, RejectReason } from "@vg/shared/models";
 import { beforeCondition, FAILED_CONDITION_TEXT } from "@vg/shared/release";
 import { html } from "hono/html";
 import type { BeforeDocsView, RunView } from "./data.ts";
-import { ENV_TEXT, layout, REJECT_TEXT, runPath, STATE_TEXT, when } from "./views.ts";
+import { ENV_TEXT, layout, REJECT_TEXT, runPath, STATE_TEXT, updateAfterExpiredNext, when } from "./views.ts";
 
 type Html = ReturnType<typeof html>;
 
@@ -31,6 +31,8 @@ export function pendingPage(p: Pending): Html {
 
 export type BeforeEntry = Readonly<{
   id: string;
+  /** 一覧（そのサイト・環境の新しい順）から来たか。?before で指定した一覧の外の「前」は表に出さない */
+  listed: boolean;
   docs: BeforeDocsView;
   /** その「前」を比較元にした、拒否で終わっていない別の update-after がある */
   usedByOtherAfter: boolean;
@@ -64,8 +66,10 @@ export function updatePairing(site: SiteConfig, env: Env, docs: BeforeDocsView, 
 }
 
 const expiryOf = (run: RunView): string => (run.completedAt === undefined ? "—" : when(Timestamp.fromMillis(run.completedAt.toMillis() + DAY_MS)));
-const unconfirmedOf = (docs: BeforeDocsView, siteId: string): number | undefined =>
-  docs.summary === undefined || docs.summary === "malformed" || !Object.hasOwn(docs.summary.perSite, siteId) ? undefined : docs.summary.perSite[siteId]?.unconfirmed;
+const unconfirmedOf = (docs: BeforeDocsView, siteId: string): number | undefined => {
+  const perSite = docs.summary === undefined || docs.summary === "malformed" ? undefined : docs.summary.perSite;
+  return perSite === undefined || !Object.hasOwn(perSite, siteId) ? undefined : perSite[siteId]?.unconfirmed;
+};
 
 const hidden = (name: string, value: string) => html`<input type="hidden" name="${name}" value="${value}">`;
 
@@ -78,28 +82,32 @@ export function updatePage(input: UpdatePageInput): Html {
   const requestedFailed: FailedCondition | undefined =
     input.requestedInvalid ? "not_found" : input.requested === undefined ? undefined : requested === undefined ? "not_found" : requested.failed;
   const selected = input.requested !== undefined || input.requestedInvalid ? (requestedFailed === undefined ? input.requested : undefined) : pairable[0]?.id;
+  const listed = rows.filter((r) => r.listed);
+  // 撮影中の「前」は終われば組にできるので、撮り直しより待つことを案内する
+  const capturing = listed.some((r) => r.failed === "not_finished");
   const notice = (r: (typeof rows)[number]): string | undefined => (input.retake && r.id === input.requested ? NOTICE_RETAKE : r.usedByOtherAfter ? NOTICE_USED : undefined);
 
   const list = html`<table>
 <thead><tr><th>開始</th><th>状態</th><th>「後」と組にできるか</th><th>有効期限</th><th>確認できなかったページ</th></tr></thead>
 <tbody>
-${rows.map((r) => {
+${listed.map((r) => {
   const run = r.docs.run;
   if (run === undefined || run === "malformed") return html`<tr><td>${r.id}</td><td colspan="4">読めませんでした</td></tr>`;
-  return html`<tr><td><a href="${runPath(r.id)}">${when(run.startedAt)}</a></td><td>${STATE_TEXT[run.state]}</td><td>${r.failed === undefined ? "組にできます" : `組にできません（${FAILED_CONDITION_TEXT[r.failed]}）`}</td><td>${expiryOf(run)}</td><td>${unconfirmedOf(r.docs, site.id) ?? "—"}</td></tr>`;
+  return html`<tr><td><a href="${runPath(r.id)}">${when(run.startedAt)}</a></td><td>${STATE_TEXT[run.state]}</td><td>${r.failed === undefined ? "組にできます" : `組にできません（${FAILED_CONDITION_TEXT[r.failed]}）`}</td><td>${r.failed === undefined ? expiryOf(run) : "—"}</td><td>${unconfirmedOf(r.docs, site.id) ?? "—"}</td></tr>`;
 })}
 </tbody>
 </table>`;
 
   const afterForm = pairable.length === 0
-    ? html`<p class="box warn">組にできる「前」がありません。更新の前なら「更新前を撮る」から撮ってください。</p>`
+    ? html`<p class="warn">組にできる「前」がありません。${capturing ? "撮影中の「前」は、終わるのを待ってから開き直してください。" : ""}更新の前なら「更新前を撮る」から撮ってください。</p>`
     : html`<form method="post" action="${action}">
 ${hidden("kind", "update-after")}${hidden("env", env)}${hidden("key", input.keys.after)}
 <fieldset><legend>組にする「前」</legend>
 ${pairable.map((r) => {
   const run = r.docs.run === "malformed" || r.docs.run === undefined ? undefined : r.docs.run;
   const n = notice(r);
-  return html`<p><label><input type="radio" name="beforeRunId" value="${r.id}" required${r.id === selected ? html` checked` : ""}> ${run === undefined ? r.id : when(run.startedAt)}（${run?.triggeredBy ?? "—"}）</label>${n === undefined ? "" : html`<br><span class="warn">${n}</span>`}</p>`;
+  // 警告をラベルの外に置いて aria-describedby で結ぶのは、ラジオを移ったときにスクリーンリーダーが読むため
+  return html`<p><label><input type="radio" name="beforeRunId" value="${r.id}" required${r.id === selected ? html` checked` : ""}${n === undefined ? "" : html` aria-describedby="notice-${r.id}"`}> ${run === undefined ? r.id : when(run.startedAt)}（${run?.triggeredBy ?? "—"}）</label>${n === undefined ? "" : html`<br><span class="warn" id="notice-${r.id}">${n}</span>`}</p>`;
 })}
 </fieldset>
 <p class="buttons"><button type="submit">更新後を撮って比べる</button></p>
@@ -111,8 +119,8 @@ ${pairable.map((r) => {
 <form method="post" action="${action}">${hidden("kind", "update-before")}${hidden("env", env)}${hidden("key", input.keys.before)}
 <p class="buttons"><button type="submit">更新前を撮る</button></p></form></section>
 <section class="box"><h2>更新後を撮って比べる</h2>
-${requestedFailed === undefined ? "" : html`<p class="warn">指定した「前」は組にできません（満たさなかった条件: ${FAILED_CONDITION_TEXT[requestedFailed]}）</p>`}
+${requestedFailed === undefined ? "" : html`<p class="warn">指定した「前」は組にできません（満たさなかった条件: ${FAILED_CONDITION_TEXT[requestedFailed]}）${requestedFailed === "expired" ? `。${updateAfterExpiredNext(env)}` : ""}</p>`}
 ${afterForm}</section>
 <h2>撮った「前」</h2>
-${rows.length === 0 ? html`<p>まだありません。</p>` : list}`);
+${listed.length === 0 ? html`<p>まだありません。</p>` : list}`);
 }

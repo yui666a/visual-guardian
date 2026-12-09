@@ -390,7 +390,7 @@ function approveEffectText(run: RunRow["run"], status: ResultView["status"] | "b
 }
 
 /** 更新前後チェックの「後」で「前」が期限切れのときは、WP は更新済みで「前」を撮り直せない（§5.1） */
-const updateAfterExpiredNext = (env: Env): string =>
+export const updateAfterExpiredNext = (env: Env): string =>
   env === "prod" ? "WP は更新済みなので、今から「前」を撮っても比べられません。次の毎日の見守りで確認されます" : "更新済みなので「前」を撮り直せません";
 
 /** 取り込みは 40 桁の SHA でない値を unreadable として記録する。記録が無い（取り込みの前に拒否された）ときも同じ言い方にする（通知と同じ） */

@@ -369,7 +369,7 @@ export function createApp(deps: AppDeps): Hono<Env> {
       const docs = await data.beforeDocs(id);
       const pairable = updatePairing(site, env, docs, now) === undefined;
       const others = pairable ? (await data.afterRunsOf(id)).filter((r) => r.kind === "update-after" && r.state !== "rejected") : [];
-      return { id, docs, usedByOtherAfter: others.length > 0 };
+      return { id, listed: listed.includes(id), docs, usedByOtherAfter: others.length > 0 };
     }));
     return page(c, updatePage({
       site, env, befores, requested, requestedInvalid: param !== undefined && requested === undefined, retake: c.req.query("retake") === "1",
