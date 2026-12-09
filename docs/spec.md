@@ -93,7 +93,7 @@ Mattermost ◀──────────────── bot が結果を�
 サイトの追加と変更は、運用する組織の private な複製の `config/sites/<site>.yaml` への PR で行う。このリポジトリ（public）には実際のサイト設定を置かず、書式の見本の `config/sites/example.yaml` だけを置く。顧客の名前と URL を公開の履歴に残さないため。
 
 - 複製は、このリポジトリを `git clone --bare` して運用する組織の private なリポジトリへ `git push --mirror` で作り、このリポジトリを remote `upstream` として足して取り込む（https://docs.github.com/en/repositories/creating-and-managing-repositories/duplicating-a-repository ）。fork にしないのは、public なリポジトリの fork は private にできないため（https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/working-with-forks/about-forks ）
-- 複製では、サイト設定と `config/mattermost-users.yaml`（メールを含む）を `git add -f` で追跡する。`.gitignore` を書き換えないのは、upstream を取り込むたびに競合しないため。`scripts/deploy.sh` は、追跡していない設定の YAML があれば止める（10.2 の計画）
+- 複製では、サイト設定と `config/mattermost-users.yaml`（メールを含む）を `git add -f` で追跡する。`.gitignore` を書き換えないのは、upstream を取り込むたびに競合しないため。`scripts/deploy.sh` は、追跡していない設定の YAML があれば止める（計画 10.2）
 - Terraform の `for_each`（`config/sites/*.yaml`）と `scripts/deploy.sh` も、複製で動かす。手順は `docs/runbook.md` の「運用する組織の複製」
 
 - GitHub Actions がスキーマ（zod）で検証する。設定は、デプロイ担当がデプロイのときに GCS に同期する（7 章）
@@ -644,7 +644,7 @@ v1 の判定が見ないものは次の 2 つで、どちらも v2 で扱う（3
 | Cloud Run（画面）+ IAP | $0 | $2 | 最小インスタンス 0。IAP は直接接続なので、ロードバランサの費用はかからない |
 | Workflows・Cloud Logging・Secret Manager・Scheduler | $0 | $3 | |
 | Cloud NAT（必要な場合のみ） | — | $30 | 7 章 |
-| Cloud Monitoring のアラート（課金の開始後） | $0 | $7 | 課金は 2027-09-01 より前には始まらない。単価は metric reference 1 つあたり月 $0.35（https://cloud.google.com/products/observability/pricing ）。ログ一致のポリシー 18 件はそれぞれ 1 と数え（料金の例の数え方）、途絶の条件 1 件と合わせて 19 で月 $6.65 |
+| Cloud Monitoring のアラート（課金の開始後） | $0 | $7 | 課金は 2027-09-01 より前には始まらない。単価は metric reference 1 つあたり月 $0.35（https://cloud.google.com/products/observability/pricing ）。ログ一致のポリシー 18 件はそれぞれ 1 と数え（https://cloud.google.com/stackdriver/observability-pricing-examples の数え方）、途絶の条件 1 件と合わせて 19 で月 $6.65 |
 | **合計** | **約 $5** | **約 $34（NAT ありで約 $64）** | |
 
 人件費を含めた比較は、2 章に書いた。実際の 1 枚あたりの所要時間は試験運用で測り、この表を更新する。
