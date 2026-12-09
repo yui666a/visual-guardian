@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { EXAMPLE_SITE_FILE } from "../../packages/shared/src/config.ts";
 import { DEPLOY_LOCK_PATH } from "../../packages/shared/src/models.ts";
-import { BEFORE_VALID_MS } from "../../packages/shared/src/release.ts";
+import { BEFORE_VALID_MS, deployedSinceBefore as sharedDeployedSinceBefore } from "../../packages/shared/src/release.ts";
 import {
   BEFORE_TTL_MS,
   EXIT,
@@ -426,6 +426,18 @@ test("デプロイのロックの文書は、prepare が読む models.ts の DEP
 
 test("デプロイの前に探す期限内の「前」の期限は、組の条件の「前」の有効期限と同じ", () => {
   assert.equal(BEFORE_TTL_MS, BEFORE_VALID_MS);
+});
+
+test("deployedSinceBefore は、組の条件の deployedSinceBefore と同じ入力で同じ値を返す", () => {
+  const at = (iso: string) => ({ toMillis: () => Date.parse(iso) });
+  const befores = [{ startedAt: "2026-12-06T10:00:00Z", stgVersionBefore: "a".repeat(40) }, { startedAt: "2026-12-06T10:00:00Z" }];
+  const latests = [null, ...["2026-12-06T09:59:59.999Z", "2026-12-06T10:00:00Z", "2026-12-06T10:00:00.001Z"].flatMap((recordedAt) => ["a", "b"].map((c) => ({ recordedAt, sha: c.repeat(40) })))];
+  for (const b of befores) {
+    for (const l of latests) {
+      const shared = sharedDeployedSinceBefore({ startedAt: at(b.startedAt), ...(b.stgVersionBefore === undefined ? {} : { stgVersionBefore: b.stgVersionBefore }) }, l === null ? undefined : { sha: l.sha, recordedAt: at(l.recordedAt) });
+      assert.equal(deployedSinceBefore(b, l), shared, JSON.stringify({ b, l }));
+    }
+  }
 });
 
 test("Terraform が撮影ジョブを作らないサンプルのファイル名は、vg config build が除く EXAMPLE_SITE_FILE と同じ", () => {

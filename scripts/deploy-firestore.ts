@@ -178,7 +178,7 @@ export const deleteIf = async (deps: Deps, updateTime: string): Promise<number> 
 export type Before = { runId: string; fields: Fields };
 export type Deployment = { recordedAt: string; sha: string };
 
-// docs/implementation-plan.md 2.3 の deployed_since_before と同じ条件
+// packages/shared/src/release.ts の deployedSinceBefore と同じ条件（一致は scripts/test/deploy-firestore.test.ts で確かめる）
 export const deployedSinceBefore = (before: Fields, latest: Deployment | null): boolean =>
   latest !== null &&
   Date.parse(latest.recordedAt) >= Date.parse(String(before.startedAt)) &&

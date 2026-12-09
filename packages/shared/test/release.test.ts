@@ -46,6 +46,7 @@ test("指定した「前」が無ければ not_found", () => {
 test("サイトか環境が違う「前」は site_env_mismatch", () => {
   assert.equal(pair(releaseAfter(), docs(releaseBefore({ siteIds: ["app2"] }))), "site_env_mismatch");
   assert.equal(pair(releaseAfter(), docs(releaseBefore({ siteIds: ["app1", "app2"] }))), "site_env_mismatch");
+  assert.equal(pair(releaseAfter(), docs(releaseBefore({ siteIds: [] }))), "site_env_mismatch");
   assert.equal(pair(updateAfter, docs(updateBefore({ env: "stg" }))), "site_env_mismatch");
   assert.equal(pair(updateAfter, docs(updateBefore({ siteIds: ["app2"] }))), "site_env_mismatch");
 });
@@ -79,6 +80,10 @@ test("「前」は集計済みになってからちょうど 24 時間までは�
   assert.equal(pair(releaseAfter(), docs(releaseBefore()), undefined, new Date(T0 + 25 * HOUR + 1)), "expired");
   assert.equal(pair(updateAfter, docs(updateBefore()), undefined, new Date(T0 + 25 * HOUR + 1)), "expired");
   assert.equal(pair(releaseAfter(), docs(releaseBefore({ completedAt: undefined }))), "expired");
+  // ミリ秒未満の端数は切り捨てて比べる
+  const subMs = releaseBefore({ completedAt: new Timestamp(Math.floor((T0 + HOUR) / 1000), 999_999) });
+  assert.equal(pair(releaseAfter(), docs(subMs), undefined, new Date(T0 + 25 * HOUR)), undefined);
+  assert.equal(pair(releaseAfter(), docs(subMs), undefined, new Date(T0 + 25 * HOUR + 1)), "expired");
 });
 
 test("サイトの設定のハッシュが違う「前」は config_mismatch", () => {
@@ -116,6 +121,9 @@ test("「前」の撮影中（撮影の開始と同じミリ秒を含む）に�
   assert.equal(pair(releaseAfter(B), docs(releaseBefore()), deployment(A, T0 + HOUR / 2)), "deployed_since_before");
   assert.equal(pair(releaseAfter(B), docs(releaseBefore()), deployment(A, T0)), "deployed_since_before");
   assert.equal(pair(releaseAfter(B), docs(releaseBefore()), deployment(A, T0 - 1)), undefined);
+  // 同じミリ秒の中で撮影の開始より前の記録も、撮影中とみなす
+  const startedMidMs = releaseBefore({ startedAt: new Timestamp(T0 / 1000, 900_000) });
+  assert.equal(pair(releaseAfter(B), docs(startedMidMs), { sha: A, recordedAt: new Timestamp(T0 / 1000, 100_000) }), "deployed_since_before");
 });
 
 test("更新前後チェックは本番デプロイの記録を見ない", () => {
@@ -320,8 +328,8 @@ test("撮影中の「後」は、startedAt が区切りより前でも、実行�
 test("撮影に失敗したシャードのある「後」と、集計が無い・completedAt が無い集計済みの「後」は failed", () => {
   const shards = done("sh", OLD, CUT + DAY, { failedShards: ["app1_stg"] });
   const noSummary: Fixture = { ...done("ns", OLD, CUT + 2 * DAY), summary: undefined };
-  const noCompleted = withRun(done("nc", OLD, CUT + 3 * DAY), { completedAt: undefined });
-  assert.deepEqual(reasons(judge([okC, shards, noSummary, noCompleted])), ["failed:sh", "failed:ns", "failed:nc"]);
+  const noCompleted = withRun(done("nc", OLD, CUT + 3 * DAY), { startedAt: ts(CUT - DAY), completedAt: undefined });
+  assert.deepEqual(reasons(judge([okC, shards, noSummary, noCompleted])), ["failed:nc", "failed:sh", "failed:ns"]);
 });
 
 test("A→B→C: A に承認待ち、B に差し戻しが残ると未完了で、B に「C で修正済み」の確認不要を付けると B は完了", () => {
@@ -407,9 +415,20 @@ test("今回の SHA の「後」が撮影中か承認待ちなら、no_verified_
   assert.deepEqual(reasons(judge([done("p", C, CUT - DAY, { visual: ["v1"] })])), ["pending_approval:p"]);
 });
 
-test("今回の SHA の「後」が失敗だけなら、no_verified_check ではなく failed を出す", () => {
+test("今回の SHA の「後」が失敗だけなら、no_verified_check と failed の両方を出す", () => {
   const failed = withRun(done("f", C, CUT + DAY), { state: "failed", startedAt: ts(CUT + 1) });
-  assert.deepEqual(reasons(judge([failed])), ["failed:f"]);
+  assert.deepEqual(reasons(judge([failed])), ["no_verified_check", "failed:f"]);
+});
+
+test("今回の SHA の「後」が比べるページを持たなければ、確認できなかったページの判断を終える前から no_verified_check を出す", () => {
+  const allUnconfirmed = done("u", C, CUT + DAY, { unchanged: 0, unconfirmed: ["u1", "u2"] });
+  assert.deepEqual(reasons(judge([allUnconfirmed])), ["no_verified_check", "unconfirmed:u"]);
+});
+
+test("実行ごとの確認不要は最新の判断で見るので、後に読めない判断がある「後」は確認不要で完了にならない", () => {
+  const f = withRun(done("f", OLD, CUT + 2 * DAY), { state: "failed", startedAt: ts(CUT + 1) });
+  const unreadable = { auditId: "z9999", scope: "run" as const, at: ts(CUT + 3 * DAY), runId: "f" };
+  assert.deepEqual(reasons(judge([okC, { ...f, approvals: [decide("f", "run", "waive"), unreadable] }])), ["failed:f"]);
 });
 
 test("渡された run に無い runId の判断は無視する", () => {
@@ -424,7 +443,7 @@ test("サイト id が Object.prototype の名前でも、画像の期限と異�
     deploymentGuard: { latestDeploymentId: "dep1" }, deployments: new Map([["dep1", { recordedAt: ts(CUT) }]]),
     runs: new Map([["x", run]]), runSummaries: new Map([["x", summary]]), approvals: [],
   }, NOW);
-  assert.deepEqual(reasons(s), ["images_expired:x"]);
+  assert.deepEqual(reasons(s), ["no_verified_check", "images_expired:x"]);
 });
 
 test("撮影中・失敗・シャード失敗の「後」があると未完了", () => {

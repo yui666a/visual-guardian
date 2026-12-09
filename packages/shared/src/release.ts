@@ -90,14 +90,17 @@ type RunBlocker = Exclude<Blocker, { reason: "no_deployment" | "no_check" | "no_
 
 const ms = (t: Timestamp | undefined): number | undefined => t?.toMillis();
 
-type Judged = Readonly<{ blockers: readonly RunBlocker[]; compared: boolean; waived: boolean }>;
+type Judged = Readonly<{ blockers: readonly RunBlocker[]; compared: boolean; waived: boolean; canVerify: boolean }>;
 
-/** 1 つの「後」の完了（§5.6-4）。blockers は実行ごとの確認不要を見ない未完了の理由、waived は実行ごとの確認不要で完了にしたか（撮影中は付けられないので偽） */
+/**
+ * 1 つの「後」の完了（§5.6-4）。blockers は実行ごとの確認不要を見ない未完了の理由、waived は実行ごとの確認不要で完了にしたか（撮影中は付けられないので偽）、
+ * canVerify は判断や撮影の完了を待てば条件 3 を満たしうるか（失敗・期限切れ・比べるページが無い「後」は、何をしても満たさない）
+ */
 function judgeRun(runId: string, run: ReleaseRun, summary: ReleaseSummary | undefined, approvals: readonly ReleaseApproval[], siteId: string, now: Date): Judged {
   const latest = latestDecisions(approvals);
   const waived = latest.get(decisionTargetKey({ scope: "run" }))?.decision === "waive";
-  const only = (reason: "capturing" | "failed"): Judged => ({ blockers: [{ reason, runId }], compared: false, waived });
-  if (run.state === "active") return { ...only("capturing"), waived: false };
+  const only = (reason: "capturing" | "failed"): Judged => ({ blockers: [{ reason, runId }], compared: false, waived, canVerify: false });
+  if (run.state === "active") return { ...only("capturing"), waived: false, canVerify: true };
   if (run.state === "failed" || summary === undefined || summary.failedShards.length > 0 || run.completedAt === undefined) return only("failed");
   const states = (scope: "visual" | "health" | "unconfirmed", ids: readonly string[]) => ids.map((id) => ({ id, state: resultState(latest, scope, id) }));
   const visual = states("visual", summary.needsDecision.visual);
@@ -107,7 +110,8 @@ function judgeRun(runId: string, run: ReleaseRun, summary: ReleaseSummary | unde
   };
   const remaining = visual.filter((v) => v.state !== "settled");
   const expiresAt = Object.hasOwn(summary.imagesExpireAt, siteId) ? ms(summary.imagesExpireAt[siteId]) : undefined;
-  if (remaining.length > 0 && (expiresAt === undefined || now.getTime() >= expiresAt)) blockers.push({ reason: "images_expired", runId });
+  const expired = remaining.length > 0 && (expiresAt === undefined || now.getTime() >= expiresAt);
+  if (expired) blockers.push({ reason: "images_expired", runId });
   else {
     add("pending_approval", remaining.filter((v) => v.state === "undecided").map((v) => v.id));
     add("rejected_remaining", remaining.filter((v) => v.state === "rejected").map((v) => v.id));
@@ -115,7 +119,7 @@ function judgeRun(runId: string, run: ReleaseRun, summary: ReleaseSummary | unde
   add("unconfirmed", states("unconfirmed", summary.needsDecision.unconfirmed).filter((v) => v.state !== "settled").map((v) => v.id));
   add("attention", states("health", summary.needsDecision.health).filter((v) => v.state !== "settled").map((v) => v.id));
   const unchanged = Object.hasOwn(summary.perSite, siteId) ? (summary.perSite[siteId]?.unchanged ?? 0) : 0;
-  return { blockers, compared: unchanged > 0 || visual.some((v) => v.state === "settled"), waived };
+  return { blockers, compared: unchanged > 0 || visual.some((v) => v.state === "settled"), waived, canVerify: !waived && !expired && (unchanged > 0 || visual.length > 0) };
 }
 
 /**
@@ -153,7 +157,7 @@ export function releaseStatus(siteId: string, sha: string, docs: ReleaseDocs, no
   const head: Blocker[] = [];
   if (!verified) {
     if (target.length === 0) head.push({ reason: "no_check" });
-    else if (!runBlockers.some((b) => target.some((t) => t.id === b.runId))) head.push({ reason: "no_verified_check" });
+    else if (!target.some((t) => t.judged.canVerify)) head.push({ reason: "no_verified_check" });
   }
   return { deploymentId, blockers: [...head, ...runBlockers] };
 }
