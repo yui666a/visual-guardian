@@ -1299,6 +1299,7 @@ emulatorTest("minRegionPx を大きくすると changed が unchanged に、shif
   const strict = (await rediffOk(db, h, ["--shift-tolerance", "1"])).sites[0]!;
   const flip = strict.flips.find((f) => f.resultId === idOf("s1", "/s"));
   assert.deepEqual([flip?.was, flip?.now, flip?.regionCount], ["unchanged", "changed", 1]);
+  assert.deepEqual([flip?.base, flip?.shot], [{ bucket: "baselines", path: baselineObjectPath(refOf("s1", "/s"), 1) }, { bucket: "artifacts", path: artifact("s1", "/s", "shot") }]);
   assert.equal(strict.flips.length, 1);
   assert.equal(strict.same, 2);
 });

@@ -47,18 +47,22 @@ for (const [name, argv] of [
   });
 }
 
-test("出力: 上書きした閾値に設定の値を添え、判定が変わったページを結果画面のパスと、changed になったものは領域の大きい順 3 つまでとともに出す", () => {
+test("出力: 上書きした閾値に設定の値を添え、判定が変わったページを結果画面のパスとともに出し、changed になったものには領域の大きい順 3 つまでと比較元・今回の画像の場所を添える", () => {
   const t = { pixelThreshold: 0.1, shiftTolerancePx: 1, dilatePx: 8, minRegionPx: 400, maxHeightPx: { desktop: 27000, mobile: 60000, tablet: 48000 } };
   const report: RediffReport = {
-    runId: "daily-20261201-1", kind: "daily", env: "prod", state: "notified",
+    project: "vg-example-123456", runId: "daily-20261201-1", kind: "daily", env: "prod", state: "notified",
     sites: [
       {
         siteId: "s1", configured: t, used: { ...t, shiftTolerancePx: 2, minRegionPx: 600 }, same: 114,
         flips: [
-          { resultId: "s1_prod_anon_desktop_k1", url: "https://s1.example.com/a", role: "anon", viewport: "desktop", was: "changed", now: "unchanged", regionCount: 0, topRegions: [] },
+          {
+            resultId: "s1_prod_anon_desktop_k1", url: "https://s1.example.com/a", role: "anon", viewport: "desktop", was: "changed", now: "unchanged", regionCount: 0, topRegions: [],
+            base: { bucket: "artifacts", path: "public/a/base.png" }, shot: { bucket: "artifacts", path: "public/a/shot.png" },
+          },
           {
             resultId: "s1_prod_anon_mobile_k2", url: "https://s1.example.com/b", role: "anon", viewport: "mobile", was: "unchanged", now: "changed", regionCount: 4,
             topRegions: [{ x: 0, y: 880, w: 120, h: 40 }, { x: 200, y: 1500, w: 30, h: 20 }, { x: 10, y: 10, w: 25, h: 25 }],
+            base: { bucket: "baselines", path: "s1/prod/anon/mobile/k2/v3.png" }, shot: { bucket: "artifacts", path: "public/b/shot.png" },
           },
         ],
         skipped: { no_shot: 78, artifact_missing: 2 },
@@ -72,6 +76,8 @@ test("出力: 上書きした閾値に設定の値を添え、判定が変わっ
     "  changed → unchanged  https://s1.example.com/a  anon desktop  /runs/daily-20261201-1/results/s1_prod_anon_desktop_k1",
     "  unchanged → changed  https://s1.example.com/b  anon mobile  /runs/daily-20261201-1/results/s1_prod_anon_mobile_k2",
     "      領域 4 件: 120x40+0+880, 30x20+200+1500, 25x25+10+10",
+    "      比較元 gs://vg-example-123456-baselines/s1/prod/anon/mobile/k2/v3.png",
+    "      今回   gs://vg-example-123456-artifacts/public/b/shot.png",
     "  比べ直した 116 件: changed → unchanged 1 件、unchanged → changed 1 件、変わらない 114 件",
     "  比べ直せなかった 80 件: 撮影画像を残していない unchanged 78 件、artifacts の画像が無い 2 件",
     "サイト s2: pixelThreshold=0.1 shiftTolerancePx=1 dilatePx=8 minRegionPx=400",
