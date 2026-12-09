@@ -13,7 +13,8 @@
     "./capture-input": "./src/capture-input.ts",
     "./store": "./src/store.ts",
     "./approvals": "./src/approvals.ts",
-    "./release": "./src/release.ts"
+    "./release": "./src/release.ts",
+    "./mattermost": "./src/mattermost.ts"
   },
   "dependencies": {
     "@google-cloud/firestore": "9.4.1",
