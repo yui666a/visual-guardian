@@ -1,0 +1,272 @@
+import { parseArgs } from "node:util";
+import { Firestore } from "@google-cloud/firestore";
+import { Storage } from "@google-cloud/storage";
+import { Result } from "@praha/byethrow";
+import { z } from "zod";
+import { thresholdSchema, type SiteConfig, type Viewport } from "@vg/shared/config";
+import type { Region } from "@vg/shared/diff";
+import { fitsImageLimits, IMAGE_MAX_BYTES } from "@vg/shared/manifest";
+import { baselineObjectPath, type RunKind } from "@vg/shared/models";
+import { runDocSchema, type CaptureBucket } from "@vg/shared/store";
+import { comparePng, decodable, parseBaselineId, readBucketApi } from "./ingest.ts";
+
+// ---- 引数 ----
+
+type Threshold = SiteConfig["threshold"];
+const OVERRIDES = { "min-region-px": "minRegionPx", "shift-tolerance": "shiftTolerancePx", dilate: "dilatePx", "pixel-threshold": "pixelThreshold" } as const;
+type OverrideKey = (typeof OVERRIDES)[keyof typeof OVERRIDES];
+const SHOWN_KEYS = ["pixelThreshold", "shiftTolerancePx", "dilatePx", "minRegionPx"] as const satisfies readonly OverrideKey[];
+
+export const REDIFF_USAGE = `使い方: pnpm vg rediff --project <projectId> --run <runId> [--site <siteId>]
+                       [--min-region-px N] [--shift-tolerance N] [--dilate N] [--pixel-threshold X]
+  保存済みの画像を別の閾値で比べ直し、判定が変わるページを出す。何も書き込まない。
+  付けなかった閾値は、その run を取り込んだときの設定の値を使う。負の値は --dilate=-1 の形で書く。`;
+
+export type RediffArgs = Readonly<{ project: string; runId: string; siteId?: string; overrides: Readonly<Partial<Record<OverrideKey, number>>> }>;
+
+// Number("") が 0 になるので、数の形を先に確かめる
+const NUMBER = /^-?\d+(\.\d+)?$/;
+// バケット名と Firestore の文書のパスに使うので、形を確かめる（プロジェクト ID は infra/variables.tf と同じ規則）
+const PROJECT_ID = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
+const DOC_ID = /^[A-Za-z0-9_-]{1,200}$/;
+
+const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+export function parseRediffArgs(argv: readonly string[]): Result.Result<RediffArgs, string> {
+  let values: Readonly<Record<string, string | undefined>>;
+  try {
+    ({ values } = parseArgs({
+      args: [...argv],
+      strict: true,
+      allowPositionals: false,
+      options: {
+        project: { type: "string" }, run: { type: "string" }, site: { type: "string" },
+        ...Object.fromEntries(Object.keys(OVERRIDES).map((flag) => [flag, { type: "string" } as const])),
+      },
+    }));
+  } catch (e) {
+    return Result.fail(messageOf(e));
+  }
+  const { project, run, site } = values;
+  if (project === undefined || run === undefined) return Result.fail("--project と --run は必須です");
+  if (!PROJECT_ID.test(project)) return Result.fail(`--project の形が違います: ${project}`);
+  if (!DOC_ID.test(run)) return Result.fail(`--run の形が違います: ${run}`);
+  if (site !== undefined && !DOC_ID.test(site)) return Result.fail(`--site の形が違います: ${site}`);
+  const overrides: Partial<Record<OverrideKey, number>> = {};
+  for (const [flag, key] of Object.entries(OVERRIDES)) {
+    const v = values[flag];
+    if (v === undefined) continue;
+    if (!NUMBER.test(v)) return Result.fail(`--${flag} の値が数ではありません: ${v}`);
+    overrides[key] = Number(v);
+  }
+  return Result.succeed({ project, runId: run, ...(site === undefined ? {} : { siteId: site }), overrides });
+}
+
+// ---- 比べ直し ----
+
+export type RediffDeps = Readonly<{ db: Firestore; artifacts: Pick<CaptureBucket, "read">; baselines: Pick<CaptureBucket, "read">; progress: (line: string) => void }>;
+export type RediffError = Readonly<{ kind: "usage" | "failed"; text: string }>;
+
+type Verdict = "changed" | "unchanged";
+export type Flip = Readonly<{ resultId: string; url: string; role: string; viewport: Viewport; was: Verdict; now: Verdict; regionCount: number; topRegions: readonly Region[] }>;
+
+export const SKIP_REASONS = {
+  no_shot: "撮影画像を残していない unchanged",
+  after_unchanged: "「前」と比べた unchanged",
+  artifact_missing: "artifacts の画像が無い",
+  baseline_missing: "基準画像の古い版が無い",
+  unreadable_image: "上限を超えるかデコードできない画像",
+  malformed: "結果の文書の形が崩れている",
+} as const;
+type SkipReason = keyof typeof SKIP_REASONS;
+
+export type SiteReport = Readonly<{ siteId: string; configured: Threshold; used: Threshold; flips: readonly Flip[]; same: number; skipped: Readonly<Partial<Record<SkipReason, number>>> }>;
+export type RediffReport = Readonly<{ runId: string; kind: RunKind; env: string; state: string; sites: readonly SiteReport[] }>;
+
+const runSchema = runDocSchema.pick({ kind: true, env: true, state: true, siteIds: true, configSnapshot: true });
+type RunView = z.output<typeof runSchema>;
+const resultSchema = z.object({
+  url: z.string(),
+  images: z.object({ shot: z.string().optional(), base: z.string().optional() }).optional(),
+  baselineVersion: z.number().int().optional(),
+});
+const TOP_REGIONS = 3;
+const PROGRESS_EVERY = 100;
+
+const fail = (kind: RediffError["kind"], text: string) => Result.fail<RediffError>({ kind, text });
+
+export async function rediff(deps: RediffDeps, args: RediffArgs): Promise<Result.Result<RediffReport, RediffError>> {
+  const snap = await deps.db.collection("runs").doc(args.runId).get();
+  if (!snap.exists) return fail("failed", `run ${args.runId} がありません`);
+  const parsed = runSchema.safeParse(snap.data());
+  if (!parsed.success) return fail("failed", `runs/${args.runId} を読めません: ${z.prettifyError(parsed.error)}`);
+  const run = parsed.data;
+  if (args.siteId !== undefined && !run.siteIds.includes(args.siteId)) return fail("failed", `--site ${args.siteId} はこの run にありません（${run.siteIds.join("、")}）`);
+
+  // 画像を読む前に、全サイトの閾値を確かめる
+  const plans: { siteId: string; configured: Threshold; used: Threshold }[] = [];
+  for (const siteId of args.siteId === undefined ? run.siteIds : [args.siteId]) {
+    const site = run.configSnapshot[siteId];
+    const raw = typeof site === "object" && site !== null ? (site as Readonly<Record<string, unknown>>)["threshold"] : undefined;
+    // thresholdSchema の prefault が欠けを既定値で埋め、取り込みと違う閾値で比べてしまうので、欠けは先に止める
+    if (raw === undefined) return fail("failed", `runs/${args.runId} の configSnapshot.${siteId}.threshold がありません`);
+    const configured = thresholdSchema.safeParse(raw);
+    if (!configured.success) return fail("failed", `runs/${args.runId} の configSnapshot.${siteId}.threshold を読めません: ${z.prettifyError(configured.error)}`);
+    const used = thresholdSchema.safeParse({ ...configured.data, ...args.overrides });
+    if (!used.success) return fail("usage", `閾値が設定の範囲を外れています: ${z.prettifyError(used.error)}`);
+    plans.push({ siteId, configured: configured.data, used: used.data });
+  }
+
+  let compared = 0;
+  const tick = () => {
+    compared++;
+    if (compared % PROGRESS_EVERY === 0) deps.progress(`${compared} 件を比べ直しました`);
+  };
+  const sites: SiteReport[] = [];
+  for (const p of plans) sites.push({ siteId: p.siteId, configured: p.configured, used: p.used, ...(await rediffSite(deps, args.runId, run, p.siteId, p.used, tick)) });
+  return Result.succeed({ runId: args.runId, kind: run.kind, env: run.env, state: run.state, sites });
+}
+
+type Source = Readonly<{ bucket: Pick<CaptureBucket, "read">; path: string; missing: SkipReason }>;
+type Pair = Readonly<{ was: Verdict; shot: Source; base: Source }>;
+
+async function rediffSite(
+  deps: RediffDeps, runId: string, run: RunView, siteId: string, threshold: Threshold, tick: () => void,
+): Promise<Pick<SiteReport, "flips" | "same" | "skipped">> {
+  const flips: Flip[] = [];
+  let same = 0;
+  const skipped: Partial<Record<SkipReason, number>> = {};
+  const skip = (r: SkipReason) => void (skipped[r] = (skipped[r] ?? 0) + 1);
+  const isAfter = run.kind === "release-after" || run.kind === "update-after";
+  const snap = await deps.db.collection("runs").doc(runId).collection("results").where("siteId", "==", siteId).select("url", "status", "images", "baselineVersion").get();
+  for (const d of snap.docs) {
+    const status: unknown = d.get("status");
+    if (status !== "changed" && status !== "unchanged") continue;
+    const parsed = resultSchema.safeParse(d.data());
+    const axis = parseBaselineId(d.id, siteId, run.env);
+    if (!parsed.success || axis === undefined) {
+      skip("malformed");
+      continue;
+    }
+    const r = parsed.data;
+    const images = r.images ?? {};
+    let pair: Pair | SkipReason;
+    if (status === "changed") {
+      pair = images.shot === undefined || images.base === undefined ? "malformed"
+        : { was: "changed", shot: { bucket: deps.artifacts, path: images.shot, missing: "artifact_missing" }, base: { bucket: deps.artifacts, path: images.base, missing: "artifact_missing" } };
+    } else if (isAfter) {
+      pair = "after_unchanged";
+    } else if (images.shot === undefined) {
+      pair = "no_shot";
+    } else if (r.baselineVersion === undefined) {
+      pair = "malformed";
+    } else {
+      const base = baselineObjectPath({ siteId, env: run.env, ...axis }, r.baselineVersion);
+      pair = { was: "unchanged", shot: { bucket: deps.artifacts, path: images.shot, missing: "artifact_missing" }, base: { bucket: deps.baselines, path: base, missing: "baseline_missing" } };
+    }
+    if (typeof pair === "string") {
+      skip(pair);
+      continue;
+    }
+    // 1 ページずつ読んで手放す。並べて読まないのは、40MP の画像を何枚も同時にデコードしてメモリを尽きさせないため
+    const base = await load(pair.base, axis.viewport);
+    const shot = typeof base === "string" ? base : await load(pair.shot, axis.viewport);
+    if (typeof base === "string" || typeof shot === "string") {
+      skip(typeof base === "string" ? base : (shot as SkipReason));
+      continue;
+    }
+    let now;
+    try {
+      now = comparePng(base, shot, threshold);
+    } catch (e) {
+      // メモリの確保の失敗まで「読めない画像」に数えると、全体を止めるべき失敗が件数に埋もれる
+      if (e instanceof RangeError) throw e;
+      skip("unreadable_image");
+      continue;
+    }
+    tick();
+    const verdict: Verdict = now.changed ? "changed" : "unchanged";
+    if (verdict === pair.was) {
+      same++;
+      continue;
+    }
+    flips.push({ resultId: d.id, url: r.url, role: axis.role, viewport: axis.viewport, was: pair.was, now: verdict, regionCount: now.regions.length, topRegions: now.regions.slice(0, TOP_REGIONS) });
+  }
+  return { flips, same, skipped };
+}
+
+/** 取り込みの比較元と同じく、高さは設定で絞らずに、幅と画素数の上限だけで確かめる */
+async function load(src: Source, viewport: Viewport): Promise<Buffer | SkipReason> {
+  const got = await src.bucket.read(src.path, IMAGE_MAX_BYTES);
+  if (got.kind === "not_found") return src.missing;
+  if (got.kind === "too_large") return "unreadable_image";
+  return decodable(got.bytes, (size) => fitsImageLimits(size, viewport, Number.POSITIVE_INFINITY)) ? got.bytes : "unreadable_image";
+}
+
+// ---- 出力 ----
+
+const box = (r: Region): string => `${r.w}x${r.h}+${r.x}+${r.y}`;
+
+export function formatReport(r: RediffReport): string {
+  const lines = [`run ${r.runId}（${r.kind}・${r.env}・${r.state}）`];
+  for (const s of r.sites) {
+    const t = SHOWN_KEYS.map((k) => `${k}=${s.used[k]}${s.used[k] === s.configured[k] ? "" : `（設定 ${s.configured[k]}）`}`).join(" ");
+    lines.push(`サイト ${s.siteId}: ${t}`);
+    for (const f of s.flips) {
+      lines.push(`  ${f.was} → ${f.now}  ${f.url}  ${f.role} ${f.viewport}  /runs/${r.runId}/results/${encodeURIComponent(f.resultId)}`);
+      if (f.now === "changed") lines.push(`      領域 ${f.regionCount} 件: ${f.topRegions.map(box).join(", ")}`);
+    }
+    const toUnchanged = s.flips.filter((f) => f.now === "unchanged").length;
+    const toChanged = s.flips.length - toUnchanged;
+    lines.push(`  比べ直した ${s.flips.length + s.same} 件: changed → unchanged ${toUnchanged} 件、unchanged → changed ${toChanged} 件、変わらない ${s.same} 件`);
+    const skips = Object.entries(s.skipped) as [SkipReason, number][];
+    if (skips.length > 0) {
+      lines.push(`  比べ直せなかった ${skips.reduce((n, [, c]) => n + c, 0)} 件: ${skips.map(([k, c]) => `${SKIP_REASONS[k]} ${c} 件`).join("、")}`);
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+// ---- 入口（pnpm vg rediff） ----
+
+export type MadeDeps = RediffDeps & Readonly<{ close: () => Promise<void> }>;
+type Io = Readonly<{ out: (text: string) => void; err: (text: string) => void }>;
+
+/** バケット名は main.ts の gcpClients と同じ `<プロジェクト ID>-<用途>`。認証は手元の ADC */
+function realDeps(project: string): MadeDeps {
+  const db = new Firestore({ projectId: project });
+  const storage = new Storage({ projectId: project });
+  return {
+    db,
+    artifacts: readBucketApi(storage.bucket(`${project}-artifacts`)),
+    baselines: readBucketApi(storage.bucket(`${project}-baselines`)),
+    progress: (line) => process.stderr.write(`${line}\n`),
+    close: () => db.terminate(),
+  };
+}
+
+const stdio: Io = { out: (t) => process.stdout.write(t), err: (t) => process.stderr.write(t) };
+
+/** 終了コード: 0 は比べ直し終えた（判定が変わったかによらない）、1 は止まった、2 は使い方の誤り */
+export async function rediffCommand(argv: readonly string[], makeDeps: (project: string) => MadeDeps = realDeps, io: Io = stdio): Promise<number> {
+  const args = parseRediffArgs(argv);
+  if (Result.isFailure(args)) {
+    io.err(`${args.error}\n${REDIFF_USAGE}\n`);
+    return 2;
+  }
+  const deps = makeDeps(args.value.project);
+  try {
+    const report = await rediff(deps, args.value);
+    if (Result.isFailure(report)) {
+      io.err(report.error.kind === "usage" ? `${report.error.text}\n${REDIFF_USAGE}\n` : `止まりました: ${report.error.text}\n`);
+      return report.error.kind === "usage" ? 2 : 1;
+    }
+    io.out(formatReport(report.value));
+    return 0;
+  } catch (e) {
+    io.err(`止まりました: ${messageOf(e)}\n`);
+    return 1;
+  } finally {
+    await deps.close().catch((e: unknown) => io.err(`Firestore の接続を閉じられません: ${messageOf(e)}\n`));
+  }
+}

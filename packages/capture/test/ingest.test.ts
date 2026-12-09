@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Timestamp, type Firestore } from "@google-cloud/firestore";
+import { FieldValue, Timestamp, type Firestore } from "@google-cloud/firestore";
+import { Result } from "@praha/byethrow";
 import { siteSchema, type SiteInput } from "@vg/shared/config";
 import { encodePng } from "@vg/shared/diff";
 import { IMAGE_MAX_BYTES, MANIFEST_MAX_BYTES, type Manifest, type ManifestPage } from "@vg/shared/manifest";
@@ -11,6 +12,7 @@ import {
 import { finalizeRun } from "@vg/shared/store";
 import type { Bucket } from "@google-cloud/storage";
 import { artifactsBucketApi, ingestWith, readBucketApi, runIngest, type ArtifactsBucket, type IngestDeps } from "../src/ingest.ts";
+import { parseRediffArgs, rediff, rediffCommand, type MadeDeps, type RediffArgs } from "../src/rediff.ts";
 import { emulatorTest } from "../../shared/test/emulator.ts";
 
 // ---- 偽物と種 ----
@@ -1211,4 +1213,193 @@ emulatorTest("task の番号が巨大でも、件数以上として何もせず�
   const h = harness(db);
   assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv("99999999999999999999")), 0);
   assert.equal(h.capture.reads.size, 0);
+});
+
+// ---- 比べ直し（vg rediff）。取り込みの種と偽の GCS を共用するため、ここに置く ----
+
+/** 白地に幅 4px の黒い縦の帯を x に置いた 100x300 の画像。x を 2 ずらすと、shiftTolerancePx 2 では位置ずれとして消え、1 以下では変化になる */
+const barPng = (x: number): Buffer => {
+  const width = 100, height = 300;
+  const data = new Uint8Array(width * height * 4).fill(255);
+  for (let y = 0; y < height; y++) for (let dx = 0; dx < 4; dx++) data.set([0, 0, 0, 255], (y * width + x + dx) * 4);
+  return encodePng({ width, height, data });
+};
+
+type RediffHarness = Readonly<{ deps: MadeDeps; progress: string[]; closed: () => number }>;
+function rediffDeps(db: Firestore, h: Harness): RediffHarness {
+  const progress: string[] = [];
+  let closed = 0;
+  return { deps: { db, artifacts: h.artifacts, baselines: h.baselines, progress: (l) => void progress.push(l), close: async () => void closed++ }, progress, closed: () => closed };
+}
+const rediffArgs = (argv: readonly string[] = []): RediffArgs => {
+  const a = parseRediffArgs(["--project", "vg-test-1", "--run", RUN, ...argv]);
+  assert.ok(Result.isSuccess(a), JSON.stringify(a));
+  return a.value;
+};
+async function rediffOk(db: Firestore, h: Harness, argv: readonly string[] = []) {
+  const r = await rediff(rediffDeps(db, h).deps, rediffArgs(argv));
+  assert.ok(Result.isSuccess(r), JSON.stringify(r));
+  return r.value;
+}
+/** 取り込みの読み取りの記録を消す（比べ直しが読んだものだけを見るため） */
+const clearReads = (h: Harness) => {
+  h.artifacts.reads.clear();
+  h.baselines.reads.clear();
+};
+/** 取り込みが書いたものを丸ごと控える（比べ直しが何も書かないことを確かめる） */
+async function written(db: Firestore, h: Harness) {
+  const results = await db.collection("runs").doc(RUN).collection("results").get();
+  return {
+    results: results.docs.map((d) => [d.id, JSON.stringify(d.data())]),
+    run: JSON.stringify((await db.collection("runs").doc(RUN).get()).data()),
+    artifacts: [...h.artifacts.objects].map(([k, v]) => [k, v.bytes.toString("base64")]),
+    baselines: [...h.baselines.objects].map(([k, v]) => [k, v.bytes.toString("base64")]),
+  };
+}
+
+/**
+ * keepAllImages の毎日の見守りを取り込む: / は unchanged、/b は changed、/s は 2px の位置ずれだけの unchanged。
+ * shiftTolerancePx を既定（1）から変えておき、比べ直しが既定値ではなく取り込んだときの設定の値を使うことを確かめる
+ */
+async function ingestKeepAll(db: Firestore): Promise<Harness> {
+  await seed(db, { siteOver: { keepAllImages: true, threshold: { shiftTolerancePx: 2 } } });
+  const h = harness(db);
+  putBase(h, await seedBaseline(db, "s1", "/"), solidPng(100, 300));
+  putBase(h, await seedBaseline(db, "s1", "/b"), solidPng(100, 300));
+  putBase(h, await seedBaseline(db, "s1", "/s"), barPng(50));
+  putJson(h.capture, manifestPathOf("s1"), okManifest("s1", ["/", "/b", "/s"]));
+  putShot(h, "s1", "/", solidPng(100, 300));
+  putShot(h, "s1", "/b", markedPng(100, 300));
+  putShot(h, "s1", "/s", barPng(52));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  assert.deepEqual([(await result(db, idOf("s1", "/")))?.["status"], (await result(db, idOf("s1", "/b")))?.["status"], (await result(db, idOf("s1", "/s")))?.["status"]], ["unchanged", "changed", "unchanged"]);
+  clearReads(h);
+  return h;
+}
+
+emulatorTest("取り込みと同じ閾値で比べ直すと、keepAllImages の unchanged と changed を全件比べ直し、判定の変わるページは 0 件で、何も書かない", async (db) => {
+  const h = await ingestKeepAll(db);
+  const before = await written(db, h);
+  const report = await rediffOk(db, h);
+  assert.equal(report.sites.length, 1);
+  const site = report.sites[0]!;
+  assert.deepEqual(site.flips, []);
+  assert.equal(site.same, 3);
+  assert.deepEqual(site.skipped, {});
+  assert.deepEqual(site.used, site.configured);
+  assert.deepEqual(await written(db, h), before);
+});
+
+emulatorTest("minRegionPx を大きくすると changed が unchanged に、shiftTolerancePx を下げると位置ずれのページが changed になる", async (db) => {
+  const h = await ingestKeepAll(db);
+  const larger = (await rediffOk(db, h, ["--min-region-px", "100000"])).sites[0]!;
+  assert.deepEqual(larger.flips.map((f) => [f.resultId, f.was, f.now]), [[idOf("s1", "/b"), "changed", "unchanged"]]);
+  assert.equal(larger.used.minRegionPx, 100000);
+  assert.equal(larger.configured.minRegionPx, 400);
+  const strict = (await rediffOk(db, h, ["--shift-tolerance", "1"])).sites[0]!;
+  const flip = strict.flips.find((f) => f.resultId === idOf("s1", "/s"));
+  assert.deepEqual([flip?.was, flip?.now, flip?.regionCount], ["unchanged", "changed", 1]);
+  assert.equal(strict.flips.length, 1);
+  assert.equal(strict.same, 2);
+});
+
+emulatorTest("取り込みの後に基準画像の版が進んでも、unchanged は取り込みが比べた版と比べる", async (db) => {
+  const h = await ingestKeepAll(db);
+  const ref = refOf("s1", "/");
+  await seedBaseline(db, "s1", "/", { version: 2 });
+  putBase(h, ref, markedPng(100, 300), 2);
+  const site = (await rediffOk(db, h)).sites[0]!;
+  assert.deepEqual(site.flips, []);
+  assert.ok(h.baselines.reads.has(baselineObjectPath(ref, 1)));
+  assert.equal(h.baselines.reads.has(baselineObjectPath(ref, 2)), false);
+});
+
+emulatorTest("update-after の changed は取り込みが写した比較元（images.base）と比べ、unchanged は「前」と比べたものとして数える", async (db) => {
+  const h = harness(db);
+  await seedBefore(db, h, [{ path: "/a", png: solidPng(50, 50) }, { path: "/b", png: solidPng(50, 50) }]);
+  await afterRun(db);
+  putJson(h.capture, manifestPathOf("s1"), okManifest("s1", ["/a", "/b"]));
+  putShot(h, "s1", "/a", solidPng(50, 50));
+  putShot(h, "s1", "/b", markedPng(50, 50));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  clearReads(h);
+  const site = (await rediffOk(db, h)).sites[0]!;
+  assert.equal(site.same, 1);
+  assert.deepEqual(site.skipped, { after_unchanged: 1 });
+  assert.ok(h.artifacts.reads.has(artifact("s1", "/b", "base")));
+});
+
+emulatorTest("比べ直せないページは止めずに理由ごとに数え（残していない撮影画像・消えた画像・消えた古い版・上限を超えるか読めない画像・形の崩れた文書）、比べ直しの対象でない status の文書は数えない", async (db) => {
+  await seed(db, { siteOver: { keepAllImages: true } });
+  const h = harness(db);
+  const paths = ["/noshot", "/gone-base", "/nover", "/b-gone", "/b-junk", "/b-header", "/b-big", "/b-ok"];
+  for (const p of paths) putBase(h, await seedBaseline(db, "s1", p), solidPng(100, 300));
+  putJson(h.capture, manifestPathOf("s1"), okManifest("s1", paths));
+  for (const p of paths) putShot(h, "s1", p, p.startsWith("/b-") ? markedPng(100, 300) : solidPng(100, 300));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  const results = db.collection("runs").doc(RUN).collection("results");
+  await results.doc(idOf("s1", "/noshot")).update({ "images.shot": FieldValue.delete() });
+  h.baselines.objects.delete(baselineObjectPath(refOf("s1", "/gone-base"), 1));
+  await results.doc(idOf("s1", "/nover")).update({ baselineVersion: FieldValue.delete() });
+  h.artifacts.objects.delete(artifact("s1", "/b-gone", "shot"));
+  h.artifacts.objects.set(artifact("s1", "/b-junk", "base"), { bytes: Buffer.from("not a png") });
+  h.artifacts.objects.set(artifact("s1", "/b-header", "base"), { bytes: headerOnlyPng(100, 300) });
+  h.artifacts.objects.set(artifact("s1", "/b-big", "base"), { bytes: Buffer.alloc(IMAGE_MAX_BYTES + 1) });
+  await results.doc("s1_prod_new-bad-id").set({ siteId: "s1", status: "new" });
+  await results.doc("s1_prod_bad-id").set({ url: "https://s1.example.com/x", siteId: "s1", status: "changed", images: {} });
+  const before = await written(db, h);
+  const site = (await rediffOk(db, h)).sites[0]!;
+  assert.deepEqual(site.skipped, { no_shot: 1, baseline_missing: 1, malformed: 2, artifact_missing: 1, unreadable_image: 3 });
+  assert.equal(site.same, 1);
+  assert.deepEqual(site.flips, []);
+  assert.deepEqual(await written(db, h), before);
+});
+
+emulatorTest("run が無い・--site が run に無い・configSnapshot にサイトの閾値が無いか崩れているなら failed、範囲外の上書きは画像を読まずに usage", async (db) => {
+  const missing = await rediff(rediffDeps(db, harness(db)).deps, rediffArgs());
+  assert.deepEqual(Result.isFailure(missing) ? missing.error.kind : "ok", "failed");
+  const h = await ingestKeepAll(db);
+  const run = db.collection("runs").doc(RUN);
+  const kindOf = async (argv: readonly string[]) => {
+    const r = await rediff(rediffDeps(db, h).deps, rediffArgs(argv));
+    return Result.isFailure(r) ? r.error.kind : "ok";
+  };
+  assert.equal(await kindOf(["--site", "s9"]), "failed");
+  for (const argv of [["--pixel-threshold", "2"], ["--dilate=-1"], ["--min-region-px", "0"], ["--shift-tolerance", "1.5"]]) {
+    assert.equal(await kindOf(argv), "usage", argv.join(" "));
+  }
+  assert.equal(h.artifacts.reads.size + h.baselines.reads.size, 0);
+  await run.update({ "configSnapshot.s1.threshold.minRegionPx": "x" });
+  assert.equal(await kindOf([]), "failed");
+  await run.update({ "configSnapshot.s1.threshold": FieldValue.delete() });
+  assert.equal(await kindOf([]), "failed");
+  await run.update({ "configSnapshot.s1": FieldValue.delete() });
+  assert.equal(await kindOf([]), "failed");
+  assert.equal(h.artifacts.reads.size + h.baselines.reads.size, 0);
+});
+
+emulatorTest("rediffCommand は、比べ直し終えれば 0、止まれば 1、範囲外の上書きなら 2、GCS の読み取りの例外なら 1 で終わり、どれも接続を閉じる", async (db) => {
+  const h = await ingestKeepAll(db);
+  const run = async (argv: readonly string[]) => {
+    const r = rediffDeps(db, h);
+    const out: string[] = [], err: string[] = [];
+    const code = await rediffCommand(["--project", "vg-test-1", "--run", RUN, ...argv], () => r.deps, { out: (t) => void out.push(t), err: (t) => void err.push(t) });
+    return { code, out: out.join(""), err: err.join(""), closed: r.closed() };
+  };
+  const ok = await run(["--min-region-px", "100000"]);
+  assert.deepEqual([ok.code, ok.closed, ok.err], [0, 1, ""]);
+  assert.match(ok.out, /^run daily-20260101-1（daily・prod・active）$/m);
+  assert.match(ok.out, /^サイト s1: pixelThreshold=0\.1 shiftTolerancePx=2 dilatePx=8 minRegionPx=100000（設定 400）$/m);
+  assert.match(ok.out, new RegExp(`^  changed → unchanged  https://s1\\.example\\.com/b  anon desktop  /runs/${RUN}/results/${idOf("s1", "/b")}$`, "m"));
+  assert.match(ok.out, /^  比べ直した 3 件: changed → unchanged 1 件、unchanged → changed 0 件、変わらない 2 件$/m);
+  const failed = await run(["--site", "s9"]);
+  assert.deepEqual([failed.code, failed.closed, failed.out], [1, 1, ""]);
+  assert.match(failed.err, /^止まりました: --site s9 はこの run にありません/);
+  const usage = await run(["--pixel-threshold", "2"]);
+  assert.deepEqual([usage.code, usage.closed], [2, 1]);
+  assert.match(usage.err, /使い方: pnpm vg rediff/);
+  h.artifacts.failOn.add(artifact("s1", "/b", "base"));
+  const thrown = await run([]);
+  assert.deepEqual([thrown.code, thrown.closed, thrown.out], [1, 1, ""]);
+  assert.match(thrown.err, /^止まりました: 偽の GCS の失敗/);
 });
