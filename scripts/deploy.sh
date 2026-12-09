@@ -92,7 +92,7 @@ fi
 
 # --- 1. 作業ツリーが main の最新と一致するか ---
 # シェルに残った git の環境変数を止めるのは、下の確認が別のリポジトリや index を調べ、ビルドだけがこの作業ツリーの設定を読むため
-git_env=$(env | sed -nE 's/^(GIT_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_COMMON_DIR)=.*/\1/p' | tr '\n' ' ')
+git_env=$(env | sed -nE 's/^(GIT_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_COMMON_DIR|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT)=.*/\1/p' | tr '\n' ' ')
 [[ -z $git_env ]] || die "環境変数 ${git_env}があります。git が別のリポジトリを調べるので、unset してから実行してください"
 git fetch -q origin main
 [[ $(git rev-parse HEAD) == "$(git rev-parse origin/main)" ]] || die "HEAD が origin/main と一致しません。main の最新を取ってから実行してください"
@@ -107,7 +107,7 @@ done
 tf_env=$(env | sed -nE 's/^(TF_VAR_[^=]*|TF_CLI_ARGS[^=]*|TF_WORKSPACE|TF_DATA_DIR|TF_CLI_CONFIG_FILE)=.*/\1/p' | tr '\n' ' ')
 [[ -z $tf_env ]] || die "環境変数 ${tf_env}があります。Terraform だけが読むので、unset してから実行してください"
 # 上の git status で済ませないのは、無視されたファイルを出さず、git add -f を付け忘れたサイト設定や古い clone に残った設定がレビューを経ずにデプロイされるため。
-# 無視の規則で絞らないのは、否定のパターン（.git/info/exclude など）で無視から外れた設定も拾うため。
+# 無視の規則で絞らないのは、否定のパターン（config/sites/.gitignore など）で無視から外れた設定も拾うため。
 # -z にするのは、特殊な文字の名前が引用符でくくられて拡張子の grep をすり抜けないため。glob の pathspec にしないのは、GIT_*_PATHSPECS で * の意味が変わるため
 untracked=$(git ls-files -z --others -- config/ | tr '\0' '\n' | { LC_ALL=C grep -E '\.ya?ml$' || [[ $? == 1 ]]; })
 [[ -z $untracked ]] || die "git で追跡していない設定ファイルがあります: ${untracked//$'\n'/ }

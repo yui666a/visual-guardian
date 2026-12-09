@@ -104,6 +104,8 @@ test("作業ツリーが main の最新と一致しないか、未コミット�
     assert.equal(r.status, 1);
     assert.deepEqual(fsCalls(r), []);
   }
+  // 端末の status.showUntrackedFiles=no で未追跡のファイルが隠れないよう、設定によらない引数で呼ぶ
+  assert.ok(deploy([], { STUB_DIRTY: "?? x\n" }).log.includes("git status --porcelain --untracked-files=all"));
 });
 
 test("Terraform だけが読む tfvars があれば、ロックを取らずに止める", () => {
@@ -184,7 +186,7 @@ test("skip-worktree か assume-unchanged の付いた設定があれば、設定
 });
 
 test("git の場所を変える環境変数がシェルに残っていれば、git を呼ぶ前に止める", () => {
-  for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR"]) {
+  for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"]) {
     const r = deploy([], { [name]: "/tmp/x" });
     assert.equal(r.status, 1, name);
     assert.ok(r.stderr.includes(name), r.stderr);
@@ -208,10 +210,12 @@ test("追跡していない設定の確認は、本物の git で、追跡して
   copyFileSync(join(SCRIPTS, "..", ".gitignore"), join(repo, ".gitignore"));
   mkdirSync(join(repo, "config", "sites", "sub"), { recursive: true });
   const picked = ["config/sites/a.yaml", "config/sites/sub/b.yml", "config/mattermost-users.yaml", "config/sites/あ.yaml", 'config/sites/a"b.yaml', "config/sites/d.yaml"];
-  // 否定のパターンで無視から外れた未追跡の YAML（git status にも出るが、端末の設定で隠れうる）
-  writeFileSync(join(repo, ".git", "info", "exclude"), "!config/sites/d.yaml\n");
+  // 否定のパターンで無視から外れた未追跡の YAML（深い階層の .gitignore はルートの config/sites/* より優先される）
+  writeFileSync(join(repo, "config", "sites", ".gitignore"), "!d.yaml\n");
   for (const f of [...picked, "config/sites/.DS_Store", "config/trial-log.md", "config/sites/example.yaml", "config/sites/c.yaml"]) writeFileSync(join(repo, f), "");
   git("add", "config/sites/example.yaml");
+  assert.equal(spawnSync("git", ["check-ignore", "-q", "config/sites/d.yaml"], { cwd: repo, env }).status, 1, "d.yaml は無視から外れている");
+  assert.equal(spawnSync("git", ["check-ignore", "-q", "config/sites/a.yaml"], { cwd: repo, env }).status, 0, "a.yaml は無視されている");
   git("add", "-f", "config/sites/c.yaml");
   const flagLine = readFileSync(join(SCRIPTS, "deploy.sh"), "utf8")
     .split("\n")
