@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Result } from "@praha/byethrow";
 import { testSite, type TestSiteInput } from "./site.ts";
-import { collectUrls, isExcluded, normalizeUrl, orderUrls, parseSitemap, sitemapFailureText, V1_COLLECT, type Fetcher, type SitemapFailure } from "../src/urls.ts";
+import { collectUrls, fetchVersion, isExcluded, normalizeUrl, orderUrls, parseSitemap, sitemapFailureText, V1_COLLECT, withBasicAuth, type Fetcher, type SitemapFailure } from "../src/urls.ts";
 
 const BASE = "https://www.example.co.jp/";
 // サイトマップを書かないサイトは kind: app（include だけを撮る）にする。wordpress は既定のサイトマップを取りに行くため
@@ -257,4 +257,71 @@ test("v1 の収集でも、exclude ですべて除いた後ではなく、サイ
   const r = await v1({ sitemap: "/s.xml", include: ["/top"], exclude: ["/p/*"] }, { [BASE + "s.xml"]: new Response(urlset("/p/1", "/p/2")) });
   assert.ok(Result.isSuccess(r));
   assert.deepEqual(r.value.all, [BASE + "top"]);
+});
+
+const CREDS = { username: "shooter", password: "pw:secret" };
+const BASIC = `Basic ${Buffer.from("shooter:pw:secret").toString("base64")}`;
+
+/**
+ * 要求ごとに Authorization ヘッダーを記録する偽の fetch（表に無い URL は 404）。応答は要求ごとに作る。clone した本文は tee されるので、
+ * 読み手が途中でやめたときの取り消しが、もう一方の読み手を待って終わらないため
+ */
+function authRecorder(table: Record<string, () => Response | Error>) {
+  const seen: { url: string; authorization: string | null; redirect: RequestRedirect | undefined }[] = [];
+  const fetcher: Fetcher = async (url, init) => {
+    seen.push({ url, authorization: new Headers(init.headers).get("authorization"), redirect: init.redirect });
+    const r = table[url]?.();
+    if (r instanceof Error) throw r;
+    return r ?? new Response("not found", { status: 404 });
+  };
+  return { fetcher, seen };
+}
+
+test("サイトマップの取得で、Basic 認証の値は baseUrl と同じ origin の要求にだけ付き、別の origin への 3xx は追わずに失敗にする", async () => {
+  const other = "https://evil.example.com/s.xml";
+  const { fetcher, seen } = authRecorder({
+    [BASE + "i.xml"]: () => new Response(index("/a.xml", "/moved.xml")),
+    [BASE + "a.xml"]: () => new Response(urlset("/p1")),
+    [BASE + "moved.xml"]: () => new Response(null, { status: 302, headers: { location: other } }),
+    [other]: () => new Response(urlset("/p2")),
+  });
+  const r = await collectUrls(site({ sitemap: "/i.xml" }), new Set(), withBasicAuth(fetcher, new URL(BASE).origin, CREDS), V1_COLLECT);
+  assert.ok(Result.isFailure(r) && r.error.kind === "http_status" && r.error.status === 302);
+  assert.deepEqual(seen.map((s) => [s.url, s.authorization, s.redirect]), [
+    [BASE + "i.xml", BASIC, "manual"], [BASE + "a.xml", BASIC, "manual"], [BASE + "moved.xml", BASIC, "manual"],
+  ]);
+});
+
+test("withBasicAuth は、別の origin の要求には Authorization を付けず、元のヘッダーを残す", async () => {
+  const { fetcher, seen } = authRecorder({});
+  const authed = withBasicAuth(fetcher, new URL(BASE).origin, CREDS);
+  await authed("https://evil.example.com/x", { headers: { "user-agent": "vg" } });
+  await authed("http://www.example.co.jp/x", { headers: { "user-agent": "vg" } });
+  await authed(BASE + "x", { headers: { "user-agent": "vg" } });
+  assert.deepEqual(seen.map((s) => s.authorization), [null, null, BASIC], "スキームの違う同じホストにも送らない");
+});
+
+test("fetchVersion は、2xx の本文をそのまま返し、Basic 認証は同じ origin にだけ付けて、リダイレクトを追わない", async () => {
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+  const { fetcher, seen } = authRecorder({ [BASE + "version.txt"]: () => new Response(` ${sha}\n`) });
+  const got = await fetchVersion(BASE + "version.txt", withBasicAuth(fetcher, new URL(BASE).origin, CREDS));
+  assert.deepEqual(got, Result.succeed(` ${sha}\n`));
+  assert.deepEqual(seen.map((s) => [s.authorization, s.redirect]), [[BASIC, "manual"]]);
+});
+
+test("fetchVersion は、3xx・4xx・5xx・通信の失敗・4KiB を超える本文を失敗にし、本文を切って返さない", async () => {
+  const cases: [string, () => Response | Error, unknown][] = [
+    ["302", () => new Response(null, { status: 302, headers: { location: "https://evil.example.com/v" } }), { kind: "http_status", status: 302 }],
+    ["401", () => new Response("unauthorized", { status: 401 }), { kind: "http_status", status: 401 }],
+    ["503", () => new Response("busy", { status: 503 }), { kind: "http_status", status: 503 }],
+    ["通信の失敗", () => new Error("ECONNRESET"), { kind: "network" }],
+    ["4KiB 超", () => new Response("a".repeat(4 * 1024 + 1)), { kind: "too_large" }],
+  ];
+  for (const [what, res, error] of cases) {
+    const { fetcher, seen } = authRecorder({ [BASE + "v"]: res });
+    assert.deepEqual(await fetchVersion(BASE + "v", fetcher), Result.fail(error), what);
+    assert.deepEqual(seen.map((s) => s.url), [BASE + "v"], `${what}: 転送先を取りに行かない`);
+  }
+  const { fetcher } = authRecorder({ [BASE + "v"]: () => new Response("a".repeat(4 * 1024)) });
+  assert.ok(Result.isSuccess(await fetchVersion(BASE + "v", fetcher)), "4KiB ちょうどは読む");
 });

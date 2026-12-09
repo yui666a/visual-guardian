@@ -4,6 +4,7 @@ import { assertNever } from "@vg/shared/assert-never";
 import type { ShootSite } from "./browser.ts";
 import { canonicalUrl } from "@vg/shared/models";
 import { MAX_URLS as V1_MAX_URLS } from "@vg/shared/manifest";
+import type { Credentials } from "./secrets.ts";
 
 export const USER_AGENT_TAG = "visual-guardian";
 const MAX_SITEMAPS = 50;
@@ -116,14 +117,14 @@ export function parseSitemap(xml: string): { kind: "sitemapindex" | "urlset"; lo
   return { kind, locs };
 }
 
-async function readCapped(res: Response): Promise<string | null> {
+async function readCapped(res: Response, maxBytes: number): Promise<string | null> {
   if (!res.body) return "";
   const chunks: Uint8Array[] = [];
   let size = 0;
   for await (const chunk of res.body) {
     size += chunk.byteLength;
     // for await を抜けると、反復子の return() が本文を取り消す
-    if (size > MAX_SITEMAP_BYTES) return null;
+    if (size > maxBytes) return null;
     chunks.push(chunk);
   }
   return Buffer.concat(chunks).toString("utf8");
@@ -148,7 +149,7 @@ async function fetchSitemap(url: string, fetcher: Fetcher): Result.ResultAsync<s
   }
   let xml: string | null;
   try {
-    xml = await readCapped(res);
+    xml = await readCapped(res, MAX_SITEMAP_BYTES);
   } catch {
     return Result.fail({ kind: "network", url });
   }
@@ -189,6 +190,49 @@ export const V1_COLLECT: CollectMode = {
   matchBaselineByPath: true,
   maxUrls: V1_MAX_URLS,
 };
+
+/**
+ * Basic 認証の値を、origin への要求にだけ付ける fetcher にする（spec §6）。呼び出し側がリダイレクトを追わない（redirect: "manual"）ので、
+ * 別の origin への転送先には送られない
+ */
+export function withBasicAuth(fetcher: Fetcher, origin: string, credentials: Credentials): Fetcher {
+  const value = `Basic ${Buffer.from(`${credentials.username}:${credentials.password}`, "utf8").toString("base64")}`;
+  return (url, init) => {
+    if (URL.parse(url)?.origin !== origin) return fetcher(url, init);
+    const headers = new Headers(init.headers);
+    headers.set("authorization", value);
+    return fetcher(url, { ...init, headers });
+  };
+}
+
+// versionUrl は 40 桁の SHA を返す（spec §5.1）。HTML のエラーページなどを丸ごと読まないため、小さく切る
+const MAX_VERSION_BYTES = 4 * 1024;
+
+export type VersionFailure = Readonly<{ kind: "http_status"; status: number } | { kind: "network" | "too_large" }>;
+
+/**
+ * versionUrl の本文を、そのまま返す（値の形は呼び出し側が releaseVersion で確かめる）。リダイレクトは追わず、3xx は失敗にする
+ * （別の origin への転送で Basic 認証の値を送らないため。spec §5.2-1）。4KiB を超える本文は、切って返さずに失敗にする
+ */
+export async function fetchVersion(url: string, fetcher: Fetcher = fetch): Result.ResultAsync<string, VersionFailure> {
+  let res: Response;
+  try {
+    res = await fetcher(url, { redirect: "manual", signal: AbortSignal.timeout(SITEMAP_TIMEOUT_MS), headers: { "user-agent": USER_AGENT_TAG } });
+  } catch {
+    return Result.fail({ kind: "network" });
+  }
+  if (res.status < 200 || res.status >= 300) {
+    void res.body?.cancel().catch(() => {});
+    return Result.fail({ kind: "http_status", status: res.status });
+  }
+  let body: string | null;
+  try {
+    body = await readCapped(res, MAX_VERSION_BYTES);
+  } catch {
+    return Result.fail({ kind: "network" });
+  }
+  return body === null ? Result.fail({ kind: "too_large" }) : Result.succeed(body);
+}
 
 const pathAndQuery = (href: string) => (URL.canParse(href) ? new URL(href).pathname + new URL(href).search : href);
 
