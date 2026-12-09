@@ -4,7 +4,7 @@ import { Result } from "@praha/byethrow";
 import { errors, type BrowserContext, type Page, type Request as PwRequest } from "playwright";
 import { assertNever } from "@vg/shared/assert-never";
 import { launch, newContext, type Blocked, type NetLog, type RequestLogEntry, type ShootSite } from "./browser.ts";
-import { ANON_ROLE, MAX_PIXELS, MAX_SHOTS, MAX_WIDTH_FACTOR, VIEWPORTS, type Viewport } from "@vg/shared/config";
+import { ANON_ROLE, MAX_PIXELS, MAX_SHOTS, MAX_WIDTH_FACTOR, secretName, VIEWPORTS, type Viewport } from "@vg/shared/config";
 import { compare, decodePng, drawRegions, encodePng, type Image, type Region } from "@vg/shared/diff";
 import { captureImagePath, captureOutDir, pageKey, shardId } from "@vg/shared/models";
 import type { Browser } from "playwright";
@@ -15,7 +15,9 @@ import {
 } from "@vg/shared/manifest";
 import { rulePath } from "./allow-post.ts";
 import type { Sink } from "./sink.ts";
-import { collectUrls, V1_COLLECT, type Fetcher } from "./urls.ts";
+import { collectUrls, rejectsBasicAuth, V1_COLLECT, withBasicAuth, type Fetcher } from "./urls.ts";
+import type { Credentials, SecretSource } from "./secrets.ts";
+import { logIn, successSelector, type LoginTimeouts, type Role } from "./login.ts";
 
 export const tryDecode = (png: Buffer) => {
   try {
@@ -32,13 +34,19 @@ const IMAGE_WAIT_MS = 10_000;
 const SCROLL_PAUSE_MS = 300;
 const SCROLL_STEP_MAX_MS = 3_000;
 const MAX_RETRIES = 2;
+const PAGE_CLOSE_LIMIT_MS = 10_000;
 const MAX_IGNORE_CANDIDATES = 50;
 
 /** ページの JS に止められうる処理の、Node 側の期限。テストで短くする。settleMs を渡さなければ、ページの高さの上限から決める（settleLimitMs）。 */
-export type ShootLimits = Readonly<{ settleMs?: number; measureMs: number; candidatesMs: number }>;
+export type ShootLimits = Readonly<{ settleMs?: number; measureMs: number; candidatesMs: number; loginCheckMs: number }>;
+/**
+ * ログインが切れたかを確かめる手がかり（spec §5.2-2）。url はログインのページの絶対 URL、success はその画面幅の成功の要素のセレクタ、
+ * password はログインのフォームのパスワードの入力欄のセレクタ
+ */
+export type LoginCheck = Readonly<{ url: string; success: string; password: string }>;
 /** ignoreCandidates は、安定しないページで ignore の候補を探すか。PoC は候補を使わないので、既定では探さない。 */
-export type ShootOptions = Partial<ShootLimits> & Readonly<{ ignoreCandidates?: boolean }>;
-const DEFAULT_LIMITS: ShootLimits = { measureMs: 10_000, candidatesMs: 10_000 };
+export type ShootOptions = Partial<ShootLimits> & Readonly<{ ignoreCandidates?: boolean; loginCheck?: LoginCheck }>;
+const DEFAULT_LIMITS: ShootLimits = { measureMs: 10_000, candidatesMs: 10_000, loginCheckMs: 10_000 };
 
 /**
  * settle の中の待ちの合計の上限（段の数 × 1 段の待ちの上限 + 画像の待ち）に、1 分の余裕を足した値。段の高さを画面の高さの半分で数えるのは、
@@ -73,7 +81,7 @@ export type Shot = ShotRecord & (
   | Readonly<{ kind: "ok"; image: Buffer }>
   | Readonly<{ kind: "unconfirmed"; reason: "unstable"; image: Buffer; unstableDiff: Buffer }>
   | Readonly<{ kind: "unconfirmed"; reason: "too_tall" | "too_large"; image: Buffer }>
-  | Readonly<{ kind: "unconfirmed"; reason: "http_error" | "off_origin" | "error" }>
+  | Readonly<{ kind: "unconfirmed"; reason: "http_error" | "off_origin" | "error" | "logged_out" }>
 );
 export type UnconfirmedReason = Extract<Shot, { kind: "unconfirmed" }>["reason"];
 
@@ -183,13 +191,39 @@ async function settle(page: Page, maxHeight: number, limitMs: number): Promise<v
   }, [maxHeight, IMAGE_WAIT_MS, SCROLL_PAUSE_MS, SCROLL_STEP_MAX_MS] as const), limitMs, "スクロールと読み込みの待ち");
 }
 
+/**
+ * 開いたページがログインしている画面か（spec §5.2-2）。ログインのページへのリダイレクト（クエリは見ない）と、URL を変えずにログインの
+ * フォームを出す画面を捕まえる。成功の要素は表示（visible）ではなく DOM にあるか（attached）で見る。スマホ幅ではメニューが隠れるため
+ */
+async function signedIn(page: Page, check: LoginCheck, ms: number): Promise<boolean> {
+  return !onLoginUrl(page, check) && (await attached(page, check.success, ms));
+}
+
+async function showsLoginForm(page: Page, check: LoginCheck, ms: number): Promise<boolean> {
+  return onLoginUrl(page, check) || (await attached(page, check.password, ms));
+}
+
+/** クエリは見ない（/login?return_to=… へのリダイレクトを捕まえるため） */
+function onLoginUrl(page: Page, check: LoginCheck): boolean {
+  const now = URL.parse(page.url());
+  const login = new URL(check.url);
+  return now !== null && now.origin === login.origin && now.pathname === login.pathname;
+}
+
+/** 時間切れだけを「無い」とみなす。ページが落ちた失敗まで「無い」にすると、ログイン切れに化けて本番へログインし直すため */
+const attached = (page: Page, selector: string, ms: number): Promise<boolean> =>
+  page.locator(selector).first().waitFor({ state: "attached", timeout: ms }).then(() => true, (e: unknown) => {
+    if (e instanceof errors.TimeoutError) return false;
+    throw e;
+  });
+
 type Raw = Readonly<{ kind: "captured"; png: Buffer; clip: { w: number; h: number }; after: { w: number; h: number }; httpStatus: number }>;
 /** 撮らずに、そのページの結果を決める。 */
-type Skipped = Readonly<{ kind: "skipped"; reason: "http_error" | "off_origin"; httpStatus: number; finalUrl: string }>;
+type Skipped = Readonly<{ kind: "skipped"; reason: "http_error" | "off_origin" | "logged_out"; httpStatus: number; finalUrl: string }>;
 type Capture = { image: Image; png: Buffer; cut: "none" | "too_tall" | "too_large"; httpStatus: number };
 
 /** ここから出た例外はページの失敗になる。撮った画像の処理は、誤りがあれば run を止めるように、ここに入れない。 */
-async function captureOnce(page: Page, site: ShootSite, viewport: Viewport, url: string, removeCss: string, limits: ShootLimits): Result.ResultAsync<Raw | Skipped, PageFailure> {
+async function captureOnce(page: Page, site: ShootSite, viewport: Viewport, url: string, removeCss: string, limits: ShootLimits & ShootOptions): Result.ResultAsync<Raw | Skipped, PageFailure> {
   // 前の文書の中で評価されるので、ページの JS に止められうる
   if (site.fixedClock) await withTimeout(page.clock.setSystemTime(FIXED_TIME), limits.measureMs, "時計の巻き戻し");
   const res = await page.goto(url, { waitUntil: "load", timeout: PAGE_TIMEOUT_MS });
@@ -197,6 +231,13 @@ async function captureOnce(page: Page, site: ShootSite, viewport: Viewport, url:
   const finalUrl = page.url();
   if (new URL(finalUrl).origin !== new URL(site.baseUrl).origin) return Result.succeed({ kind: "skipped", reason: "off_origin", httpStatus: status, finalUrl });
   if (status >= 500) return Result.fail({ kind: "server_error", httpStatus: status });
+  // ログインの画面を撮った画像を結果にしない（基準画像がログインの画面になると、その後は毎日「異常なし」になる）。
+  // 4xx では、ログインのフォームが出ているときだけにする。セッションが切れると 401・403 でフォームを返す業務システムがある一方で、
+  // 権限の低いロールが開いたページの 403 にはナビの無いエラーの画面が出るため
+  if (limits.loginCheck) {
+    const loggedOut = status >= 400 ? await showsLoginForm(page, limits.loginCheck, limits.loginCheckMs) : !(await signedIn(page, limits.loginCheck, limits.loginCheckMs));
+    if (loggedOut) return Result.succeed({ kind: "skipped", reason: "logged_out", httpStatus: status, finalUrl });
+  }
   if (status >= 400) return Result.succeed({ kind: "skipped", reason: "http_error", httpStatus: status, finalUrl });
 
   const maxH = site.threshold.maxHeightPx[viewport];
@@ -215,6 +256,13 @@ async function captureOnce(page: Page, site: ShootSite, viewport: Viewport, url:
   });
   // screenshot の style は撮り終えると外れるので、当て直して測る
   const after = await measure(page, removeCss, limits.measureMs);
+  // 撮り終えた時点でも成功の要素があるか。開いた直後はナビを手元の利用者情報で先に描き、撮っているあいだに API の 401 で URL を
+  // 変えずにログインのフォームへ差し替える SPA がある。初回の撮影でその画像が基準画像になると、その後は毎日「異常なし」になるため。
+  // パスワードの欄の有無で判定しないのは、ログインしていてもパスワード変更の画面にはその欄があるため
+  // 開いた直後と同じく待って確かめる（撮り終えた直後にナビを描き直す SPA を、ログイン切れと取り違えないため）
+  if (limits.loginCheck && !(await attached(page, limits.loginCheck.success, limits.loginCheckMs))) {
+    return Result.succeed({ kind: "skipped", reason: "logged_out", httpStatus: status, finalUrl: page.url() });
+  }
   return Result.succeed({ kind: "captured", png, clip: { w: clipW, h: clipH }, after, httpStatus: status });
 }
 
@@ -317,13 +365,30 @@ async function shootWithRetries(
         failed.length = 0;
         consoleErrors.length = 0;
         const visited = Result.pipe(await tryOnPage(() => captureOnce(page, site, viewport, url, removeCss.value, limits)), Result.andThen((inner) => inner));
-        if (Result.isFailure(visited)) {
+        // 読み込みの後にページの JS が別の origin へ移そうとしたページは、止めた遷移の後の画面（エラーの画面）を撮るか、
+        // 文書が入れ替わって撮る途中の処理が落ちる。どちらも撮り直さずに「別のドメインへ移動した」にする（spec §5.2-2）
+        // origin を持たない URL（ブラウザが落ちた後の about:blank など）では見ない。落ちたことを「移動した」と取り違えないため
+        const now = URL.parse(page.url());
+        const left = log.leftOrigin.has(page) || (now !== null && now.origin !== "null" && now.origin !== new URL(site.baseUrl).origin);
+        // 開いた後のログイン切れの判定の後で、ページの JS がログインのページへ移すこともある。ログインの画面を結果にしないため、
+        // 撮っている途中（文書が入れ替わって落ちる）か撮り終えた時点で URL がログインのページなら、ログイン切れにする
+        const backToLogin = !left && limits.loginCheck !== undefined && onLoginUrl(page, limits.loginCheck);
+        if (Result.isFailure(visited) && !left && !backToLogin) {
           fail(visited.error);
           continue attempts;
         }
-        const raw = visited.value;
-        if (raw.kind === "skipped") {
+        const raw = Result.isSuccess(visited) ? visited.value : undefined;
+        // 別のドメインへの移動を先に見る。移ろうとして止めた後の画面では、ログイン切れの判定も外れるため
+        if (left) {
+          // 止めた後のページの URL はエラーの画面（chrome-error://）なので、移ろうとした先を残す
+          const finalUrl = log.leftOrigin.get(page) ?? page.url();
+          return { ...base, kind: "unconfirmed", reason: "off_origin", ...(raw ? { httpStatus: raw.httpStatus } : {}), finalUrl, shots: n - 1, ...records() };
+        }
+        if (raw?.kind === "skipped") {
           return { ...base, kind: "unconfirmed", reason: raw.reason, httpStatus: raw.httpStatus, finalUrl: raw.finalUrl, shots: n - 1, ...records() };
+        }
+        if (backToLogin || raw === undefined) {
+          return { ...base, kind: "unconfirmed", reason: "logged_out", ...(raw ? { httpStatus: raw.httpStatus } : {}), finalUrl: page.url(), shots: n - 1, ...records() };
         }
         const got = toCapture(raw, site.threshold.maxHeightPx[viewport]);
         // 開き直して確かめないのは、基準画像と同じに写った時点で、揺れる場所があっても「異常なし」と決まるため
@@ -345,8 +410,9 @@ async function shootWithRetries(
       }
       throw new Error("unreachable");
     } finally {
-      // window.open で開かれたページも閉じる（残すと JS が動き続け、その通信が次のページの記録に混ざる）
-      for (const other of context.pages()) await other.close().catch(() => {});
+      // 試行ごとにページを閉じる（残すと JS が動き続け、その通信が次のページの記録に混ざる）。
+      // 上限を付けるのは、撮影の途中でページの JS が同じ origin のリダイレクトへ移っていると、close が締め切りまで返らないことがあるため（実測）
+      for (const other of context.pages()) await withTimeout(other.close(), PAGE_CLOSE_LIMIT_MS, "ページを閉じる処理").catch(() => {});
     }
   }
   if (!lastFailure) throw new Error("unreachable");
@@ -501,6 +567,30 @@ export const TASK_MARGIN_MS = 10 * 60_000;
 export const taskDeadline = (nowMs: number, uptimeMs: number): number => nowMs - uptimeMs + TASK_TIMEOUT_MS - TASK_MARGIN_MS;
 const REQUEST_LOG_MAX_BYTES = 5 * 1024 * 1024;
 
+const LOGIN_GONE_WAIT_MS = 200;
+
+/** ブラウザが落ちたら例外にする。Playwright 1.64.1 では、newPage の最中にブラウザが落ちると newPage が返らない（shootPage と同じ） */
+async function whileConnected<T>(browser: Browser, work: Promise<T>): Promise<T> {
+  const gone = Promise.withResolvers<undefined>();
+  const onGone = () => gone.resolve(undefined);
+  browser.once("disconnected", onGone);
+  try {
+    const done = await Promise.race([work.then((value) => ({ value })), gone.promise]);
+    // ブラウザが閉じかけていると、ページの操作の失敗が切断の知らせより先に届き、ログインの失敗に見える。知らせを少しだけ待ってから決める
+    if (done) await Promise.race([gone.promise, sleep(LOGIN_GONE_WAIT_MS)]);
+    if (!done || !browser.isConnected()) throw new Error("ログイン中にブラウザが落ちました");
+    return done.value;
+  } finally {
+    browser.off("disconnected", onGone);
+  }
+}
+
+/** 撮る単位。login はロールのとき（画面幅は 1 つずつ） */
+type Unit = Readonly<{ role: string; viewports: readonly Viewport[]; login?: Role }>;
+/** ロールごとの状態。failed になったら、そのロールの残りを全て「ログインの失敗」にする */
+type RoleState = { credentials?: Credentials; failed: boolean; loggedOutInRow: number };
+const MAX_LOGGED_OUT_IN_ROW = 3;
+
 export type JobLog = (event: string, fields?: Readonly<Record<string, unknown>>) => void;
 
 export type CaptureJobArgs = Readonly<{
@@ -516,6 +606,10 @@ export type CaptureJobArgs = Readonly<{
   /** 出力先への 1 回の書き込み（Sink.put）にかかりうる最長の時間。締め切りのこれだけ前からは画像を書かない（GCS が詰まっても余白にはみ出さないため）。 */
   writeLimitMs: number;
   log: JobLog;
+  /** ログインと Basic 認証のシークレットを読む口。読む設定が無ければ使わない */
+  secrets?: SecretSource;
+  /** ログインの手順の時間切れ。テストで短くする */
+  loginTimeouts?: LoginTimeouts;
   fetcher?: Fetcher;
   launchBrowser?: () => Promise<Browser>;
   limits?: Partial<ShootLimits>;
@@ -525,7 +619,7 @@ export type CaptureJobArgs = Readonly<{
 
 /** 撮らずに終える理由。manifest を書かないので、そのシャードは「撮影ジョブの失敗」になる。 */
 export type CaptureRefusal = Readonly<{
-  kind: "invalid_config" | "run_mismatch" | "site_mismatch" | "digest_mismatch" | "fixed_time_mismatch" | "unknown_env" | "unsupported";
+  kind: "invalid_config" | "run_mismatch" | "site_mismatch" | "digest_mismatch" | "fixed_time_mismatch" | "unknown_env" | "unsupported" | "basic_auth_failed";
   message: string;
 }>;
 
@@ -541,9 +635,6 @@ function checkInput(a: CaptureJobArgs, input: CaptureInput): CaptureRefusal | un
   if (Date.parse(input.fixedTime) !== Date.parse(FIXED_TIME)) return refuse("fixed_time_mismatch", "config.json の fixedTime が撮影の固定の日時と違います");
   const env = input.site.environments[input.env];
   if (!env) return refuse("unknown_env", `サイトに ${input.env} の環境がありません`);
-  // 黙って撮ると、全ページが 401 やログイン画面で写り、基準画像を汚すため（P5・P6 で作る）
-  if (input.site.roles.length > 0) return refuse("unsupported", "ログインのあるサイトはまだ撮れません");
-  if (env.basicAuthSecret !== undefined) return refuse("unsupported", "Basic 認証のある環境はまだ撮れません");
   // 版の確認をせずに撮ると、撮影中に STG の版が入れ替わっても気づけない（計画 2.1-4 は種類を問わず確かめるとしている）
   if (env.versionHeader !== undefined || env.apiOrigins.some((o) => typeof o !== "string" && o.versionHeader !== undefined)) {
     return refuse("unsupported", "versionHeader のある環境はまだ撮れません");
@@ -559,6 +650,7 @@ function unconfirmedReason(shot: Shot): CaptureUnconfirmedReason | undefined {
     case "too_tall":
     case "too_large":
     case "off_origin":
+    case "logged_out":
       return shot.reason;
     case "http_error": {
       const status = shot.httpStatus ?? 0;
@@ -653,6 +745,17 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
   const { environments, ...rest } = input.site;
   const env = environments[input.env]!;
   const site: ShootSite = { ...rest, baseUrl: env.baseUrl, apiOrigins: env.apiOrigins, expectedErrors: env.expectedErrors };
+  // 読めなければ撮らずに撮影ジョブの失敗にする。全ページが 401 で写った結果を作らず、失敗のアラートで気づくため（spec §6）
+  let credentials: Credentials | undefined;
+  if (env.basicAuthSecret !== undefined) {
+    const name = env.basicAuthSecret;
+    const read = a.secrets ? await a.secrets.read(name, [new URL(env.baseUrl).origin]) : Result.fail({ kind: "unreadable" as const, name });
+    if (Result.isFailure(read)) {
+      a.log("basic_auth_failed", { severity: "ERROR", secret: name, kind: read.error.kind, ...("code" in read.error ? { code: read.error.code } : {}) });
+      return Result.fail({ kind: "basic_auth_failed", message: `Basic 認証のシークレット ${name} を使えません（${read.error.kind}）` });
+    }
+    credentials = read.value;
+  }
   const sink = a.openSink(captureOutDir(a.siteId, a.runId, a.execution, input.env));
   const head = { runId: input.runId, shardId: shardId(a.siteId, input.env), imageDigest: input.imageDigest };
   const writeManifest = async (m: Manifest) => {
@@ -661,7 +764,14 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
     await sink.put("manifest.json", encoded.value, "application/json");
   };
 
-  const collected = await collectUrls(site, new Set(input.baselineUrls), a.fetcher, V1_COLLECT);
+  const fetcher = credentials ? withBasicAuth(a.fetcher ?? fetch, new URL(site.baseUrl).origin, credentials) : a.fetcher ?? fetch;
+  // 値が通らない（パスワードの期限切れなど）と、全ページが 401 で写るか、サイトマップの失敗に見える。サイトの種類によらず、
+  // サイトマップの取得より前に 1 回だけ確かめて撮影ジョブの失敗にする（spec §6）。それ以外の応答は止めず、ページごとの結果に残す
+  if (credentials && (await rejectsBasicAuth(site.baseUrl, fetcher))) {
+    a.log("basic_auth_failed", { severity: "ERROR", secret: env.basicAuthSecret, kind: "rejected" });
+    return Result.fail({ kind: "basic_auth_failed", message: `Basic 認証のシークレット ${env.basicAuthSecret} の値が通りません（401）` });
+  }
+  const collected = await collectUrls(site, new Set(input.baselineUrls), fetcher, V1_COLLECT);
   if (Result.isFailure(collected)) {
     const f = collected.error;
     a.log("sitemap_failed", { kind: f.kind, url: listUrl(f.url), ...(f.kind === "http_status" ? { status: f.status } : {}) });
@@ -675,64 +785,167 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
   const requests = requestLog(a.requestLogMaxBytes ?? REQUEST_LOG_MAX_BYTES, a.log);
   const budget = { remaining: a.listsMaxBytes ?? MANIFEST_LISTS_MAX_BYTES };
   const pages: ManifestPage[] = [];
-  const addPage = (url: string, viewport: Viewport, fields: Partial<ManifestPage>, lists: PageLists) =>
-    pages.push({ url, role: ANON_ROLE, viewport, ...fields, ...capPage(lists, budget) });
-  const timeoutFrom = (index: number) => {
-    for (const url of urls.selected.slice(index)) for (const viewport of site.viewports) addPage(url, viewport, { unconfirmedReason: "timeout" }, EMPTY_LISTS);
+  const addPage = (url: string, role: string, viewport: Viewport, fields: Partial<ManifestPage>, lists: PageLists) =>
+    pages.push({ url, role, viewport, ...fields, ...capPage(lists, budget) });
+  // 撮る単位。ログインの無いサイトは 1 ページを全ての画面幅で同時に撮る。ロールは画面幅も順に撮る（同じアカウントで同時にログインすると、
+  // 後からのログインで前のセッションを切る業務システムがあるため。spec §4）
+  const units: Unit[] = site.roles.length === 0
+    ? [{ role: ANON_ROLE, viewports: site.viewports }]
+    : site.roles.flatMap((login) => site.viewports.map((v) => ({ role: login.id, viewports: [v], login })));
+  const markUnit = (unit: Unit, from: number, unconfirmedReason: "timeout" | "login_failed") => {
+    for (const url of urls.selected.slice(from)) for (const v of unit.viewports) addPage(url, unit.role, v, { unconfirmedReason }, EMPTY_LISTS);
+  };
+  // 締め切りで timeout にしたページを 1 つ以上持つ URL
+  const timedOutUrls = new Set<string>();
+  const deadlineFrom = (k: number, from: number) => {
+    for (const [j, unit] of units.entries()) {
+      if (j < k) continue;
+      const failed = roles.get(unit.role)?.failed === true;
+      if (!failed) for (const url of urls.selected.slice(j === k ? from : 0)) timedOutUrls.add(url);
+      markUnit(unit, j === k ? from : 0, failed ? "login_failed" : "timeout");
+    }
+  };
+  // 締め切りの、書き込み 1 回の最長の時間だけ前からは画像を書かない。余白の 10 分は requests.ndjson と manifest.json の書き込みに残す
+  const tooLateToWrite = () => Date.now() >= a.deadline - a.writeLimitMs;
+  const roles = new Map<string, RoleState>();
+  const roleState = async (login: Role): Promise<RoleState> => {
+    const known = roles.get(login.id);
+    if (known) return known;
+    const origins = [site.baseUrl, login.login.url, login.login.postUrl ?? login.login.url].map((u) => new URL(u, site.baseUrl).origin);
+    const name = secretName(login.secret, input.env);
+    const read = a.secrets ? await a.secrets.read(name, origins) : Result.fail({ kind: "unreadable" as const, name });
+    if (Result.isFailure(read)) a.log("login_failed", { severity: "ERROR", role: login.id, kind: read.error.kind, ...("code" in read.error ? { code: read.error.code } : {}) });
+    const state: RoleState = Result.isSuccess(read) ? { credentials: read.value, failed: false, loggedOutInRow: 0 } : { failed: true, loggedOutInRow: 0 };
+    roles.set(login.id, state);
+    return state;
   };
 
   let started = 0;
   let finished = 0;
-  // 締め切りで timeout にしたページを 1 つ以上持つ URL の数
-  let timedOutUrls = 0;
   const browser = await (a.launchBrowser ?? launch)();
   try {
-    const contexts = new Map<Viewport, { context: BrowserContext; log: NetLog }>();
-    for (const v of site.viewports) contexts.set(v, await newContext(browser, site, v, { onRequest: requests.add }));
     started = performance.now();
-    for (const [i, url] of urls.selected.entries()) {
-      if (i > 0) await sleep(1000);
-      const limit = untilDeadline(a.deadline);
-      const work = Promise.all(site.viewports.map((v) => shootPage(contexts.get(v)!.context, contexts.get(v)!.log, site, v, url, undefined, { ...a.limits, ignoreCandidates: true })));
-      // 締め切りに負けた撮影は待たずにブラウザを閉じるので、その後に投げる例外は捨てる
-      work.catch(() => {});
-      const done = await Promise.race([work, limit.promise]).finally(limit.cancel);
-      if ("kind" in done) {
-        timedOutUrls = urls.selected.length - i;
-        timeoutFrom(i);
+    units: for (const [k, unit] of units.entries()) {
+      // 書き込みに間に合わない時刻から、本番へのログインを送らない。ログインの無い単位は、書き込みの要らない結果（404 など）を残せるので撮る。
+      // 失敗の分かっているロールは、締め切りより先に「ログインの失敗」にする（3 日続いたときのアラートから漏らさないため）
+      // まだ読んでいないロールのシークレットは、締め切りを確かめてから読む（読む時間で書き込みの余白を削らないため）
+      if (unit.login && !roles.has(unit.role) && tooLateToWrite()) {
+        deadlineFrom(k, 0);
         break;
       }
-      // 締め切りの、書き込み 1 回の最長の時間だけ前からは画像を書かない。余白の 10 分は requests.ndjson と manifest.json の書き込みに残す
-      const tooLateToWrite = () => Date.now() >= a.deadline - a.writeLimitMs;
-      let skippedImage = false;
-      for (const shot of done) {
-        let reason = unconfirmedReason(shot);
-        let error = shot.error;
-        // 書き込みの要らない結果（404・off_origin など）は、締め切りの近くでも撮れた結果として残す
-        if (pageHasImage(reason) && "image" in shot && (skippedImage ||= tooLateToWrite())) {
-          addPage(url, shot.viewport, { unconfirmedReason: "timeout" }, EMPTY_LISTS);
+      const state = unit.login ? await roleState(unit.login) : undefined;
+      if (state?.failed) {
+        markUnit(unit, 0, "login_failed");
+        continue;
+      }
+      if (unit.login && tooLateToWrite()) {
+        deadlineFrom(k, 0);
+        break;
+      }
+      // 画面幅をまたいで数えないのは、別の画面幅の先頭のページが、前の画面幅の末尾と続けて数えられて打ち切られないため
+      if (state) state.loggedOutInRow = 0;
+      const opened = new Map<Viewport, Awaited<ReturnType<typeof newContext>>>();
+      try {
+        for (const v of unit.viewports) opened.set(v, await newContext(browser, site, v, { onRequest: requests.add, ...(credentials ? { httpCredentials: credentials } : {}) }));
+        const signIn = async (v: Viewport): Promise<boolean> => {
+          if (!unit.login || !state?.credentials) return true;
+          const failed = await whileConnected(browser, logIn(opened.get(v)!.context, opened.get(v)!.gate, site.baseUrl, unit.login, v, state.credentials, a.loginTimeouts));
+          if (failed === undefined) return true;
+          a.log("login_failed", { severity: "ERROR", role: unit.role, viewport: v, kind: failed });
+          // 失敗を繰り返すと撮影用アカウントがロックされるので、そのロールは他の画面幅でも試さない（spec §5.2-2）
+          state.failed = true;
+          return false;
+        };
+        const shoot = async (v: Viewport, url: string): Promise<Shot | "login_failed" | "deadline"> => {
+          const c = opened.get(v)!;
+          const loginCheck = unit.login && { url: new URL(unit.login.login.url, site.baseUrl).href, success: successSelector(unit.login, v), password: unit.login.login.password };
+          const options = { ...a.limits, ignoreCandidates: true, ...(loginCheck ? { loginCheck } : {}) };
+          const first = await shootPage(c.context, c.log, site, v, url, undefined, options);
+          if (!state || first.kind !== "unconfirmed" || first.reason !== "logged_out") {
+            if (state) state.loggedOutInRow = 0;
+            return first;
+          }
+          // 書き込みに間に合わない時刻からは、本番へログインし直さない。撮れなかったのは締め切りのためなので、このページはタイムアウトにする
+          if (tooLateToWrite()) return "deadline";
+          // セッションが生きたままログインのページを開くと、ログイン済みの利用者を追い出す業務システム（Devise・Laravel など）では
+          // フォームが出ずにログインの失敗になる。ナビを持たないページで、セッションが有効でもログインし直すことがあるため
+          await c.context.clearCookies().catch(() => {});
+          if (!(await signIn(v))) return "login_failed";
+          const again = await shootPage(c.context, c.log, site, v, url, undefined, options);
+          if (again.kind === "unconfirmed" && again.reason === "logged_out") {
+            // ナビを持たないページが多いと、ページごとに本番へログインの送信を繰り返すので、続いたら打ち切る
+            if (++state.loggedOutInRow >= MAX_LOGGED_OUT_IN_ROW) state.failed = true;
+          } else {
+            state.loggedOutInRow = 0;
+          }
+          return again;
+        };
+        // 最初のログインを締め切りと競わせないのは、締め切りの writeLimitMs 前までに始めるので、締め切りをはみ出すのは
+        // ログインの手順の上限（LOGIN_TIMEOUTS の時間切れで約 330 秒と、ページを閉じる上限の 10 秒）− writeLimitMs（240 秒）までで、単位の終わりにコンテキストを閉じる上限（10 秒）を足しても、その後の requests.ndjson と
+        // manifest.json の書き込み（それぞれ最長 writeLimitMs）と合わせても、締め切りの後の余白（TASK_MARGIN_MS）に収まるため。
+        // ログインの時間切れを延ばすときは、この見積もりも直す
+        if (!(await Promise.all(unit.viewports.map(signIn))).every(Boolean)) {
+          markUnit(unit, 0, "login_failed");
           continue;
         }
-        if (pageHasImage(reason) && "image" in shot) {
-          // 1 枚の書き込みの失敗でシャード全体を「撮影ジョブの失敗」にせず、そのページだけを画像の無い page_error にする
-          const put = await sink.put(captureImagePath("", { pageKey: pageKey(url), role: ANON_ROLE, viewport: shot.viewport }), shot.image, "image/png")
-            .then(() => undefined, (e: unknown) => (e instanceof Error ? e.message : String(e)).split("\n")[0]);
-          if (put !== undefined) {
-            reason = "page_error";
-            error = `画像を書けませんでした: ${put}`;
+        for (const [i, url] of urls.selected.entries()) {
+          if (k > 0 || i > 0) await sleep(1000);
+          const limit = untilDeadline(a.deadline);
+          const work = Promise.all(unit.viewports.map(async (v) => ({ v, shot: await shoot(v, url) })));
+          // 締め切りに負けた撮影は待たずにブラウザを閉じるので、その後に投げる例外は捨てる
+          work.catch(() => {});
+          const done = await Promise.race([work, limit.promise]).finally(limit.cancel);
+          if ("kind" in done) {
+            deadlineFrom(k, i);
+            break units;
+          }
+          let skippedImage = false;
+          for (const { v, shot } of done) {
+            if (shot === "login_failed") {
+              addPage(url, unit.role, v, { unconfirmedReason: "login_failed" }, EMPTY_LISTS);
+              continue;
+            }
+            if (shot === "deadline") {
+              timedOutUrls.add(url);
+              addPage(url, unit.role, v, { unconfirmedReason: "timeout" }, EMPTY_LISTS);
+              continue;
+            }
+            let reason = unconfirmedReason(shot);
+            let error = shot.error;
+            // 書き込みの要らない結果（404・off_origin など）は、締め切りの近くでも撮れた結果として残す
+            if (pageHasImage(reason) && "image" in shot && (skippedImage ||= tooLateToWrite())) {
+              timedOutUrls.add(url);
+              addPage(url, unit.role, v, { unconfirmedReason: "timeout" }, EMPTY_LISTS);
+              continue;
+            }
+            if (pageHasImage(reason) && "image" in shot) {
+              // 1 枚の書き込みの失敗でシャード全体を「撮影ジョブの失敗」にせず、そのページだけを画像の無い page_error にする
+              const put = await sink.put(captureImagePath("", { pageKey: pageKey(url), role: unit.role, viewport: v }), shot.image, "image/png")
+                .then(() => undefined, (e: unknown) => (e instanceof Error ? e.message : String(e)).split("\n")[0]);
+              if (put !== undefined) {
+                reason = "page_error";
+                error = `画像を書けませんでした: ${put}`;
+              }
+            }
+            if (error !== undefined && (reason === "timeout" || reason === "page_error")) a.log("page_failed", { url: listUrl(url), role: unit.role, viewport: v, reason, error });
+            addPage(url, unit.role, v, {
+              ...(shot.httpStatus !== undefined && shot.httpStatus >= 100 && shot.httpStatus <= 999 ? { httpStatus: shot.httpStatus } : {}),
+              ...(reason ? { unconfirmedReason: reason } : {}),
+              ...(error !== undefined ? { error: truncateText(error, TEXT_MAX.pageError) } : {}),
+            }, pageLists(shot, site));
+          }
+          if (skippedImage || tooLateToWrite()) {
+            deadlineFrom(k, i + 1);
+            break units;
+          }
+          if (state?.failed) {
+            markUnit(unit, i + 1, "login_failed");
+            continue units;
           }
         }
-        if (error !== undefined && (reason === "timeout" || reason === "page_error")) a.log("page_failed", { url: listUrl(url), viewport: shot.viewport, reason, error });
-        addPage(url, shot.viewport, {
-          ...(shot.httpStatus !== undefined && shot.httpStatus >= 100 && shot.httpStatus <= 999 ? { httpStatus: shot.httpStatus } : {}),
-          ...(reason ? { unconfirmedReason: reason } : {}),
-          ...(error !== undefined ? { error: truncateText(error, TEXT_MAX.pageError) } : {}),
-        }, pageLists(shot, site));
-      }
-      if (skippedImage || tooLateToWrite()) {
-        timedOutUrls = (skippedImage ? 1 : 0) + urls.selected.length - i - 1;
-        timeoutFrom(i + 1);
-        break;
+      } finally {
+        // 上限を付けるのは、#388 と同じ条件で返らないと、締め切りとの競争の外で task の timeout まで止まるため。返らなくても最後の browser.close で片付く
+        for (const c of opened.values()) await withTimeout(c.context.close(), PAGE_CLOSE_LIMIT_MS, "コンテキストを閉じる処理").catch(() => {});
       }
     }
     finished = performance.now();
@@ -740,7 +953,7 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
     await browser.close().catch(() => {});
   }
   const shootSeconds = (finished - started) / 1000;
-  if (timedOutUrls > 0) a.log("task_deadline", { timedOutUrls });
+  if (timedOutUrls.size > 0) a.log("task_deadline", { timedOutUrls: timedOutUrls.size });
 
   await sink.put("requests.ndjson", requests.text(), "application/x-ndjson");
   await writeManifest({

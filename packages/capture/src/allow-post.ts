@@ -138,6 +138,13 @@ function mentions(field: string, url: URL, req: PostRequest): boolean {
   return keys.some((k) => nameSkeletons(k).includes(target));
 }
 
+/**
+ * Cookie ヘッダーの文字列から、サーバーが読む Cookie の名前を取り出す。名前の空の Cookie はブラウザが値だけで送り、
+ * PHP はその値（最初の = より前）を名前として読むので、= の前（無ければ全体）を名前とする
+ */
+export const cookieNamesFromHeader = (header: string): string[] =>
+  header.split(";").map((part) => part.trim()).filter((part) => part !== "").map((part) => part.split("=")[0]!.trim());
+
 /** allowPost のどれかに合う POST なら、判定に使った値（GraphQL の operationName か、フォームのフィールドの値）を返す（spec §5.3）。 */
 export function matchAllowPost(rules: readonly AllowPostRule[], baseUrl: string, req: PostRequest): { matchedBy: string } | null {
   let url: URL;

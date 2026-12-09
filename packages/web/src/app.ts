@@ -360,10 +360,10 @@ export function createApp(deps: AppDeps): Hono<Env> {
 
 // ---- 入口 ----
 
-/** Cloud Run は JSON 1 行の severity を重大度として読む */
-const jsonLog: Warn = (event, fields) => {
+/** Cloud Run は JSON 1 行の severity を重大度として読む。event を後に置くのは、fields の欄で監査ログの sink が絞る event を偽らせないため */
+export const jsonLog: Warn = (event, fields) => {
   const { severity = "INFO", ...rest } = fields;
-  process.stdout.write(`${JSON.stringify({ severity, event, ...rest })}\n`);
+  process.stdout.write(`${JSON.stringify({ severity, ...rest, event })}\n`);
 };
 
 const fail = (message: string): never => {

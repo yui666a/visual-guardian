@@ -4,6 +4,7 @@ import { assertNever } from "@vg/shared/assert-never";
 import type { ShootSite } from "./browser.ts";
 import { canonicalUrl } from "@vg/shared/models";
 import { MAX_URLS as V1_MAX_URLS } from "@vg/shared/manifest";
+import type { Credentials } from "./secrets.ts";
 
 export const USER_AGENT_TAG = "visual-guardian";
 const MAX_SITEMAPS = 50;
@@ -116,15 +117,19 @@ export function parseSitemap(xml: string): { kind: "sitemapindex" | "urlset"; lo
   return { kind, locs };
 }
 
-async function readCapped(res: Response): Promise<string | null> {
+async function readCapped(res: Response, maxBytes: number): Promise<string | null> {
   if (!res.body) return "";
+  const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
-  for await (const chunk of res.body) {
-    size += chunk.byteLength;
-    // for await を抜けると、反復子の return() が本文を取り消す
-    if (size > MAX_SITEMAP_BYTES) return null;
-    chunks.push(chunk);
+  for (let next = await reader.read(); !next.done; next = await reader.read()) {
+    size += next.value.byteLength;
+    if (size > maxBytes) {
+      // 取り消しの完了は待たない。tee された本文などでは、他の読み手が終わるまで解決しないため
+      void reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(next.value);
   }
   return Buffer.concat(chunks).toString("utf8");
 }
@@ -148,7 +153,7 @@ async function fetchSitemap(url: string, fetcher: Fetcher): Result.ResultAsync<s
   }
   let xml: string | null;
   try {
-    xml = await readCapped(res);
+    xml = await readCapped(res, MAX_SITEMAP_BYTES);
   } catch {
     return Result.fail({ kind: "network", url });
   }
@@ -189,6 +194,72 @@ export const V1_COLLECT: CollectMode = {
   matchBaselineByPath: true,
   maxUrls: V1_MAX_URLS,
 };
+
+/**
+ * Basic 認証の値を、origin への要求にだけ付ける fetcher にする（spec §6）。値を付けた要求はリダイレクトを追わせない
+ * （呼び出し側の指定に頼ると、書き忘れたときに別の origin への転送先へ値が届きうるため）
+ */
+export function withBasicAuth(fetcher: Fetcher, origin: string, credentials: Credentials): Fetcher {
+  const value = `Basic ${Buffer.from(`${credentials.username}:${credentials.password}`, "utf8").toString("base64")}`;
+  // 読めない origin で例外のままにするのは、スキーマを通った baseUrl から作る値なので、読めないのはプログラムの誤りのときだけだから
+  const bound = new URL(origin).origin;
+  return (url, init) => {
+    if (URL.parse(url)?.origin !== bound) return fetcher(url, init);
+    const headers = new Headers(init.headers);
+    headers.set("authorization", value);
+    return fetcher(url, { ...init, headers, redirect: "manual" });
+  };
+}
+
+// versionUrl は 40 桁の SHA を返す（spec §5.1）。HTML のエラーページなどを丸ごと読まないため、4KiB までしか読まない
+const MAX_VERSION_BYTES = 4 * 1024;
+const VERSION_TIMEOUT_MS = 30_000;
+
+export type BasicAuth = Readonly<{ origin: string; credentials: Credentials }>;
+
+export type VersionFailure = Readonly<{ kind: "http_status"; status: number } | { kind: "network" | "too_large" }>;
+
+/**
+ * url を 1 回取り、Basic 認証の challenge の付いた 401 が返ったか（本文は読まない。リダイレクトは追わない）。通信の失敗は false。
+ * 401 だけで決めないのは、Basic 認証の内側のアプリが、ログインしていない要求に自分で 401 を返すことがあるため。
+ * 401 には WWW-Authenticate が必ず付き、スキームの名前は大文字小文字を区別せず、challenge はカンマで並ぶ（RFC 9110 §15.5.2・§11.1・§11.6.1）
+ */
+export async function rejectsBasicAuth(url: string, fetcher: Fetcher): Promise<boolean> {
+  try {
+    const res = await fetcher(url, { redirect: "manual", signal: AbortSignal.timeout(VERSION_TIMEOUT_MS), headers: { "user-agent": USER_AGENT_TAG } });
+    void res.body?.cancel().catch(() => {});
+    // 引用符の中（realm="a, basic b" など）を challenge の区切りと読まないよう、先に quoted-string を消す
+    const challenges = (res.headers.get("www-authenticate") ?? "").replace(/"(?:[^"\\]|\\.)*"/g, '""');
+    return res.status === 401 && /(?:^|,)\s*basic(?:\s|,|$)/i.test(challenges);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * versionUrl の本文を、そのまま返す（値の形は呼び出し側が releaseVersion で確かめる）。リダイレクトは追わず、3xx は失敗にする
+ * （別の origin への転送で Basic 認証の値を送らないため。spec §5.2-1）。4KiB を超える本文は、切って返さずに失敗にする
+ */
+export async function fetchVersion(url: string, fetcher: Fetcher, basicAuth?: BasicAuth): Result.ResultAsync<string, VersionFailure> {
+  const send = basicAuth ? withBasicAuth(fetcher, basicAuth.origin, basicAuth.credentials) : fetcher;
+  let res: Response;
+  try {
+    res = await send(url, { redirect: "manual", signal: AbortSignal.timeout(VERSION_TIMEOUT_MS), headers: { "user-agent": USER_AGENT_TAG } });
+  } catch {
+    return Result.fail({ kind: "network" });
+  }
+  if (res.status < 200 || res.status >= 300) {
+    void res.body?.cancel().catch(() => {});
+    return Result.fail({ kind: "http_status", status: res.status });
+  }
+  let body: string | null;
+  try {
+    body = await readCapped(res, MAX_VERSION_BYTES);
+  } catch {
+    return Result.fail({ kind: "network" });
+  }
+  return body === null ? Result.fail({ kind: "too_large" }) : Result.succeed(body);
+}
 
 const pathAndQuery = (href: string) => (URL.canParse(href) ? new URL(href).pathname + new URL(href).search : href);
 
