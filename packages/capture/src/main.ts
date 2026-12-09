@@ -29,6 +29,8 @@ import { ID, runCaptureJob, taskDeadline, type JobLog } from "./shoot.ts";
 import { GCS_PUT_LIMIT_MS, GCS_REQUEST_TIMEOUT_MS, gcsSink, localSink, readGcsConfig, type Sink } from "./sink.ts";
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+/** 2 行目からを捨てるのは、Playwright の例外の文の Call log に、入力した値と送ったヘッダーが載るため（spec §6） */
+export const firstLine = (e: unknown): string => messageOf(e).split("\n")[0] ?? "";
 
 // ---- 引数（infra/workflows/vg-run.yaml が渡す形。書式は Workflows の入力検証が見るので、ここでは繰り返さない） ----
 
@@ -635,8 +637,7 @@ async function capture([runId, execId, generation]: string[]): Promise<void> {
     }
     captureLog("capture_done", { status: done.value });
   } catch (e) {
-    // 1 行目だけにするのは、Playwright の例外の文の Call log に、入力した値と送ったヘッダーが載るため（spec §6）
-    console.log(JSON.stringify({ severity: "ERROR", message: messageOf(e).split("\n")[0], event: "capture_failed" }));
+    console.log(JSON.stringify({ severity: "ERROR", message: firstLine(e), event: "capture_failed" }));
     process.exitCode = 1;
   }
 }

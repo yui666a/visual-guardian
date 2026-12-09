@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { Result } from "@praha/byethrow";
 import { browserEnv } from "../src/browser.ts";
 import { Firestore } from "@google-cloud/firestore";
-import { captureLog, ingestDeps, jsonLog, parseModeArgs } from "../src/main.ts";
+import { captureLog, firstLine, ingestDeps, jsonLog, parseModeArgs } from "../src/main.ts";
 
 const main = fileURLToPath(new URL("../src/main.ts", import.meta.url));
 const run = (args: string[], env: NodeJS.ProcessEnv = process.env) => spawnSync(process.execPath, [main, ...args], { encoding: "utf8", env, timeout: 60_000 });
@@ -197,16 +197,19 @@ test("jsonLog と captureLog は、fields の event・message で引数の event
   assert.equal(b.event, "real");
   assert.equal(b.message, "real");
   assert.equal(b.severity, "INFO");
+  assert.equal(captured(() => captureLog("e", { severity: "ERROR" })).severity, "ERROR");
 });
 
 test("jsonLog と captureLog は、入力値・Cookie・Authorization のキーの値を、入れ子と配列の中でも伏せる", () => {
   const fields = {
     password: "p1", Username: "u1", nested: { cookie: "sid=1", list: [{ Authorization: "Basic eA==" }, { "set-cookie": "a=1" }] },
     credentials: { username: "u2", password: "p2" }, url: "https://example.com/", count: 3,
+    passwd: "p3", "Proxy-Authorization": "Basic p4", httpCredentials: { origin: "o", password: "p5" },
+    bare: Object.assign(Object.create(null) as object, { password: "p6" }),
   };
   for (const log of [jsonLog, captureLog]) {
     const line = captured(() => log("e", fields));
-    assert.doesNotMatch(JSON.stringify(line), /p1|u1|sid=1|eA==|a=1|u2|p2/);
+    assert.doesNotMatch(JSON.stringify(line), /p1|u1|sid=1|eA==|a=1|u2|p2|p3|p4|p5|p6/);
     assert.equal(line.url, "https://example.com/");
     assert.equal(line.count, 3);
     assert.deepEqual((line.nested as { list: unknown[] }).list, [{ Authorization: "[redacted]" }, { "set-cookie": "[redacted]" }]);
@@ -217,4 +220,10 @@ test("伏せ字は、素のオブジェクトと配列のほかは中をたど�
   const at = new Date("2026-01-01T00:00:00Z");
   const line = captured(() => jsonLog("e", { at }));
   assert.equal(line.at, "2026-01-01T00:00:00.000Z");
+});
+
+test("撮影ジョブの失敗のログに出す例外の文は 1 行目だけで、Call log の行を捨てる", () => {
+  const e = new Error("locator.fill: Timeout 30000ms exceeded.\nCall log:\n  - fill(\"pw-secret-1\")");
+  assert.equal(firstLine(e), "locator.fill: Timeout 30000ms exceeded.");
+  assert.equal(firstLine("一行"), "一行");
 });
