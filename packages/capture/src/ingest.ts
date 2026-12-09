@@ -12,7 +12,7 @@ import {
 } from "@vg/shared/models";
 import {
   captureBucketApi, fencedCreateResult, fencedWriteShard, manifestExpect, runDocSchema, shortExecutionName, waitIngestExecution,
-  type CaptureBucket, type GcsBucketLike, type GcsFileLike, type IngestedShard, type IngestFence,
+  type CaptureBucket, type GcsBucketLike, type GcsFileLike, type IngestedShard, type IngestFence, type RunDoc,
 } from "@vg/shared/store";
 import { z } from "zod";
 
@@ -318,9 +318,6 @@ const inputSchema = z.object({
   execution: z.string().min(1),
 });
 
-const ingestRunSchema = runDocSchema.extend({ beforeRunId: z.string().optional() });
-type IngestRun = z.output<typeof ingestRunSchema>;
-
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 export const runIngest = (deps: IngestDeps, args: readonly string[], env: Readonly<Record<string, string | undefined>>): Promise<number> =>
@@ -344,7 +341,7 @@ async function ingestTask(deps: IngestDeps, args: readonly string[], env: Readon
   }
   const { runId, execId, taskIndex, execution } = input.data;
   const snap = await deps.db.collection("runs").doc(runId).get();
-  const run = snap.exists ? ingestRunSchema.safeParse(snap.data()) : undefined;
+  const run = snap.exists ? runDocSchema.safeParse(snap.data()) : undefined;
   if (run === undefined || !run.success) {
     deps.log("ingest_bad_run", { severity: "ERROR", runId, error: run === undefined ? "run がありません" : z.prettifyError(run.error) });
     return 1;
@@ -412,7 +409,7 @@ async function writeShard(deps: IngestDeps, fence: IngestFence, data: IngestedSh
   }
 }
 
-type ShardContext = Readonly<{ runId: string; run: IngestRun; siteId: string; fence: IngestFence; limits: IngestLimits }>;
+type ShardContext = Readonly<{ runId: string; run: RunDoc; siteId: string; fence: IngestFence; limits: IngestLimits }>;
 
 async function ingestShard(deps: IngestDeps, ctx: ShardContext): Promise<Result.Result<ShardOutcome, ShardFailure>> {
   const { runId, run, siteId } = ctx;
@@ -503,7 +500,7 @@ const PREV_RUNS_SCAN = 10;
 type CarrySource = Readonly<{ runId: string; decisions: readonly VisualDecision[] }>;
 
 /** 持ち越しの比べる相手の run。今回より前に始まった、集計を終えた最新の毎日の見守り。そのシャードを取り込めていなければ、さかのぼらずに持ち越さない */
-async function findCarrySource(db: Firestore, run: IngestRun, siteId: string): Promise<CarrySource | undefined> {
+async function findCarrySource(db: Firestore, run: RunDoc, siteId: string): Promise<CarrySource | undefined> {
   const snap = await db.collection("runs")
     .where("kind", "==", "daily").where("siteIds", "array-contains", siteId).where("startedAt", "<", run.startedAt)
     .orderBy("startedAt", "desc").limit(PREV_RUNS_SCAN).get();
@@ -557,7 +554,7 @@ const requirePng = (bytes: Buffer, path: string): PngSize => {
 };
 
 /** デコードしてよい形で、画像の上限（§5.2-4）に収まる PNG か。比較元も撮影ジョブのバイト列を写したものなので、デコードの前に確かめる */
-const decodable = (bytes: Buffer, fits: FitsLimits): boolean => {
+export const decodable = (bytes: Buffer, fits: FitsLimits): boolean => {
   const size = pngSize(bytes);
   return size !== undefined && fits(size);
 };
@@ -740,7 +737,7 @@ const beforeResultSchema = z.object({
 });
 
 /** 「後」の比較元。prepare の組の条件を通った「前」では外れないので、外れれば例外（黙って全ページを new にしない） */
-async function readBefore(db: Firestore, run: IngestRun, siteId: string): Promise<readonly BeforeResult[]> {
+async function readBefore(db: Firestore, run: RunDoc, siteId: string): Promise<readonly BeforeResult[]> {
   const beforeRunId = run.beforeRunId;
   if (beforeRunId === undefined) throw new Error("「後」の run に beforeRunId がありません");
   const ref = db.collection("runs").doc(beforeRunId);
