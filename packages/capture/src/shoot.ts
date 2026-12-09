@@ -319,9 +319,9 @@ async function shootWithRetries(
         const visited = Result.pipe(await tryOnPage(() => captureOnce(page, site, viewport, url, removeCss.value, limits)), Result.andThen((inner) => inner));
         // 読み込みの後にページの JS が別の origin へ移そうとしたページは、止めた遷移の後の画面（エラーの画面）を撮るか、
         // 文書が入れ替わって撮る途中の処理が落ちる。どちらも撮り直さずに「別のドメインへ移動した」にする（spec §5.2-2）
-        // URL で見るのは http(s) の URL だけにする。ブラウザが落ちた後の URL（about:blank など）で、落ちたことを「移動した」と取り違えないため
+        // origin を持たない URL（ブラウザが落ちた後の about:blank など）では見ない。落ちたことを「移動した」と取り違えないため
         const now = URL.parse(page.url());
-        const left = log.leftOrigin.has(page) || (now !== null && /^https?:$/.test(now.protocol) && now.origin !== new URL(site.baseUrl).origin);
+        const left = log.leftOrigin.has(page) || (now !== null && now.origin !== "null" && now.origin !== new URL(site.baseUrl).origin);
         if (Result.isFailure(visited) && !left) {
           fail(visited.error);
           continue attempts;

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { after, before, test } from "node:test";
 import { chromium, type Browser } from "playwright";
-import { launch, newContext, type RequestLogEntry, type ShootSite } from "../src/browser.ts";
+import { LAUNCH_ARGS, launch, newContext, type RequestLogEntry, type ShootSite } from "../src/browser.ts";
 import { healthIssues, shootPage } from "../src/shoot.ts";
 import { startFixture } from "./fixture/server.ts";
 import { testSite, type TestSiteInput } from "./site.ts";
@@ -61,7 +61,6 @@ const PAGES = {
   "/e599": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(599); r.end(); },
   "/e600": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(600); r.end(); },
   "/odd-status.html": (_q: IncomingMessage, r: ServerResponse) => html(r, `<img src="/odd.png"><script>fetch("/e599"); fetch("/e600")</script>`),
-  // 別の origin（127.0.0.1）から開かれ、自分の大域を親に知らせる
   // 読み込みの後に、ページの JS がトップレベルを別の origin（127.0.0.1）へ移そうとする
   "/jump.html": (_q: IncomingMessage, r: ServerResponse) => html(r, `<h1>jump</h1><script>
     addEventListener("load", () => { location.href = location.href.replace("localhost", "127.0.0.1").replace("/jump.html", "/jumped"); });
@@ -73,6 +72,7 @@ const PAGES = {
     const inner = new URL(q.url ?? "/", "http://x").searchParams.get("inner");
     html(r, `<h1>logged in</h1><script>fetch("http://127.0.0.1:${inner}/from-fulfilled").catch(() => {});</script>`);
   },
+  // 別の origin（127.0.0.1）から開かれ、自分の大域を親に知らせる
   "/report-globals.html": (_q: IncomingMessage, r: ServerResponse) => html(r, `<script>
     parent.postMessage(["WebTransport", "WebSocketStream", "Worker", "SharedWorker", "IdentityCredential"].map((k) => k + ":" + typeof window[k]).join(" "), "*");
   </script>`),
@@ -452,7 +452,8 @@ test("Local Network Access: 公開のアドレスから読んだ文書と、ロ�
   const innerPort = (inner.address() as { port: number }).port;
   const port = new URL(fx.baseUrl).port;
   // フィクスチャのポートだけを公開のアドレスとして扱わせる。ページは 127.0.0.1 の直書きで開く（安全な文脈になり、LNA の許可を求める側の判定を通る）
-  const lna = await chromium.launch({ args: [`--ip-address-space-overrides=127.0.0.1:${port}=public`, "--host-resolver-rules=MAP *.test 127.0.0.1", "--block-new-web-contents"] });
+  // 撮影ジョブと同じ起動引数に、上書きだけを足す（launch() の引数が LNA を弱める形に変わったら、ここで気づく）
+  const lna = await chromium.launch({ args: [...LAUNCH_ARGS, `--ip-address-space-overrides=127.0.0.1:${port}=public`, "--host-resolver-rules=MAP *.test 127.0.0.1"] });
   const base = `http://127.0.0.1:${port}/`;
   const s = { ...site(), baseUrl: base };
   const { context, gate } = await newContext(lna, s, "desktop");
@@ -480,6 +481,18 @@ test("Local Network Access: 公開のアドレスから読んだ文書と、ロ�
     await page.waitForURL("**/login-doc**");
     await page.waitForTimeout(500);
     gate.closeLogin();
+    // http の公開サイト（安全でない文脈）から開いた文書も、内部の宛先へ送れない
+    const insecureBase = `http://pub.test:${port}/`;
+    const insecure = await newContext(lna, { ...site(), baseUrl: insecureBase }, "desktop");
+    const insecurePage = await insecure.context.newPage();
+    await insecurePage.goto(insecureBase);
+    await insecurePage.evaluate(async (ip) => {
+      await Promise.all([`http://127.0.0.1:${ip}/insecure-ip`, `http://inner.test:${ip}/insecure-name`].map((t) => fetch(t).catch(() => {})));
+      const f = document.createElement("iframe");
+      f.src = `http://inner.test:${ip}/insecure-frame`;
+      document.body.append(f);
+      await new Promise((r) => setTimeout(r, 500));
+    }, innerPort);
   } finally {
     await context.close();
     await lna.close();

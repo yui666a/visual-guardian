@@ -78,11 +78,13 @@ function leavingTopLevel(request: PwRequest, origin: string): { page: Page | nul
 // 名前を挙げて外さないのは、VG_ の環境変数に Mattermost の webhook やトークン（投稿の認証情報）が増えても、ブラウザのプロセスに渡さないため
 export const browserEnv = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv => Object.fromEntries(Object.entries(env).filter(([name]) => !name.startsWith("VG_")));
 
+export const LAUNCH_ARGS: readonly string[] = ["--block-new-web-contents"];
+
 export function launch(): Promise<Browser> {
   // 撮るサイトの JS は信頼しない入力なので、レンダラーを OS のサンドボックスに閉じ込める（Playwright の既定は false）。
   // ページに新しいウィンドウを作らせない（spec §5.3）。window.open を差し替えないのは、リンク・フォーム・javascript: の URL
   // からもウィンドウができ、経路を漏れなく並べられないため。headless shell が読む引数なので、起動の形を変えたらテストで確かめ直す
-  return chromium.launch({ chromiumSandbox: true, env: browserEnv(process.env), args: ["--block-new-web-contents"] });
+  return chromium.launch({ chromiumSandbox: true, env: browserEnv(process.env), args: [...LAUNCH_ARGS] });
 }
 
 /** 画面幅ごとのコンテキストを作り、書き込みの通信と解析タグを止める（spec §5.3）。onRequest には route を通った全ての要求が届く（止める要求は止めた後に）。
@@ -163,6 +165,7 @@ export async function newContext(
     const leaving = leavingTopLevel(request, baseOrigin);
     if (leaving) {
       if (leaving.page) log.leftOrigin.add(leaving.page);
+      log.aborted.add(request);
       await route.abort("blockedbyclient").catch(() => {});
       opts.onRequest?.({ ...entry, decision: "blocked", reason: "navigation" });
       return;
