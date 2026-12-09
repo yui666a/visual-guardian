@@ -47,6 +47,7 @@ test("サイトか環境が違う「前」は site_env_mismatch", () => {
   assert.equal(pair(releaseAfter(), docs(releaseBefore({ siteIds: ["app2"] }))), "site_env_mismatch");
   assert.equal(pair(releaseAfter(), docs(releaseBefore({ siteIds: ["app1", "app2"] }))), "site_env_mismatch");
   assert.equal(pair(updateAfter, docs(updateBefore({ env: "stg" }))), "site_env_mismatch");
+  assert.equal(pair(updateAfter, docs(updateBefore({ siteIds: ["app2"] }))), "site_env_mismatch");
 });
 
 test("種類が対にならない「前」は kind_mismatch", () => {
@@ -191,6 +192,16 @@ test("注意ありは承認か確認不要で判断済み、確認できなか�
   ]);
   assert.deepEqual(["r1", "r2", "r3", "r4"].map((id) => resultState(latest, "health", id)), ["settled", "settled", "rejected", "undecided"]);
   assert.deepEqual(["r1", "r2", "r3", "r4"].map((id) => resultState(latest, "unconfirmed", id)), ["settled", "undecided", "undecided", "undecided"]);
+});
+
+test("最新の判断が読めない（decision が無い）結果は、前に承認や確認不要があっても判断済みにしない", () => {
+  const unreadable = (auditId: string, scope: DecisionRowOf["scope"], resultId: string): DecisionRowOf => ({ auditId, scope, at: ts(T0 + 1), resultId });
+  const latest = latestDecisions([
+    row("1", "visual", "approve", T0, "r1"), unreadable("2", "visual", "r1"),
+    row("3", "health", "waive", T0, "r1"), unreadable("4", "health", "r1"),
+    row("5", "unconfirmed", "waive", T0, "r1"), unreadable("6", "unconfirmed", "r1"),
+  ]);
+  assert.deepEqual((["visual", "health", "unconfirmed"] as const).map((scope) => resultState(latest, scope, "r1")), ["undecided", "undecided", "undecided"]);
 });
 
 test("ある対象の判断は、同じ結果の別の対象の状態を変えない", () => {
@@ -394,6 +405,26 @@ test("今回の SHA の「後」が撮影中か承認待ちなら、no_verified_
   const active = withRun(done("act", C, CUT + DAY), { state: "active", completedAt: undefined });
   assert.deepEqual(reasons(judge([active])), ["capturing:act"]);
   assert.deepEqual(reasons(judge([done("p", C, CUT - DAY, { visual: ["v1"] })])), ["pending_approval:p"]);
+});
+
+test("今回の SHA の「後」が失敗だけなら、no_verified_check ではなく failed を出す", () => {
+  const failed = withRun(done("f", C, CUT + DAY), { state: "failed", startedAt: ts(CUT + 1) });
+  assert.deepEqual(reasons(judge([failed])), ["failed:f"]);
+});
+
+test("渡された run に無い runId の判断は無視する", () => {
+  const stray = { ...okC, approvals: [decide("nope", "run", "waive"), decide("nope", "visual", "reject", "v1")] };
+  assert.deepEqual(reasons(judge([stray])), []);
+});
+
+test("サイト id が Object.prototype の名前でも、画像の期限と異常なしの件数をそのサイトの値だけから読む", () => {
+  const run: ReleaseRun = { kind: "release-after", siteIds: ["constructor"], releaseId: C, state: "notified", startedAt: ts(CUT), completedAt: ts(CUT + DAY) };
+  const summary: ReleaseSummary = { perSite: {}, needsDecision: { visual: ["v1"], health: [], unconfirmed: [] }, imagesExpireAt: {}, failedShards: [] };
+  const s = releaseStatus("constructor", C, {
+    deploymentGuard: { latestDeploymentId: "dep1" }, deployments: new Map([["dep1", { recordedAt: ts(CUT) }]]),
+    runs: new Map([["x", run]]), runSummaries: new Map([["x", summary]]), approvals: [],
+  }, NOW);
+  assert.deepEqual(reasons(s), ["images_expired:x"]);
 });
 
 test("撮影中・失敗・シャード失敗の「後」があると未完了", () => {

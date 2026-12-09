@@ -4,7 +4,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { EXAMPLE_SITE_FILE } from "../../packages/shared/src/config.ts";
 import { DEPLOY_LOCK_PATH } from "../../packages/shared/src/models.ts";
+import { BEFORE_VALID_MS } from "../../packages/shared/src/release.ts";
 import {
+  BEFORE_TTL_MS,
   EXIT,
   LOCK,
   acquire,
@@ -420,6 +422,10 @@ test("main はサブコマンドの引数の数が違えば例外にする", asy
 
 test("デプロイのロックの文書は、prepare が読む models.ts の DEPLOY_LOCK_PATH と同じ", () => {
   assert.equal(LOCK, DEPLOY_LOCK_PATH);
+});
+
+test("デプロイの前に探す期限内の「前」の期限は、組の条件の「前」の有効期限と同じ", () => {
+  assert.equal(BEFORE_TTL_MS, BEFORE_VALID_MS);
 });
 
 test("Terraform が撮影ジョブを作らないサンプルのファイル名は、vg config build が除く EXAMPLE_SITE_FILE と同じ", () => {

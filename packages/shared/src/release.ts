@@ -52,7 +52,8 @@ export function pairCondition(after: AfterTarget, before: BeforeDocs, latest: La
 
 // ---- 結果の状態（計画 2.5・3.1「結果の状態」） ----
 
-export type DecisionRowOf = DecisionRow & Readonly<{ decision: Decision }>;
+// decision を省略できるのは、結果画面が読めない判断も最新の行として残すため（除くと 1 つ前の承認が最新になる）
+export type DecisionRowOf = DecisionRow & Readonly<{ decision?: Decision }>;
 export type ResultState = "settled" | "rejected" | "undecided";
 
 /** latest は 1 つの run の approvals から latestDecisions で作ったもの */
@@ -65,7 +66,8 @@ export function resultState(latest: ReadonlyMap<string, DecisionRowOf>, scope: "
 
 // ---- 本番デプロイの判定（計画 2.5・P6、spec §5.6） ----
 
-export type ReleaseRun = Pick<Run, "kind" | "siteIds" | "releaseId" | "state" | "startedAt" | "completedAt">;
+// releaseId を省略できない欄にするのは、releaseId を読まないスキーマ（runDocSchema）の出力を渡して全ての判定が no_check になるのを型で止めるため
+export type ReleaseRun = Pick<Run, "kind" | "siteIds" | "state" | "startedAt" | "completedAt"> & Readonly<{ releaseId: string | undefined }>;
 export type ReleaseSummary = Pick<RunSummary, "perSite" | "needsDecision" | "imagesExpireAt" | "failedShards">;
 export type ReleaseApproval = DecisionRowOf & Readonly<{ runId: string }>;
 export type ReleaseDocs = Readonly<{
