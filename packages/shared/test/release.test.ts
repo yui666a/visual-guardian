@@ -429,13 +429,20 @@ test("実行ごとの確認不要を付けた今回の SHA の「後」でも、
   assert.deepEqual(reasons(judge([w])), ["pending_approval:w"]);
   assert.deepEqual(reasons(judge([{ ...w, approvals: [...(w.approvals ?? []), decide("w", "visual", "approve", "v1", CUT + 2 * DAY)] }])), []);
   // 今回の SHA でない「後」は、確認不要で完了のまま理由を並べない
-  const p = done("p", C, CUT + DAY, { visual: ["v1"] });
-  assert.deepEqual(reasons(judge([p, { ...w, id: "w2", run: { ...w.run, releaseId: OLD }, approvals: [decide("w2", "run", "waive")] }])), ["pending_approval:p"]);
+  assert.deepEqual(reasons(judge([w, { ...w, id: "w2", run: { ...w.run, releaseId: OLD }, approvals: [decide("w2", "run", "waive")] }])), ["pending_approval:w"]);
 });
 
-test("実行ごとの確認不要を付けた今回の SHA の「後」に差し戻しが残るなら、承認に覆すことは案内せず no_verified_check を出す", () => {
-  const c1 = done("c1", C, CUT + DAY, { visual: ["v1"] }, [decide("c1", "visual", "reject", "v1"), decide("c1", "run", "waive", undefined, CUT + 2 * DAY)]);
-  assert.deepEqual(reasons(judge([c1])), ["no_verified_check"]);
+test("今回の SHA の「後」に見た目の差し戻しが残るなら、承認に覆すことは案内せず no_verified_check を出す", () => {
+  const rejected = done("c1", C, CUT + DAY, { visual: ["v1"] }, [decide("c1", "visual", "reject", "v1")]);
+  assert.deepEqual(reasons(judge([rejected])), ["no_verified_check", "rejected_remaining:c1"]);
+  const waived = { ...rejected, approvals: [...(rejected.approvals ?? []), decide("c1", "run", "waive", undefined, CUT + 2 * DAY)] };
+  assert.deepEqual(reasons(judge([waived])), ["no_verified_check"]);
+});
+
+test("差し戻しの残る今回の SHA の「後」があっても、確認不要で片付けた別の「後」が承認で条件 3 を満たすなら、その承認を案内する", () => {
+  const c1 = done("c1", C, CUT + DAY, { unchanged: 0, visual: ["v1"] }, [decide("c1", "run", "waive")]);
+  const c2 = done("c2", C, CUT + 2 * DAY, { visual: ["v2"] }, [decide("c2", "visual", "reject", "v2")]);
+  assert.deepEqual(reasons(judge([c1, c2])), ["pending_approval:c1", "rejected_remaining:c2"]);
 });
 
 test("確認不要の無い今回の SHA の「後」（撮り直し）が条件 3 を満たしうるなら、確認不要で片付けた「後」の理由は並べない", () => {
