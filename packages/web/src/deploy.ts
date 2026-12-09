@@ -19,6 +19,9 @@ const messageOf = (e: unknown): string => (e instanceof Error ? e.message : Stri
 
 const timestamp = z.instanceof(Timestamp);
 const runStateSchema = z.enum(["active", "finalized", "notified", "failed", "rejected"] as const satisfies readonly RunState[]);
+// satisfies は部分集合しか見ないので、RunState に値が足されたときの漏れは逆向きの制約で捕まえる（approvals.ts と同じ）
+type Covers<Schema, Model extends Schema> = Model;
+type RunStateCovered = Covers<z.output<typeof runStateSchema>, RunState>;
 // runViewSchema を使わないのは、判定に関係しない欄の崩れで、そのサイトの判定と記録を止めないため
 const releaseRunSchema = z
   .object({ siteIds: z.array(z.string()), state: runStateSchema, startedAt: timestamp, completedAt: timestamp.optional(), releaseId: z.string().optional() })
@@ -342,7 +345,7 @@ async function lookupBefores(deps: DeployDeps, c: Committed, recordedAt: Timesta
     { sha: c.sha, recordedAt },
     c.previous,
     c.by.email,
-    (runId) => safeLog(deps.log, "run_unreadable", { severity: "WARNING", runId }),
+    (runId) => safeLog(deps.log, "before_unreadable", { severity: "WARNING", runId }),
   );
 }
 

@@ -71,6 +71,7 @@ const RELAY_COMMON = { "x-content-type-options": "nosniff", "content-security-po
  * __.*__ は Firestore が文書 ID に使わせないので、読みに行かずに 404 にする（approve の ID の規則と同じ）
  */
 const ID_PATTERN = /^(?!__.*__$)[A-Za-z0-9_-]{1,200}$/;
+const DEPLOY_KEY = /^ui-[0-9a-f-]{36}$/;
 
 type Env = { Variables: { user: IapUser } };
 
@@ -370,7 +371,11 @@ export function createApp(deps: AppDeps): Hono<Env> {
     if (site.kind === "not_found") return page(c, notFoundPage(), 404);
     const view = await deps.release.view(siteId, c.req.query("sha"));
     const rawSha = c.req.query("sha");
-    return page(c, releasePage({ siteId, siteName: site.name, view, key: `ui-${randomUUID()}`, ...(rawSha === undefined ? {} : { rawSha }), done: c.req.query("done") }));
+    // 記録できたか分からない（unknown）ときは同じキーを引き継ぎ、押し直しを二度押しとして 1 件にまとめる。
+    // 新しいキーで押し直すと、1 本目がコミット済みなら記録が重なり、区切りが後ろへずれて間の「後」が判定から外れるため
+    const kept = c.req.query("key");
+    const key = kept !== undefined && DEPLOY_KEY.test(kept) ? kept : `ui-${randomUUID()}`;
+    return page(c, releasePage({ siteId, siteName: site.name, view, key, ...(rawSha === undefined ? {} : { rawSha }), done: c.req.query("done") }));
   });
 
   // 応答を 303 にするのは、再読み込みで送り直さないため（判断の POST と同じ）
@@ -388,7 +393,8 @@ export function createApp(deps: AppDeps): Hono<Env> {
           return "unknown" as const;
         });
     const sha = body === undefined || done === "invalid_sha" || done === "malformed" ? undefined : returnSha(body);
-    return c.redirect(`/sites/${encodeURIComponent(siteId)}/release?${sha === undefined ? "" : `sha=${sha}&`}done=${done}`, 303);
+    const key = done === "unknown" && body !== undefined && typeof body["key"] === "string" && DEPLOY_KEY.test(body["key"]) ? body["key"] : undefined;
+    return c.redirect(`/sites/${encodeURIComponent(siteId)}/release?${sha === undefined ? "" : `sha=${sha}&`}${key === undefined ? "" : `key=${key}&`}done=${done}`, 303);
   });
 
   app.notFound((c) => page(c, notFoundPage(), 404));

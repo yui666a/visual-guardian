@@ -525,7 +525,7 @@ issue に残すのは、コレクションと理由のコードと `audit_resend
 
 #### vg-web のログの event
 
-次の event は独自のアラートを持ちません。利用者からの問い合わせを受けたら、vg-web のログを `jsonPayload.event="<event>"` で探します。`baseline_orphans_exhausted`・`audit_emit_failed`・`decision_failed` は、画面で承認・差し戻し・確認不要を記録したとき（vg-web が `decide` を呼んだとき）に出ます。`audit_emit_failed`・`deployment_failed`・`run_unreadable`・`before_lookup_failed`・`post_commit_timeout`・`bypass_mark_failed` は「本番に出した」を記録したときに出ます。vg-web も Mattermost に投稿するので、`mattermost_post_failed`（`post` が `bypass`・`deploy_recorded`・`before_invalidated`）と `dm_unresolved` は vg-web からも出ます（上のアラートの表のとおり）。
+次の event は独自のアラートを持ちません。利用者からの問い合わせを受けたら、vg-web のログを `jsonPayload.event="<event>"` で探します。`baseline_orphans_exhausted`・`audit_emit_failed`・`decision_failed` は、画面で承認・差し戻し・確認不要を記録したとき（vg-web が `decide` を呼んだとき）に出ます。`audit_emit_failed`・`deployment_failed`・`before_unreadable`・`before_lookup_failed`・`post_commit_timeout`・`bypass_mark_failed` は「本番に出した」を記録したときに出ます。vg-web も Mattermost に投稿するので、`mattermost_post_failed`（`post` が `bypass`・`deploy_recorded`・`before_invalidated`）と `dm_unresolved` は vg-web からも出ます（上のアラートの表のとおり）。
 
 | event | 意味 | 最初に見るもの |
 |---|---|---|
@@ -533,11 +533,11 @@ issue に残すのは、コレクションと理由のコードと `audit_resend
 | `decision_failed`（ERROR） | 判断の記録の途中で例外になった（`runId`、`scope`、`resultId`（ID の形でなければ null）、一括承認なら要求の中の `index`、`message`）。画面には「記録できたか確かめられませんでした」と出る | 記録できたかは、比較の画面 `/runs/<runId>/results/<resultId>` の判断の記録で確かめる。`message` が Firestore・GCS の一時的な失敗なら、利用者に開き直して送り直してもらう。`message` が「結果の baselineKey（…）が」で始まるなら取り込みの不具合で、送り直しても直らないので issue にする（結果の ID とサイトは issue に書かない） |
 | `origin_rejected`（WARNING） | 状態を変える要求の `Origin` が画面自身の origin（`https://<Host>`）と違ったので 403 にした（`origin`、`host`、`path`） | 利用者が「この操作は受け付けられません」と言うときは、`host` が開いた run.app の URL か、`origin` が `null` でないかを見る。外のサイトが利用者のブラウザから送らせても出るので、アラートにはしない |
 | `audit_emit_failed`（WARNING） | 承認（`auditId` 付き）かデプロイ記録（`deploymentId` 付き）は記録できたが、直後の監査ログの 1 行を出せなかったか、出した後に印（`auditPending`）を外せなかった。デプロイ記録で、記録を読み直せなかったとき（`error` が読み取りの失敗か `schema_mismatch`）は、使えなくなった「前」の DM も送られない（記録の時刻を読めないため）。印が残る（出した後なら、出し直しで同じ承認がもう 1 行出る） | 対処は要らない。次の完了確認が `reemitted: true` 付きで出し直す（P4 までは手で起動した完了確認だけ）。同じ日に何件も出ていれば、`error` で切り分ける。`schema_mismatch`・`audit_id_mismatch` なら、書いた文書が読み取りのスキーマに合わないコードの不具合。それ以外なら Firestore の一時的な障害か stdout への書き出し（その間の承認は `reemitted` の行だけで監査ログに入る） |
-| `deployment_failed`（ERROR） | 「本番に出した」の記録の途中で例外になった（`siteId`、`message`）。画面には「記録できたか確かめられませんでした」と出る | 記録できたかは、判定の画面 `/sites/<siteId>/release` の最新のデプロイ記録で確かめる。`message` が Firestore の一時的な失敗なら、開き直して押し直してもらう（同じ画面からの押し直しは二度押しとして 1 件にまとまる）。「が指す deployments」で始まるなら `deploymentGuards/<siteId>` が指す記録が無く、手で消されたものを疑う |
-| `run_unreadable`（WARNING） | 記録の後に、使えなくなった「前」を探したとき、読めない「前」の run を飛ばした（`runId`）。その「前」を撮った人に DM は届いていない | `runs/<runId>` の形。DM は送り直さない（その「前」で「後」を押すと拒否されて気づける） |
+| `deployment_failed`（ERROR） | 「本番に出した」の記録の途中で例外になった（`siteId`、`message`）。画面には「記録できたか確かめられませんでした」と出る | 記録できたかは、判定の画面 `/sites/<siteId>/release` の最新のデプロイ記録で確かめる。`message` が Firestore の一時的な失敗なら、押し直してもらう（記録できたか分からないときに戻る画面は同じ冪等キーを引き継ぐので、1 本目が記録されていても押し直しは 1 件にまとまる。画面を開き直すとキーが変わるので、開き直したら最新の記録を確かめてから押す）。`message` が zod の検証エラー（`runs`・`runSummaries`・`approvals` の欄の名前が出る）なら、判定に使う文書の形が崩れていて、直すまで判定の画面も記録も止まる（崩れた文書を外して「大丈夫」に倒さないため）。`web_error` に同じ文書の崩れが出ていれば同じ原因。「が指す deployments」で始まるなら `deploymentGuards/<siteId>` が指す記録が無く、手で消されたものを疑う |
+| `before_unreadable`（WARNING） | 記録の後に、使えなくなった「前」を探したとき、読めない「前」の run を飛ばした（`runId`）。その「前」を撮った人に DM は届いていない | `runs/<runId>` の形。DM は送り直さない（その「前」で「後」を押すと拒否されて気づける） |
 | `before_lookup_failed`（WARNING） | 記録の後に、使えなくなった「前」を探す問い合わせが失敗した（`deploymentId`、`error`）。「前」を撮った人に DM は届いていない | `error` が `FAILED_PRECONDITION` ならインデックス（`runs` の `kind` + `siteIds` + `env` + `startedAt`）の不足。DM は送り直さない |
 | `post_commit_timeout`（WARNING） | 記録の後の監査ログ・投稿・DM が 120 秒で終わらず、打ち切って応答した（`deploymentId`） | Mattermost の応答の遅さ。迂回の投稿と監査ログは印が残っていれば完了確認が送り直す。本人あてと「前」の DM は送り直さない |
-| `bypass_mark_failed`（WARNING） | 迂回の投稿は送れたが、送った印（`notifyPending`）を外せなかった（`deploymentId`） | 対処は要らない。次の完了確認が同じ投稿をもう一度送る |
+| `bypass_mark_failed`（WARNING） | 迂回の投稿は送れたが、送った印（`notifyPending`）を外せなかった（`deploymentId`） | 対処は要らない。1 時間後からの完了確認が同じ投稿をもう一度送る（完了確認の送り直しで同じことが起きたときは `notify_resend_error` になる） |
 
 #### 承認したのに基準が変わらない
 

@@ -256,6 +256,15 @@ emulatorTest("既定の SHA は、拒否と releaseId の無い「後」を飛�
   assert.equal(await defaultSha(db, SITE), undefined);
 });
 
+emulatorTest("SHA を渡さないか空なら、既定の SHA（最後に「後」を撮ったリリース ID）で判定する", async (db) => {
+  await seedRecord(db, "biz_r1", P, ts(Date.now() - 3 * HOUR));
+  await seedAfter(db, "after-c", { visual: ["r1"] });
+  for (const raw of [undefined, ""]) {
+    const v = await releaseView(db, SITE, raw, new Date());
+    assert.deepEqual([v.sha, v.invalidSha, v.status?.blockers.map((b) => b.reason)], [C, false, ["pending_approval"]], String(raw));
+  }
+});
+
 emulatorTest("大文字・前後に空白のある SHA で開いても、小文字の releaseId の「後」が対象になり、読めない SHA は判定しない", async (db) => {
   await seedRecord(db, "biz_r1", P, ts(Date.now() - 3 * HOUR));
   await seedAfter(db, "after-c", { visual: ["r1"] });
@@ -351,6 +360,8 @@ emulatorTest("判定が未完了で理由があれば迂回として記録し、
   assert.ok(w.posts.some((p) => p.to === "channel" && p.message === `判定を見ずに本番に出しました：業務システム ${C}（理由: 障害の修正）`));
   const line = w.logs.find((l) => l.event === "deployment" && l.fields["deploymentId"] === id);
   assert.equal(line?.fields["bypassReason"], "障害の修正");
+  assert.equal(line?.fields["recordedAt"], (doc.get("recordedAt") as Timestamp).toDate().toISOString());
+  assert.deepEqual([line?.fields["auditId"], line?.fields["sha"], line?.fields["reemitted"]], [doc.get("auditId"), C, undefined]);
 });
 
 emulatorTest("判定が完了しているときに書いた理由は記録も投稿もせず、二度押しを含めて recorded_reason_dropped を返す", async (db) => {
@@ -475,7 +486,8 @@ emulatorTest("迂回の投稿に失敗しても記録は成功し、notifyPendin
 emulatorTest("コミットの後の処理が上限の時間を超えたら、打ち切って成功を返し post_commit_timeout を出す", async (db) => {
   const w = world(db, { hangTo: true, postCommitTimeoutMs: 50 });
   assert.equal(await record(w, form({ sha: P })), "recorded_initial");
-  assert.equal(w.logs.find((l) => l.event === "post_commit_timeout")?.fields["severity"], "WARNING");
+  const timeout = w.logs.find((l) => l.event === "post_commit_timeout");
+  assert.deepEqual([timeout?.fields["severity"], timeout?.fields["deploymentId"]], ["WARNING", await guardOf(db)]);
 });
 
 emulatorTest("コミットの後に記録を読み直せなければ、audit_emit_failed を出して「前」の DM を送らず、本人あてと迂回の投稿は送る", async (db) => {
@@ -568,7 +580,18 @@ emulatorTest("記録で使えなくなった期限内の「前」を撮った人
   const dms = w.posts.filter((p) => p.to === "other@example.com").map((p) => p.message);
   assert.deepEqual(dms, [`業務システムのリリース前チェックの『前』（run: before-ok）は使えなくなりました（本番に別の版が出ました）。本番に出た版を含む版に戻してから『デプロイ前を撮る』から`]);
   assert.equal(w.posts.some((p) => p.to === "ops:DEV@example.com"), false);
-  assert.ok(w.logs.some((l) => l.event === "run_unreadable" && l.fields["runId"] === "before-broken"));
+  assert.ok(w.logs.some((l) => l.event === "before_unreadable" && l.fields["runId"] === "before-broken"));
+});
+
+emulatorTest("記録の 24 時間より前に始まり、24 時間以内に集計が終わった「前」にも DM を送る（48 時間前から探す）", async (db) => {
+  const w = world(db);
+  const first = await initial(w);
+  await seedAfter(db, "after-c");
+  const startedAt = ts(Date.now() - 25 * HOUR);
+  await seedBefore(db, "before-long", { startedAt, completedAt: ts(Date.now() - 23 * HOUR) });
+  await seedBefore(db, "before-old", { startedAt: ts(Date.now() - 49 * HOUR), completedAt: ts(Date.now() - 23 * HOUR) });
+  assert.equal(await record(w, form({ expectedDeploymentId: first })), "recorded");
+  assert.deepEqual(w.posts.filter((p) => p.to === "other@example.com").map((p) => /run: ([^）]+)/.exec(p.message)?.[1]), ["before-long"]);
 });
 
 emulatorTest("導入時の記録では、版の違う「前」に導入時の文で DM を送る", async (db) => {

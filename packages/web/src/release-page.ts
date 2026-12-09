@@ -75,7 +75,7 @@ const initialForm = (siteId: string, key: string): Html => html`<section class="
 <input type="hidden" name="key" value="${key}">
 <input type="hidden" name="expectedDeploymentId" value="">
 <label>今の本番の commit SHA<br><input type="text" name="sha" required size="44"></label>
-<p class="buttons"><button type="submit">導入時の記録を作る</button></p>
+<p class="buttons"><button type="submit">本番に出した（導入時の記録）</button></p>
 </form>
 </section>`;
 

@@ -54,7 +54,7 @@ visual-guardian/
 │  │  └─ test/fixture/*, test/*.test.ts
 │  └─ web/
 │     ├─ Dockerfile             # node:24-slim
-│     ├─ src/app.ts, iap.ts, data.ts, views.ts, static.ts
+│     ├─ src/app.ts, iap.ts, data.ts, views.ts, static.ts, deploy.ts（本番デプロイの判定の読み取りと記録）, release-page.ts（判定の画面）
 │     └─ test/*.test.ts（e2e.test.ts を含む）
 ├─ infra/                       # main.tf iam.tf data.tf run.tf ops.tf variables.tf terraform.tfvars
 │  └─ workflows/vg-run.yaml
@@ -242,7 +242,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
 
 本番デプロイの判定（§5.6）と記録は、撮影を伴わないので、`vg-run` を通さずに画面（`vg-web`）が Firestore を直接読み書きします。
 
-- **判定**: `release.ts` の `releaseStatus(siteId, sha, docs, now)` は、読み込んだ文書と現在時刻（画像の保存期間と比べる）から判定を返す純粋関数です。画面の「リリース前チェック」は、表示するたびに判定します。画面には判定の結果と、画面を開いたときの最新のデプロイ記録の ID を表示し、「本番に出した」のフォームに記録の ID を hidden で持たせます。
+- **判定**: `release.ts` の `releaseStatus(siteId, sha, docs, now)` は、読み込んだ文書と現在時刻（画像の保存期間と比べる）から判定を返す純粋関数です。画面の「リリース前チェック」は、表示するたびに判定します。画面には判定の結果と、画面を開いたときの最新のデプロイ記録（SHA・時刻・記録した人）を表示し、「本番に出した」のフォームにその記録の ID を hidden で持たせます。
   1. `deploymentGuards/{siteId}.latestDeploymentId` が無ければ「本番デプロイの記録がありません」
   2. 区切りは、最新のデプロイ記録の `recordedAt`（サーバーの時刻）
   3. 対象の SHA の `release-after` のうち、`finalized`・`notified` で `failedShards` が空で、比べたページ（`perSite.unchanged` か、`scope: visual` の最新の判断が `approve` の結果）が 1 件以上あり、`scope: run` の確認不要を使わずに 4 の完了の条件を満たすものが 1 つ以上ある（区切りの前に完了したものでもよい。`scope: run` の確認不要が無ければ完了の条件を満たさなかったものは、確認不要の理由を問わず数えない。§5.6-3）
@@ -789,7 +789,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
 6. PR のチェックリストに、両者が結果を書きます。その後、本番を `environments` に足す別の PR を出します。
 7. 本番の最初の撮影は、毎日の見守りの種類で、そのサイトを指定して撮ります（`gcloud workflows execute vg-run --location=asia-northeast1 --data='{"kind":"daily","siteId":"biz","env":"prod","idempotencyKey":"ops-onboard-biz-1","triggeredBy":"ops:<実行者のメール>"}'`）。別の種類で撮ると、その日の完了確認が `daily_overdue` を出すためです。撮影したら、手順 4 をもう一度行ってから、「新しいページ」を一括承認します。
 8. 本番デプロイの判定を使う前に、次の順に行います（§7）。
-   1. トップの「本番デプロイの判定」からサイトを開き、「本番に出した」に、その時点の本番の commit SHA を入れて押します。記録が 0 件のサイト（`deploymentGuards` に `latestDeploymentId` が無いサイト）では、導入時の記録として受け付けられます（2.5）。
+   1. トップの「本番デプロイの判定」からサイトを開き、その時点の本番の commit SHA を入れて「本番に出した（導入時の記録）」を押します。記録が 0 件のサイト（`deploymentGuards` に `latestDeploymentId` が無いサイト）では、導入時の記録として受け付けられます（2.5）。
    2. その後で、最初のリリース前チェック（「デプロイ前を撮る」）を始めます。導入時の記録より前に完了したチェックは、区切りより前になるので判定の条件 4 の対象に入りません。
 
 ## 7. テスト

@@ -468,7 +468,7 @@ ${runWaivable(run) ? html`${run.kind === "release-after" ? html`<p class="note">
     const expiresAt = expiresAtOf(summary, row.result.siteId);
     // 種類を読めない判断でも baselineVersionTo があれば基準にした結果なので選ばせない（decide はこの欄だけで「既に基準にした」を決める）
     const baselined = input.approvals.some((a) => a.scope === "visual" && a.resultId === row.id && a.baselineVersionTo !== undefined);
-    return needsVisual.has(row.id) && !baselined && latestFor(latest, "visual", row.id)?.decision !== "approve" && expiresAt !== undefined && input.now < expiresAt.toMillis();
+    return needsVisual.has(row.id) && !baselined && resultState(latest, "visual", row.id) !== "settled" && expiresAt !== undefined && input.now < expiresAt.toMillis();
   };
   const anyPickable = input.results.some((r) => PICK_SECTIONS.has(r.result.status) && pickable(r));
   const batchBlock = !anyPickable
