@@ -91,9 +91,12 @@ if [[ $mode == unlock ]]; then
 fi
 
 # --- 1. 作業ツリーが main の最新と一致するか ---
+# シェルに残った git の環境変数を止めるのは、下の確認が別のリポジトリや index を調べ、ビルドだけがこの作業ツリーの設定を読むため
+git_env=$(env | sed -nE 's/^(GIT_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_COMMON_DIR|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT)=.*/\1/p' | tr '\n' ' ')
+[[ -z $git_env ]] || die "環境変数 ${git_env}があります。git が別のリポジトリを調べるので、unset してから実行してください"
 git fetch -q origin main
 [[ $(git rev-parse HEAD) == "$(git rev-parse origin/main)" ]] || die "HEAD が origin/main と一致しません。main の最新を取ってから実行してください"
-[[ -z $(git status --porcelain) ]] || die "未コミットか未追跡のファイルがあります（infra/*_override.tf を含む）"
+[[ -z $(git status --porcelain --untracked-files=all) ]] || die "未コミットか未追跡のファイルがあります（infra/*_override.tf を含む）"
 # git status に頼らないのは、端末のグローバルの ignore が override や tfvars を隠すことがあるため
 extra=()
 for f in infra/*.auto.tfvars infra/*.auto.tfvars.json infra/terraform.tfvars.json infra/override.tf infra/*_override.tf infra/override.tf.json infra/*_override.tf.json; do
@@ -103,6 +106,17 @@ done
 # 同じ理由で、シェルに残った Terraform の環境変数（別の workspace・state・変数・引数を読ませる）も止める
 tf_env=$(env | sed -nE 's/^(TF_VAR_[^=]*|TF_CLI_ARGS[^=]*|TF_WORKSPACE|TF_DATA_DIR|TF_CLI_CONFIG_FILE)=.*/\1/p' | tr '\n' ' ')
 [[ -z $tf_env ]] || die "環境変数 ${tf_env}があります。Terraform だけが読むので、unset してから実行してください"
+# 上の git status で済ませないのは、無視されたファイルを出さず、git add -f を付け忘れたサイト設定や古い clone に残った設定がレビューを経ずにデプロイされるため。
+# 無視されたものに絞らないのは、どの除外の規則（端末のグローバルの ignore を含む）で隠れたかに左右されないため。
+# -z にするのは、特殊な文字の名前が引用符でくくられて拡張子の grep をすり抜けないため。glob の pathspec にしないのは、GIT_*_PATHSPECS で * の意味が変わるため
+untracked=$(git ls-files -z --others -- config/ | tr '\0' '\n' | { LC_ALL=C grep -E '\.ya?ml$' || [[ $? == 1 ]]; })
+[[ -z $untracked ]] || die "git で追跡していない設定ファイルがあります: ${untracked//$'\n'/ }
+運用する組織の複製で git add -f して PR でレビューしてから実行してください（docs/runbook.md の「運用する組織の複製」）"
+# 同じ理由で、git status が手元の変更を出さなくなる印（skip-worktree・assume-unchanged）の付いたファイルも止める。
+# config/ に絞らないのは、infra/ や scripts/ の手元の変更もレビューを経ずに apply・ビルドされるため
+flagged=$(git ls-files -v | { LC_ALL=C grep -E '^([a-z]|S) ' || [[ $? == 1 ]]; })
+[[ -z $flagged ]] || die "skip-worktree か assume-unchanged の付いたファイルがあります: ${flagged//$'\n'/ }
+git update-index --no-skip-worktree --no-assume-unchanged で外し、変更は PR でレビューしてから実行してください"
 tmp=$(mktemp -d)
 token=
 docker_logged_in=0

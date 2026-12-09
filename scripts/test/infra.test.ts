@@ -17,9 +17,9 @@ const block = (src: string, header: string) => {
   return src.slice(start, src.indexOf("\n}", start) + 2);
 };
 
-test("監査ログの sink は、vg-web と vg-ops の承認・デプロイ記録の行と、SA の借用の Data Access 監査ログを、それぞれ括弧でくくって OR でつなぐ", () => {
+test("監査ログの sink は、vg-web と vg-ops の承認・デプロイ記録の行と、SA の借用とシークレットの値の読み取りの Data Access 監査ログを、それぞれ括弧でくくって OR でつなぐ", () => {
   const audit = tf("audit.tf");
-  assert.match(audit, /^\s*filter\s*=\s*"\(\$\{local\.audit_app\}\) OR \(\$\{local\.audit_sa_use\}\)"$/m);
+  assert.match(audit, /^\s*filter\s*=\s*"\(\$\{local\.audit_app\}\) OR \(\$\{local\.audit_data_access\}\)"$/m);
   const app =
     '(jsonPayload.event=\\"approval\\" OR jsonPayload.event=\\"deployment\\") AND ' +
     '((resource.type=\\"cloud_run_revision\\" AND resource.labels.service_name=\\"${local.web_name}\\") OR ' +
@@ -30,19 +30,24 @@ test("監査ログの sink は、vg-web と vg-ops の承認・デプロイ記�
   assert.match(block(run, 'resource "google_cloud_run_v2_service" "web"'), /^\s*name\s*=\s*local\.web_name$/m);
   assert.match(run, /^\s*"vg-ops" = \{/m);
   assert.match(block(run, 'resource "google_cloud_run_v2_job" "jobs"'), /^\s*name\s*=\s*each\.key$/m);
-  const saUse =
+  const dataAccess =
     'logName=\\"projects/${var.project_id}/logs/cloudaudit.googleapis.com%2Fdata_access\\" AND ' +
-    'protoPayload.serviceName=\\"iamcredentials.googleapis.com\\"';
-  assert.match(audit, new RegExp(`^\\s*audit_sa_use\\s*=\\s*"${escape(saUse)}"$`, "m"));
+    '(protoPayload.serviceName=\\"iamcredentials.googleapis.com\\" OR protoPayload.serviceName=\\"secretmanager.googleapis.com\\")';
+  assert.match(audit, new RegExp(`^\\s*audit_data_access\\s*=\\s*"${escape(dataAccess)}"$`, "m"));
 });
 
-test("IAM API の Data Access 監査ログの DATA_READ を有効にする", () => {
-  const config = block(tf("audit.tf"), 'resource "google_project_iam_audit_config" "iam"');
-  assert.match(config, /service\s*=\s*"iam\.googleapis\.com"/);
-  assert.match(config, /log_type\s*=\s*"DATA_READ"/);
-  assert.doesNotMatch(config, /exempted_members/);
-  assert.equal([...config.matchAll(/audit_log_config \{/g)].length, 1);
-  assert.equal([...allTf().matchAll(/resource "google_project_iam_audit_config"/g)].length, 1);
+test("Data Access 監査ログは IAM API と Secret Manager の DATA_READ だけを、除外なしで有効にする", () => {
+  for (const [name, service] of [
+    ["iam", "iam.googleapis.com"],
+    ["secretmanager", "secretmanager.googleapis.com"],
+  ]) {
+    const config = block(tf("audit.tf"), `resource "google_project_iam_audit_config" "${name}"`);
+    assert.match(config, new RegExp(`service\\s*=\\s*"${escape(service)}"`));
+    assert.match(config, /log_type\s*=\s*"DATA_READ"/);
+    assert.doesNotMatch(config, /exempted_members/);
+    assert.equal([...config.matchAll(/audit_log_config \{/g)].length, 1);
+  }
+  assert.equal([...allTf().matchAll(/resource "google_project_iam_audit_config"/g)].length, 2);
 });
 
 test("撮影ジョブは自サイトの in/ を読むだけで、out/ には読み取りと作成だけを持つ", () => {
@@ -151,4 +156,211 @@ test("利用者のグループは group:<メール> の形だけを受け付け�
     assert.ok(!pattern.test(value), value);
   }
   assert.doesNotMatch(variable, /^\s*default\s*=/m);
+});
+
+// event → 送り元（docs/implementation-plan.md 4 章「監視」）。送り元は vg-ops の Job と vg-web だけで、撮影ジョブと vg-ingest は入れない。
+// mattermost_post_failed・dm_unresolved は Mattermost のクライアントを vg-web と共有するので両方
+const ALERT_SOURCES: Record<string, "ops" | "web" | "both"> = {
+  run_failed: "ops",
+  shard_failed: "ops",
+  lock_check_failed: "ops",
+  daily_overdue: "ops",
+  sitemap_failed_repeated: "ops",
+  login_failed_repeated: "ops",
+  mattermost_post_failed: "both",
+  dm_unresolved: "both",
+  baseline_unreadable: "ops",
+  run_unreadable: "ops",
+  orphan_capture: "ops",
+  finished_post_failed: "ops",
+  baseline_orphans_exhausted: "web",
+  web_error: "web",
+  decision_failed: "web",
+  iap_keys_fetch_failed: "web",
+  iap_rejected: "web",
+};
+const WORKFLOW_ALERT = "Workflows の失敗";
+const hclString = (src: string, name: string) => {
+  const m = new RegExp(`^\\s*${escape(name)}\\s*=\\s*"(.*)"$`, "m").exec(src);
+  assert.ok(m, `${name} が無い`);
+  return m[1];
+};
+const logAlerts = () => {
+  const src = tf("monitoring.tf");
+  const start = src.indexOf("log_alerts = {");
+  const lines = src
+    .slice(src.indexOf("\n", start) + 1, src.indexOf("\n  }", start))
+    .split("\n")
+    .filter((l) => l.trim() !== "" && !l.trim().startsWith("#"));
+  // 読めない形の行（引用符の無いキー、行末のコメント）を黙って飛ばすと、送り元を絞らないポリシーを足してもテストが通るため
+  const entries = lines.map((l) => /^\s*"([^"]+)"\s*=\s*"(.*)"$/.exec(l));
+  for (const [i, m] of entries.entries()) assert.ok(m, `log_alerts の行を読めない: ${lines[i]}`);
+  return new Map(entries.map((m) => [m![1], m![2]]));
+};
+
+test("ログ一致のアラートは、計画 4 章「監視」の 17 件の event と Workflows の失敗だけで、event ごとに送り元を括弧でくくって絞る", () => {
+  const src = tf("monitoring.tf");
+  assert.equal(hclString(src, "src_ops"), '(resource.type=\\"cloud_run_job\\" AND resource.labels.job_name=\\"vg-ops\\")');
+  assert.equal(hclString(src, "src_web"), '(resource.type=\\"cloud_run_revision\\" AND resource.labels.service_name=\\"${local.web_name}\\")');
+  const alerts = logAlerts();
+  assert.deepEqual([...alerts.keys()].sort(), [...Object.keys(ALERT_SOURCES), WORKFLOW_ALERT].sort());
+  const source = { ops: "${local.src_ops}", web: "${local.src_web}", both: "(${local.src_ops} OR ${local.src_web})" };
+  for (const [event, from] of Object.entries(ALERT_SOURCES)) {
+    assert.equal(alerts.get(event), `jsonPayload.event=\\"${event}\\" AND ${source[from]}`, event);
+  }
+  assert.equal(
+    alerts.get(WORKFLOW_ALERT),
+    'resource.type=\\"workflows.googleapis.com/Workflow\\" AND resource.labels.workflow_id=\\"vg-run\\" AND (severity>=ERROR OR jsonPayload.state=\\"FAILED\\")',
+  );
+  assert.doesNotMatch(allTf(), /^\s*label_extractors\s*=/m);
+});
+
+test("アラートにする event と生存の event は、コードがログを出す呼び出しの名前と一致する", () => {
+  const roots = ["capture", "shared", "web"].map((p) => join(import.meta.dirname, "../../packages", p, "src"));
+  const code = roots
+    .flatMap((root) => readdirSync(root, { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts")).map((f) => readFileSync(join(root, f), "utf8")))
+    .join("\n");
+  for (const event of [...Object.keys(ALERT_SOURCES), "check_daily_alive"]) {
+    assert.match(code, new RegExp(`\\b(?:log|warn)\\(\\s*"${escape(event)}"`), event);
+  }
+});
+
+test("送り元を vg-ops に限る event は vg-web のコードに無く、vg-web に限る event は撮影と vg-ops のコードに無い", () => {
+  const read = (pkg: string) => {
+    const root = join(import.meta.dirname, "../../packages", pkg, "src");
+    return readdirSync(root, { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts")).map((f) => readFileSync(join(root, f), "utf8")).join("\n");
+  };
+  // packages/shared から出す event（orphan_capture・baseline_unreadable・run_unreadable・baseline_orphans_exhausted）は、
+  // どのプロセスが呼ぶかを import の連鎖まで追わないと決まらないので、ここでは確かめない
+  const code = { web: read("web"), capture: read("capture") };
+  for (const [event, from] of Object.entries(ALERT_SOURCES)) {
+    const re = new RegExp(`\\b(?:log|warn)\\(\\s*"${escape(event)}"`);
+    if (from === "ops") assert.doesNotMatch(code.web, re, event);
+    if (from === "web") assert.doesNotMatch(code.capture, re, event);
+  }
+});
+
+test("アラートにする event は、計画 4 章「監視」に全て書かれている", () => {
+  const plan = readFileSync(join(import.meta.dirname, "../../docs/implementation-plan.md"), "utf8");
+  const row = plan.split("\n").find((l) => l.startsWith("| 監視 |"));
+  assert.ok(row, "計画 4 章に「監視」の行が無い");
+  for (const event of Object.keys(ALERT_SOURCES)) assert.ok(row.includes(`\`${event}\``), event);
+});
+
+test("ログ一致のアラートは、全ての宛先に 5 分おきまで通知し、30 分で閉じ、開いたときだけ通知する。説明に外から来る値を差し込まない", () => {
+  const src = tf("monitoring.tf");
+  const policy = block(src, 'resource "google_monitoring_alert_policy" "log_match"');
+  assert.match(policy, /^\s*for_each\s*=\s*local\.log_alerts$/m);
+  assert.match(policy, /filter\s*=\s*each\.value/);
+  assert.match(policy, /notification_rate_limit \{\s*period\s*=\s*"300s"\s*\}/);
+  assert.match(policy, /auto_close\s*=\s*"1800s"/);
+  assert.match(policy, /notification_prompts\s*=\s*\["OPENED"\]/);
+  assert.match(policy, /mime_type\s*=\s*"text\/markdown"/);
+  // Monitoring の変数（${log.…} など）は Terraform では $${ と書くので、それが無ければ通知に差し込まれる値は無い
+  assert.doesNotMatch(src, /\$\$\{/);
+});
+
+test("完了確認の生存の指標は vg-ops だけを数え、途絶のポリシーは指標を参照して 13 時間で開き、変数に連動しない", () => {
+  const src = tf("monitoring.tf");
+  const metric = block(src, 'resource "google_logging_metric" "check_daily_alive"');
+  assert.match(metric, /^\s*filter\s*=\s*"jsonPayload\.event=\\"check_daily_alive\\" AND \$\{local\.src_ops\}"$/m);
+  assert.match(metric, /metric_kind\s*=\s*"DELTA"/);
+  assert.match(metric, /value_type\s*=\s*"INT64"/);
+  const policy = block(src, 'resource "google_monitoring_alert_policy" "check_daily_absent"');
+  assert.match(policy, /filter\s*=\s*"metric\.type=\\"logging\.googleapis\.com\/user\/\$\{google_logging_metric\.check_daily_alive\.name\}\\" AND resource\.type=\\"cloud_run_job\\""/);
+  assert.match(policy, /duration\s*=\s*"46800s"/);
+  assert.match(policy, /alignment_period\s*=\s*"600s"/);
+  assert.match(policy, /per_series_aligner\s*=\s*"ALIGN_SUM"/);
+  assert.match(policy, /notification_prompts\s*=\s*\["OPENED"\]/);
+  assert.doesNotMatch(policy, /^\s*auto_close\s*=/m);
+  assert.doesNotMatch(policy, /^ {2}(enabled|count|for_each)\s*=/m);
+  assert.doesNotMatch(policy, /check_daily_paused/);
+});
+
+test("全てのアラートと予算は、alert_emails の全ての宛先に送り、新しいリソースは API の有効化の後に作る", () => {
+  const src = tf("monitoring.tf");
+  assert.match(src, /^\s*alert_channels\s*=\s*\[for c in google_monitoring_notification_channel\.email : c\.id\]$/m);
+  assert.match(block(src, 'resource "google_monitoring_notification_channel" "email"'), /for_each\s*=\s*toset\(var\.alert_emails\)/);
+  const policies = [...allTf().matchAll(/resource "google_monitoring_alert_policy" "([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(policies, ["log_match", "check_daily_absent"]);
+  for (const name of policies) {
+    assert.match(block(src, `resource "google_monitoring_alert_policy" "${name}"`), /notification_channels\s*=\s*local\.alert_channels/, name);
+  }
+  assert.match(block(tf("budget.tf"), 'resource "google_billing_budget" "vg"'), /monitoring_notification_channels\s*=\s*local\.alert_channels/);
+  for (const [file, header] of [
+    ["monitoring.tf", 'resource "google_monitoring_notification_channel" "email"'],
+    ["monitoring.tf", 'resource "google_monitoring_alert_policy" "log_match"'],
+    ["monitoring.tf", 'resource "google_logging_metric" "check_daily_alive"'],
+    ["monitoring.tf", 'resource "google_monitoring_alert_policy" "check_daily_absent"'],
+    ["budget.tf", 'resource "google_billing_budget" "vg"'],
+    ["audit.tf", 'resource "google_project_iam_audit_config" "secretmanager"'],
+  ]) {
+    assert.match(block(tf(file), header), /depends_on\s*=\s*\[google_project_service\.apis\]/, header);
+  }
+});
+
+test("予算はこのプロジェクトだけに限り、変数 budget の金額で 50%・90%・100% に通知し、請求先アカウントの既定の受け取り手も残す", () => {
+  const budget = block(tf("budget.tf"), 'resource "google_billing_budget" "vg"');
+  assert.match(budget, /billing_account\s*=\s*var\.billing_account/);
+  // 計上の基準（クレジットの扱い、サービスやラベルでの絞り込み）を既定から変えない
+  assert.match(budget, /budget_filter \{\n\s*projects\s*=\s*\["projects\/\$\{local\.project_number\}"\]\n\s*\}/);
+  assert.match(budget, /currency_code\s*=\s*var\.budget\.currency/);
+  assert.match(budget, /units\s*=\s*tostring\(var\.budget\.units\)/);
+  assert.deepEqual([...budget.matchAll(/threshold_percent\s*=\s*([0-9.]+)/g)].map((m) => Number(m[1])), [0.5, 0.9, 1]);
+  assert.doesNotMatch(budget, /^\s*disable_default_iam_recipients\s*=/m);
+  // 月の実際の支出で数える（既定の CURRENT_SPEND と月）ことを変えない
+  assert.doesNotMatch(budget, /^\s*(spend_basis|calendar_period)\s*=|custom_period/m);
+});
+
+test("alert_emails は既定を持たず null を受け付けず、1〜5 件のメールの形だけを通す。budget は既定が USD 50、billing_account は常に検証する", () => {
+  const variables = tf("variables.tf");
+  const emails = block(variables, 'variable "alert_emails"');
+  assert.doesNotMatch(emails, /^\s*default\s*=/m);
+  assert.match(emails, /nullable\s*=\s*false/);
+  const condition = /^\s*condition\s*=\s*length\(var\.alert_emails\) >= 1 && length\(var\.alert_emails\) <= 5 && alltrue\(\[for e in var\.alert_emails : can\(regex\("(.*)", e\)\)\]\)$/m.exec(emails);
+  assert.ok(condition);
+  const source = condition[1].replaceAll("\\\\", "\\");
+  assert.doesNotMatch(source, /\\[sSdDwWbB]/, "JavaScript と RE2 で意味が違う文字クラスを使わない");
+  const pattern = new RegExp(source);
+  for (const ok of ["a@example.com", "ops-alerts+vg@sub.example.com", "o'brien@example.com"]) assert.ok(pattern.test(ok), ok);
+  for (const ng of ["", "a@", "@example.com", "a@example", "a b@example.com", "a@example.com ", "a@example.com\u3000", "a@example.com\n"]) {
+    assert.ok(!pattern.test(ng), JSON.stringify(ng));
+  }
+  const budget = block(variables, 'variable "budget"');
+  assert.match(budget, /nullable\s*=\s*false/);
+  assert.match(budget, /default\s*=\s*\{ currency = "USD", units = 50 \}/);
+  assert.match(
+    budget,
+    /^\s*condition\s*=\s*can\(regex\("\^\[A-Z\]\{3\}\$", var\.budget\.currency\)\) && var\.budget\.units >= 1 && floor\(var\.budget\.units\) == var\.budget\.units$/m,
+  );
+  assert.match(
+    block(variables, 'variable "billing_account"'),
+    /^\s*condition\s*=\s*can\(regex\("\^\[0-9A-Z\]\{6\}-\[0-9A-Z\]\{6\}-\[0-9A-Z\]\{6\}\$", var\.billing_account\)\)$/m,
+  );
+});
+
+test("運用チームは、手元の ADC で vg rediff を動かすときにこのプロジェクトをクォータプロジェクトにするため serviceUsageConsumer を持つ", () => {
+  assert.match(tf("iam.tf"), /^\s*"roles\/serviceusage\.serviceUsageConsumer",$/m);
+});
+
+test("tfvars の例は check_daily_paused と budget を示し、alert_emails と billing_account は写したままでは使えないようコメントにしておく", () => {
+  const example = readFileSync(join(infraDir, "terraform.tfvars.example"), "utf8");
+  assert.match(example, /^#\s*check_daily_paused\s*=\s*false$/m);
+  assert.match(example, /^#\s*budget\s*=/m);
+  assert.match(example, /^#\s*alert_emails\s*=/m);
+  assert.doesNotMatch(example, /^\s*alert_emails\s*=/m);
+  // 例の請求先は validation を通るので、写したまま誤った請求先で予算を作らないようコメントにしておく
+  assert.match(example, /^#\s*billing_account\s*=/m);
+  assert.doesNotMatch(example, /^\s*billing_account\s*=/m);
+});
+
+test("アラートの説明が指す runbook の「アラートの表」があり、全てのアラートの名前がその表の 1 列目にある", () => {
+  const runbook = readFileSync(join(import.meta.dirname, "../../docs/runbook.md"), "utf8");
+  const src = tf("monitoring.tf");
+  assert.match(src, /「アラートの表」/);
+  const start = runbook.indexOf("\n### アラートの表\n");
+  assert.ok(start >= 0, "runbook に「アラートの表」の節が無い");
+  const section = runbook.slice(start, runbook.indexOf("\n### ", start + 1));
+  const names = [...[...logAlerts().keys()].map((k) => `vg: ${k}`), /display_name\s*=\s*"(vg: check_daily_alive の途絶)"/.exec(src)![1]];
+  for (const name of names) assert.match(section, new RegExp(`^\\| ${escape(name)} \\|`, "m"), name);
 });

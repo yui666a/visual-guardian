@@ -13,14 +13,14 @@ locals {
   audit_app = "(jsonPayload.event=\"approval\" OR jsonPayload.event=\"deployment\") AND ((resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${local.web_name}\") OR (resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"vg-ops\"))"
   # vg-tf-admin に限らないのは、owner は別の SA の tokenCreator を自分に付けてから借りられるため。logName をプロジェクト番号で書かないのは、保存される logName はプロジェクト ID で、番号では一致しないため。
   # 廃止予定の IAM API の signJwt・signBlob を条件に入れないのは、IAM の監査ログのページがこの 2 つを監査ログを出さないメソッドに挙げているため（https://docs.cloud.google.com/iam/docs/audit-logging ）
-  audit_sa_use = "logName=\"projects/${var.project_id}/logs/cloudaudit.googleapis.com%2Fdata_access\" AND protoPayload.serviceName=\"iamcredentials.googleapis.com\""
+  audit_data_access = "logName=\"projects/${var.project_id}/logs/cloudaudit.googleapis.com%2Fdata_access\" AND (protoPayload.serviceName=\"iamcredentials.googleapis.com\" OR protoPayload.serviceName=\"secretmanager.googleapis.com\")"
 }
 
 resource "google_logging_project_sink" "audit" {
   name        = "vg-audit"
   destination = "logging.googleapis.com/${google_logging_project_bucket_config.audit.id}"
   # Logging のクエリは OR が AND より強く結びつくので、括弧を外すと両方とも届かない
-  filter     = "(${local.audit_app}) OR (${local.audit_sa_use})"
+  filter     = "(${local.audit_app}) OR (${local.audit_data_access})"
   depends_on = [google_project_service.apis]
 }
 
@@ -45,6 +45,17 @@ resource "google_logging_log_view_iam_policy" "audit_view" {
 resource "google_project_iam_audit_config" "iam" {
   project = var.project_id
   service = "iam.googleapis.com"
+  audit_log_config {
+    log_type = "DATA_READ"
+  }
+  depends_on = [google_project_service.apis]
+}
+
+# ADMIN_READ（GetSecret・ListSecrets など）を有効にしないのは、値に届かないメタデータの読み取りで、運用チームの日々の操作が混ざって量が増えるため。
+# 上の iam と for_each にまとめないのは、state の移動（moved）が要り、移し損ねると借用の記録の設定が destroy されるため
+resource "google_project_iam_audit_config" "secretmanager" {
+  project = var.project_id
+  service = "secretmanager.googleapis.com"
   audit_log_config {
     log_type = "DATA_READ"
   }
