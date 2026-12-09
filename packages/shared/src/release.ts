@@ -1,7 +1,7 @@
 import { Result } from "@praha/byethrow";
-import { decisionTargetKey, type DecisionRow } from "./approvals.ts";
+import { decisionTargetKey, latestDecisions, type DecisionRow } from "./approvals.ts";
 import type { Env } from "./config.ts";
-import type { Decision, Deployment, FailedCondition, Run, RunSummary } from "./models.ts";
+import type { Decision, Deployment, DeploymentGuard, FailedCondition, Run, RunSummary, Timestamp } from "./models.ts";
 
 // ---- 組の条件（計画 2.3、spec §5.1） ----
 
@@ -61,4 +61,97 @@ export function resultState(latest: ReadonlyMap<string, DecisionRowOf>, scope: "
   if (d === "reject" && scope !== "unconfirmed") return "rejected";
   const settled = scope === "visual" ? d === "approve" : scope === "health" ? d === "approve" || d === "waive" : d === "waive";
   return settled ? "settled" : "undecided";
+}
+
+// ---- 本番デプロイの判定（計画 2.5・P6、spec §5.6） ----
+
+export type ReleaseRun = Pick<Run, "kind" | "siteIds" | "releaseId" | "state" | "startedAt" | "completedAt">;
+export type ReleaseSummary = Pick<RunSummary, "perSite" | "needsDecision" | "imagesExpireAt" | "failedShards">;
+export type ReleaseApproval = DecisionRowOf & Readonly<{ runId: string }>;
+export type ReleaseDocs = Readonly<{
+  deploymentGuard: Pick<DeploymentGuard, "latestDeploymentId"> | undefined;
+  deployments: ReadonlyMap<string, Pick<Deployment, "recordedAt">>;
+  runs: ReadonlyMap<string, ReleaseRun>;
+  runSummaries: ReadonlyMap<string, ReleaseSummary>;
+  approvals: readonly ReleaseApproval[];
+}>;
+
+export type ResultBlockerReason = "pending_approval" | "rejected_remaining" | "unconfirmed" | "attention";
+export type Blocker = Readonly<
+  | { reason: "no_deployment" | "no_check" | "no_verified_check" }
+  | { reason: "capturing" | "failed" | "images_expired"; runId: string }
+  | { reason: ResultBlockerReason; runId: string; resultIds: readonly string[] }
+>;
+/** blockers が空なら「リリースして大丈夫です」。deploymentId は判定に使った最新の記録（「本番に出した」のフォームに持たせる） */
+export type ReleaseStatus = Readonly<{ deploymentId: string | undefined; blockers: readonly Blocker[] }>;
+type RunBlocker = Exclude<Blocker, { reason: "no_deployment" | "no_check" | "no_verified_check" }>;
+
+const ms = (t: Timestamp | undefined): number | undefined => t?.toMillis();
+
+type Judged = Readonly<{ blockers: readonly RunBlocker[]; compared: boolean; waived: boolean }>;
+
+/** 1 つの「後」の完了（§5.6-4）。blockers は実行ごとの確認不要を見ない未完了の理由、waived は実行ごとの確認不要で完了にしたか（撮影中は付けられないので偽） */
+function judgeRun(runId: string, run: ReleaseRun, summary: ReleaseSummary | undefined, approvals: readonly ReleaseApproval[], siteId: string, now: Date): Judged {
+  const latest = latestDecisions(approvals);
+  const waived = latest.get(decisionTargetKey({ scope: "run" }))?.decision === "waive";
+  const only = (reason: "capturing" | "failed"): Judged => ({ blockers: [{ reason, runId }], compared: false, waived });
+  if (run.state === "active") return { ...only("capturing"), waived: false };
+  if (run.state === "failed" || summary === undefined || summary.failedShards.length > 0 || run.completedAt === undefined) return only("failed");
+  const states = (scope: "visual" | "health" | "unconfirmed", ids: readonly string[]) => ids.map((id) => ({ id, state: resultState(latest, scope, id) }));
+  const visual = states("visual", summary.needsDecision.visual);
+  const blockers: RunBlocker[] = [];
+  const add = (reason: ResultBlockerReason, ids: readonly string[]) => {
+    if (ids.length > 0) blockers.push({ reason, runId, resultIds: ids });
+  };
+  const remaining = visual.filter((v) => v.state !== "settled");
+  const expiresAt = Object.hasOwn(summary.imagesExpireAt, siteId) ? ms(summary.imagesExpireAt[siteId]) : undefined;
+  if (remaining.length > 0 && (expiresAt === undefined || now.getTime() >= expiresAt)) blockers.push({ reason: "images_expired", runId });
+  else {
+    add("pending_approval", remaining.filter((v) => v.state === "undecided").map((v) => v.id));
+    add("rejected_remaining", remaining.filter((v) => v.state === "rejected").map((v) => v.id));
+  }
+  add("unconfirmed", states("unconfirmed", summary.needsDecision.unconfirmed).filter((v) => v.state !== "settled").map((v) => v.id));
+  add("attention", states("health", summary.needsDecision.health).filter((v) => v.state !== "settled").map((v) => v.id));
+  const unchanged = Object.hasOwn(summary.perSite, siteId) ? (summary.perSite[siteId]?.unchanged ?? 0) : 0;
+  return { blockers, compared: unchanged > 0 || visual.some((v) => v.state === "settled"), waived };
+}
+
+/**
+ * spec §5.6 の判定。渡された文書だけを見るので、呼ぶ側はそのサイトの release-after のうち、releaseId が sha のもの、
+ * completedAt か startedAt が区切り以後のもの、active の全てと、その runSummaries・approvals を渡す（読み漏れは「大丈夫」に倒れる）
+ */
+export function releaseStatus(siteId: string, sha: string, docs: ReleaseDocs, now: Date): ReleaseStatus {
+  const deploymentId = docs.deploymentGuard?.latestDeploymentId;
+  if (deploymentId === undefined) return { deploymentId: undefined, blockers: [{ reason: "no_deployment" }] };
+  const deployment = docs.deployments.get(deploymentId);
+  // no_deployment にしないのは、導入時の記録が latestDeploymentId のあるサイトを拒否し、案内どおりに進めなくなるため
+  if (deployment === undefined) throw new Error(`deploymentGuards/${siteId} が指す deployments/${deploymentId} がありません`);
+  const cutoff = deployment.recordedAt.toMillis();
+
+  const approvalsOf = new Map<string, ReleaseApproval[]>();
+  for (const a of docs.approvals) {
+    const rows = approvalsOf.get(a.runId);
+    if (rows === undefined) approvalsOf.set(a.runId, [a]);
+    else rows.push(a);
+  }
+
+  const runs = [...docs.runs]
+    .filter(([, r]) => r.kind === "release-after" && r.siteIds.includes(siteId) && r.state !== "rejected")
+    .map(([id, run]) => ({ id, run, judged: judgeRun(id, run, docs.runSummaries.get(id), approvalsOf.get(id) ?? [], siteId, now) }))
+    .sort((a, b) => a.run.startedAt.toMillis() - b.run.startedAt.toMillis() || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+  // 同じミリ秒を「後」に入れるのは、ミリ秒に丸めた比較で区切りの直後に終わった「後」を取りこぼさないため
+  const afterCutoff = (r: ReleaseRun): boolean =>
+    r.state === "active" || (r.state === "failed" ? r.startedAt.toMillis() >= cutoff : (ms(r.completedAt) ?? Number.POSITIVE_INFINITY) >= cutoff);
+  const target = runs.filter((r) => r.run.releaseId === sha);
+  const verified = target.some((r) => r.judged.compared && r.judged.blockers.length === 0);
+
+  const listed = runs.filter((r) => afterCutoff(r.run) || (!verified && r.run.releaseId === sha));
+  const runBlockers = listed.flatMap((r) => (r.judged.waived ? [] : r.judged.blockers));
+  const head: Blocker[] = [];
+  if (!verified) {
+    if (target.length === 0) head.push({ reason: "no_check" });
+    else if (!runBlockers.some((b) => target.some((t) => t.id === b.runId))) head.push({ reason: "no_verified_check" });
+  }
+  return { deploymentId, blockers: [...head, ...runBlockers] };
 }

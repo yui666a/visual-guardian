@@ -5,8 +5,8 @@ import { Result } from "@praha/byethrow";
 import { latestDecisions } from "../src/approvals.ts";
 import type { FailedCondition } from "../src/models.ts";
 import {
-  beforeCondition, deployedSinceBefore, pairCondition, resultState,
-  type AfterTarget, type BeforeDocs, type BeforeRun, type DecisionRowOf, type LatestDeployment,
+  beforeCondition, deployedSinceBefore, pairCondition, releaseStatus, resultState,
+  type AfterTarget, type BeforeDocs, type BeforeRun, type DecisionRowOf, type LatestDeployment, type ReleaseApproval, type ReleaseRun, type ReleaseStatus, type ReleaseSummary,
 } from "../src/release.ts";
 
 const HOUR = 60 * 60 * 1000;
@@ -198,4 +198,250 @@ test("ある対象の判断は、同じ結果の別の対象の状態を変え�
   assert.equal(resultState(latest, "visual", "r1"), "settled");
   assert.equal(resultState(latest, "health", "r1"), "rejected");
   assert.equal(resultState(latest, "health", "r2"), "undecided");
+});
+
+// ---- releaseStatus ----
+
+const DAY = 24 * HOUR;
+const CUT = T0 + 10 * DAY;
+const NOW = new Date(CUT + 10 * DAY);
+const C = "d".repeat(40);
+const D = "e".repeat(40);
+const OLD = "f".repeat(40);
+
+type Fixture = Readonly<{ id: string; run: ReleaseRun; summary?: ReleaseSummary; approvals?: readonly ReleaseApproval[] }>;
+type Needs = Readonly<{ unchanged?: number; visual?: readonly string[]; health?: readonly string[]; unconfirmed?: readonly string[]; failedShards?: readonly string[]; expiresAt?: number | null }>;
+
+const counts = (unchanged: number) => ({ captured: 0, unchanged, changed: 0, new: 0, missing: 0, unconfirmed: 0, carried: 0, attention: 0 });
+const summaryOf = (n: Needs = {}): ReleaseSummary => ({
+  perSite: { app1: counts(n.unchanged ?? 1) },
+  needsDecision: { visual: n.visual ?? [], health: n.health ?? [], unconfirmed: n.unconfirmed ?? [] },
+  imagesExpireAt: n.expiresAt === null ? {} : { app1: ts(n.expiresAt ?? CUT + 30 * DAY) },
+  failedShards: n.failedShards ?? [],
+});
+/** 集計済みの「後」。startedAt は completedAt の 1 時間前 */
+const done = (id: string, releaseId: string, completedAt: number, n?: Needs, approvals: readonly ReleaseApproval[] = []): Fixture => ({
+  id, run: { kind: "release-after", siteIds: ["app1"], releaseId, state: "notified", startedAt: ts(completedAt - HOUR), completedAt: ts(completedAt) }, summary: summaryOf(n), approvals,
+});
+const withRun = (f: Fixture, o: Partial<ReleaseRun>): Fixture => ({ ...f, run: { ...f.run, ...o } });
+let seq = 0;
+const decide = (runId: string, scope: ReleaseApproval["scope"], decision: ReleaseApproval["decision"], resultId?: string, at = CUT + DAY): ReleaseApproval =>
+  ({ ...row(`a${String(seq++).padStart(4, "0")}`, scope, decision, at, resultId), runId });
+
+const judge = (fixtures: readonly Fixture[], o: Readonly<{ sha?: string; now?: Date; guard?: boolean }> = {}) =>
+  releaseStatus("app1", o.sha ?? C, {
+    deploymentGuard: o.guard === false ? undefined : { latestDeploymentId: "dep1" },
+    deployments: new Map([["dep1", { recordedAt: ts(CUT) }]]),
+    runs: new Map(fixtures.map((f) => [f.id, f.run])),
+    runSummaries: new Map(fixtures.flatMap((f) => (f.summary === undefined ? [] : [[f.id, f.summary] as const]))),
+    approvals: fixtures.flatMap((f) => f.approvals ?? []),
+  }, o.now ?? NOW);
+const reasons = (s: ReleaseStatus): readonly string[] => s.blockers.map((b) => ("runId" in b ? `${b.reason}:${b.runId}` : b.reason));
+
+/** 今回の SHA（C）の、区切りの後に完了した「後」 */
+const okC = done("c", C, CUT + DAY);
+
+test("全てのチェックが完了していれば未完了の一覧は空で、判定に使った最新の記録の ID を返す", () => {
+  assert.deepEqual(judge([okC]), { deploymentId: "dep1", blockers: [] });
+});
+
+test("本番デプロイの記録が無ければ「記録がありません」だけを返す", () => {
+  assert.deepEqual(judge([okC], { guard: false }), { deploymentId: undefined, blockers: [{ reason: "no_deployment" }] });
+});
+
+test("記録の指す文書が無ければ例外にする", () => {
+  assert.throws(() => releaseStatus("app1", C, { deploymentGuard: { latestDeploymentId: "gone" }, deployments: new Map(), runs: new Map(), runSummaries: new Map(), approvals: [] }, NOW), /deployments\/gone/);
+});
+
+test("区切りは、渡された記録のうち deploymentGuards が指す記録の recordedAt にする", () => {
+  const pending = done("p", OLD, CUT + DAY, { visual: ["v1"] });
+  const s = releaseStatus("app1", C, {
+    deploymentGuard: { latestDeploymentId: "dep1" },
+    deployments: new Map([["dep2", { recordedAt: ts(CUT + 5 * DAY) }], ["dep1", { recordedAt: ts(CUT) }]]),
+    runs: new Map([[okC.id, okC.run], [pending.id, pending.run]]),
+    runSummaries: new Map([[okC.id, okC.summary!], [pending.id, pending.summary!]]),
+    approvals: [],
+  }, NOW);
+  assert.deepEqual(reasons(s), ["pending_approval:p"]);
+});
+
+test("今回の SHA の「後」が無ければ no_check", () => {
+  assert.deepEqual(reasons(judge([done("x", D, CUT + DAY)])), ["no_check"]);
+  assert.deepEqual(reasons(judge([])), ["no_check"]);
+});
+
+test("拒否の「後」は判定の対象に入らない（今回の SHA の拒否だけなら no_check、区切りの後の拒否は完了を妨げない）", () => {
+  const rejectedC = withRun(done("r", C, CUT + 2 * DAY, { visual: ["v1"] }), { state: "rejected" });
+  assert.deepEqual(reasons(judge([rejectedC])), ["no_check"]);
+  assert.deepEqual(reasons(judge([okC, withRun(done("r2", D, CUT + 2 * DAY, { visual: ["v1"] }), { state: "rejected" })])), []);
+});
+
+test("区切りの前に始まり後に終わった未承認の「後」は対象に入り、承認待ちになる", () => {
+  const straddle = withRun(done("s", OLD, CUT + HOUR, { visual: ["v1"] }), { startedAt: ts(CUT - HOUR) });
+  assert.deepEqual(judge([okC, straddle]).blockers, [{ reason: "pending_approval", runId: "s", resultIds: ["v1"] }]);
+});
+
+test("区切りと同じミリ秒に完了した「後」も対象に入る", () => {
+  assert.deepEqual(reasons(judge([okC, done("e", OLD, CUT, { visual: ["v1"] })])), ["pending_approval:e"]);
+});
+
+test("前回の本番デプロイより前に完了したチェックは条件 4 で見ない", () => {
+  assert.deepEqual(reasons(judge([okC, done("old", OLD, CUT - 1, { visual: ["v1"] })])), []);
+});
+
+test("集計済みの「後」は completedAt、失敗の「後」は startedAt で区切りと比べる", () => {
+  const failedAfterCut = withRun(done("f1", OLD, CUT + 2 * DAY), { state: "failed", startedAt: ts(CUT + 1) });
+  const failedBeforeCut = withRun(done("f2", OLD, CUT + 2 * DAY), { state: "failed", startedAt: ts(CUT - 1) });
+  const failedAtCut = withRun(done("f3", OLD, CUT + 2 * DAY), { state: "failed", startedAt: ts(CUT) });
+  assert.deepEqual(reasons(judge([okC, failedAfterCut, failedBeforeCut, failedAtCut])), ["failed:f3", "failed:f1"]);
+});
+
+test("失敗の「後」は実行ごとの確認不要で完了になる", () => {
+  const f = withRun(done("f", OLD, CUT + 2 * DAY, {}, [decide("f", "run", "waive")]), { state: "failed", startedAt: ts(CUT + 1) });
+  assert.deepEqual(reasons(judge([okC, f])), []);
+});
+
+test("撮影中の「後」は、startedAt が区切りより前でも、実行ごとの確認不要の記録があっても未完了", () => {
+  const active = withRun(done("act", OLD, CUT + 2 * DAY, {}, [decide("act", "run", "waive")]), { state: "active", startedAt: ts(CUT - DAY), completedAt: undefined });
+  assert.deepEqual(reasons(judge([okC, active])), ["capturing:act"]);
+});
+
+test("撮影に失敗したシャードのある「後」と、集計が無い・completedAt が無い集計済みの「後」は failed", () => {
+  const shards = done("sh", OLD, CUT + DAY, { failedShards: ["app1_stg"] });
+  const noSummary: Fixture = { ...done("ns", OLD, CUT + 2 * DAY), summary: undefined };
+  const noCompleted = withRun(done("nc", OLD, CUT + 3 * DAY), { completedAt: undefined });
+  assert.deepEqual(reasons(judge([okC, shards, noSummary, noCompleted])), ["failed:sh", "failed:ns", "failed:nc"]);
+});
+
+test("A→B→C: A に承認待ち、B に差し戻しが残ると未完了で、B に「C で修正済み」の確認不要を付けると B は完了", () => {
+  const a = done("a", OLD, CUT + DAY, { visual: ["va"] });
+  const b = done("b", D, CUT + 2 * DAY, { visual: ["vb"] }, [decide("b", "visual", "reject", "vb")]);
+  const c = done("c", C, CUT + 3 * DAY);
+  assert.deepEqual(judge([a, b, c]).blockers, [
+    { reason: "pending_approval", runId: "a", resultIds: ["va"] },
+    { reason: "rejected_remaining", runId: "b", resultIds: ["vb"] },
+  ]);
+  const bFixed = { ...b, approvals: [...(b.approvals ?? []), decide("b", "run", "waive", undefined, CUT + 4 * DAY)] };
+  const aApproved = { ...a, approvals: [decide("a", "visual", "approve", "va")] };
+  assert.deepEqual(reasons(judge([aApproved, bFixed, c])), []);
+});
+
+test("確認できなかったページに確認不要の理由が無いと unconfirmed、注意ありに承認も確認不要も無いと attention", () => {
+  const u = done("u", OLD, CUT + DAY, { unconfirmed: ["u1", "u2", "u3"], health: ["h1"] }, [decide("u", "unconfirmed", "waive", "u2")]);
+  assert.deepEqual(judge([okC, u]).blockers, [
+    { reason: "unconfirmed", runId: "u", resultIds: ["u1", "u3"] },
+    { reason: "attention", runId: "u", resultIds: ["h1"] },
+  ]);
+});
+
+test("同じ結果が注意ありと確認できなかったページの両方にあるとき、片方の確認不要は他方を満たさない", () => {
+  const onlyUnconfirmed = done("x", OLD, CUT + DAY, { unconfirmed: ["r1"], health: ["r1"] }, [decide("x", "unconfirmed", "waive", "r1")]);
+  assert.deepEqual(reasons(judge([okC, onlyUnconfirmed])), ["attention:x"]);
+  const onlyHealth = done("y", OLD, CUT + DAY, { unconfirmed: ["r1"], health: ["r1"] }, [decide("y", "health", "waive", "r1")]);
+  assert.deepEqual(reasons(judge([okC, onlyHealth])), ["unconfirmed:y"]);
+});
+
+test("見た目の承認の後に注意ありの差し戻しがあっても、見た目の承認は消えない", () => {
+  const v = done("v", OLD, CUT + DAY, { visual: ["r1"], health: ["r1"] }, [decide("v", "visual", "approve", "r1", CUT + DAY), decide("v", "health", "reject", "r1", CUT + 2 * DAY)]);
+  assert.deepEqual(reasons(judge([okC, v])), ["attention:v"]);
+});
+
+test("今回の SHA の「後」が区切りより前に完了していても条件 3 を満たす（C と D をチェックし、本番に C を出した後に D を出す）", () => {
+  assert.deepEqual(reasons(judge([done("c", C, CUT - DAY), done("d", D, CUT - HOUR)], { sha: D })), []);
+});
+
+test("同じ SHA の「後」が 2 つあり片方に差し戻しが残ると、その方が区切りの後なら未完了、前なら完了", () => {
+  const ok = done("ok", C, CUT + DAY);
+  const rejectedLater = done("rj", C, CUT + 2 * DAY, { visual: ["v1"] }, [decide("rj", "visual", "reject", "v1")]);
+  assert.deepEqual(reasons(judge([ok, rejectedLater])), ["rejected_remaining:rj"]);
+  const rejectedEarlier = done("rj", C, CUT - DAY, { visual: ["v1"] }, [decide("rj", "visual", "reject", "v1", CUT - HOUR)]);
+  assert.deepEqual(reasons(judge([ok, rejectedEarlier])), []);
+});
+
+test("撮り直した古い「後」は、実行ごとの確認不要を付けると完了になる", () => {
+  const old = done("old", C, CUT + DAY, { unconfirmed: ["u1"] }, [decide("old", "run", "waive")]);
+  assert.deepEqual(reasons(judge([old, done("new", C, CUT + 2 * DAY)])), []);
+});
+
+test("今回の SHA の「後」が実行ごとの確認不要で完了したものしか無ければ no_verified_check（シャード失敗・期限切れのどちらでも）", () => {
+  const shardFailed = done("s", C, CUT + DAY, { failedShards: ["app1_stg"] }, [decide("s", "run", "waive")]);
+  const expired = done("e", C, CUT + DAY, { visual: ["v1"], expiresAt: CUT + 2 * DAY }, [decide("e", "run", "waive")]);
+  assert.deepEqual(reasons(judge([shardFailed])), ["no_verified_check"]);
+  assert.deepEqual(reasons(judge([expired])), ["no_verified_check"]);
+});
+
+test("判断を全て終えた後に実行ごとの確認不要を付けた「後」は、確認不要を見なくても完了なので条件 3 に数える", () => {
+  const approvedAndWaived = done("w", C, CUT + DAY, { visual: ["v1"] }, [decide("w", "visual", "approve", "v1"), decide("w", "run", "waive")]);
+  assert.deepEqual(reasons(judge([approvedAndWaived])), []);
+});
+
+test("今回の SHA の「後」が全ページ確認できなかったもので、ページごとの確認不要だけで完了していれば no_verified_check", () => {
+  const allUnconfirmed = done("u", C, CUT + DAY, { unchanged: 0, unconfirmed: ["u1"] }, [decide("u", "unconfirmed", "waive", "u1")]);
+  assert.deepEqual(reasons(judge([allUnconfirmed])), ["no_verified_check"]);
+});
+
+test("比べたページの異常なしは、判定するサイトの件数だけを数える", () => {
+  const otherSiteOnly: Fixture = { ...done("o", C, CUT + DAY), summary: { ...summaryOf(), perSite: { app2: counts(5) } } };
+  assert.deepEqual(reasons(judge([otherSiteOnly])), ["no_verified_check"]);
+});
+
+test("比べたページは、異常なしが 0 件でも見た目の結果を全て承認していれば 1 件以上ある", () => {
+  const approved = done("c", C, CUT + DAY, { unchanged: 0, visual: ["v1"] }, [decide("c", "visual", "approve", "v1")]);
+  assert.deepEqual(reasons(judge([approved])), []);
+});
+
+test("今回の SHA の「後」が撮影中か承認待ちなら、no_verified_check ではなくその理由を出す", () => {
+  const active = withRun(done("act", C, CUT + DAY), { state: "active", completedAt: undefined });
+  assert.deepEqual(reasons(judge([active])), ["capturing:act"]);
+  assert.deepEqual(reasons(judge([done("p", C, CUT - DAY, { visual: ["v1"] })])), ["pending_approval:p"]);
+});
+
+test("撮影中・失敗・シャード失敗の「後」があると未完了", () => {
+  const active = withRun(done("a", OLD, CUT + DAY), { state: "active", completedAt: undefined });
+  const failed = withRun(done("f", OLD, CUT + DAY), { state: "failed", startedAt: ts(CUT + 1) });
+  const shards = done("s", OLD, CUT + DAY, { failedShards: ["app1_stg"] });
+  assert.deepEqual(reasons(judge([okC, active])), ["capturing:a"]);
+  assert.deepEqual(reasons(judge([okC, failed])), ["failed:f"]);
+  assert.deepEqual(reasons(judge([okC, shards])), ["failed:s"]);
+});
+
+test("見た目の判断が残ったまま画像の期限（ちょうどを含む）を過ぎた「後」と、期限の無い「後」は images_expired（差し戻しのままも）", () => {
+  const pending = done("p", OLD, CUT + DAY, { visual: ["v1"], expiresAt: NOW.getTime() });
+  const rejected = done("r", OLD, CUT + 2 * DAY, { visual: ["v1"], expiresAt: NOW.getTime() - 1 }, [decide("r", "visual", "reject", "v1")]);
+  const noExpiry = done("n", OLD, CUT + 3 * DAY, { visual: ["v1"], expiresAt: null });
+  assert.deepEqual(reasons(judge([okC, pending, rejected, noExpiry])), ["images_expired:p", "images_expired:r", "images_expired:n"]);
+  const beforeExpiry = done("b", OLD, CUT + DAY, { visual: ["v1"], expiresAt: NOW.getTime() + 1 });
+  assert.deepEqual(reasons(judge([okC, beforeExpiry])), ["pending_approval:b"]);
+});
+
+test("期限切れの「後」は実行ごとの確認不要で完了になり、期限の前に全て承認を終えた「後」は期限の後も完了のまま", () => {
+  const waived = done("w", OLD, CUT + DAY, { visual: ["v1"], expiresAt: CUT + 2 * DAY }, [decide("w", "visual", "reject", "v1"), decide("w", "run", "waive", undefined, CUT + 3 * DAY)]);
+  const approvedInTime = done("a", OLD, CUT + DAY, { visual: ["v1"], expiresAt: CUT + 2 * DAY }, [decide("a", "visual", "approve", "v1")]);
+  assert.deepEqual(reasons(judge([okC, waived, approvedInTime])), []);
+});
+
+test("判定は needsDecision に載った結果だけを見て、載っていない結果への判断は効かない", () => {
+  const c = done("c", C, CUT + DAY, { visual: ["v1"] }, [decide("c", "visual", "approve", "v1"), decide("c", "visual", "reject", "other"), decide("c", "health", "reject", "other")]);
+  assert.deepEqual(reasons(judge([c])), []);
+});
+
+test("別の run の同じ結果の承認と、別の run の実行ごとの確認不要は効かない", () => {
+  const first = done("r1", OLD, CUT + DAY, { visual: ["app1_stg_anon_1280_k"] }, [decide("r1", "visual", "approve", "app1_stg_anon_1280_k"), decide("r1", "run", "waive")]);
+  const second = done("r2", OLD, CUT + 2 * DAY, { visual: ["app1_stg_anon_1280_k"] });
+  assert.deepEqual(reasons(judge([okC, first, second])), ["pending_approval:r2"]);
+});
+
+test("ほかの種類・ほかのサイトの run を渡しても判定に入れない", () => {
+  const daily = withRun(done("dl", C, CUT + DAY, { visual: ["v1"] }), { kind: "daily" });
+  const before = withRun(done("bf", C, CUT + DAY, { visual: ["v1"] }), { kind: "release-before" });
+  const other = withRun(done("ot", C, CUT + DAY, { visual: ["v1"] }), { siteIds: ["app2"] });
+  assert.deepEqual(reasons(judge([daily, before, other])), ["no_check"]);
+});
+
+test("未完了の一覧は条件 3 の理由を先頭に、run の startedAt の古い順（同じなら runId の順）で、1 つの run を 1 回だけ並べる", () => {
+  const p = done("p", C, CUT + 3 * DAY, { visual: ["v1"] });
+  const x = done("x", OLD, CUT + DAY, { visual: ["v2"], health: ["h1"] });
+  const y = done("y", OLD, CUT + DAY, { unconfirmed: ["u1"] });
+  assert.deepEqual(reasons(judge([p, y, x])), ["pending_approval:x", "attention:x", "unconfirmed:y", "pending_approval:p"]);
+  assert.deepEqual(reasons(judge([y, done("w", C, CUT + 2 * DAY, { failedShards: ["app1_stg"] }, [decide("w", "run", "waive")])])), ["no_verified_check", "unconfirmed:y"]);
 });
