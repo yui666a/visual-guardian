@@ -33,7 +33,7 @@ const messageOf = (e: unknown): string => (e instanceof Error ? e.message : Stri
 // ---- 引数（infra/workflows/vg-run.yaml が渡す形。書式は Workflows の入力検証が見るので、ここでは繰り返さない） ----
 
 export type ModeArgs = Readonly<
-  | { mode: "prepare"; req: PrepareRequest; releaseId?: string; beforeRunId?: string }
+  | { mode: "prepare"; req: PrepareRequest }
   | { mode: "finalize"; runId: string; execId: string }
   | { mode: "check-daily"; execId: string }
   | { mode: "unlock"; execId: string; target: Readonly<{ kind: "run"; runId: string } | { kind: "sites"; siteIds: readonly string[]; env: z.output<typeof envSchema> }>; assumeNotFoundEnded: boolean }
@@ -89,9 +89,13 @@ export function parseModeArgs(mode: string, args: readonly string[]): Result.Res
       const before = blankToUndefined(beforeRunId);
       return Result.succeed({
         mode,
-        req: { kind: k.data, runId, env: e.data, execId, triggeredBy, ...(site === undefined ? {} : { siteId: site }), ...(acceptShrink === "true" ? { acceptShrink: true } : {}) },
-        ...(release === undefined ? {} : { releaseId: release }),
-        ...(before === undefined ? {} : { beforeRunId: before }),
+        req: {
+          kind: k.data, runId, env: e.data, execId, triggeredBy,
+          ...(site === undefined ? {} : { siteId: site }),
+          ...(acceptShrink === "true" ? { acceptShrink: true } : {}),
+          ...(release === undefined ? {} : { releaseId: release }),
+          ...(before === undefined ? {} : { beforeRunId: before }),
+        },
       });
     }
     case "finalize": {

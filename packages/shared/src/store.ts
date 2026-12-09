@@ -1,14 +1,15 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { FieldPath, FieldValue, Timestamp, type DocumentSnapshot, type Firestore, type Transaction } from "@google-cloud/firestore";
+import { FieldPath, FieldValue, Timestamp, type DocumentReference, type DocumentSnapshot, type Firestore, type Transaction } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import { captureInputBytes, FIXED_TIME, runKindSchema, type CaptureInput } from "./capture-input.ts";
 import { ALL_SITES, ANON_ROLE, canonicalJson, configHash, envSchema, siteSchema, type Env, type SiteConfig, type SitesBundle } from "./config.ts";
 import { MANIFEST_MAX_BYTES, parseManifest, type ManifestExpect } from "./manifest.ts";
+import { pairCondition, type AfterTarget, type LatestDeployment } from "./release.ts";
 import {
   baselineUrlChunkId, captureConfigPath, captureManifestPath, captureOutDir, DEPLOY_LOCK_PATH, lockId, shardId,
-  SHARD_ERRORS, type Baseline, type BaselineUrlChunk, type FailReason, type PrepareOutcome, type RejectReason, type ResultCounts, type ResultDoc, type ResultStatus, type Run, type RunKind, type RunState, type RunSummary,
+  SHARD_ERRORS, type Baseline, type BaselineUrlChunk, type Deployment, type DeploymentGuard, type FailedCondition, type FailReason, type PrepareOutcome, type RejectReason, type ResultCounts, type ResultDoc, type ResultStatus, type Run, type RunKind, type RunState, type RunSummary,
   type Shard, type ShardLock, type ShardStatus,
 } from "./models.ts";
 
@@ -123,6 +124,10 @@ const shardStatusSchema = z.enum(["ok", "busy", "lock_check_failed", "sitemap_fa
 const shardIngestSchema = z.enum(["ok", "failed"]);
 const resultStatusSchema = z.enum(["captured", "unchanged", "changed", "new", "missing", "unconfirmed"] as const satisfies readonly ResultStatus[]);
 const prepareOutcomeKindSchema = z.enum(["created", "existing", "rejected"]);
+const failedConditionSchema = z.enum([
+  "site_env_mismatch", "kind_mismatch", "not_found", "before_failed", "not_finished", "failed_shards",
+  "expired", "config_mismatch", "digest_mismatch", "same_version", "deployed_since_before",
+] as const satisfies readonly FailedCondition[]);
 type EnumsCovered = [
   Covers<z.output<typeof resultStatusSchema>, ResultStatus>,
   Covers<z.output<typeof runStateSchema>, RunState>,
@@ -131,6 +136,7 @@ type EnumsCovered = [
   Covers<z.output<typeof shardStatusSchema>, ShardStatus>,
   Covers<z.output<typeof shardIngestSchema>, NonNullable<Shard["ingest"]>>,
   Covers<z.output<typeof prepareOutcomeKindSchema>, PrepareOutcome["outcome"]>,
+  Covers<z.output<typeof failedConditionSchema>, FailedCondition>,
 ];
 
 export const runDocSchema = z.object({
@@ -156,8 +162,10 @@ export const runDocSchema = z.object({
   completedAt: timestampSchema.optional(),
   triggeredBy: z.string(),
   beforeRunId: z.string().optional(),
+  releaseId: z.string().optional(),
   state: runStateSchema,
   rejectReason: rejectReasonSchema.optional(),
+  failedCondition: failedConditionSchema.optional(),
   failReason: failReasonSchema.optional(),
   acceptShrink: z.boolean().optional(),
 });
@@ -188,6 +196,14 @@ export const prepareOutcomeDocSchema = z.object({
 });
 export type PrepareOutcomeDoc = z.output<typeof prepareOutcomeDocSchema>;
 type PrepareOutcomeFits = Fits<PrepareOutcome, PrepareOutcomeDoc>;
+
+// latestDeploymentId を省略できる欄にするのは、導入時の記録の前（文書はあるが欄が無い）を「記録が無い」と読むため
+export const deploymentGuardDocSchema = z.object({ latestDeploymentId: z.string().optional() });
+type DeploymentGuardFits = Fits<Partial<DeploymentGuard>, z.output<typeof deploymentGuardDocSchema>>;
+export const deploymentDocSchema = z.object({ sha: z.string(), recordedAt: timestampSchema, initial: z.boolean().optional() });
+type DeploymentFits = Fits<Pick<Deployment, "sha" | "recordedAt" | "initial">, z.output<typeof deploymentDocSchema>>;
+
+const failedShardsOnlySchema = z.object({ failedShards: z.array(z.string()) });
 
 // 集計の中身（perSite・needsDecision など）は finalize が書くだけで store は読まないので、通知の送り直しで読む欄だけを持つ
 export const runSummaryNotifyDocSchema = z.object({
@@ -502,6 +518,10 @@ export type PrepareRequest = Readonly<{
   execId: string;
   triggeredBy: string;
   acceptShrink?: boolean;
+  /** release-after だけ。STG に入れた commit SHA */
+  releaseId?: string;
+  /** release-after・update-after の組にする「前」 */
+  beforeRunId?: string;
 }>;
 
 export type Targets = Readonly<{ kind: "ok"; sites: readonly SiteConfig[] } | { kind: "rejected"; reason: "unknown_target" | "no_version_url" }>;
@@ -649,7 +669,8 @@ export async function prepareRun(
   bundle: Pick<SitesBundle, "sites">,
   imageDigest: string,
 ): Promise<PrepareResult> {
-  if (req.kind === "release-after" || req.kind === "update-after") throw new Error(`${req.kind} の prepare は未対応です（組の条件と一緒に作る）`);
+  // Workflows の入力検証が必須にしている値なので、ここに来るのは呼び出しの誤り（拒否にすると、誤った起動が拒否の投稿に見える）
+  if (req.kind === "release-after" && (req.releaseId === undefined || !SHA_PATTERN.test(req.releaseId))) throw new Error(`release-after の releaseId が 40 桁の SHA ではありません: ${req.releaseId}`);
   const targets = resolveTargets(req, bundle.sites);
   const urls = new Map<string, readonly string[]>();
   if (targets.kind === "ok") for (const site of targets.sites) urls.set(site.id, await readBaselineUrls(deps, site.id, req.env));
@@ -666,8 +687,11 @@ export async function prepareRun(
         : deployLock.exists ? { outcome: "rejected", rejectReason: "deploying" }
         : targets.kind === "rejected" ? { outcome: "rejected", rejectReason: targets.reason }
         : { outcome: "created" };
+    // 書き込みの前に読み終える（Firestore のトランザクションは書き込みの後の読み取りを許さない）
+    const [only] = targets.kind === "ok" ? targets.sites : [];
+    const failed = d.outcome === "created" && only !== undefined && isAfterKind(req.kind) ? await pairFailure(deps, tx, req, only, imageDigest) : undefined;
     tx.create(outcomeRef, { runId: req.runId, outcome: d.outcome, ...(d.rejectReason === undefined ? {} : { rejectReason: d.rejectReason }), createdAt: FieldValue.serverTimestamp() });
-    if (d.outcome === "created" && targets.kind === "ok") createRun(deps.db, tx, req, targets.sites, urls, imageDigest);
+    if (d.outcome === "created" && targets.kind === "ok") createRun(deps.db, tx, req, targets.sites, urls, imageDigest, failed);
     return d;
   });
 
@@ -682,6 +706,46 @@ export async function prepareRun(
   };
 }
 
+const SHA_PATTERN = /^[0-9a-f]{40}$/;
+const BEFORE_RUN_ID_PATTERN = /^[A-Za-z0-9-]{1,100}$/;
+const isAfterKind = (kind: RunKind): kind is "release-after" | "update-after" => kind === "release-after" || kind === "update-after";
+
+/** 「後」の組の条件（計画 2.3）。満たせば undefined */
+async function pairFailure(deps: Pick<Deps, "db" | "now">, tx: Transaction, req: PrepareRequest, site: SiteConfig, imageDigest: string): Promise<FailedCondition | undefined> {
+  const kind = req.kind;
+  if (!isAfterKind(kind)) return undefined;
+  const id = req.beforeRunId;
+  // 形を確かめずに読むと、/ を含む値が別の文書のパスになる
+  if (id === undefined || !BEFORE_RUN_ID_PATTERN.test(id)) return "not_found";
+  const [runSnap, summarySnap] = await Promise.all([tx.get(runRef(deps.db, id)), tx.get(deps.db.collection("runSummaries").doc(id))]);
+  if (!runSnap.exists) return "not_found";
+  // 形の崩れた「前」・集計を例外にしないのは、prepare を落とすと拒否の画面も投稿も出ず、押した人に何も届かないため
+  const run = runDocSchema.safeParse(runSnap.data());
+  if (!run.success) return "before_failed";
+  const summary = summarySnap.exists ? failedShardsOnlySchema.safeParse(summarySnap.data()).data : undefined;
+  const latest = kind === "release-after" ? await readLatestDeployment(deps.db, tx, site.id) : undefined;
+  const after: AfterTarget =
+    kind === "release-after"
+      ? { kind, siteId: site.id, env: req.env, configHash: configHash(site), imageDigest, releaseId: req.releaseId ?? "" }
+      : { kind, siteId: site.id, env: req.env, configHash: configHash(site), imageDigest };
+  const r = pairCondition(after, { run: run.data, summary }, latest, deps.now());
+  return Result.isFailure(r) ? r.error : undefined;
+}
+
+/**
+ * deploymentGuards が指す最新のデプロイ記録。形の崩れた guard と、guard が指す記録が無いときは例外にする
+ * （「記録が無い」と読むと、撮った後に本番に別の版が出た「前」を組にしてしまうため）
+ */
+export async function readLatestDeployment(db: Firestore, tx: Transaction | undefined, siteId: string): Promise<LatestDeployment> {
+  const read = (ref: DocumentReference) => (tx === undefined ? ref.get() : tx.get(ref));
+  const guard = parseDoc(deploymentGuardDocSchema, await read(db.collection("deploymentGuards").doc(siteId)));
+  const id = guard?.latestDeploymentId;
+  if (id === undefined) return undefined;
+  const deployment = parseDoc(deploymentDocSchema, await read(db.collection("deployments").doc(id)));
+  if (deployment === undefined) throw new Error(`deploymentGuards/${siteId} が指す deployments/${id} がありません`);
+  return deployment;
+}
+
 function createRun(
   db: Firestore,
   tx: Transaction,
@@ -689,6 +753,7 @@ function createRun(
   sites: readonly SiteConfig[],
   urls: ReadonlyMap<string, readonly string[]>,
   imageDigest: string,
+  failed: FailedCondition | undefined,
 ): void {
   const ref = runRef(db, req.runId);
   const urlsOf = (siteId: string) => urls.get(siteId) ?? [];
@@ -707,8 +772,12 @@ function createRun(
     fixedTime: FIXED_TIME,
     startedAt: FieldValue.serverTimestamp(),
     triggeredBy: req.triggeredBy,
-    state: "active",
     ...(req.acceptShrink === true ? { acceptShrink: true } : {}),
+    ...(isAfterKind(req.kind) && req.beforeRunId !== undefined ? { beforeRunId: req.beforeRunId } : {}),
+    ...(req.kind === "release-after" && req.releaseId !== undefined ? { releaseId: req.releaseId } : {}),
+    ...(failed === undefined
+      ? { state: "active" }
+      : { state: "rejected", rejectReason: "no_valid_before", failedCondition: failed, completedAt: FieldValue.serverTimestamp() }),
   });
   for (const s of sites) {
     chunkUrls(urlsOf(s.id)).forEach((chunk, n) => tx.create(ref.collection("baselineUrlChunks").doc(baselineUrlChunkId(s.id, n)), { siteId: s.id, n, urls: chunk }));
@@ -763,6 +832,13 @@ async function readStoredBaselineUrls(db: Firestore, runId: string, siteId: stri
   return urls;
 }
 
+/** 撮影ジョブが版を確かめる値。組の条件を通った release-after には両方あるので、無ければ形の崩れとして例外にする */
+async function releaseVersions(db: Firestore, runId: string, run: RunDoc): Promise<Readonly<{ releaseId: string; stgVersionBefore: string }>> {
+  const before = run.beforeRunId === undefined ? undefined : parseDoc(runDocSchema, await runRef(db, run.beforeRunId).get());
+  if (run.releaseId === undefined || before?.stgVersionBefore === undefined) throw new Error(`runs/${runId} の releaseId か「前」の stgVersionBefore がありません`);
+  return { releaseId: run.releaseId, stgVersionBefore: before.stgVersionBefore };
+}
+
 async function writeCaptureInput(deps: Deps, runId: string, execId: string, siteId: string): Promise<void> {
   const run = parseDoc(runDocSchema, await runRef(deps.db, runId).get());
   if (run?.state !== "active") return;
@@ -776,6 +852,7 @@ async function writeCaptureInput(deps: Deps, runId: string, execId: string, site
     fixedTime: run.fixedTime,
     site: siteSchema.parse(run.configSnapshot[siteId]),
     baselineUrls: [...(await readStoredBaselineUrls(deps.db, runId, siteId, run))],
+    ...(run.kind === "release-after" ? await releaseVersions(deps.db, runId, run) : {}),
   };
   const bytes = captureInputBytes(input);
   const created = await deps.capture.createOnce(captureConfigPath(siteId, runId), bytes);

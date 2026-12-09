@@ -117,7 +117,7 @@ export function resultState(latest: ReadonlyMap<string, DecisionRowOf>, scope: "
 
 // ---- 本番デプロイの判定（計画 2.5・P6、spec §5.6） ----
 
-// releaseId を省略できない欄にするのは、releaseId を読まないスキーマ（runDocSchema）の出力を渡して全ての判定が no_check になるのを型で止めるため
+// releaseId を省略できない欄にするのは、releaseId を省略できる欄で読むスキーマ（runDocSchema）の出力をそのまま渡して、読み漏れで全ての判定が no_check になるのを型で止めるため
 export type ReleaseRun = Pick<Run, "kind" | "siteIds" | "state" | "startedAt" | "completedAt"> & Readonly<{ releaseId: string | undefined }>;
 export type ReleaseSummary = Pick<RunSummary, "perSite" | "needsDecision" | "imagesExpireAt" | "failedShards">;
 export type ReleaseApproval = DecisionRowOf & Readonly<{ runId: string }>;

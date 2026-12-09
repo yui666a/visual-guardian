@@ -4,13 +4,13 @@ import { test } from "node:test";
 import { Timestamp, type Firestore } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { parseCaptureInput } from "../src/capture-input.ts";
-import { canonicalJson, parseSite, type SiteConfig, type SiteInput, type SitesBundle } from "../src/config.ts";
+import { canonicalJson, configHash, parseSite, type SiteConfig, type SiteInput, type SitesBundle } from "../src/config.ts";
 import {
   acquireShardLock, chunkUrls, idempotencyKeyOf, prepareRun, readBaselineUrls, resolveTargets, runDocSchema,
   type Deps, type PrepareRequest, type WorkflowExecutionState,
 } from "../src/store.ts";
 import { emulatorTest } from "./emulator.ts";
-import { fakeCapture, fakeJobs, fakeWorkflows, running, seedLock, seedRun, testDeps } from "./store-fakes.ts";
+import { fakeCapture, fakeJobs, fakeWorkflows, running, seedLock, seedRun, testDeps, type RunSeed } from "./store-fakes.ts";
 
 const site = (input: SiteInput): SiteConfig => {
   const parsed = parseSite(input);
@@ -316,10 +316,176 @@ emulatorTest("毎日の見守り以外は、ロックが取れなければ run �
   assert.equal((await lockOf(db, "biz_stg"))?.["runId"], "owner");
 });
 
-emulatorTest("release-after・update-after の prepare は、組の条件を作るまで例外で終える", async (db) => {
-  await assert.rejects(prepareRun(testDeps(db), daily({ kind: "update-after", siteId: "s1" }), bundle, DIGEST), /未対応/);
-  await assert.rejects(prepareRun(testDeps(db), { kind: "release-after", runId: "ui-biz-release-after-x", siteId: "biz", env: "stg", execId: "e", triggeredBy: "a@example.co.jp" }, bundle, DIGEST), /未対応/);
-  assert.equal((await db.collection("runs").get()).size, 0);
+// ---- 「後」の組の条件（計画 2.3） ----
+
+const P = "a".repeat(40);
+const A = "b".repeat(40);
+const C = "c".repeat(40);
+const A2 = "9".repeat(40);
+const BIZ = bundle.sites.find((x) => x.id === "biz") ?? assert.fail();
+// 「前」は STARTED_AT（2026-01-01T00:00Z）に撮り始め、06:00 に集計済みになった。prepare の時計（testDeps）は 2026-01-02T00:00Z
+const DONE_AT = Timestamp.fromDate(new Date("2026-01-01T06:00:00Z"));
+const at = (iso: string) => Timestamp.fromDate(new Date(iso));
+
+async function seedBefore(db: Firestore, runId: string, over: Partial<RunSeed> = {}, failedShards: readonly string[] | null = []): Promise<void> {
+  await seedRun(db, runId, {
+    kind: "update-before", siteIds: ["s1"], shards: ["s1_prod"], configHashes: { s1: configHash(S1) }, state: "finalized", completedAt: DONE_AT, ...over,
+  });
+  if (failedShards !== null) await db.doc(`runSummaries/${runId}`).set({ failedShards });
+}
+const seedReleaseBefore = (db: Firestore, runId: string, over: Partial<RunSeed> = {}) =>
+  seedBefore(db, runId, { kind: "release-before", env: "stg", siteIds: ["biz"], shards: ["biz_stg"], configHashes: { biz: configHash(BIZ) }, imageDigest: DIGEST, stgVersionBefore: P, ...over });
+async function seedDeployment(db: Firestore, sha: string, recordedAt: Timestamp, id = "biz_1"): Promise<void> {
+  await db.doc(`deployments/${id}`).set({ sha, recordedAt, siteId: "biz" });
+  await db.doc("deploymentGuards/biz").set({ latestDeploymentId: id });
+}
+
+const updateAfter = (runId: string, beforeRunId: string | undefined, execId = `exec-${runId}`): PrepareRequest => ({
+  kind: "update-after", runId, siteId: "s1", env: "prod", execId, triggeredBy: "a@example.co.jp", ...(beforeRunId === undefined ? {} : { beforeRunId }),
+});
+const releaseAfter = (runId: string, beforeRunId: string, releaseId = A): PrepareRequest => ({
+  kind: "release-after", runId, siteId: "biz", env: "stg", execId: `exec-${runId}`, triggeredBy: "a@example.co.jp", beforeRunId, releaseId,
+});
+const outcomeOf = async (db: Firestore, execId: string) => (await db.doc(`prepareOutcomes/${execId}`).get()).data();
+
+emulatorTest("update-after は、組の条件を満たす「前」と組になり、beforeRunId を記録して撮影に進む（イメージダイジェストの違いは問わない）", async (db) => {
+  await seedBefore(db, "b1", { imageDigest: "sha256:old" });
+  const capture = fakeCapture();
+  const r = await prepareRun(testDeps(db, { capture }), updateAfter("ui-s1-update-after-1", "b1"), bundle, DIGEST);
+  assert.deepEqual(r, { runId: "ui-s1-update-after-1", outcome: "created", state: "active", releasedOwners: [] });
+  const run = await readRun(db, "ui-s1-update-after-1");
+  assert.equal(run.beforeRunId, "b1");
+  assert.equal(run.releaseId, undefined);
+  const stored = capture.objects.get("s1/in/runs/ui-s1-update-after-1/config.json");
+  assert.ok(stored !== undefined);
+  const input = parseCaptureInput(stored.bytes);
+  assert.ok(Result.isSuccess(input));
+  assert.equal(input.value.releaseId, undefined);
+  assert.equal(input.value.stgVersionBefore, undefined);
+});
+
+emulatorTest("1 つの「前」は、先の「後」が集計済み・失敗・拒否（running・version_mismatch）で終わっていても、次の「後」と何度でも組になる", async (db) => {
+  await seedBefore(db, "b1");
+  await seedRun(db, "old-ok", { kind: "update-after", state: "finalized", beforeRunId: "b1" });
+  await seedRun(db, "old-failed", { kind: "update-after", state: "failed", beforeRunId: "b1" });
+  await seedRun(db, "old-running", { kind: "update-after", state: "rejected", rejectReason: "running", beforeRunId: "b1" });
+  await seedRun(db, "old-version", { kind: "release-after", state: "rejected", rejectReason: "version_mismatch", beforeRunId: "b1" });
+  const first = await prepareRun(testDeps(db), updateAfter("ui-s1-update-after-1", "b1"), bundle, DIGEST);
+  assert.equal(first.state, "active");
+  // 1 回目の「後」の撮影が終わってロックが空いた後に、同じ「前」で撮り直す
+  await db.doc("runs/ui-s1-update-after-1").update({ state: "finalized" });
+  await db.doc("locks/s1_prod").delete();
+  const second = await prepareRun(testDeps(db), updateAfter("ui-s1-update-after-2", "b1"), bundle, DIGEST);
+  assert.equal(second.state, "active");
+  assert.equal((await readRun(db, "ui-s1-update-after-2")).beforeRunId, "b1");
+});
+
+emulatorTest("組にできない「前」なら、run を no_valid_before と満たさなかった条件で rejected にして作り、ロックも config.json も作らない", async (db) => {
+  const cases: readonly (readonly [string, (id: string) => Promise<void>, string | undefined])[] = [
+    ["before_failed", (id) => seedBefore(db, id, { state: "failed" }), undefined],
+    ["before_failed", (id) => seedBefore(db, id, { state: "rejected", rejectReason: "running" }), undefined],
+    ["not_finished", (id) => seedBefore(db, id, { state: "active" }), undefined],
+    ["expired", (id) => seedBefore(db, id, { completedAt: at("2025-12-31T23:59:59.999Z") }), undefined],
+    ["failed_shards", (id) => seedBefore(db, id, {}, ["s1_prod"]), undefined],
+    ["failed_shards", (id) => seedBefore(db, id, {}, null), undefined],
+    ["config_mismatch", (id) => seedBefore(db, id, { configHashes: { s1: "other" } }), undefined],
+    ["kind_mismatch", (id) => seedBefore(db, id, { kind: "release-before" }), undefined],
+    ["kind_mismatch", (id) => seedBefore(db, id, { kind: "daily" }), undefined],
+    ["site_env_mismatch", (id) => seedBefore(db, id, { siteIds: ["s2"] }), undefined],
+    ["site_env_mismatch", (id) => seedBefore(db, id, { env: "stg" }), undefined],
+    ["before_failed", (id) => db.doc(`runs/${id}`).set({ kind: "update-before", state: "finalized" }).then(() => undefined), undefined],
+    ["not_found", async () => {}, undefined],
+    ["not_found", async () => {}, "a/b"],
+    ["not_found", async () => {}, "x".repeat(101)],
+  ];
+  const capture = fakeCapture();
+  for (const [i, [condition, seed, givenId]] of cases.entries()) {
+    const beforeId = givenId ?? `b${i}`;
+    await seed(beforeId);
+    const runId = `ui-s1-update-after-${i}`;
+    const r = await prepareRun(testDeps(db, { capture }), updateAfter(runId, beforeId), bundle, DIGEST);
+    assert.deepEqual(r, { runId, outcome: "created", state: "rejected", rejectReason: "no_valid_before", releasedOwners: [] }, `${i}: ${condition}`);
+    const outcome = await outcomeOf(db, `exec-${runId}`);
+    assert.deepEqual([outcome?.["outcome"], outcome?.["rejectReason"]], ["created", undefined], `${i}`);
+    const run = await readRun(db, runId);
+    assert.equal(run.failedCondition, condition, `${i}`);
+    assert.equal(run.beforeRunId, beforeId, `${i}`);
+    assert.ok(run.completedAt !== undefined, `${i}`);
+  }
+  const missing = await prepareRun(testDeps(db, { capture }), updateAfter("ui-s1-update-after-none", undefined), bundle, DIGEST);
+  assert.equal(missing.rejectReason, "no_valid_before");
+  assert.equal((await readRun(db, "ui-s1-update-after-none")).failedCondition, "not_found");
+  assert.equal(capture.objects.size, 0);
+  assert.equal((await db.doc("locks/s1_prod").get()).exists, false);
+});
+
+emulatorTest("期限はちょうど 24 時間まで有効", async (db) => {
+  await seedBefore(db, "edge", { completedAt: at("2026-01-01T00:00:00Z") });
+  const deps = testDeps(db, { now: () => new Date("2026-01-02T00:00:00Z") });
+  assert.equal((await prepareRun(deps, updateAfter("ui-s1-update-after-e", "edge"), bundle, DIGEST)).state, "active");
+});
+
+emulatorTest("release-after は、版とイメージを確かめ、「前」の版と同じ SHA・違うイメージの「前」と組にしない", async (db) => {
+  await seedReleaseBefore(db, "rb1");
+  await seedReleaseBefore(db, "rb2", { imageDigest: "sha256:other" });
+  const same = await prepareRun(testDeps(db), releaseAfter("ui-biz-release-after-1", "rb1", P), bundle, DIGEST);
+  assert.equal(same.rejectReason, "no_valid_before");
+  assert.equal((await readRun(db, "ui-biz-release-after-1")).failedCondition, "same_version");
+  assert.equal((await readRun(db, "ui-biz-release-after-1")).releaseId, P);
+  await prepareRun(testDeps(db), releaseAfter("ui-biz-release-after-2", "rb2"), bundle, DIGEST);
+  assert.equal((await readRun(db, "ui-biz-release-after-2")).failedCondition, "digest_mismatch");
+});
+
+emulatorTest("release-after は組になると、releaseId と「前」の版を config.json に入れる", async (db) => {
+  await seedReleaseBefore(db, "rb1");
+  const capture = fakeCapture();
+  assert.equal((await prepareRun(testDeps(db, { capture }), releaseAfter("ui-biz-release-after-1", "rb1"), bundle, DIGEST)).state, "active");
+  const stored = capture.objects.get("biz/in/runs/ui-biz-release-after-1/config.json");
+  assert.ok(stored !== undefined);
+  const input = parseCaptureInput(stored.bytes);
+  assert.ok(Result.isSuccess(input));
+  assert.deepEqual([input.value.releaseId, input.value.stgVersionBefore], [A, P]);
+});
+
+emulatorTest("release-after は、「前」の撮影の開始以後に「前」と違う版の本番デプロイが記録されていれば組にしない", async (db) => {
+  const cases = [
+    ["記録が無い", undefined, "active"],
+    ["撮影の開始より前の記録", [C, "2025-12-31T23:59:59Z"], "active"],
+    ["「前」と同じ版の記録", [P, "2026-01-01T12:00:00Z"], "active"],
+    ["撮った後に今回の版 A を出した記録", [A, "2026-01-01T12:00:00Z"], "rejected"],
+    ["撮影中に別の版を出した記録", [C, "2026-01-01T03:00:00Z"], "rejected"],
+    ["撮影の開始と同じミリ秒の記録", [C, "2026-01-01T00:00:00Z"], "rejected"],
+  ] as const;
+  for (const [i, [name, record, state]] of cases.entries()) {
+    await db.doc("locks/biz_stg").delete();
+    await db.doc("deploymentGuards/biz").delete();
+    if (record !== undefined) await seedDeployment(db, record[0], at(record[1]), `biz_${i}`);
+    await seedReleaseBefore(db, `rb${i}`);
+    const r = await prepareRun(testDeps(db), releaseAfter(`ui-biz-release-after-${i}`, `rb${i}`, A2), bundle, DIGEST);
+    assert.equal(r.state, state, name);
+    if (state === "rejected") assert.equal((await readRun(db, `ui-biz-release-after-${i}`)).failedCondition, "deployed_since_before", name);
+  }
+});
+
+emulatorTest("release-after は、形の崩れた guard・guard が指す記録が無い・40 桁でない releaseId なら、何も書かずに例外で終える", async (db) => {
+  await seedReleaseBefore(db, "rb1");
+  await db.doc("deploymentGuards/biz").set({ latestDeploymentId: 1 });
+  await assert.rejects(prepareRun(testDeps(db), releaseAfter("ui-biz-release-after-1", "rb1"), bundle, DIGEST));
+  await db.doc("deploymentGuards/biz").set({ latestDeploymentId: "biz_gone" });
+  await assert.rejects(prepareRun(testDeps(db), releaseAfter("ui-biz-release-after-2", "rb1"), bundle, DIGEST), /biz_gone/);
+  await db.doc("deploymentGuards/biz").delete();
+  for (const releaseId of [undefined, "abc", A.toUpperCase()]) {
+    const req = { ...releaseAfter("ui-biz-release-after-3", "rb1"), releaseId };
+    await assert.rejects(prepareRun(testDeps(db), req, bundle, DIGEST), /releaseId/);
+  }
+  assert.equal((await db.collection("runs").where("kind", "==", "release-after").get()).size, 0);
+  assert.equal((await db.collection("prepareOutcomes").get()).size, 0);
+});
+
+emulatorTest("guard の文書があっても latestDeploymentId が無ければ、記録が無いものとして組にする", async (db) => {
+  await seedReleaseBefore(db, "rb1");
+  await db.doc("deploymentGuards/biz").set({});
+  assert.equal((await prepareRun(testDeps(db), releaseAfter("ui-biz-release-after-1", "rb1"), bundle, DIGEST)).state, "active");
 });
 
 emulatorTest("kind: app のサイトの「前」の config.json も、保存した設定を読み直して同じ値で作られる", async (db) => {

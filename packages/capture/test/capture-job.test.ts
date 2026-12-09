@@ -207,7 +207,7 @@ test("撮らずに終える条件では、何も書かずに理由を返す", as
     ["ログインのあるサイト", { site: { roles: [{ id: "admin", label: "a", secret: "vg-t-{env}-admin", login: { url: "/login", username: "#u", password: "#p", submit: "button", success: "nav" } }] } }, {}, "unsupported"],
     ["Basic 認証のある環境", { env: { basicAuthSecret: "vg-t-prod-basic" } }, {}, "unsupported"],
     ["リリース前チェックの「前」", { config: { kind: "release-before" } }, {}, "unsupported"],
-    ["リリース前チェックの「後」", { config: { kind: "release-after" } }, {}, "unsupported"],
+    ["リリース前チェックの「後」", { config: { kind: "release-after", releaseId: "a".repeat(40), stgVersionBefore: "b".repeat(40) } }, {}, "unsupported"],
     ["versionHeader のある環境", stg({ versionHeader: "X-V" }), {}, "unsupported"],
     ["apiOrigins に versionHeader のある環境", stg({ apiOrigins: [{ origin: "https://api.example.com", versionHeader: "X-V" }] }), {}, "unsupported"],
     ["config.json の環境がサイトに無い", { config: { env: "stg" } }, {}, "unknown_env"],

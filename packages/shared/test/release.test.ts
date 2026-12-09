@@ -4,6 +4,7 @@ import { Timestamp } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { latestDecisions } from "../src/approvals.ts";
 import type { FailedCondition, UnconfirmedReason } from "../src/models.ts";
+import type { RunDoc } from "../src/store.ts";
 import {
   beforeCondition, deployedSinceBefore, pairCondition, releaseStatus, resultState, retakeOffer,
   type AfterTarget, type BeforeDocs, type BeforeRun, type DecisionRowOf, type LatestDeployment, type ReleaseApproval, type ReleaseRun, type ReleaseStatus, type ReleaseSummary, type RetakeAfter, type SiteConfigNow,
@@ -593,3 +594,12 @@ test("update-after の撮り直しは、「後」と「前」のイメージダ�
   assert.deepEqual(offer(updateAfterRun({ imageDigest: "sha256:other" }), shardFailed), { kind: "offer" });
 });
 
+
+test("runDocSchema の出力は、releaseId を詰め替えずに releaseStatus の run として渡せない（型の検査）", () => {
+  const typeOnly = (run: RunDoc): ReleaseRun => {
+    // @ts-expect-error releaseId を省略できる欄は、省略できない欄に渡せない
+    const r: ReleaseRun = run;
+    return r;
+  };
+  assert.equal(typeof typeOnly, "function");
+});
