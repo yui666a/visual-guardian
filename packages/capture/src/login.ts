@@ -27,18 +27,18 @@ export async function logIn(
   const loginUrl = new URL(role.login.url, baseUrl);
   const page = await context.newPage().catch(() => undefined);
   if (!page) return "login_page_failed";
-  // 同じ origin のリダイレクトで別のサイトへ移ると（リダイレクトの後の要求は route を通らない）、別のサイトの文書にパスワードを
-  // 入力することになるため（spec §6）
+  // 入力と送信の直前に確かめる。同じ origin のリダイレクトで別のサイトへ移ったページ（リダイレクトの後の要求は route を通らない）に、
+  // パスワードを入力・送信しないため（spec §6）
   const onLoginPage = () => {
     const now = URL.parse(page.url());
     return now !== null && now.origin === loginUrl.origin && now.pathname === loginUrl.pathname;
   };
   try {
     await page.goto(loginUrl.href, { waitUntil: "load", timeout: timeouts.pageMs });
-    if (!onLoginPage()) return "login_page_moved";
     // 欄が無いこと（セレクタの書き誤りなど）を、入力の時間切れ（サーバーが遅い）と分けて残す
     const attached = (selector: string) => page.locator(selector).first().waitFor({ state: "attached", timeout: timeouts.stepMs }).then(() => true, () => false);
-    if (!(await attached(role.login.username)) || !(await attached(role.login.password))) return "login_form_missing";
+    if (!(await attached(role.login.username)) || !(await attached(role.login.password))) return onLoginPage() ? "login_form_missing" : "login_page_moved";
+    if (!onLoginPage()) return "login_page_moved";
     await page.locator(role.login.username).fill(credentials.username, { timeout: timeouts.stepMs });
     await page.locator(role.login.password).fill(credentials.password, { timeout: timeouts.stepMs });
     if (!onLoginPage()) return "login_page_moved";

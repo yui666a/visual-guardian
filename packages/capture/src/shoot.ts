@@ -38,8 +38,11 @@ const MAX_IGNORE_CANDIDATES = 50;
 
 /** ページの JS に止められうる処理の、Node 側の期限。テストで短くする。settleMs を渡さなければ、ページの高さの上限から決める（settleLimitMs）。 */
 export type ShootLimits = Readonly<{ settleMs?: number; measureMs: number; candidatesMs: number; loginCheckMs: number }>;
-/** ログインが切れたかを確かめる手がかり。url はログインのページの絶対 URL、success はその画面幅の成功の要素のセレクタ（spec §5.2-2） */
-export type LoginCheck = Readonly<{ url: string; success: string }>;
+/**
+ * ログインが切れたかを確かめる手がかり（spec §5.2-2）。url はログインのページの絶対 URL、success はその画面幅の成功の要素のセレクタ、
+ * password はログインのフォームのパスワードの入力欄のセレクタ
+ */
+export type LoginCheck = Readonly<{ url: string; success: string; password: string }>;
 /** ignoreCandidates は、安定しないページで ignore の候補を探すか。PoC は候補を使わないので、既定では探さない。 */
 export type ShootOptions = Partial<ShootLimits> & Readonly<{ ignoreCandidates?: boolean; loginCheck?: LoginCheck }>;
 const DEFAULT_LIMITS: ShootLimits = { measureMs: 10_000, candidatesMs: 10_000, loginCheckMs: 10_000 };
@@ -192,11 +195,22 @@ async function settle(page: Page, maxHeight: number, limitMs: number): Promise<v
  * フォームを出す画面を捕まえる。成功の要素は表示（visible）ではなく DOM にあるか（attached）で見る。スマホ幅ではメニューが隠れるため
  */
 async function signedIn(page: Page, check: LoginCheck, ms: number): Promise<boolean> {
+  return !onLoginUrl(page, check) && (await attached(page, check.success, ms));
+}
+
+async function showsLoginForm(page: Page, check: LoginCheck, ms: number): Promise<boolean> {
+  return onLoginUrl(page, check) || (await attached(page, check.password, ms));
+}
+
+/** クエリは見ない（/login?return_to=… へのリダイレクトを捕まえるため） */
+function onLoginUrl(page: Page, check: LoginCheck): boolean {
   const now = URL.parse(page.url());
   const login = new URL(check.url);
-  if (now !== null && now.origin === login.origin && now.pathname === login.pathname) return false;
-  return page.locator(check.success).first().waitFor({ state: "attached", timeout: ms }).then(() => true, () => false);
+  return now !== null && now.origin === login.origin && now.pathname === login.pathname;
 }
+
+const attached = (page: Page, selector: string, ms: number): Promise<boolean> =>
+  page.locator(selector).first().waitFor({ state: "attached", timeout: ms }).then(() => true, () => false);
 
 type Raw = Readonly<{ kind: "captured"; png: Buffer; clip: { w: number; h: number }; after: { w: number; h: number }; httpStatus: number }>;
 /** 撮らずに、そのページの結果を決める。 */
@@ -213,9 +227,11 @@ async function captureOnce(page: Page, site: ShootSite, viewport: Viewport, url:
   if (new URL(finalUrl).origin !== new URL(site.baseUrl).origin) return Result.succeed({ kind: "skipped", reason: "off_origin", httpStatus: status, finalUrl });
   if (status >= 500) return Result.fail({ kind: "server_error", httpStatus: status });
   // ログインの画面を撮った画像を結果にしない（基準画像がログインの画面になると、その後は毎日「異常なし」になる）。
-  // 4xx より先に見るのは、セッションが切れると 401・403 でログインのフォームを返す業務システムがあるため
-  if (limits.loginCheck && !(await signedIn(page, limits.loginCheck, limits.loginCheckMs))) {
-    return Result.succeed({ kind: "skipped", reason: "logged_out", httpStatus: status, finalUrl });
+  // 4xx では、ログインのフォームが出ているときだけにする。セッションが切れると 401・403 でフォームを返す業務システムがある一方で、
+  // 権限の低いロールが開いたページの 403 にはナビの無いエラーの画面が出るため
+  if (limits.loginCheck) {
+    const loggedOut = status >= 400 ? await showsLoginForm(page, limits.loginCheck, limits.loginCheckMs) : !(await signedIn(page, limits.loginCheck, limits.loginCheckMs));
+    if (loggedOut) return Result.succeed({ kind: "skipped", reason: "logged_out", httpStatus: status, finalUrl });
   }
   if (status >= 400) return Result.succeed({ kind: "skipped", reason: "http_error", httpStatus: status, finalUrl });
 
@@ -815,7 +831,7 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
         };
         const shoot = async (v: Viewport, url: string): Promise<Shot | "login_failed"> => {
           const c = opened.get(v)!;
-          const loginCheck = unit.login && { url: new URL(unit.login.login.url, site.baseUrl).href, success: successSelector(unit.login, v) };
+          const loginCheck = unit.login && { url: new URL(unit.login.login.url, site.baseUrl).href, success: successSelector(unit.login, v), password: unit.login.login.password };
           const options = { ...a.limits, ignoreCandidates: true, ...(loginCheck ? { loginCheck } : {}) };
           const first = await shootPage(c.context, c.log, site, v, url, undefined, options);
           if (!state || first.kind !== "unconfirmed" || first.reason !== "logged_out") {

@@ -82,6 +82,8 @@ const PAGES = {
     if (!signedIn(q)) return toLogin(q, r);
     html(r, `${signedInPage("送信")}<script>fetch("/session", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "logout=1" }).catch(() => {});</script>`);
   },
+  // ログインしていても、権限が無いと 403 でナビの無いエラーの画面を返す
+  "/forbidden": (q: IncomingMessage, r: ServerResponse) => (signedIn(q) ? html(r, "<h1>権限がありません</h1>", 403) : toLogin(q, r)),
   // 入力欄の無いログインのページ（設定のセレクタの書き誤り）
   "/login-noform": (_q: IncomingMessage, r: ServerResponse) => html(r, "<p>メンテナンス中</p>"),
   // ログインが切れたら、URL を変えずにログインのフォームを出す
@@ -287,6 +289,12 @@ test("セッションが切れると 401 でログインのフォームを返す
   const { manifest } = await run({ include: ["/dashboard", "/expire401"], roles: [role("admin")] });
   assert.deepEqual(outcome(manifest).map(([p, , , r]) => [p, r]), [["/dashboard", "ok"], ["/expire401", "ok"]]);
   assert.equal(sessionPosts(), 2);
+});
+
+test("ログインしたまま開いたページが、ログインのフォームの無い 403 を返したら、ログインし直さずに denied にする", async () => {
+  const { manifest } = await run({ include: ["/forbidden", "/dashboard"], roles: [role("admin")] });
+  assert.deepEqual(outcome(manifest).map(([p, , , r]) => [p, r]), [["/forbidden", "denied"], ["/dashboard", "ok"]]);
+  assert.equal(sessionPosts(), 1, "ログインし直さない");
 });
 
 test("ログインの手順が終わった後は、撮るページの JS がログインの送信先へ送る POST を止める", async () => {
