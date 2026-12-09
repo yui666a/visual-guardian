@@ -1280,7 +1280,11 @@ async function ingestKeepAll(db: Firestore): Promise<Harness> {
 emulatorTest("取り込みと同じ閾値で比べ直すと、keepAllImages の unchanged と changed を全件比べ直し、判定の変わるページは 0 件で、何も書かない", async (db) => {
   const h = await ingestKeepAll(db);
   const before = await written(db, h);
-  const report = await rediffOk(db, h);
+  const r = rediffDeps(db, h);
+  const result = await rediff(r.deps, rediffArgs());
+  assert.ok(Result.isSuccess(result), JSON.stringify(result));
+  const report = result.value;
+  assert.deepEqual(r.progress, ["サイト s1: results 3 件を比べ直します"]);
   assert.equal(report.sites.length, 1);
   const site = report.sites[0]!;
   assert.deepEqual(site.flips, []);
@@ -1296,7 +1300,7 @@ emulatorTest("minRegionPx を大きくすると changed が unchanged に、shif
   assert.deepEqual(larger.flips.map((f) => [f.resultId, f.was, f.now]), [[idOf("s1", "/b"), "changed", "unchanged"]]);
   assert.equal(larger.used.minRegionPx, 100000);
   assert.equal(larger.configured.minRegionPx, 400);
-  const strict = (await rediffOk(db, h, ["--shift-tolerance", "1"])).sites[0]!;
+  const strict = (await rediffOk(db, h, ["--shift-tolerance", "0"])).sites[0]!;
   const flip = strict.flips.find((f) => f.resultId === idOf("s1", "/s"));
   assert.deepEqual([flip?.was, flip?.now, flip?.regionCount], ["unchanged", "changed", 1]);
   assert.deepEqual([flip?.base, flip?.shot], [{ bucket: "baselines", path: baselineObjectPath(refOf("s1", "/s"), 1) }, { bucket: "artifacts", path: artifact("s1", "/s", "shot") }]);
@@ -1313,6 +1317,9 @@ emulatorTest("取り込みの後に基準画像の版が進んでも、unchanged
   assert.deepEqual(site.flips, []);
   assert.ok(h.baselines.reads.has(baselineObjectPath(ref, 1)));
   assert.equal(h.baselines.reads.has(baselineObjectPath(ref, 2)), false);
+  // changed は基準画像ではなく、取り込みが写した比較元と比べる
+  assert.ok(h.artifacts.reads.has(artifact("s1", "/b", "base")));
+  assert.equal(h.baselines.reads.has(baselineObjectPath(refOf("s1", "/b"), 1)), false);
 });
 
 emulatorTest("update-after の changed は取り込みが写した比較元（images.base）と比べ、unchanged は「前」と比べたものとして数える", async (db) => {
@@ -1348,12 +1355,25 @@ emulatorTest("比べ直せないページは止めずに理由ごとに数え（
   h.artifacts.objects.set(artifact("s1", "/b-big", "base"), { bytes: Buffer.alloc(IMAGE_MAX_BYTES + 1) });
   await results.doc("s1_prod_new-bad-id").set({ siteId: "s1", status: "new" });
   await results.doc("s1_prod_bad-id").set({ url: "https://s1.example.com/x", siteId: "s1", status: "changed", images: {} });
+  await results.doc(idOf("s1", "/no-images")).set({ url: "https://s1.example.com/no-images", siteId: "s1", status: "changed", images: {} });
+  await results.doc(idOf("s1", "/odd-path")).set({ url: "https://s1.example.com/odd-path", siteId: "s1", status: "changed", images: { shot: "$(touch x).png", base: artifact("s1", "/b-ok", "base") } });
   const before = await written(db, h);
   const site = (await rediffOk(db, h)).sites[0]!;
-  assert.deepEqual(site.skipped, { no_shot: 1, baseline_missing: 1, malformed: 2, artifact_missing: 1, unreadable_image: 3 });
+  assert.deepEqual(site.skipped, { no_shot: 1, baseline_missing: 1, malformed: 4, artifact_missing: 1, unreadable_image: 3 });
   assert.equal(site.same, 1);
   assert.deepEqual(site.flips, []);
   assert.deepEqual(await written(db, h), before);
+});
+
+emulatorTest("取り込みを終えていないシャードのサイトは、残っている results を比べ直さず、シャードの状態を添える", async (db) => {
+  const h = await ingestKeepAll(db);
+  await db.collection("runs").doc(RUN).collection("shards").doc("s1_prod").update({ ingest: "failed", status: "failed" });
+  const site = (await rediffOk(db, h)).sites[0]!;
+  assert.equal(site.uncounted, "status=failed ingest=failed");
+  assert.deepEqual([site.flips, site.same, site.skipped], [[], 0, {}]);
+  assert.equal(h.artifacts.reads.size + h.baselines.reads.size, 0);
+  await db.collection("runs").doc(RUN).collection("shards").doc("s1_prod").delete();
+  assert.equal((await rediffOk(db, h)).sites[0]!.uncounted, "記録が無いか読めない");
 });
 
 emulatorTest("run が無い・--site が run に無い・configSnapshot にサイトの閾値が無いか崩れているなら failed、範囲外の上書きは画像を読まずに usage", async (db) => {

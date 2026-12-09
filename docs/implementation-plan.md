@@ -874,7 +874,7 @@ pnpm vg rediff --project <projectId> --run <runId> [--site <siteId>] [--min-regi
     保存済みの画像で比べ直す。何も書き込まない。運用チームの権限（手元の ADC）で動く。
     付けなかった閾値は、その run を取り込んだときの設定（configSnapshot）の値を使い、比較と画像の検証は取り込みと同じ関数を使う。
     上書きしなければ、取り込みと同じ判定になる。使い方は runbook 5 章
-vg config check | vg config build --out sites.json    # ci.yml と scripts/deploy.sh が使う
+pnpm vg config check | pnpm vg config build --out sites.json    # ci.yml と scripts/deploy.sh が使う
 ```
 
 撮り直しとロックの解放は、`gcloud workflows run vg-run --location=asia-northeast1 --data='{...}'` で行います（2.1-1 の入力。撮り直しのキーは `ops-` で始める。unlock にはキーを付けない）。`gcloud workflows run` は実行が終わるまで待つので、毎日の見守りの撮り直しでは端末が 1 時間前後ふさがります。待たずに起動するときは、同じ `--data` で `gcloud workflows execute` を使います。ページが正当に半分以上減ったサイトは、次のように縮小を受け入れて撮り直し、「見つからなくなったページ」を一括承認します（§5.2-1）。

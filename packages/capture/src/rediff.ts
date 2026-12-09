@@ -6,8 +6,8 @@ import { z } from "zod";
 import { thresholdSchema, type SiteConfig, type Viewport } from "@vg/shared/config";
 import type { Region } from "@vg/shared/diff";
 import { fitsImageLimits, IMAGE_MAX_BYTES } from "@vg/shared/manifest";
-import { baselineObjectPath, type RunKind } from "@vg/shared/models";
-import { runDocSchema, type CaptureBucket } from "@vg/shared/store";
+import { baselineObjectPath, shardId, type RunKind } from "@vg/shared/models";
+import { countable, runDocSchema, shardDocSchema, type CaptureBucket } from "@vg/shared/store";
 import { comparePng, decodable, parseBaselineId, readBucketApi } from "./ingest.ts";
 
 // ---- 引数 ----
@@ -74,24 +74,30 @@ export type Flip = Readonly<{
   resultId: string; url: string; role: string; viewport: Viewport; was: Verdict; now: Verdict; regionCount: number; topRegions: readonly Region[]; base: ImageAt; shot: ImageAt;
 }>;
 
-export const SKIP_REASONS = {
-  no_shot: "撮影画像を残していない unchanged",
-  after_unchanged: "「前」と比べた unchanged",
-  artifact_missing: "artifacts の画像が無い",
-  baseline_missing: "基準画像の古い版が無い",
-  unreadable_image: "上限を超えるかデコードできない画像",
-  malformed: "結果の文書の形が崩れている",
-} as const;
-type SkipReason = keyof typeof SKIP_REASONS;
+/** 出力に並べる順 */
+const SKIP_REASONS = [
+  ["no_shot", "撮影画像を残していない unchanged"],
+  ["after_unchanged", "「前」と比べた unchanged"],
+  ["artifact_missing", "artifacts の画像が無い"],
+  ["baseline_missing", "基準画像の古い版が無い"],
+  ["unreadable_image", "上限を超えるかデコードできない画像"],
+  ["malformed", "結果の文書の形が崩れている"],
+] as const;
+type SkipReason = (typeof SKIP_REASONS)[number][0];
 
-export type SiteReport = Readonly<{ siteId: string; configured: Threshold; used: Threshold; flips: readonly Flip[]; same: number; skipped: Readonly<Partial<Record<SkipReason, number>>> }>;
+/** uncounted は、画面と集計が数えないシャード（取り込みを終えていない）の状態。このサイトは比べ直さない */
+export type SiteReport = Readonly<{
+  siteId: string; configured: Threshold; used: Threshold; uncounted?: string; flips: readonly Flip[]; same: number; skipped: Readonly<Partial<Record<SkipReason, number>>>;
+}>;
 export type RediffReport = Readonly<{ project: string; runId: string; kind: RunKind; env: string; state: string; sites: readonly SiteReport[] }>;
 
 const runSchema = runDocSchema.pick({ kind: true, env: true, state: true, siteIds: true, configSnapshot: true });
 type RunView = z.output<typeof runSchema>;
+// 取り込みが artifactImagePath で組み立てる形。端末に gs:// の場所として出し、人がシェルに貼るので、形の違う値を通さない
+const artifactPathSchema = z.string().regex(/^(public|confidential)\/[A-Za-z0-9_.\/-]+\.png$/);
 const resultSchema = z.object({
   url: z.string(),
-  images: z.object({ shot: z.string().optional(), base: z.string().optional() }).optional(),
+  images: z.object({ shot: artifactPathSchema.optional(), base: artifactPathSchema.optional() }).optional(),
   baselineVersion: z.number().int().optional(),
 });
 const TOP_REGIONS = 3;
@@ -110,9 +116,9 @@ export async function rediff(deps: RediffDeps, args: RediffArgs): Promise<Result
   // 画像を読む前に、全サイトの閾値を確かめる
   const plans: { siteId: string; configured: Threshold; used: Threshold }[] = [];
   for (const siteId of args.siteId === undefined ? run.siteIds : [args.siteId]) {
-    const site = run.configSnapshot[siteId];
-    const raw = typeof site === "object" && site !== null ? (site as Readonly<Record<string, unknown>>)["threshold"] : undefined;
-    // thresholdSchema の prefault が欠けを既定値で埋め、取り込みと違う閾値で比べてしまうので、欠けは先に止める
+    const holder = z.object({ threshold: z.unknown() }).safeParse(run.configSnapshot[siteId]);
+    const raw = holder.success ? holder.data.threshold : undefined;
+    // 本システムが書く configSnapshot には必ずある欄なので、欠けは崩れとして止める（thresholdSchema の prefault に既定値で埋めさせない）
     if (raw === undefined) return fail("failed", `runs/${args.runId} の configSnapshot.${siteId}.threshold がありません`);
     const configured = thresholdSchema.safeParse(raw);
     if (!configured.success) return fail("failed", `runs/${args.runId} の configSnapshot.${siteId}.threshold を読めません: ${z.prettifyError(configured.error)}`);
@@ -127,7 +133,17 @@ export async function rediff(deps: RediffDeps, args: RediffArgs): Promise<Result
     if (compared % PROGRESS_EVERY === 0) deps.progress(`${compared} 件を比べ直しました`);
   };
   const sites: SiteReport[] = [];
-  for (const p of plans) sites.push({ siteId: p.siteId, configured: p.configured, used: p.used, ...(await rediffSite(deps, args.runId, run, p.siteId, p.used, tick)) });
+  for (const p of plans) {
+    const head = { siteId: p.siteId, configured: p.configured, used: p.used };
+    // 取り込みを終えていないシャードの results は、途中までのものが残りうる。画面と集計が数えないので、比べ直しも数えない
+    const shard = shardDocSchema.safeParse((await deps.db.collection("runs").doc(args.runId).collection("shards").doc(shardId(p.siteId, run.env)).get()).data());
+    if (!shard.success || !countable(shard.data)) {
+      const state = shard.success ? `status=${shard.data.status ?? "なし"} ingest=${shard.data.ingest ?? "なし"}` : "記録が無いか読めない";
+      sites.push({ ...head, uncounted: state, flips: [], same: 0, skipped: {} });
+      continue;
+    }
+    sites.push({ ...head, ...(await rediffSite(deps, args.runId, run, p.siteId, p.used, tick)) });
+  }
   return Result.succeed({ project: args.project, runId: args.runId, kind: run.kind, env: run.env, state: run.state, sites });
 }
 
@@ -143,6 +159,7 @@ async function rediffSite(
   const skip = (r: SkipReason) => void (skipped[r] = (skipped[r] ?? 0) + 1);
   const isAfter = run.kind === "release-after" || run.kind === "update-after";
   const snap = await deps.db.collection("runs").doc(runId).collection("results").where("siteId", "==", siteId).select("url", "status", "images", "baselineVersion").get();
+  deps.progress(`サイト ${siteId}: results ${snap.size} 件を比べ直します`);
   for (const d of snap.docs) {
     const status: unknown = d.get("status");
     if (status !== "changed" && status !== "unchanged") continue;
@@ -174,9 +191,13 @@ async function rediffSite(
     }
     // 1 ページずつ読んで手放す。並べて読まないのは、40MP の画像を何枚も同時にデコードしてメモリを尽きさせないため
     const base = await load(deps, pair.base, axis.viewport);
-    const shot = typeof base === "string" ? base : await load(deps, pair.shot, axis.viewport);
-    if (typeof base === "string" || typeof shot === "string") {
-      skip(typeof base === "string" ? base : (shot as SkipReason));
+    if (typeof base === "string") {
+      skip(base);
+      continue;
+    }
+    const shot = await load(deps, pair.shot, axis.viewport);
+    if (typeof shot === "string") {
+      skip(shot);
       continue;
     }
     let now;
@@ -212,13 +233,19 @@ async function load(deps: RediffDeps, src: Source, viewport: Viewport): Promise<
 // ---- 出力 ----
 
 const box = (r: Region): string => `${r.w}x${r.h}+${r.x}+${r.y}`;
-const gsUri = (project: string, at: ImageAt): string => `gs://${project}-${at.bucket}/${at.path}`;
+/** バケット名は main.ts の gcpClients と同じ `<プロジェクト ID>-<用途>` */
+export const bucketName = (project: string, purpose: ImageAt["bucket"]): string => `${project}-${purpose}`;
+const gsUri = (project: string, at: ImageAt): string => `gs://${bucketName(project, at.bucket)}/${at.path}`;
 
 export function formatReport(r: RediffReport): string {
   const lines = [`run ${r.runId}（${r.kind}・${r.env}・${r.state}）`];
   for (const s of r.sites) {
     const t = SHOWN_KEYS.map((k) => `${k}=${s.used[k]}${s.used[k] === s.configured[k] ? "" : `（設定 ${s.configured[k]}）`}`).join(" ");
     lines.push(`サイト ${s.siteId}: ${t}`);
+    if (s.uncounted !== undefined) {
+      lines.push(`  取り込みを終えていないシャード（${s.uncounted}）なので、比べ直していません`);
+      continue;
+    }
     for (const f of s.flips) {
       lines.push(`  ${f.was} → ${f.now}  ${f.url}  ${f.role} ${f.viewport}  /runs/${r.runId}/results/${encodeURIComponent(f.resultId)}`);
       // 結果画面は「異常なし」だったページに比較元を出さないので、見比べるための画像の場所を添える
@@ -227,9 +254,12 @@ export function formatReport(r: RediffReport): string {
     const toUnchanged = s.flips.filter((f) => f.now === "unchanged").length;
     const toChanged = s.flips.length - toUnchanged;
     lines.push(`  比べ直した ${s.flips.length + s.same} 件: changed → unchanged ${toUnchanged} 件、unchanged → changed ${toChanged} 件、変わらない ${s.same} 件`);
-    const skips = Object.entries(s.skipped) as [SkipReason, number][];
+    const skips = SKIP_REASONS.flatMap(([k, label]) => {
+      const c = s.skipped[k];
+      return c === undefined ? [] : [{ label, c }];
+    });
     if (skips.length > 0) {
-      lines.push(`  比べ直せなかった ${skips.reduce((n, [, c]) => n + c, 0)} 件: ${skips.map(([k, c]) => `${SKIP_REASONS[k]} ${c} 件`).join("、")}`);
+      lines.push(`  比べ直せなかった ${skips.reduce((n, x) => n + x.c, 0)} 件: ${skips.map((x) => `${x.label} ${x.c} 件`).join("、")}`);
     }
   }
   return `${lines.join("\n")}\n`;
@@ -240,7 +270,7 @@ export function formatReport(r: RediffReport): string {
 export type MadeDeps = RediffDeps & Readonly<{ close: () => Promise<void> }>;
 type Io = Readonly<{ out: (text: string) => void; err: (text: string) => void }>;
 
-/** バケット名は main.ts の gcpClients と同じ `<プロジェクト ID>-<用途>`。認証は手元の ADC */
+/** 認証は手元の ADC */
 function realDeps(project: string): MadeDeps {
   // ADC や手元のシェルのクォータプロジェクト（無関係なプロジェクトが入りうる）ではなく、常に本システムのプロジェクトに付ける。
   // set-quota-project で ADC を書き換えないのは、ADC を共有するほかの道具の要求まで付け替わるため
@@ -249,8 +279,8 @@ function realDeps(project: string): MadeDeps {
   const storage = new Storage({ projectId: project });
   return {
     db,
-    artifacts: readBucketApi(storage.bucket(`${project}-artifacts`)),
-    baselines: readBucketApi(storage.bucket(`${project}-baselines`)),
+    artifacts: readBucketApi(storage.bucket(bucketName(project, "artifacts"))),
+    baselines: readBucketApi(storage.bucket(bucketName(project, "baselines"))),
     progress: (line) => process.stderr.write(`${line}\n`),
     close: () => db.terminate(),
   };
