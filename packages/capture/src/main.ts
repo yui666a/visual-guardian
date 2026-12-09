@@ -199,8 +199,10 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
         ? await db.collection("runs").doc(runId).collection("shards").doc(only).get().then((d) => shardViewSchema.safeParse(d.data()).data?.observedVersion, () => undefined)
         : undefined;
     const lock = reason === "deploying" ? await db.doc(DEPLOY_LOCK_PATH).get().then((d) => deployLockViewSchema.safeParse(d.data()), () => undefined) : undefined;
+    const failedCondition = reason === "no_valid_before" ? (run ?? (await readRun(runId).catch(() => undefined)))?.failedCondition : undefined;
     const message = rejectedMessage({
       runId, kind, reason,
+      ...(failedCondition === undefined ? {} : { failedCondition }),
       ...(observedVersion === undefined ? {} : { observedVersion }),
       ...(lock?.success === true ? { deployLock: { holder: lock.data.holder, acquiredAt: lock.data.acquiredAt.toDate() } } : {}),
     });

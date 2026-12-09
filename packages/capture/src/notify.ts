@@ -1,7 +1,8 @@
 import { z } from "zod";
 import type { Env } from "@vg/shared/config";
 import { plainText } from "@vg/shared/mattermost";
-import { RUN_KIND_NAMES, shardId, type RejectReason, type RunKind } from "@vg/shared/models";
+import { RUN_KIND_NAMES, shardId, type FailedCondition, type RejectReason, type RunKind } from "@vg/shared/models";
+import { FAILED_CONDITION_TEXT } from "@vg/shared/release";
 
 // クライアントを capture に置かないのは、vg-web も迂回の投稿と記録の後の DM で使うため（計画 2.5）
 export {
@@ -181,7 +182,9 @@ export function summaryMessage(input: Readonly<{
   const footer = [...(input.webOrigin === undefined ? [] : [`結果: ${input.webOrigin}/runs/${runId}`]), `run: ${runId}`].join("\n");
 
   if (BEFORE_KINDS.has(run.kind)) {
-    return [`${heading}：撮り終えました`, ...countLine("確認できなかったページ", sum.unconfirmed), ...loginLines, ...failureLines, ...infoLines, footer].join("\n");
+    // 組にできるかを update-before だけに出すのは、release-before は撮った後の本番の記録も条件になり、集計の時点では決まらないため（releasecheck の画面と投稿で出す）
+    const pairLine = run.kind === "update-before" ? [summary.failedShards.length === 0 ? "「後」と組にできます" : "この撮影は使えません。更新せずに撮り直してください"] : [];
+    return [`${heading}：撮り終えました`, ...pairLine, ...countLine("確認できなかったページ", sum.unconfirmed), ...loginLines, ...failureLines, ...infoLines, footer].join("\n");
   }
   const decisionLines = [
     ...countLine("新しいページ", sum.new),
@@ -217,7 +220,7 @@ const jstMinute = (d: Date): string => new Date(d.getTime() + 9 * 60 * 60 * 1000
 
 export type DeployLockView = Readonly<{ holder: string; acquiredAt: Date }>;
 
-function rejectText(reason: RejectReason, observedVersion: string | undefined, deployLock: DeployLockView | undefined): string {
+function rejectText(reason: RejectReason, observedVersion: string | undefined, deployLock: DeployLockView | undefined, failedCondition: FailedCondition | undefined): string {
   switch (reason) {
     case "running":
       return "別のチェックが実行中です";
@@ -233,7 +236,7 @@ function rejectText(reason: RejectReason, observedVersion: string | undefined, d
     case "no_version_url":
       return "この環境には版を確かめる URL がありません";
     case "no_valid_before":
-      return "組にできる「前」がありません";
+      return `組にできる「前」がありません${failedCondition === undefined ? "" : `（満たさなかった条件: ${FAILED_CONDITION_TEXT[failedCondition]}）`}`;
     case "key_conflict":
       return "同じ操作が別の内容で既に受け付けられています";
     case "unknown_target":
@@ -241,5 +244,5 @@ function rejectText(reason: RejectReason, observedVersion: string | undefined, d
   }
 }
 
-export const rejectedMessage = (input: Readonly<{ runId: string; kind: RunKind; reason: RejectReason; observedVersion?: string; deployLock?: DeployLockView }>): string =>
-  `${RUN_KIND_NAMES[input.kind]}を始められませんでした：${rejectText(input.reason, input.observedVersion, input.deployLock)}\nrun: ${input.runId}`;
+export const rejectedMessage = (input: Readonly<{ runId: string; kind: RunKind; reason: RejectReason; observedVersion?: string; deployLock?: DeployLockView; failedCondition?: FailedCondition }>): string =>
+  `${RUN_KIND_NAMES[input.kind]}を始められませんでした：${rejectText(input.reason, input.observedVersion, input.deployLock, input.failedCondition)}\nrun: ${input.runId}`;
