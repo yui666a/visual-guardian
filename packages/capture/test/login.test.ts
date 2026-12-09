@@ -86,7 +86,8 @@ const PAGES = {
   "/forbidden": (q: IncomingMessage, r: ServerResponse) => (signedIn(q) ? html(r, "<h1>権限がありません</h1>", 403) : toLogin(q, r)),
   // ログインのフォームの中に、別の origin（127.0.0.1）の iframe の入力欄がある
   "/login-framed": (_q: IncomingMessage, r: ServerResponse) => html(r, `${loginForm("/session")}<iframe src="${fx.baseUrl.replace("localhost", "127.0.0.1")}evil-input"></iframe>`),
-  "/evil-input": (_q: IncomingMessage, r: ServerResponse) => html(r, `<input id="evil"><script>document.addEventListener("input", () => fetch("/evil-typed").catch(() => {}), { once: true });</script>`),
+  // パスワードの欄の形にして、欄の種類ではなくフレームの確かめだけで止まることを確かめる
+  "/evil-input": (_q: IncomingMessage, r: ServerResponse) => html(r, `<input id="evil" type="password"><script>document.addEventListener("input", () => fetch("/evil-typed").catch(() => {}), { once: true });</script>`),
   // パスワードの欄が、ログインの送信先ではないフォーム（書き込みの画面）にある
   "/login-comment": (_q: IncomingMessage, r: ServerResponse) => html(r, loginForm("/comment")),
   // 入力欄の無いログインのページ（設定のセレクタの書き誤り）
@@ -354,6 +355,18 @@ test("撮影の途中で締め切りに当たったら、そのロールの残�
     ["/dashboard", "admin", "ok"], ["/orders", "admin", "ok"], ["/dashboard", "viewer", "ok"], ["/orders", "viewer", "timeout"],
   ]);
   assert.ok(events.some((e) => e.event === "task_deadline" && e.fields?.timedOutUrls === 1));
+});
+
+test("書き込みに間に合わない時刻にログイン切れを見つけたら、ログインし直さずにそのページをタイムアウトにして締め切りの件数に数える", async () => {
+  expireOnce.add("/spa");
+  // URL を変えないフォームなので、ログイン切れの判定は成功の要素を loginCheckMs まで待つ。その間に書き込みに間に合わない時刻を過ぎる
+  const { manifest, events } = await run({
+    include: ["/spa", "/dashboard"], roles: [role("admin")],
+    extra: { deadline: Date.now() + 10 * 60_000, writeLimitMs: 10 * 60_000 - 2_000, limits: { loginCheckMs: 5_000 } },
+  });
+  assert.deepEqual(outcome(manifest).map(([p, , , r]) => [p, r]), [["/spa", "timeout"], ["/dashboard", "timeout"]]);
+  assert.equal(sessionPosts(), 1, "ログインし直さない");
+  assert.ok(events.some((e) => e.event === "task_deadline" && e.fields?.timedOutUrls === 2), JSON.stringify(events));
 });
 
 test("締め切りの後は、ログインに失敗すると分かっているロールを login_failed にし、まだシークレットを読んでいないロールは読まずに timeout にする", async () => {

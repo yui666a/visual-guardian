@@ -192,14 +192,15 @@ export async function newContext(
     // 送信先かどうかは 1 回だけ決める（下の await のあいだにゲートが開き閉めされても、判定と送信を食い違わせないため）
     const login = isLoginTarget(url);
     if (kind === "write" && method === "POST" && (login || site.allowPost.length > 0) && fromOrigin(request, baseOrigin)) {
+      // 1 回使い切りにし、判定したその場で閉じる。下の await のあいだに来た 2 件目と、送信の後に開いた画面の JS が成功の要素を
+      // 待つあいだに送る POST を、送信先へ通さないため（ヘッダーが取れずに送れなかったときも、開け直さずに止める側に倒す）
+      if (login) loginTarget = null;
       // ブラウザがこの要求に付けた Cookie を、判定と送信の両方に使う（spec §5.3。ページの JS が後から置いた Cookie を混ぜない）
       const sent = await request.allHeaders().then((h) => h, () => null);
       // HTTP/2 の擬似ヘッダー（:authority など）は送るヘッダーとして渡せない
       const headers = sent && { ...Object.fromEntries(Object.entries(sent).filter(([name]) => !name.startsWith(":"))), cookie: sent.cookie ?? "" };
       const body = request.postDataBuffer();
       if (headers && login) {
-        // 1 回使い切りにする。送信の後に開いた画面の JS が、成功の要素を待つあいだに送信先へ書き込まないため
-        loginTarget = null;
         return sendAllowed(route, request, headers, body, { ...entry, decision: "allowed", reason: "login" });
       }
       // 不正な UTF-8 を U+FFFD に読み替えて判定すると、不正なバイトを捨てるサーバーと読み方が食い違うので、読めない本文は止める

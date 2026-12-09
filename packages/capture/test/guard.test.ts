@@ -225,11 +225,13 @@ await fetch("/graphql", { method: "POST", headers: { "content-type": "applicatio
   assert.deepEqual(got, []);
 });
 
-test("ログインの送信先のゲートは 1 回使い切りで、開いているあいだの 2 回目の POST は止める", async () => {
-  const send = `${post("/session", "application/x-www-form-urlencoded", "user=a&password=p")}\n${post("/session", "application/x-www-form-urlencoded", "after=1")}`;
-  const { got, entries } = await during(send, { login: "/session" });
-  assert.deepEqual(got.map((g) => g.body), ["user=a&password=p"]);
-  assert.deepEqual(entries.filter((e) => e.method === "POST").map((e) => [e.decision, e.reason]), [["allowed", "login"], ["blocked", "write"]]);
+test("ログインの送信先のゲートは 1 回使い切りで、開いているあいだの 2 回目の POST は、続けて送っても同時に送っても止める", async () => {
+  const one = (body: string) => `fetch("/session", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "${body}" }).catch(() => {})`;
+  for (const send of [`await ${one("first=1")}; await ${one("second=1")};`, `await Promise.all([${one("first=1")}, ${one("second=1")}]);`]) {
+    const { got, entries } = await during(send, { login: "/session" });
+    assert.equal(got.length, 1, send);
+    assert.deepEqual(entries.filter((e) => e.method === "POST").map((e) => [e.decision, e.reason]).sort(), [["allowed", "login"], ["blocked", "write"]], send);
+  }
 });
 
 test("ログインの送信先は、閉じた後の POST を止める", async () => {

@@ -838,7 +838,7 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
           state.failed = true;
           return false;
         };
-        const shoot = async (v: Viewport, url: string): Promise<Shot | "login_failed"> => {
+        const shoot = async (v: Viewport, url: string): Promise<Shot | "login_failed" | "deadline"> => {
           const c = opened.get(v)!;
           const loginCheck = unit.login && { url: new URL(unit.login.login.url, site.baseUrl).href, success: successSelector(unit.login, v), password: unit.login.login.password };
           const options = { ...a.limits, ignoreCandidates: true, ...(loginCheck ? { loginCheck } : {}) };
@@ -847,8 +847,8 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
             if (state) state.loggedOutInRow = 0;
             return first;
           }
-          // 書き込みに間に合わない時刻からは、本番へログインし直さない（このページは logged_out のまま残し、残りは締め切りで埋める）
-          if (tooLateToWrite()) return first;
+          // 書き込みに間に合わない時刻からは、本番へログインし直さない。撮れなかったのは締め切りのためなので、このページはタイムアウトにする
+          if (tooLateToWrite()) return "deadline";
           if (!(await signIn(v))) return "login_failed";
           const again = await shootPage(c.context, c.log, site, v, url, undefined, options);
           if (again.kind === "unconfirmed" && again.reason === "logged_out") {
@@ -878,6 +878,11 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
           for (const { v, shot } of done) {
             if (shot === "login_failed") {
               addPage(url, unit.role, v, { unconfirmedReason: "login_failed" }, EMPTY_LISTS);
+              continue;
+            }
+            if (shot === "deadline") {
+              timedOutUrls.add(url);
+              addPage(url, unit.role, v, { unconfirmedReason: "timeout" }, EMPTY_LISTS);
               continue;
             }
             let reason = unconfirmedReason(shot);
