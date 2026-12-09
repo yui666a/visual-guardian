@@ -38,7 +38,8 @@ visual-guardian/
 │  │  ├─ store.ts               # ロックと共通の後始末、冪等な run の作成、finalize
 │  │  ├─ approvals.ts           # 承認・差し戻し・確認不要の記録と基準画像の CAS、監査ログの 1 行と出し直し
 │  │  ├─ release.ts             # リリース前チェックの組み合わせと、本番デプロイの判定（純粋関数）
-│  │  └─ mattermost.ts          # Mattermost（fetch + FormData）。vg-ops と vg-web が投稿に使う
+│  │  ├─ mattermost.ts          # Mattermost（fetch + FormData）。vg-ops と vg-web が投稿に使う
+│  │  └─ deployments.ts         # 本番デプロイの記録の部品（SHA の正規化、迂回の投稿の本文と送り直し）
 │  │  test/*.test.ts
 │  ├─ capture/
 │  │  ├─ Dockerfile.base        # Playwright 公式イメージ@digest + fonts-noto-cjk（基盤の更新のときだけビルド）
