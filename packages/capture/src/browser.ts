@@ -27,8 +27,8 @@ const TRACKER_PATHS = ["/gtag/js", "/gtm.js", "/analytics.js", "/collect", "/g/c
 
 export type Blocked = { url: string; method: string; kind: "write" | "tracker" | "websocket" };
 
-/** ページごとに入れ替える、止めた通信の記録先。leftOrigin は、トップレベルが別の origin へ移ろうとして止めたページ。 */
-export type NetLog = { blocked: Blocked[]; aborted: WeakSet<PwRequest>; leftOrigin: WeakSet<Page> };
+/** ページごとに入れ替える、止めた通信の記録先。leftOrigin は、トップレベルが別の origin へ移ろうとして止めたページと、その移り先の URL。 */
+export type NetLog = { blocked: Blocked[]; aborted: WeakSet<PwRequest>; leftOrigin: WeakMap<Page, string> };
 
 /** 通信の一覧の 1 行（spec §6）。本文・ヘッダーは持たず、url はクエリ・フラグメント・ユーザー情報を落として 2,048 文字で切った値（listUrl）。 */
 export type RequestLogEntry = Readonly<{
@@ -122,7 +122,7 @@ export async function newContext(
     // 401 を受けてから送り直して同じ書き込みを 2 回届けないため。ブラウザの要求は 401 を受けてから送る
     ...(opts.httpCredentials ? { httpCredentials: { ...opts.httpCredentials, origin: baseOrigin, send: "always" as const } } : {}),
   });
-  const log: NetLog = { blocked: [], aborted: new WeakSet(), leftOrigin: new WeakSet() };
+  const log: NetLog = { blocked: [], aborted: new WeakSet(), leftOrigin: new WeakMap() };
   let loginTarget: URL | null = null;
   const gate: Gate = {
     openLogin(url) {
@@ -177,7 +177,7 @@ export async function newContext(
     // トップレベルを別の origin の文書に置き換えさせない（spec §5.3。内部のアドレスに解決させた文書は LNA の外になる）
     const leaving = leavingTopLevel(request, baseOrigin);
     if (leaving) {
-      if (leaving.page) log.leftOrigin.add(leaving.page);
+      if (leaving.page) log.leftOrigin.set(leaving.page, url);
       log.aborted.add(request);
       await route.abort("blockedbyclient").catch(() => {});
       opts.onRequest?.({ ...entry, decision: "blocked", reason: "navigation" });

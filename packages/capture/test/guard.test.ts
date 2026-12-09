@@ -471,6 +471,7 @@ test("読み込みの後にページの JS が別の origin へ移そうとす�
     const shot = await shootPage(context, log, s, "desktop", new URL("/jump.html", fx.baseUrl).href);
     assert.equal(shot.kind === "unconfirmed" && shot.reason, "off_origin");
     assert.ok(!("image" in shot), "止めた後の画面の画像を出さない");
+    assert.match(shot.finalUrl ?? "", /^http:\/\/127\.0\.0\.1:\d+\/jumped$/, "移ろうとした先を残す");
   } finally {
     await context.close();
   }

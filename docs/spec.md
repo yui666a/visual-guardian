@@ -280,7 +280,7 @@ STG の利用者の操作やバッチ処理で、「前」と「後」のあい�
   - `allowPost` の条件に合う POST。読み取りに POST を使う画面（GraphQL、WP の `admin-ajax.php` など）のためのもので、7 章の確認を通ったものだけを書く。条件は URL のパスと本文の両方で決め、同じ URL でも条件に合わない POST は止める
     - GraphQL: 本文の `operationName` が許可リストにあり、かつ本文の `query` を解析して、`mutation` と `subscription` の操作を含まない
     - フォーム（`application/x-www-form-urlencoded`）: 指定したフィールド（例 `action`）がちょうど 1 回だけ現れ、その値が許可リストにある。同じフィールドが 2 回以上ある本文は止める。`action=search&action=delete` のように、判定に使う値とサーバーが使う値が食い違うのを防ぐため
-  - この 2 つの例外で通す POST は、`baseUrl` の origin の文書（フレーム）が出したものに限る。撮影ジョブが送り直すと、ブラウザならその要求に付けない Basic 認証の値（6 章）を付けて代わりに送ることになるため。中身が `about:blank` や `srcdoc` のフレームは origin を持たないので、同じ origin のページが作ったものでも止める（親をたどって判定すると、このフレームを作った別の origin の文書の POST まで通しうるため）
+  - この 2 つの例外で通す POST は、`baseUrl` の origin の文書（フレーム）が出したものに限る。撮影ジョブが送り直すと、ブラウザならその要求に付けない Basic 認証の値（6 章）を付けて代わりに送ることになるため。中身が `about:blank` や `srcdoc` のフレームは、判定に使うフレームの URL から origin を読めないので、同じ origin のページが作ったものでも止める（親をたどって判定すると、このフレームを作った別の origin の文書の POST まで通しうるため）
   - この 2 つの例外で通す POST は、ブラウザに送らせず、撮影ジョブが Playwright の `route.fetch`（`maxRedirects: 0`）で送り、その応答をページに返す。応答が 307・308 なら、ページに返さずに中断し、止めたリクエストとして記録する。`route.continue` で送ると、307・308 の転送先への要求は `route` を通らず、同じ本文がそのまま転送先へ届くため（Playwright 1.64.1 で実測）。301・302・303 の応答はそのままページに返す。ブラウザは本文を捨て、転送先を GET で開き直す
   - フォームの判定に使う Cookie は、ブラウザがその要求に付けた `Cookie` ヘッダーをそのまま読み、`route.fetch` にも同じヘッダーを明示して送る（付いていなければ空のヘッダーを送る）。`route.fetch` は `Cookie` ヘッダーを渡さないと送る時点の Cookie を付け直すので、判定してから送るまでのあいだにページの JS が置いた Cookie（PHP の `$_REQUEST` で本文の値を上書きしうるもの）が混ざるため（Playwright 1.64.1 で実測）
 - `serviceWorkers: "block"` にする。Service Worker 経由の通信は `route` で捕捉できないため

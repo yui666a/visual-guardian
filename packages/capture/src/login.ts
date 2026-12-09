@@ -41,6 +41,8 @@ function within<T>(work: Promise<T>, ms: number): Promise<T> {
   return Promise.race([work, expired]).finally(() => clearTimeout(timer));
 }
 
+const PAGE_CLOSE_LIMIT_MS = 10_000;
+
 export type LoginTimeouts = Readonly<{ pageMs: number; stepMs: number }>;
 export const LOGIN_TIMEOUTS: LoginTimeouts = { pageMs: 60_000, stepMs: 30_000 };
 
@@ -71,6 +73,9 @@ export async function logIn(
     // ページの URL を確かめても、別の origin の iframe の欄に入力しうるため。要素は文書に結び付くので、確かめた後に遷移されても別の文書には入力しない
     const username = await page.locator(role.login.username).first().elementHandle({ timeout: timeouts.stepMs });
     const password = await page.locator(role.login.password).first().elementHandle({ timeout: timeouts.stepMs });
+    // ページの中の確かめ（acceptsCredentials）は移った先の文書の JS に偽られうるので、要素を取った後にブラウザの外でも確かめる。
+    // その後に遷移すれば要素は使えなくなり、入力は例外になる
+    if (!onLoginPage()) return "login_page_moved";
     if (!(await within(acceptsCredentials(page, username, password, loginUrl, postUrl), timeouts.stepMs))) return "login_form_rejected";
     await username.fill(credentials.username, { timeout: timeouts.stepMs });
     await password.fill(credentials.password, { timeout: timeouts.stepMs });
@@ -84,6 +89,7 @@ export async function logIn(
     return e instanceof errors.TimeoutError ? "login_timeout" : "login_page_failed";
   } finally {
     gate.closeLogin();
-    await page.close().catch(() => {});
+    // 上限を付けるのは、ページの JS が同じ origin のリダイレクトへ移っている最中だと、close が返らないことがあるため（#388）
+    await within(page.close(), PAGE_CLOSE_LIMIT_MS).catch(() => {});
   }
 }

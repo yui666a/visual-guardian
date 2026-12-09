@@ -373,7 +373,9 @@ async function shootWithRetries(
         const raw = Result.isSuccess(visited) ? visited.value : undefined;
         // 別のドメインへの移動を先に見る。移ろうとして止めた後の画面では、ログイン切れの判定も外れるため
         if (left) {
-          return { ...base, kind: "unconfirmed", reason: "off_origin", ...(raw ? { httpStatus: raw.httpStatus } : {}), finalUrl: page.url(), shots: n - 1, ...records() };
+          // 止めた後のページの URL はエラーの画面（chrome-error://）なので、移ろうとした先を残す
+          const finalUrl = log.leftOrigin.get(page) ?? page.url();
+          return { ...base, kind: "unconfirmed", reason: "off_origin", ...(raw ? { httpStatus: raw.httpStatus } : {}), finalUrl, shots: n - 1, ...records() };
         }
         if (raw?.kind === "skipped") {
           return { ...base, kind: "unconfirmed", reason: raw.reason, httpStatus: raw.httpStatus, finalUrl: raw.finalUrl, shots: n - 1, ...records() };
@@ -401,7 +403,7 @@ async function shootWithRetries(
       }
       throw new Error("unreachable");
     } finally {
-      // window.open で開かれたページも閉じる（残すと JS が動き続け、その通信が次のページの記録に混ざる）。
+      // 試行ごとにページを閉じる（残すと JS が動き続け、その通信が次のページの記録に混ざる）。
       // 上限を付けるのは、撮影の途中でページの JS が同じ origin のリダイレクトへ移っていると、close が締め切りまで返らないことがあるため（実測）
       for (const other of context.pages()) await withTimeout(other.close(), PAGE_CLOSE_LIMIT_MS, "ページを閉じる処理").catch(() => {});
     }
@@ -871,8 +873,10 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
           }
           return again;
         };
-        // 最初のログインを締め切りと競わせないのは、書き込みに間に合う時刻に始めたログインの時間切れの上限（LOGIN_TIMEOUTS で約 330 秒）と、
-        // その後の requests.ndjson と manifest.json の書き込みの上限の和が、締め切りの後の余白（TASK_MARGIN_MS）に収まるため
+        // 最初のログインを締め切りと競わせないのは、締め切りの writeLimitMs 前までに始めるので、締め切りをはみ出すのは
+        // ログインの手順の上限（LOGIN_TIMEOUTS の時間切れで約 330 秒と、ページを閉じる上限の 10 秒）− writeLimitMs（240 秒）までで、その後の requests.ndjson と
+        // manifest.json の書き込み（それぞれ最長 writeLimitMs）と合わせても、締め切りの後の余白（TASK_MARGIN_MS）に収まるため。
+        // ログインの時間切れを延ばすときは、この見積もりも直す
         if (!(await Promise.all(unit.viewports.map(signIn))).every(Boolean)) {
           markUnit(unit, 0, "login_failed");
           continue;
