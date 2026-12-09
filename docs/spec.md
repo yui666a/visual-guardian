@@ -590,8 +590,8 @@ v1 の判定が見ないものは次の 2 つで、どちらも v2 で扱う（3
   - Mattermost への投稿の失敗と、本人あての DM の宛先を引けなかったこと（`dm_unresolved`）
   - 基準画像・実行の記録の文書を読めなかったこと（`baseline_unreadable`・`run_unreadable`）、ロックの外で撮影ジョブが動いていたこと（`orphan_capture`）、止まった実行の投稿を出せなかったこと（`finished_post_failed`）
   - 画面（`vg-web`）の失敗: 500（`web_error`）、判断を記録できたか分からない（`decision_failed`）、基準画像のファイルを作れない（`baseline_orphans_exhausted`）、IAP の公開鍵を取得できない（`iap_keys_fetch_failed`）、IAP の JWT を拒んだ（`iap_rejected`）
-  - アラートの条件は、送り元を `vg-ops` の Job と `vg-web` に限る。撮影ジョブと `vg-ingest` は信頼しない出力を扱うので、同じ event を出しても通知を使い切らせない（計画 4 章「監視」）
-- **予算**: 月 $50 相当（請求先アカウントの通貨で指定）で予算アラートを設定する。予算は請求先アカウントのリソースなので、Terraform を適用するサービスアカウント（`vg-tf-admin`）に、組織管理者が請求先アカウントの `roles/billing.costsManager` を付ける（https://docs.cloud.google.com/billing/docs/how-to/budget-api-access-control ）
+  - ログの event のアラートの条件は、送り元を `vg-ops` の Job と `vg-web` に限る。撮影ジョブと `vg-ingest` は信頼しない入力を扱うので、同じ event を出しても通知を使い切らせない（計画 4 章「監視」）
+- **予算**: 月 $50 相当（請求先アカウントの通貨で指定）で予算アラートを設定する。Cloud NAT を入れた環境では、8 章の上限が $50 を超えるので予算を上げる。予算は請求先アカウントのリソースなので、Terraform を適用するサービスアカウント（`vg-tf-admin`）に、組織管理者が請求先アカウントの `roles/billing.costsManager` を付ける（https://docs.cloud.google.com/billing/docs/how-to/budget-api-access-control ）
 - **権限**
   - 運用チームには、GCP の基本ロール（編集者・オーナー）を付けない。日々の運用に必要な個別のロールだけを付ける。付けないのは次の 3 つである
     - 撮影ジョブを上書き付きで起動する権限
@@ -644,7 +644,7 @@ v1 の判定が見ないものは次の 2 つで、どちらも v2 で扱う（3
 | Cloud Run（画面）+ IAP | $0 | $2 | 最小インスタンス 0。IAP は直接接続なので、ロードバランサの費用はかからない |
 | Workflows・Cloud Logging・Secret Manager・Scheduler | $0 | $3 | |
 | Cloud NAT（必要な場合のみ） | — | $30 | 7 章 |
-| Cloud Monitoring のアラート（2027-09 以降） | $0 | $7 | 課金は 2027-09-01 より前には始まらない。単価は metric reference 1 つあたり月 $0.35（https://cloud.google.com/products/observability/pricing ）。ログ一致のポリシーは 1 つにつき 1 と数え（料金の例の数え方）、19 条件で月 $6.65 |
+| Cloud Monitoring のアラート（課金の開始後） | $0 | $7 | 課金は 2027-09-01 より前には始まらない。単価は metric reference 1 つあたり月 $0.35（https://cloud.google.com/products/observability/pricing ）。ログ一致のポリシー 18 件はそれぞれ 1 と数え（料金の例の数え方）、途絶の条件 1 件と合わせて 19 で月 $6.65 |
 | **合計** | **約 $5** | **約 $34（NAT ありで約 $64）** | |
 
 人件費を含めた比較は、2 章に書いた。実際の 1 枚あたりの所要時間は試験運用で測り、この表を更新する。
