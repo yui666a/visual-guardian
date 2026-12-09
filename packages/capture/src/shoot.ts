@@ -209,8 +209,12 @@ function onLoginUrl(page: Page, check: LoginCheck): boolean {
   return now !== null && now.origin === login.origin && now.pathname === login.pathname;
 }
 
+/** 時間切れだけを「無い」とみなす。ページが落ちた失敗まで「無い」にすると、ログイン切れに化けて本番へログインし直すため */
 const attached = (page: Page, selector: string, ms: number): Promise<boolean> =>
-  page.locator(selector).first().waitFor({ state: "attached", timeout: ms }).then(() => true, () => false);
+  page.locator(selector).first().waitFor({ state: "attached", timeout: ms }).then(() => true, (e: unknown) => {
+    if (e instanceof errors.TimeoutError) return false;
+    throw e;
+  });
 
 type Raw = Readonly<{ kind: "captured"; png: Buffer; clip: { w: number; h: number }; after: { w: number; h: number }; httpStatus: number }>;
 /** 撮らずに、そのページの結果を決める。 */
@@ -806,6 +810,11 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
     units: for (const [k, unit] of units.entries()) {
       // 書き込みに間に合わない時刻から、本番へのログインを送らない。ログインの無い単位は、書き込みの要らない結果（404 など）を残せるので撮る。
       // 失敗の分かっているロールは、締め切りより先に「ログインの失敗」にする（3 日続いたときのアラートから漏らさないため）
+      // まだ読んでいないロールのシークレットは、締め切りを確かめてから読む（読む時間で書き込みの余白を削らないため）
+      if (unit.login && !roles.has(unit.role) && tooLateToWrite()) {
+        deadlineFrom(k, 0);
+        break;
+      }
       const state = unit.login ? await roleState(unit.login) : undefined;
       if (state?.failed) {
         markUnit(unit, 0, "login_failed");
@@ -838,6 +847,8 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
             if (state) state.loggedOutInRow = 0;
             return first;
           }
+          // 書き込みに間に合わない時刻からは、本番へログインし直さない（このページは logged_out のまま残し、残りは締め切りで埋める）
+          if (tooLateToWrite()) return first;
           if (!(await signIn(v))) return "login_failed";
           const again = await shootPage(c.context, c.log, site, v, url, undefined, options);
           if (again.kind === "unconfirmed" && again.reason === "logged_out") {

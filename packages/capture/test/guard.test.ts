@@ -225,6 +225,13 @@ await fetch("/graphql", { method: "POST", headers: { "content-type": "applicatio
   assert.deepEqual(got, []);
 });
 
+test("ログインの送信先のゲートは 1 回使い切りで、開いているあいだの 2 回目の POST は止める", async () => {
+  const send = `${post("/session", "application/x-www-form-urlencoded", "user=a&password=p")}\n${post("/session", "application/x-www-form-urlencoded", "after=1")}`;
+  const { got, entries } = await during(send, { login: "/session" });
+  assert.deepEqual(got.map((g) => g.body), ["user=a&password=p"]);
+  assert.deepEqual(entries.filter((e) => e.method === "POST").map((e) => [e.decision, e.reason]), [["allowed", "login"], ["blocked", "write"]]);
+});
+
 test("ログインの送信先は、閉じた後の POST を止める", async () => {
   const entries: RequestLogEntry[] = [];
   const { context, gate } = await newContext(browser, site(), "desktop", { onRequest: (e) => entries.push(e) });

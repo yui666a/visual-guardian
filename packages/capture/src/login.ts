@@ -1,4 +1,4 @@
-import { errors, type BrowserContext } from "playwright";
+import { errors, type BrowserContext, type ElementHandle, type Page } from "playwright";
 import type { SiteConfig, Viewport } from "@vg/shared/config";
 import type { Gate } from "./browser.ts";
 import type { Credentials } from "./secrets.ts";
@@ -6,13 +6,30 @@ import type { Credentials } from "./secrets.ts";
 export type Role = SiteConfig["roles"][number];
 
 /** 決まった種類だけを返す。Playwright の例外の文には、Call log に入力した値が載るため（spec §6） */
-export type LoginFailure = "login_page_failed" | "login_page_moved" | "login_form_missing" | "login_timeout" | "login_not_confirmed";
+export type LoginFailure = "login_page_failed" | "login_page_moved" | "login_form_missing" | "login_form_rejected" | "login_timeout" | "login_not_confirmed";
 
 /** その画面幅で、ログインしている画面にだけある要素のセレクタ（spec §4.1。スキーマで画面幅ごとの指定が揃っている） */
 export const successSelector = (role: Role, viewport: Viewport): string => {
   const success = role.login.success;
   return typeof success === "string" ? success : success[viewport]!;
 };
+
+/**
+ * 入力欄がログインのページの文書（メインフレーム）にあり、パスワードの欄が input[type=password] で、フォームの送信先（action を書いた
+ * フォームなら）がログインの送信先と同じ origin とパスか。設定のセレクタで、パスワードを別の欄や別の送信先へ向けさせないため（spec §6）
+ */
+async function acceptsCredentials(page: Page, username: ElementHandle, password: ElementHandle, postUrl: URL): Promise<boolean> {
+  const main = page.mainFrame();
+  if ((await username.ownerFrame()) !== main || (await password.ownerFrame()) !== main) return false;
+  return password.evaluate((el, post) => {
+    if (!(el instanceof HTMLInputElement) || el.type !== "password") return false;
+    const form = el.form;
+    if (!form?.hasAttribute("action")) return true;
+    const action = new URL(form.action);
+    const target = new URL(post);
+    return action.origin === target.origin && action.pathname === target.pathname;
+  }, postUrl.href);
+}
 
 export type LoginTimeouts = Readonly<{ pageMs: number; stepMs: number }>;
 export const LOGIN_TIMEOUTS: LoginTimeouts = { pageMs: 60_000, stepMs: 30_000 };
@@ -39,10 +56,16 @@ export async function logIn(
     const attached = (selector: string) => page.locator(selector).first().waitFor({ state: "attached", timeout: timeouts.stepMs }).then(() => true, () => false);
     if (!(await attached(role.login.username)) || !(await attached(role.login.password))) return onLoginPage() ? "login_form_missing" : "login_page_moved";
     if (!onLoginPage()) return "login_page_moved";
-    await page.locator(role.login.username).fill(credentials.username, { timeout: timeouts.stepMs });
-    await page.locator(role.login.password).fill(credentials.password, { timeout: timeouts.stepMs });
+    const postUrl = new URL(role.login.postUrl ?? role.login.url, baseUrl);
+    // 入力する要素を先に取り、確かめた要素にだけ入力する。セレクタはフレームをまたげる（>> internal:control=enter-frame）ので、
+    // ページの URL を確かめても、別の origin の iframe の欄に入力しうるため。要素は文書に結び付くので、確かめた後に遷移されても別の文書には入力しない
+    const username = await page.locator(role.login.username).first().elementHandle({ timeout: timeouts.stepMs });
+    const password = await page.locator(role.login.password).first().elementHandle({ timeout: timeouts.stepMs });
+    if (!(await acceptsCredentials(page, username, password, postUrl))) return "login_form_rejected";
+    await username.fill(credentials.username, { timeout: timeouts.stepMs });
+    await password.fill(credentials.password, { timeout: timeouts.stepMs });
     if (!onLoginPage()) return "login_page_moved";
-    gate.openLogin(new URL(role.login.postUrl ?? role.login.url, baseUrl).href);
+    gate.openLogin(postUrl.href);
     await page.locator(role.login.submit).click({ timeout: timeouts.stepMs });
     const signedIn = await page.locator(successSelector(role, viewport)).first().waitFor({ state: "attached", timeout: timeouts.stepMs })
       .then(() => true, () => false);

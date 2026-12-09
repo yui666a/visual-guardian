@@ -189,13 +189,19 @@ export async function newContext(
     // 別の origin の文書（第三者の埋め込み）の fetch・XHR が出した POST は通さない。撮影ジョブが送り直すと、ブラウザならその要求に
     // 付けない Basic 認証の値（route.fetch が付ける）を付けて代わりに送ることになるため。フォームの送信で baseUrl の文書のフレームを
     // 遷移させる POST は、遷移するフレームで判定されて通るが、応答はそのフレームに入り、送った側からは読めない
-    if (kind === "write" && method === "POST" && (isLoginTarget(url) || site.allowPost.length > 0) && fromOrigin(request, baseOrigin)) {
+    // 送信先かどうかは 1 回だけ決める（下の await のあいだにゲートが開き閉めされても、判定と送信を食い違わせないため）
+    const login = isLoginTarget(url);
+    if (kind === "write" && method === "POST" && (login || site.allowPost.length > 0) && fromOrigin(request, baseOrigin)) {
       // ブラウザがこの要求に付けた Cookie を、判定と送信の両方に使う（spec §5.3。ページの JS が後から置いた Cookie を混ぜない）
       const sent = await request.allHeaders().then((h) => h, () => null);
       // HTTP/2 の擬似ヘッダー（:authority など）は送るヘッダーとして渡せない
       const headers = sent && { ...Object.fromEntries(Object.entries(sent).filter(([name]) => !name.startsWith(":"))), cookie: sent.cookie ?? "" };
       const body = request.postDataBuffer();
-      if (headers && isLoginTarget(url)) return sendAllowed(route, request, headers, body, { ...entry, decision: "allowed", reason: "login" });
+      if (headers && login) {
+        // 1 回使い切りにする。送信の後に開いた画面の JS が、成功の要素を待つあいだに送信先へ書き込まないため
+        loginTarget = null;
+        return sendAllowed(route, request, headers, body, { ...entry, decision: "allowed", reason: "login" });
+      }
       // 不正な UTF-8 を U+FFFD に読み替えて判定すると、不正なバイトを捨てるサーバーと読み方が食い違うので、読めない本文は止める
       let text: string | null = null;
       try {
