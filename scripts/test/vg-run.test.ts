@@ -518,12 +518,14 @@ test("unlock は、runId と assumeNotFoundEnded の組ごとに決まった arg
   ]);
 });
 
-test("Terraform は vg-daily だけを daily_paused（既定は止める、null を受け付けない）で動かし、vg-check-daily は止めたままにする", () => {
+test("Terraform は vg-daily を daily_paused、vg-check-daily を check_daily_paused で動かし、どちらも既定は止めて null を受け付けない", () => {
   const main = readFileSync(join(import.meta.dirname, "../../infra/main.tf"), "utf8");
-  assert.match(main, /^\s*paused = each\.key == "vg-daily" \? var\.daily_paused : true$/m);
+  assert.match(main, /^\s*paused\s*=\s*each\.key == "vg-daily" \? var\.daily_paused : var\.check_daily_paused$/m);
   const variables = readFileSync(join(import.meta.dirname, "../../infra/variables.tf"), "utf8");
-  const block = variables.slice(variables.indexOf('variable "daily_paused"'));
-  assert.match(block.slice(0, block.indexOf("\n}")), /nullable\s*=\s*false[\s\S]*default\s*=\s*true/);
+  for (const name of ["daily_paused", "check_daily_paused"]) {
+    const block = variables.slice(variables.indexOf(`variable "${name}"`));
+    assert.match(block.slice(0, block.indexOf("\n}")), /nullable\s*=\s*false[\s\S]*default\s*=\s*true/, name);
+  }
 });
 
 test("撮影ジョブ・取り込みの実行名は、jobs.run の応答の Execution 名（metadata.name）の最後の要素にする", () => {

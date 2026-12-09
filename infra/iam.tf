@@ -101,6 +101,7 @@ locals {
       "roles/logging.viewer",
       "roles/monitoring.editor",
       "roles/cloudscheduler.viewer",
+      "roles/serviceusage.serviceUsageConsumer",
     ] : "ops_group/${r}" => { member = var.ops_group, role = r } },
   )
 }

@@ -15,3 +15,14 @@ deployers   = ["user:deployer-a@example.com", "user:deployer-b@example.com"]
 # 毎日の見守り（vg-daily）を動かすときに false にする（最初の撮影で基準画像を作ってから）。
 # デプロイ担当 2 名とも手元の terraform.tfvars に書く。片方だけだと、もう 1 人のデプロイで既定の true に戻り vg-daily が止まる
 # daily_paused = false
+
+# 毎朝の完了確認（vg-check-daily）を動かすときに false にする（vg-daily が一度集計まで終えた後）。
+# デプロイ担当 2 名とも手元の terraform.tfvars に書く。片方だけだと、もう 1 人のデプロイで既定の true に戻り vg-check-daily が止まる
+# check_daily_paused = false
+
+# アラートと予算の通知の宛先（1〜5 件）。必須。個人のアドレスか、通知の受け取り専用のグループにする（ops_group のアドレスは使わない）。
+# 例のまま写して届かない宛先にならないよう、コメントを外して実際の宛先を書く。デプロイ担当 2 名とも同じ値を書く
+# alert_emails = ["ops-alerts@example.com"]
+
+# 予算。請求先アカウントの通貨が USD でなければ、その通貨で $50 相当を書く（通貨が違うと予算の作成が拒まれる）
+# budget = { currency = "JPY", units = 7500 }

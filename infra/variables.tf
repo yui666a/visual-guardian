@@ -14,11 +14,12 @@ variable "create_project" {
 }
 
 variable "billing_account" {
-  type    = string
-  default = null
+  description = "予算（infra/budget.tf）を作る請求先アカウント。create_project = false でも書く"
+  type        = string
+  default     = null
   validation {
-    condition     = !var.create_project || can(regex("^[0-9A-Z]{6}-[0-9A-Z]{6}-[0-9A-Z]{6}$", var.billing_account))
-    error_message = "create_project = true のときは billing_account を XXXXXX-XXXXXX-XXXXXX の形で指定してください。"
+    condition     = can(regex("^[0-9A-Z]{6}-[0-9A-Z]{6}-[0-9A-Z]{6}$", var.billing_account))
+    error_message = "billing_account を XXXXXX-XXXXXX-XXXXXX の形で指定してください（create_project = false でも予算を作るために要ります）。"
   }
 }
 
@@ -112,9 +113,43 @@ variable "iap_enabled" {
 }
 
 variable "daily_paused" {
-  description = "false で Scheduler の vg-daily（毎日の見守り）を動かす。最初の撮影で基準画像を作ってから外す（計画 P2）"
+  description = "false で Scheduler の vg-daily（毎日の見守り）を動かす。最初の撮影で基準画像を作ってから外す（計画 P3）"
   type        = bool
   # null を渡せるようにしないのは、tfvars の null が既定の true ではなく未設定として provider に渡り、vg-daily が動きうるため
   nullable = false
   default  = true
+}
+
+variable "check_daily_paused" {
+  description = "false で Scheduler の vg-check-daily（毎朝の完了確認）を動かす。vg-daily が一度集計まで終えた後に外す（計画 P4）"
+  type        = bool
+  # null を渡せるようにしないのは、tfvars の null が既定の true ではなく未設定として provider に渡り、vg-check-daily が動きうるため
+  nullable = false
+  default  = true
+}
+
+variable "alert_emails" {
+  description = "アラートと予算の通知を受け取るメール（個人のアドレスか受け取り専用のグループ。ops_group は使わない）"
+  type        = list(string)
+  nullable    = false
+  validation {
+    # 5 件までにするのは、予算の通知に付けられる email のチャンネルが 5 つまでのため。
+    # \s などの略記を使わないのは、Terraform（RE2）と JavaScript で範囲が違い、テストで弾く全角空白を Terraform が通すため
+    condition     = length(var.alert_emails) >= 1 && length(var.alert_emails) <= 5 && alltrue([for e in var.alert_emails : can(regex("^[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\\.[A-Za-z]+$", e))])
+    error_message = "alert_emails はメールのアドレスを 1〜5 件で指定してください。"
+  }
+}
+
+variable "budget" {
+  description = "月の予算。currency は請求先アカウントの通貨と同じにする（違うと作成が拒まれる）"
+  type = object({
+    currency = string
+    units    = number
+  })
+  nullable = false
+  default  = { currency = "USD", units = 50 }
+  validation {
+    condition     = can(regex("^[A-Z]{3}$", var.budget.currency)) && var.budget.units >= 1 && floor(var.budget.units) == var.budget.units
+    error_message = "budget は { currency = \"USD\" などの 3 文字, units = 1 以上の整数 } にしてください。"
+  }
 }
