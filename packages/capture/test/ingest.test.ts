@@ -1284,7 +1284,7 @@ emulatorTest("取り込みと同じ閾値で比べ直すと、keepAllImages の 
   const result = await rediff(r.deps, rediffArgs());
   assert.ok(Result.isSuccess(result), JSON.stringify(result));
   const report = result.value;
-  assert.deepEqual(r.progress, ["サイト s1: results 3 件を比べ直します"]);
+  assert.deepEqual(r.progress, ["サイト s1: results 3 件を読みました"]);
   assert.equal(report.sites.length, 1);
   const site = report.sites[0]!;
   assert.deepEqual(site.flips, []);
@@ -1365,7 +1365,7 @@ emulatorTest("比べ直せないページは止めずに理由ごとに数え（
   assert.deepEqual(await written(db, h), before);
 });
 
-emulatorTest("取り込みを終えていないシャードのサイトは、残っている results を比べ直さず、シャードの状態を添える", async (db) => {
+emulatorTest("画面と集計が数えないシャードのサイトは、残っている results を比べ直さず、シャードの状態を添える", async (db) => {
   const h = await ingestKeepAll(db);
   await db.collection("runs").doc(RUN).collection("shards").doc("s1_prod").update({ ingest: "failed", status: "failed" });
   const site = (await rediffOk(db, h)).sites[0]!;

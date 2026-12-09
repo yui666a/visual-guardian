@@ -52,7 +52,7 @@ test("バケット名は infra/main.tf と同じ <プロジェクト ID>-<用途
   assert.equal(bucketName("vg-example-123456", "baselines"), "vg-example-123456-baselines");
 });
 
-test("出力: 上書きした閾値に設定の値を添え、判定が変わったページを結果画面のパスとともに出し、changed になったものには領域の大きい順 3 つまでと比較元・今回の画像の場所を添え、比べ直せなかった理由は決まった順に並べ、取り込みを終えていないシャードのサイトはその状態を出す", () => {
+test("出力: 上書きした閾値に設定の値を添え、判定が変わったページを結果画面のパスとともに出し、changed になったものには領域の大きい順 3 つまでと比較元・今回の画像の場所を添え、比べ直せなかった理由は決まった順に並べ、画面と集計が数えないシャードのサイトはその状態を出す", () => {
   const t = { pixelThreshold: 0.1, shiftTolerancePx: 1, dilatePx: 8, minRegionPx: 400, maxHeightPx: { desktop: 27000, mobile: 60000, tablet: 48000 } };
   const report: RediffReport = {
     project: "vg-example-123456", runId: "daily-20261201-1", kind: "daily", env: "prod", state: "notified",
@@ -89,7 +89,7 @@ test("出力: 上書きした閾値に設定の値を添え、判定が変わっ
     "サイト s2: pixelThreshold=0.1 shiftTolerancePx=1 dilatePx=8 minRegionPx=400",
     "  比べ直した 0 件: changed → unchanged 0 件、unchanged → changed 0 件、変わらない 0 件",
     "サイト s3: pixelThreshold=0.1 shiftTolerancePx=1 dilatePx=8 minRegionPx=400",
-    "  取り込みを終えていないシャード（status=failed ingest=failed）なので、比べ直していません",
+    "  画面と集計が数えないシャード（status=failed ingest=failed）なので、比べ直していません",
     "",
   ].join("\n"));
 });

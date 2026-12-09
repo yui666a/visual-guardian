@@ -85,7 +85,7 @@ const SKIP_REASONS = [
 ] as const;
 type SkipReason = (typeof SKIP_REASONS)[number][0];
 
-/** uncounted は、画面と集計が数えないシャード（取り込みを終えていない）の状態。このサイトは比べ直さない */
+/** uncounted は、画面と集計が数えないシャード（countable でない）の状態。このサイトは比べ直さない */
 export type SiteReport = Readonly<{
   siteId: string; configured: Threshold; used: Threshold; uncounted?: string; flips: readonly Flip[]; same: number; skipped: Readonly<Partial<Record<SkipReason, number>>>;
 }>;
@@ -159,7 +159,7 @@ async function rediffSite(
   const skip = (r: SkipReason) => void (skipped[r] = (skipped[r] ?? 0) + 1);
   const isAfter = run.kind === "release-after" || run.kind === "update-after";
   const snap = await deps.db.collection("runs").doc(runId).collection("results").where("siteId", "==", siteId).select("url", "status", "images", "baselineVersion").get();
-  deps.progress(`サイト ${siteId}: results ${snap.size} 件を比べ直します`);
+  deps.progress(`サイト ${siteId}: results ${snap.size} 件を読みました`);
   for (const d of snap.docs) {
     const status: unknown = d.get("status");
     if (status !== "changed" && status !== "unchanged") continue;
@@ -243,7 +243,7 @@ export function formatReport(r: RediffReport): string {
     const t = SHOWN_KEYS.map((k) => `${k}=${s.used[k]}${s.used[k] === s.configured[k] ? "" : `（設定 ${s.configured[k]}）`}`).join(" ");
     lines.push(`サイト ${s.siteId}: ${t}`);
     if (s.uncounted !== undefined) {
-      lines.push(`  取り込みを終えていないシャード（${s.uncounted}）なので、比べ直していません`);
+      lines.push(`  画面と集計が数えないシャード（${s.uncounted}）なので、比べ直していません`);
       continue;
     }
     for (const f of s.flips) {
