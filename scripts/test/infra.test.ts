@@ -331,3 +331,14 @@ test("tfvars の例は check_daily_paused と budget を示し、alert_emails �
   assert.match(example, /^#\s*billing_account\s*=/m);
   assert.doesNotMatch(example, /^\s*billing_account\s*=/m);
 });
+
+test("アラートの説明が指す runbook の「アラートの表」があり、全てのアラートの名前がその表の 1 列目にある", () => {
+  const runbook = readFileSync(join(import.meta.dirname, "../../docs/runbook.md"), "utf8");
+  const src = tf("monitoring.tf");
+  assert.match(src, /「アラートの表」/);
+  const start = runbook.indexOf("\n### アラートの表\n");
+  assert.ok(start >= 0, "runbook に「アラートの表」の節が無い");
+  const section = runbook.slice(start, runbook.indexOf("\n### ", start + 1));
+  const names = [...[...logAlerts().keys()].map((k) => `vg: ${k}`), /display_name\s*=\s*"(vg: check_daily_alive の途絶)"/.exec(src)![1]];
+  for (const name of names) assert.match(section, new RegExp(`^\\| ${escape(name)} \\|`, "m"), name);
+});

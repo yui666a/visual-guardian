@@ -172,6 +172,13 @@ test("追跡していないのが YAML 以外だけなら止めず、git ls-file
   }
 });
 
+test("追跡していない設定で止まったときに案内する runbook の節がある", () => {
+  const deploy = readFileSync(join(SCRIPTS, "deploy.sh"), "utf8");
+  const runbook = readFileSync(join(SCRIPTS, "..", "docs", "runbook.md"), "utf8");
+  for (const [, name] of deploy.matchAll(/docs\/runbook\.md の「([^」]+)」/g)) assert.match(runbook, new RegExp(`^#+ ${name}$`, "m"), name);
+  assert.match(deploy, /docs\/runbook\.md の「運用する組織の複製」/);
+});
+
 test("skip-worktree か assume-unchanged の付いた設定があれば、設定を組み立てる前・ロックを取る前に、ファイルを出して止める", () => {
   for (const mode of [[], ["--config-only"], ["--infra-only"]]) {
     for (const flagged of ["S config/sites/a.yaml\n", "h config/sites/a.yaml\n", "s config/sites/a.yaml\n"]) {

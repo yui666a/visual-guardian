@@ -11,17 +11,18 @@
 
 ## 1. 端末の準備
 
-デプロイ担当の端末に、次のものを用意します。
+デプロイ担当の端末に、次のものを用意します。作業するのは、運用する組織の private な複製の clone です（6 章「運用する組織の複製」。最初の構築では、段 A の前に複製を作ります）。このリポジトリ（public）の clone からはデプロイしません（サイト設定を追跡していないので、`scripts/deploy.sh` が止まるか、サイトが 0 件で止まります）。
 
 - コマンド: `terraform`（1.16 以上 2.0 未満）、`gcloud`、`docker`（buildx を含む）、`node`（`package.json` の `engines` の版。`.ts` をそのまま実行します）、`pnpm`、`jq`
 - 依存: リポジトリのルートで `pnpm install --frozen-lockfile`
 - 認証: `gcloud auth login` と `gcloud auth application-default login`。Terraform は後者の認証情報で `vg-tf-admin` を借ります
-- git 管理外のファイル（公開リポジトリに置けないため、デプロイ担当が手元に持ちます）
+- git で追跡しないファイル（デプロイ担当が手元に持ちます）
   - `infra/terraform.tfvars`: `infra/terraform.tfvars.example` を写して値を入れます。`users_group`（画面を使う利用者のグループ）は必須で、2 名とも同じ値を書きます。書いていないと `scripts/deploy.sh` の plan が通りません（手で流す段 A・C では入力を求められます）。グループの作り方は 2 章の前提のとおりです。`alert_emails`（アラートと予算の通知の宛先。1〜5 件）と `billing_account`（予算を作る請求先アカウント。`create_project = false` でも要ります）も必須で、2 名とも同じ値を書きます。例では `alert_emails` をコメントにしてあり、`billing_account` も例の値をコメントにしてあるので、写したら外して実際の値を書きます（例の値のままだと、宛先に届かないか、予算の作成が失敗します）。宛先は個人のアドレスか、通知の受け取り専用のグループにし、`ops_group` のアドレスは使いません（グループで受けるには外部の送信元からの投稿を受け付ける設定が要り、IAM の権限を持つ運用チームのグループに外部からメールが届くようになるため）。請求先アカウントの通貨（Cloud Console の請求先アカウントの概要で見られます。段 A の後に `vg-tf-admin` に costsManager が付いてからは `gcloud billing accounts describe <id> --format='value(currencyCode)' --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` でも読めます。最初の構築で `budget` を使うのは段 C からなので、段 C の前に確かめれば間に合います）が USD でなければ、`budget` にその通貨で $50 相当を書きます（通貨が違うと予算の作成が拒まれます）。Cloud NAT を入れた環境では、費用の上限が $50 を超えるので `budget` を上げます（spec 8 章）
+- 複製で追跡するファイル（`git add -f`。このリポジトリには置きません。6 章「運用する組織の複製」）
   - `config/sites/*.yaml`: サイト設定（`example.yaml` は書式の見本で、撮影しません）
   - `config/mattermost-users.yaml`: メールから Mattermost の利用者 ID への対応表。空でも `users: {}` と書いたファイルを置きます（`vg config build` はファイルが無いと失敗します）。メールは小文字で書きます
 
-2 名のデプロイ担当の手元の設定をどう揃えるかは、issue #1 で決めます。それまでは、`scripts/deploy.sh` が出す設定の差と `terraform plan` を見て、知らない追加・変更・削除があれば止めてください。
+サイト設定と対応表は複製で追跡するので、2 名の手元で揃います。2 名の `infra/terraform.tfvars` をどう揃えるかは、issue #1 で決めます。それまでは、`terraform plan` を見て、知らない追加・変更・削除があれば止めてください。
 
 `infra/*_override.tf` は ignore していません。残っていると `scripts/deploy.sh` が止まります。
 
@@ -321,8 +322,8 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
 | コード | `scripts/deploy.sh` |
 | サイト設定・`config/mattermost-users.yaml` だけ | `scripts/deploy.sh --config-only` |
 | IAM・Terraform・`mattermost_token_version` だけ | `scripts/deploy.sh --infra-only` |
-| サイトの追加 | `scripts/deploy.sh --infra-only` で撮影ジョブとサービスアカウントを作ってから、`scripts/deploy.sh --config-only`（`--config-only` だけでは新しいサイトの撮影ジョブが無く、撮影が失敗します） |
-| サイトの削除 | 手元の `config/sites/` からそのサイトの YAML を消し、追加と逆の順に、先に `scripts/deploy.sh --config-only` で今の設定から外してから、`scripts/deploy.sh --infra-only` で撮影ジョブとサービスアカウントを消します（逆にすると、そのあいだの撮影が、撮影ジョブの無いサイトで失敗します）。コードの変更と同じデプロイに含めません（通常のデプロイは撮影ジョブを消してから設定を切り替えるので、疎通確認で止まると、設定にあるのに撮影ジョブの無いサイトが残ります） |
+| サイトの追加 | `scripts/deploy.sh --infra-only` で撮影ジョブとサービスアカウントを作ってから、`scripts/deploy.sh --config-only`（`--config-only` だけでは新しいサイトの撮影ジョブが無く、撮影が失敗します）。手順は 6 章「サイトを追加する・削除する」 |
+| サイトの削除 | 複製でそのサイトの YAML を消す PR をマージしてから、追加と逆の順に、先に `scripts/deploy.sh --config-only` で今の設定から外してから、`scripts/deploy.sh --infra-only` で撮影ジョブとサービスアカウントを消します（逆にすると、そのあいだの撮影が、撮影ジョブの無いサイトで失敗します）。コードの変更と同じデプロイに含めません（通常のデプロイは撮影ジョブを消してから設定を切り替えるので、疎通確認で止まると、設定にあるのに撮影ジョブの無いサイトが残ります）。手順は 6 章「サイトを追加する・削除する」 |
 
 毎日の見守りの時間帯（3:00〜5:00）を避けます。`--unlock` 以外は、ロックを取る前に `vg config build` で手元の設定を確かめるので、`config/mattermost-users.yaml` を含めて設定が正しいことが前提です。
 
@@ -379,6 +380,8 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
 | `Error acquiring the state lock`（Terraform） | apply の途中で端末が落ちると、Terraform の state のロックが残ります。表示された Lock ID を、ほかのデプロイ担当が動かしていないことを確かめてから、`GOOGLE_IMPERSONATE_SERVICE_ACCOUNT=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com terraform -chdir=infra force-unlock <Lock ID>` で外します（デプロイのロックとは別のものです） |
 | 古い設定の世代を消せませんでした | デプロイは終わっています。残った世代は次のデプロイが消します |
 | `terraform apply` が途中で失敗した（`Error:` の後にリソース名） | apply が済んだリソースはそのまま残り、Job と service が新しいイメージになっていることがあります（`sites/active` は前の世代のままです）。表示された理由を直してから流し直します。IAP の付与（`google_iap_web_cloud_run_service_iam_policy`）で利用者のグループが見つからないときは、グループを作り（2 章の前提）、2 名の `users_group` を確かめてから流し直します。`vg-audit` の作成が `locked` を理由に拒まれたときは、2 章の段 C のとおり PR を 2 回に分けます。P3 の変更を戻すときは、表の下の「P3 の Terraform は戻さない」に従います |
+
+複製で upstream の取り込み（merge）を revert で戻したときは、6 章「運用する組織の複製」の取り込みの注意（次の取り込みの前に、その revert を revert する）に従います。
 
 P3 の Terraform は戻さない: どの行から戻すときも、P3 の Terraform（`infra/audit.tf`、IAP の付与、capture の managed folder の付与と `removed`）は revert で戻さず、直す側で進めます。戻すと、ロックした `vg-audit` の削除で apply が止まり続け、managed folder の付与が次の apply まで消え、IAP のポリシーが消えて画面に誰も入れなくなるためです。画面や vg-ops の不具合で戻すときは、そのコードだけを戻します。
 
@@ -782,3 +785,206 @@ run daily-20261201-1（daily・prod・notified）  取り込んだイメージ s
 | 2 | 使い方の誤り（引数の誤り、範囲外の閾値） |
 
 GCS の読み取りが権限で失敗したとき（403）は、保存期間切れと区別するため、数えずに 1 で止まります。Firestore か GCS の権限の拒否（`PERMISSION_DENIED`・403）や、あるはずの run で `run … がありません` が出たときは、`--project` の値、ADC のアカウント（`gcloud auth application-default login` で選んだもの）、運用チームのグループの権限（準備の段落）を確かめます。
+
+## 6. サイトと試験運用
+
+### 運用する組織の複製
+
+このリポジトリは public なので、実際のサイト設定（顧客の名前と URL）、`config/mattermost-users.yaml`（社員のメール）、試験運用の記録を置きません。運用する組織は、このリポジトリの private な複製を作り、そこで設定を追跡してデプロイします（spec 4.1）。fork にしないのは、public なリポジトリの fork は private にできないためです（https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/working-with-forks/about-forks ）。
+
+#### 作る
+
+GitHub で空の private リポジトリを作ってから、次のコマンドで写します（https://docs.github.com/en/repositories/creating-and-managing-repositories/duplicating-a-repository ）。
+
+```sh
+git clone --bare <このリポジトリの URL> vg-upstream.git
+git -C vg-upstream.git push --mirror <複製の URL>
+rm -rf vg-upstream.git
+git clone <複製の URL> vg && cd vg
+git remote add upstream <このリポジトリの URL>
+git remote set-url --push upstream no_push
+```
+
+最後のコマンドは、複製から upstream（public）へ push できなくします。複製のブランチにはサイト設定が入っているので、誤って push すると公開の履歴に残り、取り消せないためです。
+
+`push --mirror` はリポジトリの設定を写さないので、複製で次を設定します。
+
+- 読み書きできるのは運用チームとデプロイ担当だけにする（メンバーが替わったら見直す。4 章「通知の先を替える」）
+- Pull Request のマージは「merge commit」だけを許し、squash と rebase を無効にする（下の取り込みのため）
+- Actions を有効にし、最初の CI（`.github/workflows/ci.yml`）が通ることを確かめる。サイト設定のスキーマは CI の `pnpm check:config` で確かめます
+- 組織のプランで使えるなら、main の保護（PR と CI の通過を必須にする）。使えないプランでは、レビュー済みの main だけをデプロイする運用で守ります（spec 4.1）
+
+複製で追跡するファイルは、`git add -f` で足します（`.gitignore` は書き換えません。upstream を取り込むたびに競合しないためです）。
+
+- `config/sites/<サイト id>.yaml`、`config/mattermost-users.yaml`、`config/trial-log.md`（試験運用の記録。下の「試験運用の記録」）
+- 複製だけに置くファイルは、全て `config/` の下に置きます（下の持ち出しの確認が `config/` を見るため）
+
+`scripts/deploy.sh` は、`config/` に追跡していない YAML があれば止まります（`-f` の付け忘れや古い clone に残った設定が、レビューを経ずにデプロイされないため）。
+
+#### upstream を取り込む
+
+1. 取り込む前に、取り込む範囲に新しい必須の変数と「〜を動いている環境に入れる」の節が無いかを見ます。あれば、その準備（tfvars、組織管理者への依頼）を先に済ませます。マージした後は、誰がどのモードでデプロイしても導入になるためです。
+
+   ```sh
+   git fetch upstream
+   git diff origin/main...upstream/main -- infra/variables.tf docs/runbook.md
+   ```
+
+2. 取り込みのブランチを作り、PR を出します。
+
+   ```sh
+   git switch -c sync-upstream-<日付> origin/main
+   git merge upstream/main
+   git push -u origin HEAD
+   ```
+
+3. PR は merge commit でマージします。squash すると upstream のコミットが複製の祖先にならず、次の取り込みで同じ行が何度も競合するためです。
+4. 取り込んだ変更を revert で戻したときは、次の取り込みの前に、その revert を revert します。merge を revert すると、後の取り込みで同じ変更が戻ってこないためです（https://git-scm.com/docs/git-revert ）。
+
+#### 汎用の修正を upstream に出す
+
+サイト設定に関わらない修正（コード、Terraform、文書）は upstream に出します。複製から upstream へは PR を出せないので、upstream の clone で行います。
+
+```sh
+git clone <このリポジトリの URL> vg-upstream && cd vg-upstream   # remote の origin が upstream
+git fetch origin && git switch -c fix-<名前> origin/main
+# 複製で直したコミットを使うときは、複製を remote に登録せずに取って cherry-pick する
+git fetch <複製の URL> <複製のブランチ> && git cherry-pick <コミット>
+```
+
+push の前に、次の 3 つを確かめます。どれかに当たれば push しません。
+
+```sh
+git log --merges origin/main..HEAD                                          # 空であること（merge を含めない。cherry-pick だけで作る）
+git log --full-history --name-only --format= origin/main..HEAD -- config/  # 空であること（途中のコミットも config/ に触れていない）
+git log -p origin/main..HEAD                                                # メッセージと差分に、サイト名・顧客名・実サイトの URL が無いことを目で見る
+```
+
+cherry-pick はコミットのメッセージも運ぶので、3 つ目を省きません。
+
+#### 動いている環境を複製へ移す
+
+デプロイ担当が手元に持っていたサイト設定を、複製に移します。
+
+1. 2 名とも、手元の設定が今の世代（`sites/active`）と同じことを確かめます。`scripts/deploy.sh` では確かめません（P4 以降の main では、手元に追跡していない YAML があると差を出す前に止まるため）。
+
+   ```sh
+   I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+   pnpm vg config build --out /tmp/vg-sites.json
+   A=$(gcloud storage cat gs://vg-example-123456-config/sites/active $I)
+   gcloud storage cat "gs://vg-example-123456-config/sites/$A.json" $I | jq -S . > /tmp/vg-active.json
+   jq -S . /tmp/vg-sites.json | diff - /tmp/vg-active.json && echo same
+   ```
+
+2. 差が無ければ、複製を作り（上の「作る」）、片方の担当がその設定を複製の clone に写して `git add -f` し、PR でもう 1 人が確かめてからマージします。
+3. 2 名とも、古い clone の `config/sites/*.yaml` と `config/mattermost-users.yaml` を消し、以後は複製の clone で作業します。`infra/terraform.tfvars` は新しい clone に写します。
+
+### サイトのシークレット（ロールのログインと Basic 認証）
+
+業務システムのログイン情報と Basic 認証の情報は、運用チームが Secret Manager に手で作ります（spec 6 章。Terraform とサイト設定からは作りません）。運用チームは `vgSecretEditor` で作って版を足せますが、値は読めません。
+
+- 名前は `vg-<サイト id>-` で始めます。そのサイトの撮影ジョブだけが、この接頭辞のシークレットを読めます（`infra/iam.tf`）。サイト設定にはシークレットの名前だけを書きます
+- annotation `vg-origin` に、値を送ってよい送り先の origin（例 `https://stg.biz.example.co.jp`）を書きます。撮影ジョブは、`vg-origin` がその環境の `baseUrl`・`login.url`・`login.postUrl` の origin と一致しないと、値を使わずにそのロールを「ログインの失敗」にします
+- 値は標準入力から渡し、シェルの履歴に残しません
+
+```sh
+gcloud secrets create vg-<サイト id>-<名前> --replication-policy=user-managed --locations=asia-northeast1 \
+  --set-annotations=vg-origin=<送り先の origin> --project=vg-example-123456
+read -rs T && printf '%s' "$T" | gcloud secrets versions add vg-<サイト id>-<名前> --data-file=- --project=vg-example-123456; unset T
+```
+
+撮影ジョブがどの版を読むかと、Basic 認証の値の形は、ログインの撮影（`packages/capture/src/secrets.ts`）を作る変更でこの節に足します。
+
+#### パスワードを替える
+
+撮影用アカウントのパスワードは 90 日ごとに変えます（spec 6 章）。
+
+1. 業務システムで撮影用アカウントのパスワードを変えます。
+2. 運用チームが、上の 2 つ目のコマンドで新しい版を足します。
+3. 次の撮影でログインできることを確かめてから、デプロイ担当が古い版を無効にします（運用チームの `vgSecretEditor` は無効にする権限を持ちません）。
+
+   ```sh
+   gcloud secrets versions disable <古い版の番号> --secret=vg-<サイト id>-<名前> --project=vg-example-123456 \
+     --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+   ```
+
+### サイトを追加する・削除する
+
+サイト設定の変更は、運用する組織の複製への PR で行います。PR をマージしてから手順が終わるまで、ほかの PR をマージせず、もう 1 人のデプロイ担当にデプロイを流さないよう伝えます。main を共有しているので、途中でほかのデプロイ（`--config-only` を含む）が流れると、撮影ジョブの無いサイトが設定に入るか、設定にあるのに撮影ジョブが消えるためです。
+
+#### 追加する
+
+1. ログインか Basic 認証の要るサイトなら、先に「サイトのシークレット（ロールのログインと Basic 認証）」の手順でシークレットを作ります。
+2. 複製で `config/sites/<サイト id>.yaml` を書き（`config/sites/example.yaml` が書式の見本です。spec 4.1）、`git add -f` して PR を出します。CI がスキーマを確かめ、運用チームがレビューします（設定は認証情報の送り先を決めるため）。業務システムは、本番を足す前に STG で通信を確かめます（下の「STG の通信確認」）。
+3. マージしたら、デプロイ担当が `scripts/deploy.sh --infra-only` で撮影ジョブとサービスアカウントを作り、続けて `scripts/deploy.sh --config-only` で設定を切り替えます（逆の順だと、そのあいだの撮影が撮影ジョブの無いサイトで失敗します）。
+4. 運用チームが、毎日の見守りの種類で、そのサイトを 1 回撮ります（別の種類で撮ると、その日の完了確認が `daily_overdue` を出すため。spec 7 章）。
+
+   ```sh
+   gcloud workflows execute vg-run --location=asia-northeast1 --project=vg-example-123456 \
+     --data='{"kind":"daily","siteId":"<サイト id>","env":"prod","idempotencyKey":"ops-onboard-<サイト id>-1","triggeredBy":"ops:<実行者のメール>"}'
+   ```
+
+5. 結果画面で、止めたリクエストと撮影のエラーを確かめます。
+6. 「新しいページ」を一括承認して、基準画像にします。
+
+本運用の後に足すサイトは、試験運用のあいだ `notify: false` にして、通知チャンネルに誤報を流しません。終わったら `true` に戻す PR を出します。
+
+#### 削除する
+
+1. 複製でそのサイトの YAML を消す PR を出し、マージします。
+2. マージしたらすぐ、デプロイ担当が `scripts/deploy.sh --config-only` で今の設定から外し、続けて `scripts/deploy.sh --infra-only` で撮影ジョブとサービスアカウントを消します（逆の順だと、そのあいだの撮影が撮影ジョブの無いサイトで失敗します）。コードの変更と同じデプロイに含めません（通常のデプロイは apply を先に行うので、疎通確認で止まると、設定にあるのに撮影ジョブの無いサイトが残ります）。
+3. デプロイ担当が、そのサイトのシークレットを消します。Terraform の管理外なので、消さないと残り続けるためです（運用チームの `vgSecretEditor` は削除の権限を持ちません）。一覧を出し、`vg-<サイト id>-` で始まる名前だけであることを目で確かめてから消します。接頭辞の末尾の `-` を落とすと、別のサイト（`vg-<サイト id>x-…`）のシークレットまで当たります。
+
+   ```sh
+   I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+   gcloud secrets list --project=vg-example-123456 $I --format='value(name.basename())' | grep -E '^vg-<サイト id>-'
+   gcloud secrets delete <上の一覧の名前> --quiet --project=vg-example-123456 $I   # 名前ごとに
+   ```
+
+サイト id は使い回しません。基準画像と Firestore の記録の掃除は、P7 の `scripts/delete-site.sh` で行います（それまでは残ります）。
+
+### STG の通信確認
+
+業務システムを足すときの STG の通信確認は、計画 6 章の手順で行います。
+
+### 基盤の更新とロックの解放
+
+- 基盤の更新（Playwright・Chromium・フォント）は、4 章「ベースイメージを作り直す（計画 10.3）」で行います
+- 撮影のロック（毎日の見守りや開発者のチェックが持つもの）は、4 章「`vg-run` の失敗を見る」の `kind: unlock` で外します
+- デプロイのロックは、4 章「ロックを外す」の `scripts/deploy.sh --unlock` で外します
+
+### 試験運用の記録
+
+試験運用（計画の「試験運用」）のあいだ、運用チームは毎朝、「変化あり」「新しいページ」「見つからなくなったページ」「確認できなかった」を全て見て、1 件ずつ記録します。
+
+- 置き場所は、運用する組織の複製の `config/trial-log.md`（`git add -f` で追跡します）です。サイト名とページを含むので、このリポジトリには置きません
+- 列は、日付、サイト、ページ、本物か誤報か、原因、対処です。原因と対処の分け方は、計画の「試験運用」の表に従います
+- 1 日分は 1 人が 1 つの PR にまとめます（同じ表の末尾に何人も行を足すと、毎回競合するため）
+- デプロイに使う clone では書きません。GitHub の Web の編集か、別の worktree で書きます（書きかけの変更があると `scripts/deploy.sh` が止まるため）
+- ignore や閾値を変えた設定を同期した翌朝の変化の波（下の「設定を同期したときの撮り直し」）は、誤報の件数に数えません
+
+### ページが正当に半分以上減ったとき
+
+「見つからなくなったページ」がそのサイト・環境の基準画像の 50% を超えると、取り込みはサイトマップを取得できなかったときと同じ扱いにし、そのサイトを撮れなかったことにします（spec 5.2）。サイトの作り替えや `include` の削減でページを本当に減らしたと確かめたら、縮小を受け入れて撮り直し（`ops-` のキーで 1 つのサイトを指定したときだけ受け付けます）、「見つからなくなったページ」を一括承認します（計画 9 章）。翌日からは通常の確認に戻ります。
+
+```sh
+gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-123456 \
+  --data='{"kind":"daily","env":"prod","siteId":"<サイト id>","idempotencyKey":"ops-shrink-<日付>","acceptShrink":true,"triggeredBy":"ops:<実行者のメール>"}'
+```
+
+### URL が多すぎるとき（`too_many_urls`）
+
+集めた URL が 5,000 件を超えると、撮影ジョブはそのシャードを撮らずに「確認できなかった」（理由は URL が多すぎる。`too_many_urls`）として閉じます（spec 5.2）。複製でサイト設定の `exclude` に撮らなくてよいパスを足す PR を出し、`scripts/deploy.sh --config-only` で反映します。
+
+### 設定を同期したときの撮り直し
+
+ignore や閾値を変えた設定を同期すると、基準画像は旧設定で撮ったものなので、翌朝に該当ページが一斉に「変化あり」になります。`scripts/deploy.sh --config-only` の後に、そのサイトの毎日の見守りを `ops-` のキーで撮り直し、出た変化を一括承認します。
+
+```sh
+gcloud workflows execute vg-run --location=asia-northeast1 --project=vg-example-123456 \
+  --data='{"kind":"daily","env":"prod","siteId":"<サイト id>","idempotencyKey":"ops-resync-<サイト id>-<日付>","triggeredBy":"ops:<実行者のメール>"}'
+```
+
+### `keepAllImages` を切り替える
+
+public のサイトは、試験運用のあいだ `keepAllImages: true` にし、「異常なし」の画像も残して見逃しを確かめます（spec 7 章。`dataClass: confidential` のサイトでは使えません）。複製でサイト設定を変える PR を出し、`scripts/deploy.sh --config-only` で反映します。試験運用が終わったら、`false` に戻す PR を出します。
