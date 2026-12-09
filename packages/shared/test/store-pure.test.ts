@@ -89,3 +89,13 @@ test("run の文書は、Timestamp と、保存したサイト設定をそのま
   assert.equal(parsed.startedAt.toMillis(), startedAt.getTime());
   assert.throws(() => runDocSchema.parse({ ...doc, state: "unknown" }));
 });
+
+test("「後」の run の文書は、比較元の「前」の beforeRunId を読める", () => {
+  const doc = {
+    kind: "update-after", env: "prod", siteIds: ["s1"], shards: ["s1_prod"], workflowExecution: "e1", imageDigest: "sha256:0", configHashes: { s1: "h" },
+    configSnapshot: {}, baselineUrlCount: { s1: 0 }, baselineUrlHash: { s1: "h" }, fixedTime: "2026-01-01T12:00:00+09:00",
+    startedAt: Timestamp.fromDate(startedAt), triggeredBy: "a@example.com", state: "active", beforeRunId: "ui-s1-update-before-0",
+  };
+  assert.equal(runDocSchema.parse(doc).beforeRunId, "ui-s1-update-before-0");
+  assert.throws(() => runDocSchema.parse({ ...doc, beforeRunId: 1 }));
+});

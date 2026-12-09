@@ -155,6 +155,7 @@ export const runDocSchema = z.object({
   startedAt: timestampSchema,
   completedAt: timestampSchema.optional(),
   triggeredBy: z.string(),
+  beforeRunId: z.string().optional(),
   state: runStateSchema,
   rejectReason: rejectReasonSchema.optional(),
   failReason: failReasonSchema.optional(),
