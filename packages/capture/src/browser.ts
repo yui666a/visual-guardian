@@ -186,8 +186,9 @@ export async function newContext(
     // 解析タグの一覧は、撮るページの本文の文書には当てない（/collect のような名前の固定ページを撮れるように）。iframe の文書には当てる。
     // メソッドで分けずに先に当てるのは、block に書いた第一者の計測の POST を「注意あり」の write にしないため
     const kind = !isMainDocument(request) && isTracker(url, site.block) ? "tracker" : method === "GET" || method === "HEAD" ? null : "write";
-    // 別の origin のフレーム（第三者の埋め込み）が出した POST は通さない。撮影ジョブが送り直すと、ブラウザならその要求に付けない
-    // Basic 認証の値（route.fetch が付ける）を付けて代わりに送ることになるため
+    // 別の origin の文書（第三者の埋め込み）の fetch・XHR が出した POST は通さない。撮影ジョブが送り直すと、ブラウザならその要求に
+    // 付けない Basic 認証の値（route.fetch が付ける）を付けて代わりに送ることになるため。フォームの送信で baseUrl の文書のフレームを
+    // 遷移させる POST は、遷移するフレームで判定されて通るが、応答はそのフレームに入り、送った側からは読めない
     if (kind === "write" && method === "POST" && (isLoginTarget(url) || site.allowPost.length > 0) && fromOrigin(request, baseOrigin)) {
       // ブラウザがこの要求に付けた Cookie を、判定と送信の両方に使う（spec §5.3。ページの JS が後から置いた Cookie を混ぜない）
       const sent = await request.allHeaders().then((h) => h, () => null);
