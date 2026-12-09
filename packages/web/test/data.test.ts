@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { PassThrough, Readable } from "node:stream";
 import { describe, test } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
-import type { Firestore } from "@google-cloud/firestore";
+import { Timestamp, type Firestore } from "@google-cloud/firestore";
 import { emulatorTest } from "../../shared/test/emulator.ts";
 import { cachedSites, firestoreData, gcsBlobs, loadActiveSites, streamBlobs, type ConfigBucket, type StorageLike, type Warn } from "../src/data.ts";
 import { approvalDoc, LATER, resultDoc, rid, runDoc, shardDoc, site, siteInput, summaryDoc, T0, T1 } from "./fixtures.ts";
@@ -301,4 +301,40 @@ emulatorTest("prepareOutcome は prepare の結果を読み、無ければ undef
   assert.deepEqual(await data(db).prepareOutcome("exec-1"), { runId: "ui-x", outcome: "rejected", rejectReason: "deploying", createdAt: T1 });
   assert.equal(await data(db).prepareOutcome("nothing"), undefined);
   await assert.rejects(data(db).prepareOutcome("exec-2"));
+});
+
+emulatorTest("befores はそのサイト・環境・種類の「前」を新しい順に limit 件まで読み、形の崩れた run は外して警告を出す", async (db) => {
+  const at = (h: number) => Timestamp.fromMillis(T0.toMillis() + h * 3600_000);
+  await seed(db, {
+    "runs/b1": runDoc({ kind: "update-before", startedAt: at(1) }),
+    "runs/b2": runDoc({ kind: "update-before", startedAt: at(3) }),
+    "runs/b3": runDoc({ kind: "update-before", startedAt: at(2) }),
+    "runs/stg": runDoc({ kind: "update-before", env: "stg", startedAt: at(4) }),
+    "runs/other": runDoc({ kind: "update-before", siteIds: ["biz"], startedAt: at(5) }),
+    "runs/rel": runDoc({ kind: "release-before", startedAt: at(6) }),
+    "runs/bad": { kind: "update-before", siteIds: ["corp"], env: "prod", startedAt: at(7) },
+  });
+  const w = warnings();
+  assert.deepEqual((await data(db, w.warn).befores("update-before", "corp", "prod", 10)).map((r) => r.id), ["b2", "b3", "b1"]);
+  assert.deepEqual(w.seen, ["web_malformed_doc"]);
+  // limit は外す前の件数（新しい順の bad・b2 を読み、bad を外す）
+  assert.deepEqual((await data(db).befores("update-before", "corp", "prod", 2)).map((r) => r.id), ["b2"]);
+});
+
+emulatorTest("beforeDocs は run と集計を読み、無ければ undefined、形が崩れていれば malformed", async (db) => {
+  await seed(db, { "runs/ok": runDoc({ kind: "update-before" }), "runSummaries/ok": summaryDoc(), "runs/bad": { kind: "update-before" }, "runSummaries/bad": { failedShards: "x" } });
+  const ok = await data(db).beforeDocs("ok");
+  assert.equal(typeof ok.run === "object" && ok.run.kind, "update-before");
+  assert.deepEqual(typeof ok.summary === "object" && ok.summary.failedShards, []);
+  assert.deepEqual(await data(db).beforeDocs("bad"), { run: "malformed", summary: "malformed" });
+  assert.deepEqual(await data(db).beforeDocs("none"), { run: undefined, summary: undefined });
+});
+
+emulatorTest("afterRunsOf はその「前」を比較元にした run の種類と状態を返す", async (db) => {
+  await seed(db, {
+    "runs/a1": runDoc({ kind: "update-after", beforeRunId: "b1", state: "finalized" }),
+    "runs/a2": runDoc({ kind: "update-after", beforeRunId: "b1", state: "rejected" }),
+    "runs/a3": runDoc({ kind: "update-after", beforeRunId: "b2" }),
+  });
+  assert.deepEqual((await data(db).afterRunsOf("b1")).map((r) => `${r.kind}:${r.state}`).sort(), ["update-after:finalized", "update-after:rejected"]);
 });

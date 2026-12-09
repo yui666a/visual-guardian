@@ -1,6 +1,6 @@
 import { PassThrough, pipeline, type Readable } from "node:stream";
 import { Timestamp, type DocumentSnapshot, type Firestore, type Query } from "@google-cloud/firestore";
-import { envSchema, siteSchema, viewportSchema, type SiteConfig } from "@vg/shared/config";
+import { envSchema, siteSchema, viewportSchema, type Env, type SiteConfig } from "@vg/shared/config";
 import {
   CONFIG_ACTIVE_PATH, configGenerationPath, shardId, UNCONFIRMED_REASONS, type ApprovalScope, type Decision, type ResultStatus,
 } from "@vg/shared/models";
@@ -144,7 +144,15 @@ export type WebData = Readonly<{
   sites(): Promise<readonly SiteConfig[] | undefined>;
   /** prepare の結果（`prepareOutcomes/{execId}`）。無ければ undefined */
   prepareOutcome(execId: string): Promise<PrepareOutcomeDoc | undefined>;
+  /** そのサイト・環境の「前」の run の新しい順。形の崩れた run は外して警告を出す */
+  befores(kind: "update-before" | "release-before", siteId: string, env: Env, limit: number): Promise<readonly RunRow[]>;
+  /** 組の条件を確かめるための「前」の run と集計。形が崩れていれば malformed（組の条件で before_failed・failed_shards にする） */
+  beforeDocs(runId: string): Promise<BeforeDocsView>;
+  /** その「前」を比較元にした run の種類と状態 */
+  afterRunsOf(beforeRunId: string): Promise<readonly Readonly<{ kind: string; state: string }>[]>;
 }>;
+
+export type BeforeDocsView = Readonly<{ run: RunView | "malformed" | undefined; summary: SummaryView | "malformed" | undefined }>;
 
 export type Warn = (event: string, fields: Readonly<Record<string, unknown>>) => void;
 
@@ -214,6 +222,17 @@ export function firestoreData(db: Firestore, sites: () => Promise<readonly SiteC
       });
     },
     sites,
+    befores: (kind, siteId, env, limit) =>
+      runRows(runs.where("kind", "==", kind).where("siteIds", "array-contains", siteId).where("env", "==", env).orderBy("startedAt", "desc").limit(limit), warn),
+    async beforeDocs(runId) {
+      const [runSnap, summarySnap] = await Promise.all([runs.doc(runId).get(), db.collection("runSummaries").doc(runId).get()]);
+      const lenient = <T>(schema: z.ZodType<T>, snap: DocumentSnapshot): T | "malformed" | undefined => (snap.exists ? (parseOrWarn(schema, snap, warn) ?? "malformed") : undefined);
+      return { run: lenient(runViewSchema, runSnap), summary: lenient(summaryViewSchema, summarySnap) };
+    },
+    async afterRunsOf(beforeRunId) {
+      const snap = await runs.where("beforeRunId", "==", beforeRunId).select("kind", "state").get();
+      return snap.docs.map((d) => ({ kind: String(d.get("kind")), state: String(d.get("state")) }));
+    },
     async prepareOutcome(execId) {
       const snap = await db.collection("prepareOutcomes").doc(execId).get();
       return snap.exists ? prepareOutcomeDocSchema.parse(snap.data()) : undefined;

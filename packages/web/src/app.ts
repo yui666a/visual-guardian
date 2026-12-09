@@ -22,7 +22,7 @@ import {
 import { AUDIENCE_PATTERN, IAP_JWT_HEADER, keyStoreFromEnv, verifyIap, type IapError, type IapUser } from "./iap.ts";
 import { REGION, runIdOf, WORKFLOW, workflowsLauncher, type ExecutionState, type Launcher, type LaunchInput } from "./launch.ts";
 import { APP_CSS, APP_JS } from "./static.ts";
-import { pendingPage, type Pending } from "./update-views.ts";
+import { pendingPage, updatePage, updatePairing, type BeforeEntry, type Pending } from "./update-views.ts";
 import {
   isDone, keptText, NOTICE_TEXT, notFoundPage, pendingFor, resultPage, runPage, siteStatus, topPage,
   type ImageRef, type LatestDecisions, type NoticeCode, type RejectVersions, type SiteStatus,
@@ -164,6 +164,7 @@ const messageOf = (e: unknown): string => (e instanceof Error ? e.message : Stri
 // SUCCEEDED を含めるのは、vg-run は prepare の例外の後も後始末の経路で値を返して成功で終わるため
 const ENDED: ReadonlySet<string> = new Set(["SUCCEEDED", "FAILED", "CANCELLED"]);
 const KEY_PATTERN = /^ui-[0-9a-f-]{36}$/;
+const BEFORES_LISTED = 10;
 const BEFORE_RUN_ID_PATTERN = /^[A-Za-z0-9-]{1,100}$/;
 const EMAIL_PATTERN = /^[^@\s]+@[^@\s]+$/;
 const envOf = (v: unknown): "prod" | "stg" | undefined => (v === "prod" || v === "stg" ? v : undefined);
@@ -349,6 +350,31 @@ export function createApp(deps: AppDeps): Hono<Env> {
       ...(r.images.diff === undefined ? {} : { diff: { bucket: "artifacts" as const, path: r.images.diff } }),
     };
     return page(c, resultPage({ page: p, id, result: r, images, beforeExpired: before === "expired", approvals, sites, now: deps.now(), done: c.req.query("done") }));
+  });
+
+  app.get("/sites/:siteId/update", async (c) => {
+    const siteId = c.req.param("siteId");
+    const env = envOf(c.req.query("env"));
+    const sites = await data.sites();
+    if (sites === undefined) return plain(c, 503, "サイト設定を読めませんでした。しばらくしてから開き直してください");
+    const site = sites.find((s) => s.id === siteId);
+    if (site === undefined || env === undefined || site.environments[env] === undefined) return page(c, notFoundPage(), 404);
+    const param = c.req.query("before");
+    const requested = param !== undefined && BEFORE_RUN_ID_PATTERN.test(param) ? param : undefined;
+    const now = deps.now();
+    const listed = (await data.befores("update-before", siteId, env, BEFORES_LISTED)).map((r) => r.id);
+    // 一覧の外の「前」を先頭に足すのは、「同じ『前』で撮り直す」から古い「前」を指定したときに、別の「前」を既定にしないため
+    const ids = requested !== undefined && !listed.includes(requested) ? [requested, ...listed] : listed;
+    const befores = await Promise.all(ids.map(async (id): Promise<BeforeEntry> => {
+      const docs = await data.beforeDocs(id);
+      const pairable = updatePairing(site, env, docs, now) === undefined;
+      const others = pairable ? (await data.afterRunsOf(id)).filter((r) => r.kind === "update-after" && r.state !== "rejected") : [];
+      return { id, docs, usedByOtherAfter: others.length > 0 };
+    }));
+    return page(c, updatePage({
+      site, env, befores, requested, requestedInvalid: param !== undefined && requested === undefined, retake: c.req.query("retake") === "1",
+      keys: { before: `ui-${randomUUID()}`, after: `ui-${randomUUID()}` }, now,
+    }));
   });
 
   // 応答を 303 にするのは、再読み込みで送り直さないため。送り直しても同じキーなので run は 1 つ（計画 2.3）

@@ -15,6 +15,7 @@ import {
 } from "../src/data.ts";
 import { IAP_ISSUER, IAP_JWT_HEADER } from "../src/iap.ts";
 import type { ExecutionState, Launcher } from "../src/launch.ts";
+import { configHash } from "@vg/shared/config";
 import { prepareOutcomeDocSchema } from "@vg/shared/store";
 import { approvalDoc, biz, counts, PAGE_KEY, resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1 } from "./fixtures.ts";
 
@@ -134,6 +135,26 @@ function fakeData(docs: Docs, opts: Readonly<{ failSite?: string; sites?: readon
     // 差し戻しにするのは、確認待ちに残る判断の行で、画面の数え方を変えずに履歴を出すため
     approvals: async (runId) => (reads.push(`approvals ${runId}`), [{ ...approvalViewSchema.parse(approvalDoc({ resultId: ID, at: T1, decision: "reject" })), auditId: "a1" }]),
     sites: async () => (opts.sites === null ? undefined : (opts.sites ?? [site])),
+    befores: async (kind, siteId, env, limit) => {
+      reads.push(`befores ${kind} ${siteId} ${env} ${limit}`);
+      // 本物と同じく、形の崩れた run は外す
+      return Object.entries(docs.runs).flatMap(([id, d]) => {
+        const r = runViewSchema.safeParse(d.run);
+        return r.success && r.data.kind === kind && r.data.siteIds.includes(siteId) && r.data.env === env ? [{ id, run: r.data }] : [];
+      }).sort((a, b) => b.run.startedAt.toMillis() - a.run.startedAt.toMillis()).slice(0, limit);
+    },
+    beforeDocs: async (id) => {
+      reads.push(`beforeDocs ${id}`);
+      const d = docs.runs[id];
+      if (d === undefined) return { run: undefined, summary: undefined };
+      const run = runViewSchema.safeParse(d.run);
+      const summary = d.summary === undefined ? undefined : summaryViewSchema.safeParse(d.summary);
+      return { run: run.success ? run.data : "malformed", summary: summary === undefined ? undefined : summary.success ? summary.data : "malformed" };
+    },
+    afterRunsOf: async (beforeRunId) => {
+      reads.push(`afterRunsOf ${beforeRunId}`);
+      return Object.values(docs.runs).flatMap((d) => (d.run["beforeRunId"] === beforeRunId ? [{ kind: String(d.run["kind"]), state: String(d.run["state"]) }] : []));
+    },
     prepareOutcome: async (execId) => {
       reads.push(`prepareOutcome ${execId}`);
       const o = docs.outcomes?.[execId];
@@ -816,5 +837,109 @@ describe("起動した直後（run がまだ無い）の画面", () => {
     const h = harness(withOutcome(), { executionState: stateOf(new Error("down")) });
     assert.match(await (await h.get(`/runs/${PENDING}?exec=exec-1`)).text(), /準備しています/);
     assert.ok(h.warned.includes("execution_state_failed"));
+  });
+});
+
+// ---- 更新前後チェックの画面（spec §5.1・§5.8、計画 2.3） ----
+
+describe("更新前後チェックの画面", () => {
+  const HASH = configHash(site);
+  const HOUR = 60 * 60 * 1000;
+  const at = (hoursBeforeT1: number) => Timestamp.fromMillis(T1.toMillis() - hoursBeforeT1 * HOUR);
+  /** T1 の hours 時間前に撮り始め、その 10 分後に集計済みになった corp・本番の「前」 */
+  const before = (hours: number, over: Record<string, unknown> = {}, summary: Record<string, unknown> = {}) => ({
+    run: runDoc({ kind: "update-before", configHashes: { corp: HASH }, startedAt: at(hours), completedAt: Timestamp.fromMillis(at(hours).toMillis() + 10 * 60 * 1000), triggeredBy: "dev@example.com", ...over }),
+    summary: summaryDoc(summary),
+    shards: { corp_prod: shardDoc() },
+    results: {},
+  });
+  const after = (beforeRunId: string, over: Record<string, unknown> = {}) => ({ run: runDoc({ kind: "update-after", beforeRunId, ...over }), shards: {}, results: {} });
+  const checked = (out: string) => [...out.matchAll(/value="([^"]+)" required checked/g)].map((m) => m[1]);
+  const radios = (out: string) => [...out.matchAll(/name="beforeRunId" value="([^"]+)"/g)].map((m) => m[1]);
+  const open = async (docs: Docs, query = "", dataOpts: Parameters<typeof fakeData>[1] = {}) => {
+    const res = await harness(docs, {}, dataOpts).get(`/sites/corp/update?env=prod${query}`);
+    return { res, out: await res.text() };
+  };
+
+  test("「前を撮る」と「後を撮って比べる」は、描くたびに別の ui- キーを持ち、既定は組にできる最新の「前」", async () => {
+    const docs: Docs = { runs: { b1: before(5), b2: before(2), b3: before(1, { state: "failed" }) } };
+    const { res, out } = await open(docs);
+    assert.equal(res.status, 200);
+    const keys = [...out.matchAll(/name="key" value="(ui-[0-9a-f-]{36})"/g)].map((m) => m[1]);
+    assert.equal(keys.length, 2);
+    assert.notEqual(keys[0], keys[1]);
+    assert.notEqual((await open(docs)).out.match(/name="key" value="(ui-[^"]+)"/)?.[1], keys[0]);
+    assert.deepEqual(radios(out), ["b2", "b1"]);
+    assert.deepEqual(checked(out), ["b2"]);
+    assert.match(out, /組にできません（「前」が撮影できなかった・受け付けられなかった）/);
+  });
+
+  test("組にできる「前」が無ければフォームを出さず、「更新前を撮る」から撮るよう案内する", async () => {
+    const { out } = await open({ runs: { b1: before(30), b2: before(1, {}, { failedShards: ["corp_prod"] }), b3: before(1, { configHashes: { corp: "old" } }) } });
+    assert.deepEqual(radios(out), []);
+    assert.match(out, /組にできる「前」がありません。更新の前なら「更新前を撮る」から撮ってください/);
+    assert.match(out, /組にできません（期限切れ）/);
+    assert.match(out, /組にできません（撮影できなかった部分がある）/);
+    assert.match(out, /組にできません（設定の違い）/);
+  });
+
+  test("拒否で終わっていない別の update-after に使った「前」には警告を出し、拒否の「後」と別の種類の run は数えない", async () => {
+    const docs: Docs = {
+      runs: {
+        b1: before(3), b2: before(2), b3: before(1),
+        a1: after("b1"), a2: after("b2", { state: "rejected", rejectReason: "running" }), a3: after("b3", { kind: "release-after" }),
+      },
+    };
+    const { out } = await open(docs);
+    const notices = [...out.matchAll(/value="(b\d)" required(?: checked)?>[^<]*<\/label>(<br><span class="warn">([^<]+)<\/span>)?/g)].map((m) => [m[1], m[3]]);
+    assert.deepEqual(notices, [["b3", undefined], ["b2", undefined], ["b1", "この「前」は既に別の更新の比較に使われています。間の更新で起きた変化を見逃すおそれがあります"]]);
+  });
+
+  test("撮り直し（?retake=1）では、指定した「前」にだけ撮り直しの文を出し、ほかの選択肢には通常の警告を出す", async () => {
+    const docs: Docs = { runs: { b1: before(3), b2: before(2), a1: after("b1"), a2: after("b2") } };
+    const { out } = await open(docs, "&before=b1&retake=1");
+    assert.deepEqual(checked(out), ["b1"]);
+    assert.match(out, /value="b1" required checked>[^<]*<\/label><br><span class="warn">撮り直しなら問題ありません。別の更新の後なら「更新前を撮る」から<\/span>/);
+    assert.match(out, /value="b2" required>[^<]*<\/label><br><span class="warn">この「前」は既に別の更新の比較に使われています/);
+  });
+
+  test("?before の「前」が組にできれば既定にし、組にできない・形が違えば既定を空にして満たさなかった条件を出す", async () => {
+    const docs: Docs = { runs: { b1: before(3), b2: before(2), old: before(30) } };
+    assert.deepEqual(checked((await open(docs, "&before=b1")).out), ["b1"]);
+    const expired = (await open(docs, "&before=old")).out;
+    assert.deepEqual(checked(expired), []);
+    assert.deepEqual(radios(expired), ["b2", "b1"]);
+    assert.match(expired, /指定した「前」は組にできません（満たさなかった条件: 期限切れ）/);
+    assert.match((await open(docs, "&before=a%2Fb")).out, /指定した「前」は組にできません（満たさなかった条件: 指定した「前」が無い）/);
+    assert.match((await open(docs, "&before=gone")).out, /指定した「前」は組にできません（満たさなかった条件: 指定した「前」が無い）/);
+  });
+
+  test("一覧の 10 件の外の「前」を ?before で指定すると、ID で読んで先頭の既定にする", async () => {
+    const runs: Record<string, ReturnType<typeof before>> = {};
+    for (let i = 0; i < 11; i++) runs[`b${i}`] = before(1 + i);
+    const { out } = await open({ runs }, "&before=b10");
+    assert.equal(radios(out)[0], "b10");
+    assert.equal(radios(out).length, 11);
+    assert.deepEqual(checked(out), ["b10"]);
+  });
+
+  test("形の崩れた「前」は 500 にせず、読めない行と、撮影できなかった「前」として出す", async () => {
+    const docs: Docs = { runs: { b1: before(2), bad: { run: { kind: "update-before", siteIds: ["corp"], env: "prod" }, shards: {}, results: {} } } };
+    const { res, out } = await open(docs, "&before=bad");
+    assert.equal(res.status, 200);
+    assert.match(out, /指定した「前」は組にできません（満たさなかった条件: 「前」が撮影できなかった・受け付けられなかった）/);
+    assert.match(out, /<td>bad<\/td><td colspan="4">読めませんでした<\/td>/);
+  });
+
+  test("サイト・環境が設定に無ければ 404、設定を読めなければ 503", async () => {
+    const h = harness();
+    for (const path of ["/sites/nope/update?env=prod", "/sites/corp/update", "/sites/corp/update?env=stg", "/sites/corp/update?env=dev"]) assert.equal((await h.get(path)).status, 404, path);
+    assert.equal((await harness(baseDocs, {}, { sites: null }).get("/sites/corp/update?env=prod")).status, 503);
+  });
+
+  test("トップに、サイトと環境ごとの更新前後チェックへのリンクを出す", async () => {
+    const out = await (await harness(baseDocs, {}, { sites: [site, biz] }).get("/")).text();
+    assert.match(out, /<a href="\/sites\/corp\/update\?env=prod">会社 HP（本番）<\/a>/);
+    assert.match(out, /<a href="\/sites\/biz\/update\?env=prod">業務システム（本番）<\/a>/);
   });
 });

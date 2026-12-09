@@ -14,7 +14,7 @@ type Html = ReturnType<typeof html>;
 
 // ---- 文言 ----
 
-const STATE_TEXT = {
+export const STATE_TEXT = {
   active: "撮影中",
   finalized: "集計済み",
   notified: "集計済み",
@@ -286,6 +286,10 @@ ${input.sites === undefined ? html`<p class="warn">サイト設定を読めま�
 <ul class="sites">
 ${input.statuses.map((s) => html`<li><strong>${siteName(input.sites, s.siteId)}</strong>：${s.status === undefined ? html`<span class="warn">状態を読めませんでした</span>` : statusLine(s.status)}</li>`)}
 </ul>
+${input.sites === undefined ? "" : html`<h2>更新前後チェック</h2>
+<ul class="sites">
+${input.sites.flatMap((s) => (["prod", "stg"] as const).flatMap((env) => (s.environments[env] === undefined ? [] : [html`<li><a href="/sites/${encodeURIComponent(s.id)}/update?env=${env}">${s.name}（${ENV_TEXT[env]}）</a></li>`])))}
+</ul>`}
 <h2>最近のチェック</h2>
 <table>
 <thead><tr><th>開始</th><th>種類</th><th>サイト</th><th>環境</th><th>状態</th><th>起動した人</th></tr></thead>
