@@ -557,7 +557,7 @@ const requirePng = (bytes: Buffer, path: string): PngSize => {
 };
 
 /** デコードしてよい形で、画像の上限（§5.2-4）に収まる PNG か。比較元も撮影ジョブのバイト列を写したものなので、デコードの前に確かめる */
-const decodable = (bytes: Buffer, fits: FitsLimits): boolean => {
+export const decodable = (bytes: Buffer, fits: FitsLimits): boolean => {
   const size = pngSize(bytes);
   return size !== undefined && fits(size);
 };

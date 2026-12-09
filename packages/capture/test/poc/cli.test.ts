@@ -9,6 +9,7 @@ import { BaselineKey } from "../../src/poc/baseline-key.ts";
 import type { SiteInput } from "@vg/shared/config";
 import type { PageRecord, RunResult } from "../../src/poc/result.ts";
 import { RunId } from "../../src/poc/run-id.ts";
+import { emulatorTest } from "../../../shared/test/emulator.ts";
 
 const script = fileURLToPath(new URL("../../src/poc/cli.ts", import.meta.url));
 // 手元の webhook に投稿しないよう、子プロセスに VG_ の変数を渡さない
@@ -182,9 +183,36 @@ test("run と adopt に config のオプション（--sites・--users・--out）
 });
 
 test("コマンドや引数が足りなければ、使い方を出して終了コード 2", async (t) => {
-  const r = start(await workDir(t), ["adopt"]);
-  assert.match(r.stderr, /^使い方:/);
-  assert.equal(r.status, 2);
+  for (const args of [[], ["adopt"]]) {
+    const r = start(await workDir(t), args);
+    assert.match(r.stderr, /^使い方:/, args.join(" "));
+    assert.equal(r.status, 2, args.join(" "));
+  }
+});
+
+test("rediff の引数の誤りは、rediff の使い方だけを出して終了コード 2（run・adopt・config の使い方を出さない）", async (t) => {
+  for (const args of [["rediff"], ["rediff", "--project", "vg-example-123456", "--run", "r1", "--dilate=abc"], ["rediff", "--project", "vg-example-123456", "--run", "r1", "--sites", "x"]]) {
+    const r = start(await workDir(t), args);
+    assert.match(r.stderr, /使い方: pnpm vg rediff/, args.join(" "));
+    assert.doesNotMatch(r.stderr, /pnpm vg run --site/, args.join(" "));
+    assert.equal(r.stdout, "", args.join(" "));
+    assert.equal(r.status, 2, args.join(" "));
+  }
+});
+
+test("閾値のオプションを run・adopt に付けると、rediff の表で読まずに受け付けない", async (t) => {
+  for (const args of [["run", "--site", "fx", "--dilate", "3"], ["adopt", "--site", "fx", "--min-region-px", "600"]]) {
+    const r = start(await workDir(t), args);
+    assert.notEqual(r.status, 0, args.join(" "));
+    assert.match(r.stderr, /--(dilate|min-region-px)/, args.join(" "));
+  }
+});
+
+emulatorTest("rediff は、run が無ければ理由だけを出して終了コード 1（使い方を出さない）", async () => {
+  const r = start(tmpdir(), ["rediff", "--project", "vg-example-123456", "--run", "no-such-run"]);
+  assert.match(r.stderr, /^止まりました: run no-such-run がありません$/m);
+  assert.doesNotMatch(r.stderr, /使い方/);
+  assert.equal(r.status, 1);
 });
 
 test("webhook が URL でなければ、撮る前に止まって変数の名前だけを出す", async (t) => {

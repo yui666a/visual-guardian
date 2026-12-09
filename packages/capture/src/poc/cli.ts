@@ -15,9 +15,13 @@ const USAGE = `使い方:
   pnpm vg config check [--sites <dir>] [--users <path>]
                                             サイト設定と Mattermost の対応表を検証する
   pnpm vg config build --out <path> [--sites <dir>] [--users <path>]
-                                            検証して、本番の設定（sites.json）を書く`;
+                                            検証して、本番の設定（sites.json）を書く
+  pnpm vg rediff --project <projectId> --run <runId> [--site <siteId>] [閾値のオプション]
+                                            保存済みの画像を別の閾値で比べ直す（pnpm vg rediff で詳しい使い方）`;
 
-const { positionals, values } = parseArgs({ allowPositionals: true, options: { site: { type: "string" }, run: { type: "string" }, sites: { type: "string" }, users: { type: "string" }, out: { type: "string" } } });
+// rediff の引数は rediff.ts が自分の表で読む。ここの表に混ぜると、run・adopt に渡した閾値のオプションを黙って受け付けるため
+const rediffArgs = process.argv[2] === "rediff" ? process.argv.slice(3) : undefined;
+const { positionals, values } = parseArgs({ args: rediffArgs === undefined ? process.argv.slice(2) : [], allowPositionals: true, options: { site: { type: "string" }, run: { type: "string" }, sites: { type: "string" }, users: { type: "string" }, out: { type: "string" } } });
 const [command, subcommand] = positionals;
 // run と adopt で config のオプションを黙って無視しないのは、--sites で別の置き場所を読んだつもりでも config/sites を撮るため
 const configOptionGiven = values.sites !== undefined || values.users !== undefined || values.out !== undefined;
@@ -36,7 +40,11 @@ try {
 }
 
 async function main(): Promise<void> {
-  if (command === "run" && values.site && !configOptionGiven) {
+  if (rediffArgs !== undefined) {
+    // 動的に読むのは、CI の vg config check で Firestore と GCS のライブラリまで読まないため
+    const { rediffCommand } = await import("../rediff.ts");
+    process.exitCode = await rediffCommand(rediffArgs);
+  } else if (command === "run" && values.site && !configOptionGiven) {
     const loaded = await loadSiteById(SITES_DIR, values.site);
     if (Result.isFailure(loaded)) return stop(siteErrorText(loaded.error));
     const shootable = pocSite(loaded.value);
