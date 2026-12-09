@@ -112,9 +112,10 @@ tf_env=$(env | sed -nE 's/^(TF_VAR_[^=]*|TF_CLI_ARGS[^=]*|TF_WORKSPACE|TF_DATA_D
 untracked=$(git ls-files -z --others -- config/ | tr '\0' '\n' | { LC_ALL=C grep -E '\.ya?ml$' || [[ $? == 1 ]]; })
 [[ -z $untracked ]] || die "git で追跡していない設定ファイルがあります: ${untracked//$'\n'/ }
 運用する組織の複製で git add -f して PR でレビューしてから実行してください（docs/runbook.md の「運用する組織の複製」）"
-# 同じ理由で、git status が手元の変更を出さなくなる印（skip-worktree・assume-unchanged）の付いた設定も止める
-flagged=$(git ls-files -v -- config/ | { LC_ALL=C grep -E '^([a-z]|S) ' || [[ $? == 1 ]]; })
-[[ -z $flagged ]] || die "skip-worktree か assume-unchanged の付いた設定ファイルがあります: ${flagged//$'\n'/ }
+# 同じ理由で、git status が手元の変更を出さなくなる印（skip-worktree・assume-unchanged）の付いたファイルも止める。
+# config/ に絞らないのは、infra/ や scripts/ の手元の変更もレビューを経ずに apply・ビルドされるため
+flagged=$(git ls-files -v | { LC_ALL=C grep -E '^([a-z]|S) ' || [[ $? == 1 ]]; })
+[[ -z $flagged ]] || die "skip-worktree か assume-unchanged の付いたファイルがあります: ${flagged//$'\n'/ }
 git update-index --no-skip-worktree --no-assume-unchanged で外し、変更は PR でレビューしてから実行してください"
 tmp=$(mktemp -d)
 token=

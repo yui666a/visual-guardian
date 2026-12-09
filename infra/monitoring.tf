@@ -116,7 +116,7 @@ resource "google_monitoring_alert_policy" "check_daily_absent" {
 
   # auto_close を書かないのは、止めている間に短い間隔で閉じて開き直し、メールが繰り返し届きうるため（既定は 7 日）
   alert_strategy {
-    # 省かないのは、API で作ったメトリクスのポリシーは既定で閉じたときにも通知し、1 件の途絶でメールが 2 通になるため
+    # 省かないのは、省いたときの既定が公式に書かれておらず、閉じたときにも通知すると 1 件の途絶でメールが 2 通になるため
     notification_prompts = ["OPENED"]
   }
 

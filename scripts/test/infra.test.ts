@@ -225,6 +225,26 @@ test("アラートにする event と生存の event は、コードがログを
   }
 });
 
+test("送り元を vg-ops に限る event は vg-web のコードに無く、vg-web に限る event は撮影と vg-ops のコードに無い", () => {
+  const read = (pkg: string) => {
+    const root = join(import.meta.dirname, "../../packages", pkg, "src");
+    return readdirSync(root, { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts")).map((f) => readFileSync(join(root, f), "utf8")).join("\n");
+  };
+  const code = { web: read("web"), capture: read("capture") };
+  for (const [event, from] of Object.entries(ALERT_SOURCES)) {
+    const re = new RegExp(`\\b(?:log|warn)\\(\\s*"${escape(event)}"`);
+    if (from === "ops") assert.doesNotMatch(code.web, re, event);
+    if (from === "web") assert.doesNotMatch(code.capture, re, event);
+  }
+});
+
+test("アラートにする event は、計画 4 章「監視」に全て書かれている", () => {
+  const plan = readFileSync(join(import.meta.dirname, "../../docs/implementation-plan.md"), "utf8");
+  const row = plan.split("\n").find((l) => l.startsWith("| 監視 |"));
+  assert.ok(row, "計画 4 章に「監視」の行が無い");
+  for (const event of Object.keys(ALERT_SOURCES)) assert.ok(row.includes(`\`${event}\``), event);
+});
+
 test("ログ一致のアラートは、全ての宛先に 5 分おきまで通知し、30 分で閉じ、開いたときだけ通知する。説明に外から来る値を差し込まない", () => {
   const src = tf("monitoring.tf");
   const policy = block(src, 'resource "google_monitoring_alert_policy" "log_match"');
@@ -300,7 +320,7 @@ test("alert_emails は既定を持たず null を受け付けず、1〜5 件の�
   const source = condition[1].replaceAll("\\\\", "\\");
   assert.doesNotMatch(source, /\\[sSdDwWbB]/, "JavaScript と RE2 で意味が違う文字クラスを使わない");
   const pattern = new RegExp(source);
-  for (const ok of ["a@example.com", "ops-alerts+vg@example.co.jp", "o'brien@example.com"]) assert.ok(pattern.test(ok), ok);
+  for (const ok of ["a@example.com", "ops-alerts+vg@sub.example.com", "o'brien@example.com"]) assert.ok(pattern.test(ok), ok);
   for (const ng of ["", "a@", "@example.com", "a@example", "a b@example.com", "a@example.com ", "a@example.com\u3000", "a@example.com\n"]) {
     assert.ok(!pattern.test(ng), JSON.stringify(ng));
   }
@@ -317,7 +337,7 @@ test("alert_emails は既定を持たず null を受け付けず、1〜5 件の�
   );
 });
 
-test("運用チームは、手元の ADC のクォータプロジェクトにするため serviceUsageConsumer を持つ", () => {
+test("運用チームは、手元の ADC で vg rediff を動かすときにこのプロジェクトをクォータプロジェクトにするため serviceUsageConsumer を持つ", () => {
   assert.match(tf("iam.tf"), /^\s*"roles\/serviceusage\.serviceUsageConsumer",$/m);
 });
 

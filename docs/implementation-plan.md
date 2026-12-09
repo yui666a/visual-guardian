@@ -766,7 +766,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
 
 ## 6. 業務システムを追加するときの確認（STG の通信確認）
 
-§7「業務システムの追加時の確認」を、具体的な手順にしたものです。`docs/runbook.md` の「サイトを追加する・削除する」からはこの章を指します（STG の通信確認と導入時の記録の手順はここにだけ置き、本番を足す PR の反映と本番の最初の撮影は runbook の手順で行います）。
+§7「業務システムの追加時の確認」を、具体的な手順にしたものです。`docs/runbook.md` の「サイトを追加する・削除する」からはこの章を指します（STG の通信確認と導入時の記録の手順はここにだけ置きます。本番を足す PR の反映は runbook の手順で行います）。
 
 1. **開発者**が、`include` の URL ごとに「開いただけでデータが変わらない」ことを確かめ、PR に一覧を書きます。ログアウト、ダウンロード、エクスポート、確認メールの送信、既読化の URL は入れません。
 2. **開発者**が、撮影用アカウントに関わる STG のデータを記録しておきます。たとえば、主要テーブルの `max(updated_at)`、既読フラグの件数、操作ログの件数です。
@@ -786,8 +786,8 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
    - **許可した GET**: `/read`、`/mark`、`/logout`、`/export`、`?action=` のように、状態を変えそうなものが無いか。
    - **第一者ドメインの計測**: あれば、サイト設定の `block`（`hosts` か `paths`）に足します。
 5. **開発者**が、手順 2 と同じ項目をもう一度記録し、差を確かめます。許してよいのは、最終ログイン日時のような変化だけです。
-6. PR のチェックリストに、両者が結果を書きます。その後、本番を `environments` に足す別の PR を出します。
-7. 本番の最初の撮影は、毎日の見守りの種類で、そのサイトを指定して撮ります（`gcloud workflows execute vg-run --location=asia-northeast1 --project=vg-example-123456 --data='{"kind":"daily","siteId":"biz","env":"prod","idempotencyKey":"ops-onboard-biz-1","triggeredBy":"ops:<実行者のメール>"}'`）。別の種類で撮ると、その日の完了確認が `daily_overdue` を出すためです。撮影したら、手順 4 をもう一度行ってから、「新しいページ」を一括承認します。
+6. 本番を `environments` に足す別の PR を出し、そのチェックリストに両者が結果を書きます（STG だけの PR は、撮影ジョブを作るためにマージ済みのため）。
+7. 本番を足す PR を runbook「サイトを追加する・削除する」の手順で反映したら、本番の最初の撮影は、毎日の見守りの種類で、そのサイトを指定して撮ります（`gcloud workflows execute vg-run --location=asia-northeast1 --project=vg-example-123456 --data='{"kind":"daily","siteId":"biz","env":"prod","idempotencyKey":"ops-onboard-biz-1","triggeredBy":"ops:<実行者のメール>"}'`）。別の種類で撮ると、その日の完了確認が `daily_overdue` を出すためです。撮影したら、手順 4 をもう一度行ってから、「新しいページ」を一括承認します。
 8. 本番デプロイの判定を使う前に、次の順に行います（§7）。
    1. 画面の「リリース前チェック」でサイトを選び、「本番に出した」に、その時点の本番の commit SHA を入れて押します。記録が 0 件のサイト（`deploymentGuards` に `latestDeploymentId` が無いサイト）では、導入時の記録として受け付けられます（2.5）。
    2. その後で、最初のリリース前チェック（「デプロイ前を撮る」）を始めます。導入時の記録より前に完了したチェックは、区切りより前になるので判定の条件 4 の対象に入りません。
@@ -900,7 +900,7 @@ GCP の認証を持ちません（`id-token: write` を付けない）。外部�
 
 デプロイ担当は、PR のレビューを経てマージされた main を手元に取り、`ci.yml` が通っていることを確かめてから実行します。スクリプトは `vg-tf-admin` を impersonate して（`gcloud --impersonate-service-account`、Terraform の provider の `impersonate_service_account`）、次を順に行います。
 
-1. 作業ツリーが main の最新と一致し、未コミットの変更が無いことを確かめる（違えば止める）。`config/` に追跡していない YAML（`git add -f` の付け忘れや、古い clone に残った設定）と、skip-worktree・assume-unchanged の印の付いた設定があっても止める。レビューを経ない設定がデプロイされないため
+1. 作業ツリーが main の最新と一致し、未コミットの変更が無いことを確かめる（違えば止める）。`config/` に追跡していない YAML（`git add -f` の付け忘れや、古い clone に残った設定）と、skip-worktree・assume-unchanged の印の付いたファイル（設定に限らない）があっても止める。レビューを経ない設定がデプロイされないため
 2. デプロイごとに UUID を作り、Firestore の `systemLocks/deploy` をトランザクションで取る（`token` に UUID。別のロックがあれば、持ち主と取得時刻を表示して止める）。ロックに期限は無い（§5.5）。以後、prepare は新しい run を `deploying` で拒否する。スクリプトは終わりに（失敗しても `trap` で）、`token` が一致するときだけロックを消す。端末が落ちるなどで外れ損ねたら、デプロイ担当が `scripts/deploy.sh --unlock` で、持ち主と取得時刻を確かめてから消す。ロックを取ってから次の確認をするので、確認の後に新しい run が始まることはない（§5.5）。その上で Firestore を読み、`state: active` の run と、組の条件を満たす `release-before` と `update-before`（`finalized`・`notified`、`completedAt` から 24 時間以内、`failedShards` が空、`release-before` は `deployed_since_before` に当たらないもの）が無いことを確かめる。1 つの「前」は何度でも使えるので、組になったかどうかは問わない。デプロイでダイジェストや設定が変わると、その「前」はもう「後」の比較元に使えなくなりうるためである。どの「前」が影響を受けるかは割り出さず、一覧を出して止めるだけにする（`--force` で続けられる確認なので、判断はデプロイ担当に任せる）。あれば一覧を表示して止める。一覧には、撮った人（`triggeredBy`）と、その「前」を `beforeRunId` に持つ最新の「後」の有無と状態を出す。デプロイ担当が `--force` の前に、誰に確かめればよいかを判断できるようにするためである。一覧は `runs` を種類と `completedAt` の範囲で引き（既存のインデックス）、「最新の『後』」は `beforeRunId ==` の等価だけで引いて並べ替えはコードで行う（複合インデックスは要らない）。`--force` を付けると、一覧を表示したうえで続ける（§7）
 3. capture と web のイメージをビルドし、Artifact Registry に push してダイジェストを得る
 4. `vg config build` で `config/sites/*.yaml` と `config/mattermost-users.yaml` を検証して 1 つの `sites.json`（対応表は `mattermostUsers`）を作り、`gs://<p>-config/sites/<世代>.json` として新しい名前で置く（世代はデプロイの UUID）。この時点では、`sites/active` はまだ前の世代を指している
