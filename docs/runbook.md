@@ -369,7 +369,7 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
 | 実行中の run が終わらない（`--infra-only`） | 60 分待っても終わらない run を確かめます（運用チームの `vg-run` の `unlock`） |
 | `--config-only` で、今のイメージの `vg-ops` が `--self-check` に失敗した | イメージは変えていません。今動いている版そのものが壊れているので、直した版をマージして `scripts/deploy.sh` を実行します |
 | `terraform apply` が vg-web（`google_cloud_run_v2_service.web`）の更新で失敗し、vg-web のリビジョンのログに `VG_IAP_AUDIENCE は … の形で指定してください` | vg-web の Cloud Run に IAP の audience（`/projects/<番号>/locations/asia-northeast1/services/vg-web`）が渡っていません。Terraform の vg-web の `VG_IAP_AUDIENCE`（`infra/run.tf`）を確かめます。ログは `gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="vg-web"' --limit=20 --freshness=1d --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で見ます。全ての Job（`google_cloud_run_v2_job.jobs`）は vg-ops に渡す vg-web の URL（`VG_WEB_URL`）を参照して vg-web の後に更新されるので、前のイメージのまま残ります。vg-web は前のリビジョンが応答を続け、`sites/active` も前の世代のままです。vg-web にも Job にも依存しないリソース（`vg-run` の Workflow、IAM など）は新しくなっていることがあるので、次の毎日の見守り（3:00）までに、直した版をマージするか main でその変更を revert して、`scripts/deploy.sh` を実行し直します。P3 の変更を戻すときは、表の下の「P3 の Terraform は戻さない」に従います。疎通確認で Ready でないと出たとき（apply は済んでいる）は下の行に従います |
-| vg-web が Ready でない、`vg-ops --self-check` が失敗した（通常のデプロイ） | apply は済んでいて、Job と service はもう新しいイメージで動いています（`sites/active` だけが前の世代のままです）。次の毎日の見守り（3:00）までに、main でその変更を revert するか直した版をマージして、`scripts/deploy.sh` を実行し直します（`--infra-only` は今のイメージ、つまり失敗した版のまま apply するので、戻すのには使えません）。P3 の変更を戻すときは、表の下の「P3 の Terraform は戻さない」に従います |
+| vg-web が Ready でない、`vg-ops --self-check` が失敗した（通常のデプロイ） | apply は済んでいて、Job と service はもう新しいイメージで動いています（`sites/active` だけが前の世代のままです）。次の毎日の見守り（3:00）までに、main でその変更を revert するか直した版をマージして（upstream の取り込みの merge を戻すときは `git revert -m 1 <merge のコミット>` か GitHub の Revert）、`scripts/deploy.sh` を実行し直します（`--infra-only` は今のイメージ、つまり失敗した版のまま apply するので、戻すのには使えません）。P3 の変更を戻すときは、表の下の「P3 の Terraform は戻さない」に従います |
 | ロックが残りました | 下の「ロックを外す」 |
 | デプロイのロックが外されています・別の人が取り直しています | 誰かが `--unlock` しました。`sites/active` は前の世代のままです（通常のデプロイで apply の後なら、Job と service はもう新しいイメージです）。ロックの持ち主に確かめてから、`scripts/deploy.sh` を流し直します |
 | 切り替えは済んでいます。ロックが自分のものと確かめられないので、古い世代の削除だけを飛ばしました | デプロイは終わっています（終了コードは 0）。残った世代は次のデプロイが消します |
@@ -381,7 +381,7 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
 | 古い設定の世代を消せませんでした | デプロイは終わっています。残った世代は次のデプロイが消します |
 | `terraform apply` が途中で失敗した（`Error:` の後にリソース名） | apply が済んだリソースはそのまま残り、Job と service が新しいイメージになっていることがあります（`sites/active` は前の世代のままです）。表示された理由を直してから流し直します。IAP の付与（`google_iap_web_cloud_run_service_iam_policy`）で利用者のグループが見つからないときは、グループを作り（2 章の前提）、2 名の `users_group` を確かめてから流し直します。`vg-audit` の作成が `locked` を理由に拒まれたときは、2 章の段 C のとおり PR を 2 回に分けます。P3 の変更を戻すときは、表の下の「P3 の Terraform は戻さない」に従います |
 
-複製で upstream の取り込み（merge）を revert で戻したときは、6 章「運用する組織の複製」の取り込みの注意（次の取り込みのブランチで、merge の前にその revert を revert する）に従います。
+複製で upstream の取り込み（merge）を revert で戻したときは、6 章「運用する組織の複製」の取り込みの注意（upstream で直った後の取り込みのブランチで、merge の前にその revert を revert する）に従います。
 
 P3 の Terraform は戻さない: どの行から戻すときも、P3 の Terraform（`infra/audit.tf`、IAP の付与、capture の managed folder の付与と `removed`）は revert で戻さず、直す側で進めます。戻すと、ロックした `vg-audit` の削除で apply が止まり続け、managed folder の付与が次の apply まで消え、IAP のポリシーが消えて画面に誰も入れなくなるためです。画面や vg-ops の不具合で戻すときは、そのコードだけを戻します。
 
@@ -839,22 +839,25 @@ gh を使う端末では、あわせて `gh repo set-default <複製のオーナ
    - 新しい必須の変数と「〜を動いている環境に入れる」の節が無いか。あれば、その準備（tfvars、組織管理者への依頼）を先に済ませます。マージした後は、誰がどのモードでデプロイしても導入になるためです
    - CI と依存（`.github/`、全ての `package.json`、`pnpm-workspace.yaml`、`pnpm-lock.yaml`、`.npmrc`、`.pnpmfile.cjs`。pnpm が install のときに読む・実行するもの）に知らない変更が無いか。取り込みの PR の CI は、サイト設定と対応表の入った複製で動き、マージの後はデプロイ担当の端末で `pnpm install` するためです。知らない変更があれば、取り込まずに upstream で確かめます
 
+   - 戻した取り込みがあるときは、upstream でその変更が直っているか（手順 4）
+
    ```sh
    git fetch origin && git fetch upstream
-   git diff origin/main...upstream/main -- infra/variables.tf docs/runbook.md .github/ ':(glob)**/package.json' pnpm-workspace.yaml pnpm-lock.yaml .npmrc .pnpmfile.cjs
+   git diff origin/main...upstream/main -- infra/variables.tf docs/runbook.md
+   git diff --name-only origin/main...upstream/main | grep -E '^(\.github/|pnpm-|\.npmrc$|\.pnpmfile\.cjs$)|(^|/)package\.json$'   # 出たファイルは git diff で中身を読む
    ```
 
 2. 取り込みのブランチを作り、PR を出します。
 
    ```sh
    git switch -c sync-upstream-<日付> origin/main
-   git revert <revert のコミット>   # 戻した取り込みがあるときだけ（手順 4）
+   git revert <revert のコミット>   # 戻した取り込みがあり、upstream で直っているときだけ（手順 4）
    git merge upstream/main
    git push -u origin HEAD
    ```
 
 3. PR は merge commit でマージします。squash すると upstream のコミットが複製の祖先にならず、次の取り込みで同じ行が何度も競合するためです。
-4. 取り込んだ変更を revert で戻したときは、upstream で直っていることを確かめてから、次の取り込みのブランチで、`git merge upstream/main` の前にその revert を revert します（直っていなければ取り込みを待ちます。単独の PR で先に戻すと、直っていない変更がそのまま main に戻るため）。merge を revert したままだと、後の取り込みで同じ変更が戻ってこないためです（https://git-scm.com/docs/git-revert ）。
+4. 取り込んだ変更を revert で戻したときは、upstream で直った後の取り込みのブランチで、`git merge upstream/main` の前にその revert を revert します（単独の PR で先に戻すと、直っていない変更がそのまま main に戻るため）。直る前の取り込みでは revert を残したまま merge します（戻した変更はもう祖先にあるので戻ってきません）。merge を revert したままだと、後の取り込みで同じ変更が戻ってこないためです（https://git-scm.com/docs/git-revert ）。
 
 #### 汎用の修正を upstream に出す
 
@@ -942,7 +945,7 @@ gcloud secrets update vg-<サイト id>-<環境>-<用途> --update-annotations=v
 
 1. ログインか Basic 認証の要るサイトなら、先に「サイトのシークレット（ロールのログインと Basic 認証）」の手順でシークレットを作ります。
 2. 複製で `config/sites/<サイト id>.yaml` を書き（`config/sites/example.yaml` が書式の見本です。spec 4.1）、`git add -f` して PR を出します。CI がスキーマを確かめ、運用チームがレビューします（設定は認証情報の送り先を決めるため）。本運用の後に足すサイトは、試験運用のあいだ `notify: false` で書き、終わる日を運用チームの非公開の予定に入れます（戻し忘れると、そのサイトの変化が通知チャンネルに出ず、何も届かないことを正常と取り違えるため）。
-   - 業務システムは、まず `environments` に `stg` だけを書き、計画 6 章の手順 1 の一覧をこの PR に書きます。手順 3 まで進め、手順 4〜6 の代わりに下の「STG の通信確認」（計画 6 章）を行います。確かめ終わったら、本番のシークレットを作ってから（手順 1）本番を足す PR を出し、マージした後は `scripts/deploy.sh --config-only` で反映して（撮影ジョブとサービスアカウントは手順 3 で作ってあるため）、手順 4〜6 を行います。この `--config-only` にも手順 3 の時刻の注意が当てはまります。STG の「前」が 24 時間以内なら `scripts/deploy.sh` の確認の一覧に出るので、一覧を確かめて `--force` で続けます（計画 6 章の手順 3）
+   - 業務システムは、まず `environments` に `stg` だけを書き、計画 6 章の手順 1 の一覧をこの PR に書きます。手順 3 まで進め、手順 4〜6 の代わりに下の「STG の通信確認」（計画 6 章の手順 2〜5）を行います。確かめ終わったら、本番のシークレットを作ってから（手順 1）本番を足す PR を出し、STG の確認の結果をその PR に書きます（計画 6 章の手順 6。STG だけの PR はマージ済みのため）。その PR をマージした後は `scripts/deploy.sh --config-only` で反映して（撮影ジョブとサービスアカウントは手順 3 で作ってあるため）、手順 4〜6 を行います。この `--config-only` にも手順 3 の時刻の注意が当てはまります。STG の「前」が 24 時間以内なら `scripts/deploy.sh` の確認の一覧に出るので、一覧を確かめて `--force` で続けます（計画 6 章の手順 3）。手順 6 の後に、計画 6 章の手順 8（導入時の記録）を行います
 3. マージしたら、デプロイ担当が `scripts/deploy.sh --infra-only` で撮影ジョブとサービスアカウントを作り、続けて `scripts/deploy.sh --config-only` で設定を切り替えます（逆の順だと、そのあいだの撮影が撮影ジョブの無いサイトで失敗します）。手順 3・4 は、手順 4 の撮影が 17:00 の完了確認までに集計まで終わる時刻に行います（間に合わないと、その日の 17:00 の回が `daily_overdue` を出すため）。17:00 を過ぎて手順 3 を終えたときは、手順 4 を省いて翌朝 3:00 の毎日の見守りに任せてもかまいません。
 4. 運用チームが、毎日の見守りの種類で、そのサイトを 1 回撮ります（別の種類で撮ると、その日の完了確認が `daily_overdue` を出すため。spec 7 章）。
 
