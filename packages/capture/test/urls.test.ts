@@ -304,9 +304,25 @@ test("withBasicAuth は、別の origin の要求には Authorization を付け�
 test("fetchVersion は、2xx の本文をそのまま返し、Basic 認証は同じ origin にだけ付けて、リダイレクトを追わない", async () => {
   const sha = "0123456789abcdef0123456789abcdef01234567";
   const { fetcher, seen } = authRecorder({ [BASE + "version.txt"]: () => new Response(` ${sha}\n`) });
-  const got = await fetchVersion(BASE + "version.txt", withBasicAuth(fetcher, new URL(BASE).origin, CREDS));
+  const got = await fetchVersion(BASE + "version.txt", fetcher, { origin: new URL(BASE).origin, credentials: CREDS });
   assert.deepEqual(got, Result.succeed(` ${sha}\n`));
+  await fetchVersion("https://evil.example.com/version.txt", fetcher, { origin: new URL(BASE).origin, credentials: CREDS });
+  assert.deepEqual(seen.map((s) => [s.url, s.authorization, s.redirect]), [
+    [BASE + "version.txt", BASIC, "manual"], ["https://evil.example.com/version.txt", null, "manual"],
+  ]);
+});
+
+test("withBasicAuth は、書き方の違う origin でも同じ origin として扱い、値を付けた要求はリダイレクトを追わせない", async () => {
+  const { fetcher, seen } = authRecorder({});
+  await withBasicAuth(fetcher, "https://www.example.co.jp:443/", CREDS)(BASE + "x", { redirect: "follow" });
   assert.deepEqual(seen.map((s) => [s.authorization, s.redirect]), [[BASIC, "manual"]]);
+});
+
+test("fetchVersion は、本文の無い 2xx に空の文字列を返し、本文を読む途中の失敗は network にする", async () => {
+  const empty = authRecorder({ [BASE + "v"]: () => new Response(null, { status: 204 }) });
+  assert.deepEqual(await fetchVersion(BASE + "v", empty.fetcher), Result.succeed(""));
+  const broken = authRecorder({ [BASE + "v"]: () => new Response(new ReadableStream({ pull: (c) => c.error(new Error("reset")) })) });
+  assert.deepEqual(await fetchVersion(BASE + "v", broken.fetcher), Result.fail({ kind: "network" }));
 });
 
 test("fetchVersion は、3xx・4xx・5xx・通信の失敗・4KiB を超える本文を失敗にし、本文を切って返さない", async () => {

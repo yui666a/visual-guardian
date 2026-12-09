@@ -119,13 +119,17 @@ export function parseSitemap(xml: string): { kind: "sitemapindex" | "urlset"; lo
 
 async function readCapped(res: Response, maxBytes: number): Promise<string | null> {
   if (!res.body) return "";
+  const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
-  for await (const chunk of res.body) {
-    size += chunk.byteLength;
-    // for await を抜けると、反復子の return() が本文を取り消す
-    if (size > maxBytes) return null;
-    chunks.push(chunk);
+  for (let next = await reader.read(); !next.done; next = await reader.read()) {
+    size += next.value.byteLength;
+    if (size > maxBytes) {
+      // 取り消しの完了は待たない。tee された本文などでは、他の読み手が終わるまで解決しないため
+      void reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(next.value);
   }
   return Buffer.concat(chunks).toString("utf8");
 }
@@ -192,21 +196,25 @@ export const V1_COLLECT: CollectMode = {
 };
 
 /**
- * Basic 認証の値を、origin への要求にだけ付ける fetcher にする（spec §6）。呼び出し側がリダイレクトを追わない（redirect: "manual"）ので、
- * 別の origin への転送先には送られない
+ * Basic 認証の値を、origin への要求にだけ付ける fetcher にする（spec §6）。値を付けた要求はリダイレクトを追わせない
+ * （呼び出し側の指定に頼ると、書き忘れたときに別の origin への転送先へ値が届きうるため）
  */
 export function withBasicAuth(fetcher: Fetcher, origin: string, credentials: Credentials): Fetcher {
   const value = `Basic ${Buffer.from(`${credentials.username}:${credentials.password}`, "utf8").toString("base64")}`;
+  const bound = new URL(origin).origin;
   return (url, init) => {
-    if (URL.parse(url)?.origin !== origin) return fetcher(url, init);
+    if (URL.parse(url)?.origin !== bound) return fetcher(url, init);
     const headers = new Headers(init.headers);
     headers.set("authorization", value);
-    return fetcher(url, { ...init, headers });
+    return fetcher(url, { ...init, headers, redirect: "manual" });
   };
 }
 
-// versionUrl は 40 桁の SHA を返す（spec §5.1）。HTML のエラーページなどを丸ごと読まないため、小さく切る
+// versionUrl は 40 桁の SHA を返す（spec §5.1）。HTML のエラーページなどを丸ごと読まないため、4KiB までしか読まない
 const MAX_VERSION_BYTES = 4 * 1024;
+const VERSION_TIMEOUT_MS = 30_000;
+
+export type BasicAuth = Readonly<{ origin: string; credentials: Credentials }>;
 
 export type VersionFailure = Readonly<{ kind: "http_status"; status: number } | { kind: "network" | "too_large" }>;
 
@@ -214,10 +222,11 @@ export type VersionFailure = Readonly<{ kind: "http_status"; status: number } | 
  * versionUrl の本文を、そのまま返す（値の形は呼び出し側が releaseVersion で確かめる）。リダイレクトは追わず、3xx は失敗にする
  * （別の origin への転送で Basic 認証の値を送らないため。spec §5.2-1）。4KiB を超える本文は、切って返さずに失敗にする
  */
-export async function fetchVersion(url: string, fetcher: Fetcher = fetch): Result.ResultAsync<string, VersionFailure> {
+export async function fetchVersion(url: string, fetcher: Fetcher, basicAuth?: BasicAuth): Result.ResultAsync<string, VersionFailure> {
+  const send = basicAuth ? withBasicAuth(fetcher, basicAuth.origin, basicAuth.credentials) : fetcher;
   let res: Response;
   try {
-    res = await fetcher(url, { redirect: "manual", signal: AbortSignal.timeout(SITEMAP_TIMEOUT_MS), headers: { "user-agent": USER_AGENT_TAG } });
+    res = await send(url, { redirect: "manual", signal: AbortSignal.timeout(VERSION_TIMEOUT_MS), headers: { "user-agent": USER_AGENT_TAG } });
   } catch {
     return Result.fail({ kind: "network" });
   }
