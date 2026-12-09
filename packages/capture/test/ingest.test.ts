@@ -1241,6 +1241,13 @@ async function rediffOk(db: Firestore, h: Harness, argv: readonly string[] = [])
   assert.ok(Result.isSuccess(r), JSON.stringify(r));
   return r.value;
 }
+/** IHDR の直後に長さ 0 の gAMA を差し込んだ PNG。形の検査は通り、pngjs が Buffer の範囲外を読んで code 付きの RangeError を投げる */
+const withEmptyGama = (png: Buffer): Buffer => {
+  const at = 8 + 25;
+  const chunk = Buffer.alloc(12);
+  chunk.write("gAMA", 4, "latin1");
+  return Buffer.concat([png.subarray(0, at), chunk, png.subarray(at)]);
+};
 /** 取り込みの読み取りの記録を消す（比べ直しが読んだものだけを見るため） */
 const clearReads = (h: Harness) => {
   h.artifacts.reads.clear();
@@ -1340,7 +1347,7 @@ emulatorTest("update-after の changed は取り込みが写した比較元（im
 emulatorTest("比べ直せないページは止めずに理由ごとに数え（残していない撮影画像・消えた画像・消えた古い版・上限を超えるか読めない画像・形の崩れた文書）、比べ直しの対象でない status の文書は数えない", async (db) => {
   await seed(db, { siteOver: { keepAllImages: true } });
   const h = harness(db);
-  const paths = ["/noshot", "/gone-base", "/nover", "/b-gone", "/b-junk", "/b-header", "/b-big", "/b-ok"];
+  const paths = ["/noshot", "/gone-base", "/nover", "/b-gone", "/b-junk", "/b-header", "/b-big", "/b-gama", "/b-ok"];
   for (const p of paths) putBase(h, await seedBaseline(db, "s1", p), solidPng(100, 300));
   putJson(h.capture, manifestPathOf("s1"), okManifest("s1", paths));
   for (const p of paths) putShot(h, "s1", p, p.startsWith("/b-") ? markedPng(100, 300) : solidPng(100, 300));
@@ -1353,13 +1360,14 @@ emulatorTest("比べ直せないページは止めずに理由ごとに数え（
   h.artifacts.objects.set(artifact("s1", "/b-junk", "base"), { bytes: Buffer.from("not a png") });
   h.artifacts.objects.set(artifact("s1", "/b-header", "base"), { bytes: headerOnlyPng(100, 300) });
   h.artifacts.objects.set(artifact("s1", "/b-big", "base"), { bytes: Buffer.alloc(IMAGE_MAX_BYTES + 1) });
+  h.artifacts.objects.set(artifact("s1", "/b-gama", "base"), { bytes: withEmptyGama(solidPng(100, 300)) });
   await results.doc("s1_prod_new-bad-id").set({ siteId: "s1", status: "new" });
   await results.doc("s1_prod_bad-id").set({ url: "https://s1.example.com/x", siteId: "s1", status: "changed", images: {} });
   await results.doc(idOf("s1", "/no-images")).set({ url: "https://s1.example.com/no-images", siteId: "s1", status: "changed", images: {} });
   await results.doc(idOf("s1", "/odd-path")).set({ url: "https://s1.example.com/odd-path", siteId: "s1", status: "changed", images: { shot: "$(touch x).png", base: artifact("s1", "/b-ok", "base") } });
   const before = await written(db, h);
   const site = (await rediffOk(db, h)).sites[0]!;
-  assert.deepEqual(site.skipped, { no_shot: 1, baseline_missing: 1, malformed: 4, artifact_missing: 1, unreadable_image: 3 });
+  assert.deepEqual(site.skipped, { no_shot: 1, baseline_missing: 1, malformed: 4, artifact_missing: 1, unreadable_image: 4 });
   assert.equal(site.same, 1);
   assert.deepEqual(site.flips, []);
   assert.deepEqual(await written(db, h), before);
