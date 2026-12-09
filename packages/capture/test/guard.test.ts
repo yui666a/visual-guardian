@@ -194,8 +194,10 @@ test("許した POST には、ブラウザが付けた Cookie（HttpOnly のセ�
 test("判定の後にページの JS が同じ名前の Cookie を置いても、その Cookie を付けたフォームはサーバーに届かない", async () => {
   const sends = [0, 1, 5].map((ms) => `{ const p = fetch("/ajax", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "action=search" }).catch(() => {});
 setTimeout(() => { document.cookie = "action=delete; path=/"; }, ${ms}); await p; document.cookie = "action=; path=/; max-age=0"; }`).join("\n");
-  const { got } = await during(sends);
+  const { got, entries } = await during(sends);
   assert.ok(got.every((g) => !(g.cookie ?? "").includes("action=delete")), JSON.stringify(got));
+  // 止めた要求でも上の確かめは通るので、許したものがサーバーに届いていることも確かめる
+  assert.equal(got.length, entries.filter((e) => e.decision === "allowed" && e.reason === "allow_post").length);
 });
 
 test("許した POST の送信が接続の失敗で終わると、ページには失敗として返し、処理を落とさない", async () => {

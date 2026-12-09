@@ -5,8 +5,16 @@ import { z } from "zod";
 
 /** ログイン情報と Basic 認証のシークレットの値（spec §6） */
 export type Credentials = Readonly<{ username: string; password: string }>;
-/** 値も例外の文も持たない（JSON.parse や API の例外の文には、値の一部が載りうるため） */
-export type SecretFailure = Readonly<{ kind: "origin_mismatch" | "unreadable" | "invalid_value"; name: string }>;
+/**
+ * 値も例外の文も持たない（JSON.parse や API の例外の文には、値の一部が載りうるため）。code は読めなかったときの gRPC の数値のコード
+ * （権限が無い 7、無い 5 など）で、GCP で最初に失敗したときに原因を絞るために残す
+ */
+export type SecretFailure = Readonly<{ kind: "origin_mismatch" | "invalid_value"; name: string } | { kind: "unreadable"; name: string; code?: number }>;
+
+const unreadableFrom = (name: string, e: unknown): Result.Result<never, SecretFailure> => {
+  const code = typeof e === "object" && e !== null && "code" in e && typeof e.code === "number" ? e.code : undefined;
+  return Result.fail({ kind: "unreadable", name, ...(code === undefined ? {} : { code }) });
+};
 
 /** origins は、値を送ってよい origin の全て。annotation vg-origin がその全てに一致したときだけ値を返す */
 export type SecretSource = Readonly<{ read(name: string, origins: readonly string[]): Result.ResultAsync<Credentials, SecretFailure> }>;
@@ -50,16 +58,16 @@ export function secretManagerSource(api: SecretManagerApi, project: string): Sec
       let annotations: Readonly<Record<string, string>> | null | undefined;
       try {
         [{ annotations }] = await api.getSecret({ name: secret });
-      } catch {
-        return unreadable;
+      } catch (e) {
+        return unreadableFrom(name, e);
       }
       if (!boundTo(annotations?.[VG_ORIGIN], origins)) return Result.fail({ kind: "origin_mismatch", name });
       let data: Uint8Array | string | null | undefined;
       try {
         const [version] = await api.accessSecretVersion({ name: `${secret}/versions/latest` });
         data = version.payload?.data;
-      } catch {
-        return unreadable;
+      } catch (e) {
+        return unreadableFrom(name, e);
       }
       if (data === null || data === undefined) return Result.fail({ kind: "invalid_value", name });
       return parseValue(name, typeof data === "string" ? Buffer.from(data, "utf8") : data);

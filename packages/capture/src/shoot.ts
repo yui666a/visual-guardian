@@ -34,6 +34,7 @@ const IMAGE_WAIT_MS = 10_000;
 const SCROLL_PAUSE_MS = 300;
 const SCROLL_STEP_MAX_MS = 3_000;
 const MAX_RETRIES = 2;
+const PAGE_CLOSE_LIMIT_MS = 10_000;
 const MAX_IGNORE_CANDIDATES = 50;
 
 /** ページの JS に止められうる処理の、Node 側の期限。テストで短くする。settleMs を渡さなければ、ページの高さの上限から決める（settleLimitMs）。 */
@@ -362,16 +363,23 @@ async function shootWithRetries(
         // origin を持たない URL（ブラウザが落ちた後の about:blank など）では見ない。落ちたことを「移動した」と取り違えないため
         const now = URL.parse(page.url());
         const left = log.leftOrigin.has(page) || (now !== null && now.origin !== "null" && now.origin !== new URL(site.baseUrl).origin);
-        if (Result.isFailure(visited) && !left) {
+        // 開いた後のログイン切れの判定の後で、ページの JS がログインのページへ移すこともある。ログインの画面を結果にしないため、
+        // 撮っている途中（文書が入れ替わって落ちる）か撮り終えた時点で URL がログインのページなら、ログイン切れにする
+        const backToLogin = !left && limits.loginCheck !== undefined && onLoginUrl(page, limits.loginCheck);
+        if (Result.isFailure(visited) && !left && !backToLogin) {
           fail(visited.error);
           continue attempts;
         }
         const raw = Result.isSuccess(visited) ? visited.value : undefined;
+        // 別のドメインへの移動を先に見る。移ろうとして止めた後の画面では、ログイン切れの判定も外れるため
+        if (left) {
+          return { ...base, kind: "unconfirmed", reason: "off_origin", ...(raw ? { httpStatus: raw.httpStatus } : {}), finalUrl: page.url(), shots: n - 1, ...records() };
+        }
         if (raw?.kind === "skipped") {
           return { ...base, kind: "unconfirmed", reason: raw.reason, httpStatus: raw.httpStatus, finalUrl: raw.finalUrl, shots: n - 1, ...records() };
         }
-        if (left || raw === undefined) {
-          return { ...base, kind: "unconfirmed", reason: "off_origin", ...(raw ? { httpStatus: raw.httpStatus } : {}), finalUrl: page.url(), shots: n - 1, ...records() };
+        if (backToLogin || raw === undefined) {
+          return { ...base, kind: "unconfirmed", reason: "logged_out", ...(raw ? { httpStatus: raw.httpStatus } : {}), finalUrl: page.url(), shots: n - 1, ...records() };
         }
         const got = toCapture(raw, site.threshold.maxHeightPx[viewport]);
         // 開き直して確かめないのは、基準画像と同じに写った時点で、揺れる場所があっても「異常なし」と決まるため
@@ -393,8 +401,9 @@ async function shootWithRetries(
       }
       throw new Error("unreachable");
     } finally {
-      // window.open で開かれたページも閉じる（残すと JS が動き続け、その通信が次のページの記録に混ざる）
-      for (const other of context.pages()) await other.close().catch(() => {});
+      // window.open で開かれたページも閉じる（残すと JS が動き続け、その通信が次のページの記録に混ざる）。
+      // 上限を付けるのは、撮影の途中でページの JS が同じ origin のリダイレクトへ移っていると、close が締め切りまで返らないことがあるため（実測）
+      for (const other of context.pages()) await withTimeout(other.close(), PAGE_CLOSE_LIMIT_MS, "ページを閉じる処理").catch(() => {});
     }
   }
   if (!lastFailure) throw new Error("unreachable");
@@ -733,7 +742,7 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
     const name = env.basicAuthSecret;
     const read = a.secrets ? await a.secrets.read(name, [new URL(env.baseUrl).origin]) : Result.fail({ kind: "unreadable" as const, name });
     if (Result.isFailure(read)) {
-      a.log("basic_auth_failed", { severity: "ERROR", secret: name, kind: read.error.kind });
+      a.log("basic_auth_failed", { severity: "ERROR", secret: name, kind: read.error.kind, ...("code" in read.error ? { code: read.error.code } : {}) });
       return Result.fail({ kind: "basic_auth_failed", message: `Basic 認証のシークレット ${name} を使えません（${read.error.kind}）` });
     }
     credentials = read.value;
@@ -796,7 +805,7 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
     const origins = [site.baseUrl, login.login.url, login.login.postUrl ?? login.login.url].map((u) => new URL(u, site.baseUrl).origin);
     const name = secretName(login.secret, input.env);
     const read = a.secrets ? await a.secrets.read(name, origins) : Result.fail({ kind: "unreadable" as const, name });
-    if (Result.isFailure(read)) a.log("login_failed", { severity: "ERROR", role: login.id, kind: read.error.kind });
+    if (Result.isFailure(read)) a.log("login_failed", { severity: "ERROR", role: login.id, kind: read.error.kind, ...("code" in read.error ? { code: read.error.code } : {}) });
     const state: RoleState = Result.isSuccess(read) ? { credentials: read.value, failed: false, loggedOutInRow: 0 } : { failed: true, loggedOutInRow: 0 };
     roles.set(login.id, state);
     return state;
@@ -849,6 +858,9 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
           }
           // 書き込みに間に合わない時刻からは、本番へログインし直さない。撮れなかったのは締め切りのためなので、このページはタイムアウトにする
           if (tooLateToWrite()) return "deadline";
+          // セッションが生きたままログインのページを開くと、ログイン済みの利用者を追い出す業務システム（Devise・Laravel など）では
+          // フォームが出ずにログインの失敗になる。ナビを持たないページで、セッションが有効でもログインし直すことがあるため
+          await c.context.clearCookies().catch(() => {});
           if (!(await signIn(v))) return "login_failed";
           const again = await shootPage(c.context, c.log, site, v, url, undefined, options);
           if (again.kind === "unconfirmed" && again.reason === "logged_out") {
@@ -859,6 +871,8 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
           }
           return again;
         };
+        // 最初のログインを締め切りと競わせないのは、書き込みに間に合う時刻に始めたログインの時間切れの上限（LOGIN_TIMEOUTS で約 330 秒）と、
+        // その後の requests.ndjson と manifest.json の書き込みの上限の和が、締め切りの後の余白（TASK_MARGIN_MS）に収まるため
         if (!(await Promise.all(unit.viewports.map(signIn))).every(Boolean)) {
           markUnit(unit, 0, "login_failed");
           continue;

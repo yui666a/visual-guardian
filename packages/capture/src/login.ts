@@ -18,17 +18,27 @@ export const successSelector = (role: Role, viewport: Viewport): string => {
  * 入力欄がログインのページの文書（メインフレーム）にあり、パスワードの欄が input[type=password] で、フォームの送信先（action を書いた
  * フォームなら）がログインの送信先と同じ origin とパスか。設定のセレクタで、パスワードを別の欄や別の送信先へ向けさせないため（spec §6）
  */
-async function acceptsCredentials(page: Page, username: ElementHandle, password: ElementHandle, postUrl: URL): Promise<boolean> {
+async function acceptsCredentials(page: Page, username: ElementHandle, password: ElementHandle, loginUrl: URL, postUrl: URL): Promise<boolean> {
   const main = page.mainFrame();
   if ((await username.ownerFrame()) !== main || (await password.ownerFrame()) !== main) return false;
-  return password.evaluate((el, post) => {
-    if (!(el instanceof HTMLInputElement) || el.type !== "password") return false;
+  // 要素の文書がログインのページか。要素を取る直前の URL の確認と、要素を取るあいだに遷移した文書の要素を取り違えないため
+  return password.evaluate((el, [other, login, post]) => {
+    const onLogin = (e: Element) => e.ownerDocument.location.origin === new URL(login).origin && e.ownerDocument.location.pathname === new URL(login).pathname;
+    if (!(el instanceof HTMLInputElement) || el.type !== "password" || !onLogin(el) || !(other instanceof Element) || !onLogin(other)) return false;
     const form = el.form;
     if (!form?.hasAttribute("action")) return true;
     const action = new URL(form.action);
     const target = new URL(post);
     return action.origin === target.origin && action.pathname === target.pathname;
-  }, postUrl.href);
+  }, [username, loginUrl.href, postUrl.href] as const);
+}
+
+/** ms を過ぎたら TimeoutError で失敗する（ページの JS がメインスレッドを止めると、要素の評価が返らないため） */
+function within<T>(work: Promise<T>, ms: number): Promise<T> {
+  work.catch(() => {});
+  let timer: NodeJS.Timeout | undefined;
+  const expired = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new errors.TimeoutError("ログインの入力欄の確かめが終わりませんでした")), ms); });
+  return Promise.race([work, expired]).finally(() => clearTimeout(timer));
 }
 
 export type LoginTimeouts = Readonly<{ pageMs: number; stepMs: number }>;
@@ -61,7 +71,7 @@ export async function logIn(
     // ページの URL を確かめても、別の origin の iframe の欄に入力しうるため。要素は文書に結び付くので、確かめた後に遷移されても別の文書には入力しない
     const username = await page.locator(role.login.username).first().elementHandle({ timeout: timeouts.stepMs });
     const password = await page.locator(role.login.password).first().elementHandle({ timeout: timeouts.stepMs });
-    if (!(await acceptsCredentials(page, username, password, postUrl))) return "login_form_rejected";
+    if (!(await within(acceptsCredentials(page, username, password, loginUrl, postUrl), timeouts.stepMs))) return "login_form_rejected";
     await username.fill(credentials.username, { timeout: timeouts.stepMs });
     await password.fill(credentials.password, { timeout: timeouts.stepMs });
     if (!onLoginPage()) return "login_page_moved";

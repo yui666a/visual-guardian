@@ -228,7 +228,9 @@ export async function rejectsBasicAuth(url: string, fetcher: Fetcher): Promise<b
   try {
     const res = await fetcher(url, { redirect: "manual", signal: AbortSignal.timeout(VERSION_TIMEOUT_MS), headers: { "user-agent": USER_AGENT_TAG } });
     void res.body?.cancel().catch(() => {});
-    return res.status === 401 && /(?:^|,)\s*basic(?:\s|,|$)/i.test(res.headers.get("www-authenticate") ?? "");
+    // 引用符の中（realm="a, basic b" など）を challenge の区切りと読まないよう、先に quoted-string を消す
+    const challenges = (res.headers.get("www-authenticate") ?? "").replace(/"(?:[^"\\]|\\.)*"/g, '""');
+    return res.status === 401 && /(?:^|,)\s*basic(?:\s|,|$)/i.test(challenges);
   } catch {
     return false;
   }

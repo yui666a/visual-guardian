@@ -55,6 +55,19 @@ test("vg-origin が送り先の全ての origin に一致すれば、最新の�
   }
 });
 
+test("vg-origin の書き方（ホストの大文字、既定のポート、末尾の /）が違っても、同じ origin なら値を返す", async () => {
+  const { api } = fakeApi({ annotations: { "vg-origin": "https://STG.biz.example.com:443/" }, data: json(VALUE) });
+  assert.deepEqual(await secretManagerSource(api, "p").read("vg-biz-stg-admin", [ORIGIN]), Result.succeed(VALUE));
+});
+
+test("読めなかったときは、gRPC の数値のコードがあれば失敗に残す（例外の文は残さない）", async () => {
+  const api: SecretManagerApi = {
+    getSecret: async () => { throw Object.assign(new Error(`PERMISSION_DENIED ${JSON.stringify(VALUE)}`), { code: 7 }); },
+    accessSecretVersion: async () => [{}],
+  };
+  assert.deepEqual(await secretManagerSource(api, "p").read("vg-biz-stg-admin", [ORIGIN]), Result.fail({ kind: "unreadable", name: "vg-biz-stg-admin", code: 7 }));
+});
+
 test("Secret Manager では、annotation を読んでから、最新の版の値を読む", async () => {
   const { api, calls } = fakeApi({ annotations: { "vg-origin": ORIGIN }, data: json(VALUE) });
   await secretManagerSource(api, "p").read("vg-biz-stg-admin", [ORIGIN]);

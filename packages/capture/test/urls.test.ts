@@ -350,6 +350,7 @@ test("rejectsBasicAuth は、Basic の challenge（大文字小文字を区別�
     ["アプリ自身の 401（Basic 以外）", () => new Response("login", { status: 401, headers: { "www-authenticate": 'FormBased realm="app"' } }), false],
     ["challenge の無い 401", () => new Response(null, { status: 401 }), false],
     ["名前に basic を含む別のスキーム", () => new Response(null, { status: 401, headers: { "www-authenticate": 'BasicPlus realm="x"' } }), false],
+    ["引用符の中のカンマと basic", () => new Response(null, { status: 401, headers: { "www-authenticate": 'Bearer realm="a, basic b"' } }), false],
     ["302", () => new Response(null, { status: 302, headers: { location: "https://evil.example.com/" } }), false],
     ["通信の失敗", () => new Error("ECONNRESET"), false],
   ];

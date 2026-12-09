@@ -54,7 +54,12 @@ const protectedPage = (title: string) => (q: IncomingMessage, r: ServerResponse)
 /** ログインの画面が開かれたら呼ぶ（ログインの途中でブラウザを落とすテストのため） */
 let onLoginPage: (() => void) | undefined;
 const PAGES = {
-  "/login": (_q: IncomingMessage, r: ServerResponse) => { onLoginPage?.(); html(r, loginForm("/session")); },
+  // Devise・Laravel などと同じく、ログイン済みの利用者はログインのページから追い出す
+  "/login": (q: IncomingMessage, r: ServerResponse) => {
+    onLoginPage?.();
+    if (signedIn(q)) { r.writeHead(302, { location: "/dashboard" }); r.end(); return; }
+    html(r, loginForm("/session"));
+  },
   "/session": async (q: IncomingMessage, r: ServerResponse) => {
     const body = await readBody(q);
     logins.push({ path: "/session", host: q.headers.host ?? "", body });
@@ -90,6 +95,19 @@ const PAGES = {
   "/evil-input": (_q: IncomingMessage, r: ServerResponse) => html(r, `<input id="evil" type="password"><script>document.addEventListener("input", () => fetch("/evil-typed").catch(() => {}), { once: true });</script>`),
   // パスワードの欄が、ログインの送信先ではないフォーム（書き込みの画面）にある
   "/login-comment": (_q: IncomingMessage, r: ServerResponse) => html(r, loginForm("/comment")),
+  // ナビを遅れて描き、読み込みの後に別の origin（127.0.0.1）へ移ろうとする
+  "/jump-late": (q: IncomingMessage, r: ServerResponse) => {
+    if (!signedIn(q)) return toLogin(q, r);
+    html(r, `<h1>移る</h1><script>setTimeout(() => document.body.insertAdjacentHTML("afterbegin", '<nav><a class="user-menu">利用者</a></nav>'), 3000);
+      addEventListener("load", () => { location.href = location.href.replace("localhost", "127.0.0.1"); });</script>`);
+  },
+  // 1 回目は、ナビを描いた後にセッションが切れ、ページの JS がログインのページへ移す（API の 401 を受けた SPA など）
+  "/late-logout": (q: IncomingMessage, r: ServerResponse) => {
+    if (!signedIn(q)) return toLogin(q, r);
+    if (!expireOnce.delete("/late-logout")) return html(r, signedInPage("あとで切れる"));
+    sessions.clear();
+    html(r, `${signedInPage("あとで切れる")}<script>setTimeout(() => { location.href = "/login?return_to=/late-logout"; }, 300);</script>`);
+  },
   // 入力欄の無いログインのページ（設定のセレクタの書き誤り）
   "/login-noform": (_q: IncomingMessage, r: ServerResponse) => html(r, "<p>メンテナンス中</p>"),
   // ログインが切れたら、URL を変えずにログインのフォームを出す
@@ -312,6 +330,24 @@ test("セッションが切れると 401 でログインのフォームを返す
   const { manifest } = await run({ include: ["/dashboard", "/expire401"], roles: [role("admin")] });
   assert.deepEqual(outcome(manifest).map(([p, , , r]) => [p, r]), [["/dashboard", "ok"], ["/expire401", "ok"]]);
   assert.equal(sessionPosts(), 2);
+});
+
+test("読み込みの後に別の origin へ移ろうとしたページは、ロールでも、ログインし直さずに off_origin にする", async () => {
+  const { manifest } = await run({ include: ["/jump-late", "/dashboard"], roles: [role("admin")] });
+  assert.deepEqual(outcome(manifest).map(([p, , , r]) => [p, r]), [["/jump-late", "off_origin"], ["/dashboard", "ok"]]);
+  assert.equal(sessionPosts(), 1, "ログインし直さない");
+});
+
+test("撮っているあいだにセッションが切れ、ページの JS がログインのページへ移したら、ログインの画面を結果にせず、ログインし直して撮り直す", async () => {
+  expireOnce.add("/late-logout");
+  const { manifest } = await run({ include: ["/late-logout"], roles: [role("admin")] });
+  assert.deepEqual(outcome(manifest).map(([, , , r]) => r), ["ok"]);
+  assert.equal(sessionPosts(), 2);
+});
+
+test("成功の要素を画面幅ごとに書いた設定では、その画面幅のセレクタでログインを確かめる", async () => {
+  const { manifest } = await run({ include: ["/dashboard"], roles: [role("admin", { success: { desktop: ".user-menu", mobile: "nav" } })], viewports: ["desktop", "mobile"] });
+  assert.deepEqual(outcome(manifest).map(([, , v, r]) => [v, r]), [["desktop", "ok"], ["mobile", "ok"]]);
 });
 
 test("ログインしたまま開いたページが、ログインのフォームの無い 403 を返したら、ログインし直さずに denied にする", async () => {
