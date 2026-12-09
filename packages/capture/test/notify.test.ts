@@ -341,6 +341,12 @@ test("比べずに撮るだけの種類（release-before・update-before）は�
   assert.equal(msg({ runId: "ui-x", run: rel, summary: summary({ corp: counts({ captured: 30 }) }), shards: { corp_stg: ok }, audience: "person" }), "リリース前チェック（デプロイ前）：撮り終えました\nrun: ui-x");
 });
 
+test("update-before の組にできるかには、集計済みになった時刻から 24 時間の有効期限（JST）を添える", () => {
+  const r = run({ kind: "update-before", env: "stg", configSnapshot: { corp: site("会社HP") } });
+  const out = msg({ runId: "ui-x", run: r, summary: summary({ corp: counts({ captured: 3 }) }), shards: { corp_stg: ok }, audience: "person", completedAt: new Date("2026-12-07T03:30:00Z") });
+  assert.match(out ?? "", /\n「後」と組にできます（有効期限: 2026-12-08 12:30）\n/);
+});
+
 test("update-before の撮影に失敗したシャードがあれば、「この撮影は使えません。更新せずに撮り直してください」を出す", () => {
   const r = run({ kind: "update-before", env: "stg", configSnapshot: { corp: site("会社HP") } });
   const out = msg({ runId: "ui-x", run: r, summary: { ...summary({ corp: counts({ captured: 3 }) }), failedShards: ["corp_stg"] }, shards: { corp_stg: { status: "failed" } }, audience: "person" });

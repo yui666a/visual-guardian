@@ -269,12 +269,16 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
     const read = await (async () => {
       const summary = summaryViewSchema.parse((await db.collection("runSummaries").doc(runId).get()).data());
       // 持ち越しと通知の画像は ingest が毎日の見守りにしか作らないので、ほかの種類では読み取りの失敗で完了の投稿を遅らせないよう読まない
-      return { summary, shards: await readShards(runId, run.shards), changes: run.kind === "daily" ? await readChanges(runId) : [] };
+      // finalize の前に読んだ run には completedAt が無いので、「前」の有効期限のために読み直す（読めなければ期限を出さない）
+      const completedAt = run.completedAt ?? (run.kind === "update-before" ? await readRun(runId).then((r) => r?.completedAt, () => undefined) : undefined);
+      return { summary, completedAt, shards: await readShards(runId, run.shards), changes: run.kind === "daily" ? await readChanges(runId) : [] };
     })().catch((e: unknown) => {
       throw new Error(`集計の文書を読めません: ${messageOf(e)}`);
     });
     const counted = { run: viewOf(run), shards: read.shards, audience, changes: read.changes };
-    const message = summaryMessage({ runId, ...counted, summary: read.summary, startedAt: run.startedAt.toDate(), webOrigin: ctx.webOrigin });
+    const message = summaryMessage({
+      runId, ...counted, summary: read.summary, startedAt: run.startedAt.toDate(), ...(read.completedAt === undefined ? {} : { completedAt: read.completedAt.toDate() }), webOrigin: ctx.webOrigin,
+    });
     if (message === undefined) return;
     if (ctx.webOrigin === undefined) log("web_url_unset", { severity: "WARNING", runId });
     await (audience === "channel" ? notifier.postChannel(message, await readNotifyImages(notifyImages(counted))) : notifier.postTo(run.triggeredBy, message));

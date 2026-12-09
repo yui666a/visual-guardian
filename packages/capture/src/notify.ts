@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { Env } from "@vg/shared/config";
 import { plainText } from "@vg/shared/mattermost";
 import { RUN_KIND_NAMES, shardId, type FailedCondition, type RejectReason, type RunKind } from "@vg/shared/models";
-import { FAILED_CONDITION_TEXT } from "@vg/shared/release";
+import { BEFORE_VALID_MS, FAILED_CONDITION_TEXT } from "@vg/shared/release";
 
 // クライアントを capture に置かないのは、vg-web も迂回の投稿と記録の後の DM で使うため（計画 2.5）
 export {
@@ -151,6 +151,8 @@ export function summaryMessage(input: Readonly<{
   audience: Audience;
   changes: readonly ChangeView[];
   startedAt: Date;
+  /** 集計済みになった時刻（「前」の有効期限を出すため。読めなければ期限を出さない） */
+  completedAt?: Date;
   webOrigin: string | undefined;
 }>): string | undefined {
   const { runId, run, summary, shards, audience } = input;
@@ -182,8 +184,10 @@ export function summaryMessage(input: Readonly<{
   const footer = [...(input.webOrigin === undefined ? [] : [`結果: ${input.webOrigin}/runs/${runId}`]), `run: ${runId}`].join("\n");
 
   if (BEFORE_KINDS.has(run.kind)) {
-    // 組にできるかを update-before だけに出すのは、release-before は撮った後の本番の記録も条件になり、集計の時点では決まらないため（releasecheck の画面と投稿で出す）
-    const pairLine = run.kind === "update-before" ? [summary.failedShards.length === 0 ? "「後」と組にできます" : "この撮影は使えません。更新せずに撮り直してください"] : [];
+    // release-before に出さないのは、組にできるかに最新の本番デプロイの記録（guard）の読み取りが要り、リリース前チェックの投稿として別に作るため。
+    // 期限を添えるのは、送り直しの投稿が期限の後に届いても「組にできる」とだけ読まれないため
+    const expiry = input.completedAt === undefined ? "" : `（有効期限: ${jstMinute(new Date(input.completedAt.getTime() + BEFORE_VALID_MS))}）`;
+    const pairLine = run.kind === "update-before" ? [summary.failedShards.length === 0 ? `「後」と組にできます${expiry}` : "この撮影は使えません。更新せずに撮り直してください"] : [];
     return [`${heading}：撮り終えました`, ...pairLine, ...countLine("確認できなかったページ", sum.unconfirmed), ...loginLines, ...failureLines, ...infoLines, footer].join("\n");
   }
   const decisionLines = [
