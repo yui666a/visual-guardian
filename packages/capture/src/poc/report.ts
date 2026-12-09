@@ -15,6 +15,7 @@ const REASON_LABEL: Record<UnconfirmedReason, string> = {
   too_tall: "ページが長すぎるため、途中までしか撮れませんでした",
   too_large: "画像が大きすぎるため、途中までしか撮れませんでした",
   error: "読み込めませんでした",
+  logged_out: "ログインしている画面を確かめられませんでした",
 };
 
 export function escapeHtml(s: string): string {

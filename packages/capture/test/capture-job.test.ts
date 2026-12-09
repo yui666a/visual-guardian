@@ -227,7 +227,6 @@ test("撮らずに終える条件では、何も書かずに理由を返す", as
     ["runId が引数と違う", { config: { runId: "daily-20260101-2" } }, {}, "run_mismatch"],
     ["実行名にパスの区切り", {}, { execution: "../x" }, "run_mismatch"],
     ["別のサイトの config.json", { site: { id: "other" } }, {}, "site_mismatch"],
-    ["ログインのあるサイト", { site: { roles: [{ id: "admin", label: "a", secret: "vg-t-{env}-admin", login: { url: "/login", username: "#u", password: "#p", submit: "button", success: "nav" } }] } }, {}, "unsupported"],
     ["リリース前チェックの「前」", { config: { kind: "release-before" } }, {}, "unsupported"],
     ["リリース前チェックの「後」", { config: { kind: "release-after" } }, {}, "unsupported"],
     ["versionHeader のある環境", stg({ versionHeader: "X-V" }), {}, "unsupported"],

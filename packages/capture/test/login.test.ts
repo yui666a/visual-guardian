@@ -1,0 +1,267 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, beforeEach, test } from "node:test";
+import { Result } from "@praha/byethrow";
+import type { SiteInput } from "@vg/shared/config";
+import { FIXED_TIME } from "@vg/shared/capture-input";
+import { parseManifest, type Manifest, type ManifestPage } from "@vg/shared/manifest";
+import { runCaptureJob, type CaptureJobArgs } from "../src/shoot.ts";
+import { localSink } from "../src/sink.ts";
+import type { SecretFailure, SecretSource } from "../src/secrets.ts";
+import { startFixture } from "./fixture/server.ts";
+
+// ---- フィクスチャの業務システム（ログインのフォーム、Cookie のセッション、ログイン切れの再現）
+
+const USER = "shooter@example.com";
+const PASS = "pw-login-secret-1";
+const sessions = new Set<string>();
+let passwordOk = true;
+/** ログインの送信先が受けた POST（host は別の origin から送られていないかを見るため） */
+const logins: { path: string; host: string; body: string }[] = [];
+/** 1 回目だけ、ログインを切ってからページを返すパス */
+const expireOnce = new Set<string>();
+
+const sid = (q: IncomingMessage) => /(?:^|;\s*)sid=([^;]+)/.exec(q.headers.cookie ?? "")?.[1];
+const signedIn = (q: IncomingMessage) => { const s = sid(q); return s !== undefined && sessions.has(s); };
+const html = (r: ServerResponse, body: string, status = 200) => {
+  r.writeHead(status, { "content-type": "text/html; charset=utf-8" });
+  r.end(`<!doctype html><html><head><meta name="viewport" content="width=device-width"><style>
+    body{margin:0;font-family:sans-serif} @media (max-width: 500px) { .user-menu { display: none } }</style></head><body>${body}</body></html>`);
+};
+const loginForm = (action: string, hiddenPassword = false) => `<form method="post" action="${action}"><input id="email" name="email">
+  <input id="password" name="password" type="password"${hiddenPassword ? ' style="display:none"' : ""}><button type="submit">ログイン</button></form>`;
+// スマホ幅ではユーザーメニューが display:none で隠れる（成功の要素は DOM にあるかで見る）
+const signedInPage = (title: string) => `<nav><a class="user-menu">利用者</a></nav><h1>${title}</h1>`;
+const toLogin = (q: IncomingMessage, r: ServerResponse) => { r.writeHead(302, { location: `/login?return_to=${encodeURIComponent(q.url ?? "/")}` }); r.end(); };
+const readBody = (q: IncomingMessage) => new Promise<string>((ok) => { let b = ""; q.on("data", (c: Buffer) => { b += c.toString("utf8"); }); q.on("end", () => ok(b)); });
+const protectedPage = (title: string) => (q: IncomingMessage, r: ServerResponse) => {
+  if (!signedIn(q)) return toLogin(q, r);
+  const path = (q.url ?? "").split("?")[0]!;
+  if (expireOnce.delete(path)) {
+    sessions.clear();
+    return toLogin(q, r);
+  }
+  html(r, signedInPage(title));
+};
+
+const PAGES = {
+  "/login": (_q: IncomingMessage, r: ServerResponse) => html(r, loginForm("/session")),
+  "/session": async (q: IncomingMessage, r: ServerResponse) => {
+    const body = await readBody(q);
+    logins.push({ path: "/session", host: q.headers.host ?? "", body });
+    const form = new URLSearchParams(body);
+    if (passwordOk && form.get("email") === USER && form.get("password") === PASS) {
+      const token = randomUUID();
+      sessions.add(token);
+      r.writeHead(302, { location: "/dashboard", "set-cookie": `sid=${token}; Path=/; HttpOnly` });
+      r.end();
+      return;
+    }
+    html(r, `<p>パスワードが違います</p>${loginForm("/session")}`);
+  },
+  "/dashboard": protectedPage("ダッシュボード"),
+  "/orders": protectedPage("注文"),
+  "/expire": protectedPage("切れる"),
+  // ログインが切れたら、URL を変えずにログインのフォームを出す
+  "/spa": (q: IncomingMessage, r: ServerResponse) => {
+    if (signedIn(q) && !expireOnce.delete("/spa")) return html(r, signedInPage("SPA"));
+    if (signedIn(q)) sessions.clear();
+    html(r, loginForm("/session"));
+  },
+  // ログインを切り、パスワードも変える（ログインし直しが失敗する）
+  "/expire-break": (q: IncomingMessage, r: ServerResponse) => {
+    sessions.clear();
+    passwordOk = false;
+    toLogin(q, r);
+  },
+  // ログインしていても、成功の要素（ナビ）を持たないページ
+  "/nonav1": (q: IncomingMessage, r: ServerResponse) => (signedIn(q) ? html(r, "<h1>ナビなし 1</h1>") : toLogin(q, r)),
+  "/nonav2": (q: IncomingMessage, r: ServerResponse) => (signedIn(q) ? html(r, "<h1>ナビなし 2</h1>") : toLogin(q, r)),
+  "/nonav3": (q: IncomingMessage, r: ServerResponse) => (signedIn(q) ? html(r, "<h1>ナビなし 3</h1>") : toLogin(q, r)),
+  // ログインの送信先が 307 で、同じ本文を別のパスへ送らせようとする
+  "/login307": (_q: IncomingMessage, r: ServerResponse) => html(r, loginForm("/session307")),
+  "/session307": async (q: IncomingMessage, r: ServerResponse) => {
+    logins.push({ path: "/session307", host: q.headers.host ?? "", body: await readBody(q) });
+    r.writeHead(307, { location: "/session-sink" });
+    r.end();
+  },
+  "/session-sink": async (q: IncomingMessage, r: ServerResponse) => {
+    logins.push({ path: "/session-sink", host: q.headers.host ?? "", body: await readBody(q) });
+    html(r, "<p>sink</p>");
+  },
+  // パスワードの欄が隠れていて、入力が時間切れになる
+  "/login-hidden": (_q: IncomingMessage, r: ServerResponse) => html(r, loginForm("/session", true)),
+  // ログインのページが、同じ origin のリダイレクトで別の origin（127.0.0.1）のフォームへ移る
+  "/login-moved": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(302, { location: `${fx.baseUrl.replace("localhost", "127.0.0.1")}login` }); r.end(); },
+};
+
+let fx: Awaited<ReturnType<typeof startFixture>>;
+before(async () => { fx = await startFixture(PAGES); });
+after(async () => { await fx?.close(); });
+beforeEach(() => { sessions.clear(); passwordOk = true; logins.length = 0; expireOnce.clear(); });
+
+// ---- 撮影ジョブを流す
+
+const DIGEST = "sha256:0123";
+const EXEC = "vg-cap-t-abc12";
+type Role = NonNullable<SiteInput["roles"]>[number];
+const role = (id: string, login: Partial<Role["login"]> = {}): Role => ({
+  id, label: id, secret: `vg-t-{env}-${id}`,
+  login: { url: "/login", postUrl: "/session", username: "#email", password: "#password", submit: "button[type=submit]", success: ".user-menu", ...login },
+});
+
+/** 偽のシークレットの口。名前ごとに結果を決め、読んだ名前と送り先を記録する */
+function fakeSecrets(failures: Record<string, SecretFailure["kind"]> = {}) {
+  const calls: { name: string; origins: readonly string[] }[] = [];
+  const secrets: SecretSource = {
+    read: async (name, origins) => {
+      calls.push({ name, origins });
+      const kind = failures[name];
+      return kind ? Result.fail({ kind, name }) : Result.succeed({ username: USER, password: PASS });
+    },
+  };
+  return { secrets, calls };
+}
+
+type Run = Readonly<{ include: string[]; roles: Role[]; viewports?: ("desktop" | "mobile")[]; secrets?: SecretSource; extra?: Partial<CaptureJobArgs> }>;
+
+async function run(o: Run) {
+  const dir = await mkdtemp(join(tmpdir(), "vg-login-"));
+  const events: { event: string; fields?: Readonly<Record<string, unknown>> }[] = [];
+  const viewports = o.viewports ?? ["desktop"];
+  const config = Buffer.from(JSON.stringify({
+    runId: "daily-20260101-1", kind: "daily", env: "prod", imageDigest: DIGEST, fixedTime: FIXED_TIME, baselineUrls: [],
+    site: { id: "t", name: "t", kind: "app", dataClass: "confidential", environments: { prod: { baseUrl: fx.baseUrl } }, pages: { include: o.include }, viewports, roles: o.roles },
+  }));
+  const result = await runCaptureJob({
+    runId: "daily-20260101-1", siteId: "t", execution: EXEC, imageDigest: DIGEST, config,
+    openSink: (outDir) => localSink(join(dir, outDir)), deadline: Date.now() + 10 * 60_000, writeLimitMs: 0,
+    log: (event, fields) => events.push({ event, fields }), secrets: o.secrets ?? fakeSecrets().secrets,
+    loginTimeouts: { pageMs: 10_000, stepMs: 3_000 }, limits: { loginCheckMs: 1_000 }, ...o.extra,
+  });
+  const out = join(dir, "t/out/runs/daily-20260101-1", EXEC, "t_prod");
+  const files = (await readdir(out).catch(() => [] as string[])).sort();
+  const manifest = files.includes("manifest.json") ? JSON.parse(await readFile(join(out, "manifest.json"), "utf8")) as Manifest : undefined;
+  const requestsText = files.includes("requests.ndjson") ? await readFile(join(out, "requests.ndjson"), "utf8") : "";
+  // 取り込み（ingest）と同じ検査に通す。ロールごとの数がそろわない manifest はシャードごと取り込まれないため
+  if (manifest) {
+    const checked = parseManifest(manifest, {
+      runId: "daily-20260101-1", shardId: "t_prod", imageDigest: DIGEST, baseUrl: fx.baseUrl, roles: o.roles.map((r) => r.id),
+      viewports, kind: "daily", shardCount: 1, maxPages: 100,
+    });
+    assert.ok(Result.isSuccess(checked), JSON.stringify(Result.isFailure(checked) && checked.error.issues));
+  }
+  await rm(dir, { recursive: true, force: true });
+  return { result, files, manifest, requestsText, events };
+}
+
+const pagesOf = (m: Manifest | undefined): readonly ManifestPage[] => {
+  assert.ok(m && m.status === "ok", JSON.stringify(m));
+  return m.pages;
+};
+const outcome = (m: Manifest | undefined) => pagesOf(m).map((p) => [new URL(p.url).pathname, p.role, p.viewport, p.unconfirmedReason ?? "ok"]);
+const sessionPosts = () => logins.filter((l) => l.path === "/session").length;
+
+// ---- 確かめること
+
+test("ロールでログインしてから撮り、ログインのページは撮らず、画像と manifest をロール id で書く（スマホ幅でメニューが隠れていてもログイン中とみなす）", async () => {
+  const { result, files, manifest } = await run({ include: ["/dashboard", "/orders"], roles: [role("admin")], viewports: ["desktop", "mobile"] });
+  assert.deepEqual(result, Result.succeed("ok"));
+  assert.deepEqual(outcome(manifest), [
+    ["/dashboard", "admin", "desktop", "ok"], ["/orders", "admin", "desktop", "ok"],
+    ["/dashboard", "admin", "mobile", "ok"], ["/orders", "admin", "mobile", "ok"],
+  ]);
+  const images = files.filter((f) => f.endsWith(".png"));
+  assert.equal(images.length, 4);
+  assert.ok(images.every((f) => f.includes("_admin_")), JSON.stringify(images));
+  assert.equal(sessionPosts(), 2, "画面幅ごとに 1 回ずつログインする");
+});
+
+test("最初のログインに失敗したら、そのロールは他の画面幅で試さず、全てのページを画像の無い login_failed にする", async () => {
+  passwordOk = false;
+  const { manifest, files } = await run({ include: ["/dashboard", "/orders"], roles: [role("admin")], viewports: ["desktop", "mobile"] });
+  assert.ok(outcome(manifest).every(([, , , r]) => r === "login_failed"), JSON.stringify(outcome(manifest)));
+  assert.equal(pagesOf(manifest).length, 4);
+  assert.deepEqual(files.filter((f) => f.endsWith(".png")), []);
+  assert.equal(sessionPosts(), 1, "撮影用アカウントをロックさせないため、ログインの送信は 1 回だけ");
+});
+
+test("vg-origin が合わないロールは、ログインを送らずに login_failed にし、他のロールは撮る。送り先は baseUrl・ログイン URL・送信先の origin", async () => {
+  const { secrets, calls } = fakeSecrets({ "vg-t-prod-admin": "origin_mismatch" });
+  const { manifest, events } = await run({ include: ["/dashboard"], roles: [role("admin"), role("viewer")], secrets });
+  assert.deepEqual(outcome(manifest), [["/dashboard", "admin", "desktop", "login_failed"], ["/dashboard", "viewer", "desktop", "ok"]]);
+  const origin = new URL(fx.baseUrl).origin;
+  assert.deepEqual(calls, [{ name: "vg-t-prod-admin", origins: [origin, origin, origin] }, { name: "vg-t-prod-viewer", origins: [origin, origin, origin] }]);
+  assert.equal(sessionPosts(), 1, "viewer の 1 回だけ");
+  assert.ok(events.some((e) => e.event === "login_failed" && e.fields?.role === "admin" && e.fields?.kind === "origin_mismatch"));
+});
+
+test("撮影の途中で /login?return_to=… へ戻されたら、1 回だけログインし直してそのページを撮り直す", async () => {
+  expireOnce.add("/expire");
+  const { manifest } = await run({ include: ["/dashboard", "/expire", "/orders"], roles: [role("admin")] });
+  assert.deepEqual(outcome(manifest).map(([p, , , r]) => [p, r]), [["/dashboard", "ok"], ["/expire", "ok"], ["/orders", "ok"]]);
+  assert.equal(sessionPosts(), 2);
+});
+
+test("URL を変えずにログインのフォームを出す画面（SPA）でも、ログイン切れとみなしてログインし直して撮り直す", async () => {
+  expireOnce.add("/spa");
+  const { manifest } = await run({ include: ["/dashboard", "/spa"], roles: [role("admin")] });
+  assert.deepEqual(outcome(manifest).map(([p, , , r]) => [p, r]), [["/dashboard", "ok"], ["/spa", "ok"]]);
+  assert.equal(sessionPosts(), 2);
+});
+
+test("ログインし直しが失敗したら、そのページとロールの残りのページを login_failed にし、ログインの画面の画像を残さない", async () => {
+  const { manifest, files } = await run({ include: ["/dashboard", "/expire-break", "/orders"], roles: [role("admin")] });
+  assert.deepEqual(outcome(manifest).map(([p, , , r]) => [p, r]), [["/dashboard", "ok"], ["/expire-break", "login_failed"], ["/orders", "login_failed"]]);
+  assert.equal(files.filter((f) => f.endsWith(".png")).length, 1, "撮れたのは /dashboard だけ");
+  assert.equal(sessionPosts(), 2);
+});
+
+test("ログインし直した後も成功の要素が無いページは、そのページだけ logged_out にし、残りのページは撮る", async () => {
+  const { manifest } = await run({ include: ["/nonav1", "/dashboard"], roles: [role("admin")] });
+  assert.deepEqual(outcome(manifest).map(([p, , , r]) => [p, r]), [["/nonav1", "logged_out"], ["/dashboard", "ok"]]);
+});
+
+test("logged_out が 3 件続いたら、そのロールの残りのページを login_failed にして打ち切る", async () => {
+  const { manifest } = await run({ include: ["/nonav1", "/nonav2", "/nonav3", "/dashboard", "/orders"], roles: [role("admin")] });
+  assert.deepEqual(outcome(manifest).map(([p, , , r]) => [p, r]), [
+    ["/nonav1", "logged_out"], ["/nonav2", "logged_out"], ["/nonav3", "logged_out"], ["/dashboard", "login_failed"], ["/orders", "login_failed"],
+  ]);
+  assert.equal(sessionPosts(), 4, "最初のログインと、ページごとのログインし直し 3 回");
+});
+
+test("ログインの送信先が 307 を返すと、本文を転送先に送らずに止め、そのロールを login_failed にする", async () => {
+  const { manifest, requestsText } = await run({ include: ["/dashboard"], roles: [role("admin", { url: "/login307", postUrl: "/session307" })] });
+  assert.deepEqual(outcome(manifest).map(([, , , r]) => r), ["login_failed"]);
+  assert.deepEqual(logins.filter((l) => l.path === "/session-sink"), []);
+  assert.match(requestsText, /"reason":"redirect"/);
+});
+
+test("ログインの手順の例外（隠れたパスワードの欄で入力が時間切れ）は決まった種類だけを残し、ログ・manifest・通信の一覧にユーザー名とパスワードを出さない", async () => {
+  const { manifest, events, requestsText } = await run({ include: ["/dashboard"], roles: [role("admin", { url: "/login-hidden" })] });
+  assert.deepEqual(outcome(manifest).map(([, , , r]) => r), ["login_failed"]);
+  assert.ok(events.some((e) => e.event === "login_failed" && e.fields?.kind === "login_timeout"), JSON.stringify(events));
+  const everything = JSON.stringify(events) + JSON.stringify(manifest) + requestsText;
+  assert.ok(!everything.includes(PASS) && !everything.includes(USER), "ユーザー名とパスワードが残らない");
+});
+
+test("ログインのページが同じ origin のリダイレクトで別の origin へ移ると、入力も送信もせずに login_failed にする", async () => {
+  const { manifest, events } = await run({ include: ["/dashboard"], roles: [role("admin", { url: "/login-moved" })] });
+  assert.deepEqual(outcome(manifest).map(([, , , r]) => r), ["login_failed"]);
+  assert.ok(events.some((e) => e.event === "login_failed" && e.fields?.kind === "login_page_moved"));
+  assert.deepEqual(logins, [], "どの origin にも送信しない");
+});
+
+test("締め切りを過ぎてから始まった撮影は、全てのロールと画面幅のページを timeout にし、manifest は取り込みの検査を通る", async () => {
+  const { manifest, events } = await run({
+    include: ["/dashboard", "/orders"], roles: [role("admin"), role("viewer")], viewports: ["desktop", "mobile"], extra: { deadline: Date.now() - 1 },
+  });
+  assert.equal(pagesOf(manifest).length, 8);
+  assert.ok(outcome(manifest).every(([, , , r]) => r === "timeout"));
+  assert.deepEqual(logins, [], "ログインもしない");
+  assert.ok(events.some((e) => e.event === "task_deadline" && e.fields?.timedOutUrls === 2));
+});
