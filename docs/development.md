@@ -49,6 +49,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `shared/src/capture-input.ts` | 撮影ジョブへの入力（`config.json`）のスキーマとバイト列 | 無し |
 | `shared/src/store.ts` | 実行の記録とロック（prepare・後始末・取り込みのフェンシング・finalize・完了確認）、Workflows・Cloud Run・capture バケットの差し替え口と本物の実装 | Firestore、Workflows・Cloud Run の API、GCS |
 | `shared/src/approvals.ts` | 承認・差し戻し・確認不要の判定（純粋関数）と記録（基準画像の CAS、ファイルの写し）、最新の判断、監査ログの 1 行と出し直し、baselines・artifacts の差し替え口と本物の実装 | Firestore、GCS、標準出力 |
+| `shared/src/release.ts` | 本番デプロイの判定と「前」「後」の組の条件（純粋関数） | 無し |
 | `capture/src/main.ts` | v1 の Job の入口。モードの振り分け（prepare・capture・ingest・finalize・check-daily・unlock・cleanup）、引数の検証、GCP のクライアントの組み立て、`--self-check` | Firestore、GCS、Workflows・Cloud Run の API、Mattermost、ブラウザ、標準出力 |
 | `capture/src/notify.ts` | Mattermost への投稿（通知チャンネルと本人あての DM）と、集計・拒否・止まりましたの文の組み立て | 通信する |
 | `capture/src/urls.ts` | サイトマップの取得と解析、撮る URL の選び方 | 通信する |

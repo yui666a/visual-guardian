@@ -241,10 +241,10 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
 
 本番デプロイの判定（§5.6）と記録は、撮影を伴わないので、`vg-run` を通さずに画面（`vg-web`）が Firestore を直接読み書きします。
 
-- **判定**: `release.ts` の `releaseStatus(siteId, sha, docs)` は、読み込んだ文書から判定を返す純粋関数です。画面の「リリース前チェック」は、表示するたびに判定します。画面には判定の結果と、画面を開いたときの最新のデプロイ記録の ID を表示し、「本番に出した」のフォームに記録の ID を hidden で持たせます。
+- **判定**: `release.ts` の `releaseStatus(siteId, sha, docs, now)` は、読み込んだ文書と現在時刻（画像の保存期間と比べる）から判定を返す純粋関数です。画面の「リリース前チェック」は、表示するたびに判定します。画面には判定の結果と、画面を開いたときの最新のデプロイ記録の ID を表示し、「本番に出した」のフォームに記録の ID を hidden で持たせます。
   1. `deploymentGuards/{siteId}.latestDeploymentId` が無ければ「本番デプロイの記録がありません」
   2. 区切りは、最新のデプロイ記録の `recordedAt`（サーバーの時刻）
-  3. 対象の SHA の `release-after` のうち、`finalized`・`notified` で `failedShards` が空で、比べたページ（`perSite.unchanged` か、`scope: visual` の最新の判断が `approve` の結果）が 1 件以上あり、`scope: run` の確認不要を使わずに 4 の完了の条件を満たすものが 1 つ以上ある（区切りの前に完了したものでもよい。確認不要で完了にしたものは理由を問わず数えない。§5.6-3）
+  3. 対象の SHA の `release-after` のうち、`finalized`・`notified` で `failedShards` が空で、比べたページ（`perSite.unchanged` か、`scope: visual` の最新の判断が `approve` の結果）が 1 件以上あり、`scope: run` の確認不要を使わずに 4 の完了の条件を満たすものが 1 つ以上ある（区切りの前に完了したものでもよい。`scope: run` の確認不要が無ければ完了の条件を満たさなかったものは、確認不要の理由を問わず数えない。§5.6-3）
   4. `completedAt` が区切りより後の `release-after`（`finalized`・`notified`）と、`startedAt` が区切りより後の `failed` の `release-after` と、全ての `active` の `release-after`（`startedAt` を問わない）が全て完了している。`rejected` は対象にしない。完了の条件は §5.6-4 で、`runSummaries.needsDecision` と `approvals` の最新の判断で決める（visual の ID は `scope: visual`、health の ID は `scope: health`、unconfirmed の ID は `scope: unconfirmed` の判断だけを見る。`scope: run` の確認不要がある run は完了）。見た目の結果ごとの状態は、`scope: visual` の最新の判断が `approve` なら判断済み、`reject` か判断が無ければ「残っている」とする（`resultState` の 1 つの関数で決め、結果画面と判定が共通で使う）。見た目の判断が残っているとは、`needsDecision.visual` に「残っている」結果があることをいう
 - **読み取りの量**: 判定は `results` を読まず、`runSummaries.needsDecision` と `approvals` だけを見ます。読むのは、対象の SHA の `release-after` と、区切りより後の `release-after` と、`active` の `release-after` だけなので、1 回の判定は数十件の読み取りで済みます。
 - **記録**（「本番に出した」）: 入力はサイト、commit SHA（前後の空白を除き、小文字に直してから `^[0-9a-f]{40}$` で検証し、記録する）、画面を開いたときの最新の記録の ID、冪等キー（`ui-`。画面を描いたときに作り、hidden で持たせる）、迂回の理由（任意）です。フォームから判定の結果は受け取りません。
@@ -302,7 +302,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
   |---|---|---|
   | 本番デプロイの記録が無い | 本番デプロイの記録がありません | 導入時の記録を作る（6 章の手順 8） |
   | 今回の SHA の「後」が無い | この版のリリース前チェックがありません | 「デプロイ前を撮る」から行う |
-  | 今回の SHA の「後」が確認不要か全ページ確認できなかったものしか無い | この版の見た目を確かめたチェックがありません | 撮り直すか、迂回で出す |
+  | 今回の SHA の「後」が、もう条件 3 を満たしえないもの（失敗・撮影に失敗したシャード、画像の保存期間切れ、比べるページが無い（全ページ確認できなかった））か、差し戻しを承認に覆さない限り満たさないもの（見た目の差し戻しが残る。差し戻しを覆すことは案内しない）しか無い。実行ごとの確認不要を付けた「後」も、差し戻しを覆さずに残りの判断を終えれば満たしうるなら、この行ではなく承認待ちなどの行を出す（確認不要の無い今回の版の「後」で満たしうるものがあるときは出さない） | この版の見た目を確かめたチェックがありません | 撮り直すか、迂回で出す（同じ「後」の未完了の理由の行と一緒に出る。ただし実行ごとの確認不要で片付けた「後」の行は出ない。その「後」を片付けても条件 3 は満たさないので、撮り直しを先に案内する） |
   | 承認待ち | 承認されていない違いがあります | 比較の画面で承認か差し戻しを選ぶ |
   | 差し戻しが残っている | 差し戻した違いが残っています | 直した版のチェックで確かめてから、古い「後」に実行ごとの確認不要（例「C で修正済み」）を付ける |
   | 確認できなかったページ | 確認できなかったページがあります | 1 件ずつ確認不要の理由を書くか、撮り直す |
@@ -697,10 +697,10 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
 - **作業**
   - `shared/src/release.ts`
     - 2.3 の組み合わせの条件
-    - `releaseStatus(siteId, sha, docs)`: §5.6 の判定（2.5）。純粋関数にし、`runs`、`runSummaries`（`needsDecision` を含む）、`approvals`、`deployments`、`deploymentGuards` を引数で受け取る（`results` は受け取らない）。手順は次のとおり
+    - `releaseStatus(siteId, sha, docs, now)`: §5.6 の判定（2.5）。純粋関数にし、現在時刻は `now` で受け取り、`runs`、`runSummaries`（`needsDecision` を含む）、`approvals`、`deployments`、`deploymentGuards` を引数で受け取る（`results` は受け取らない）。手順は次のとおり
       1. 最新のデプロイ記録（`deploymentGuards/{siteId}.latestDeploymentId` が指す記録）を取る。記録が無ければ「本番デプロイの記録がありません」。その `recordedAt` を区切りの時刻にする
       2. そのサイトの `release-after` のうち、`runs.completedAt` が区切りより後で集計が終わったもの（`finalized`・`notified`）と、`failed` で `startedAt` が区切りより後のものと、全ての `active` のものを集める。`failed` は `completedAt` を持つが、集計が終わっていないので `startedAt` で比べる。`active` は `startedAt` を問わない（判定の読み取りから記録までのあいだに始まった「後」が、どの判定からも漏れないため）。`rejected` は撮影をしていないので集めない（§5.6-2）
-      3. 対象の SHA の `release-after` で、集計が終わり、`failedShards` が空で、比べたページ（`perSite.unchanged` か、`scope: visual` の最新の判断が `approve` の結果）が 1 件以上あり、`scope: run` の確認不要を使わずに手順 4 の完了を満たすものが 1 つ以上あるかを確かめる。区切りより前に完了したものでもよい。無ければ未完了（確認不要で完了にしたものは、理由を問わず数えない。§5.6-3）
+      3. 対象の SHA の `release-after` で、集計が終わり、`failedShards` が空で、比べたページ（`perSite.unchanged` か、`scope: visual` の最新の判断が `approve` の結果）が 1 件以上あり、`scope: run` の確認不要を使わずに手順 4 の完了を満たすものが 1 つ以上あるかを確かめる。区切りより前に完了したものでもよい。無ければ未完了（`scope: run` の確認不要が無ければ完了の条件を満たさなかったものは、確認不要の理由を問わず数えない。§5.6-3）
       4. 集めた全てについて、§5.6-4 の「完了」を確かめる。対象は `runSummaries.needsDecision` に載った結果だけで、visual の ID は `scope: visual`、health の ID は `scope: health`、unconfirmed の ID は `scope: unconfirmed` の、それぞれ最新の判断を見る（`scope: run` の確認不要があれば完了）。見た目の判断（visual。`resultState` が「残っている」結果）があって現在が `runSummaries.imagesExpireAt.<siteId>` 以後の「後」は、未完了の理由を「画像の保存期間が過ぎています。撮り直してください」にする（撮り直すか `scope: run` の確認不要で解消。§5.6-4）。`results` は読まない
       5. 未完了の一覧と、手順 1 の記録の ID を返す
   - 撮影ジョブの最初の `versionUrl` の確認と、「後」の版の待ち合わせ、`prereject` のシャードによる拒否（2.1-4、2.3）。`versionHeader` による各ページの確認。`beforeRunId` の検証
