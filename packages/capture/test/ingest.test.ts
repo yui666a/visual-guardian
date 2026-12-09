@@ -1417,7 +1417,7 @@ emulatorTest("rediffCommand は、比べ直し終えれば 0、止まれば 1、
   };
   const ok = await run(["--min-region-px", "100000"]);
   assert.deepEqual([ok.code, ok.closed, ok.err], [0, 1, ""]);
-  assert.match(ok.out, /^run daily-20260101-1（daily・prod・active）$/m);
+  assert.match(ok.out, /^run daily-20260101-1（daily・prod・active）  取り込んだイメージ sha256:0$/m);
   assert.match(ok.out, /^サイト s1: pixelThreshold=0\.1 shiftTolerancePx=2 dilatePx=8 minRegionPx=100000（設定 400）$/m);
   assert.match(ok.out, new RegExp(`^  changed → unchanged  https://s1\\.example\\.com/b  anon desktop  /runs/${RUN}/results/${idOf("s1", "/b")}$`, "m"));
   assert.match(ok.out, /^  比べ直した 3 件: changed → unchanged 1 件、unchanged → changed 0 件、変わらない 2 件$/m);

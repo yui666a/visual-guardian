@@ -4,11 +4,11 @@ import { Storage } from "@google-cloud/storage";
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import { thresholdSchema, type SiteConfig, type Viewport } from "@vg/shared/config";
-import type { Region } from "@vg/shared/diff";
+import { compare, decodePng, type Image, type Region } from "@vg/shared/diff";
 import { fitsImageLimits, IMAGE_MAX_BYTES } from "@vg/shared/manifest";
 import { baselineObjectPath, shardId, type RunKind } from "@vg/shared/models";
 import { countable, runDocSchema, shardDocSchema, type CaptureBucket } from "@vg/shared/store";
-import { comparePng, decodable, parseBaselineId, readBucketApi } from "./ingest.ts";
+import { decodable, parseBaselineId, readBucketApi } from "./ingest.ts";
 
 // ---- 引数 ----
 
@@ -25,7 +25,7 @@ export const REDIFF_USAGE = `使い方: pnpm vg rediff --project <projectId> --r
 export type RediffArgs = Readonly<{ project: string; runId: string; siteId?: string; overrides: Readonly<Partial<Record<OverrideKey, number>>> }>;
 
 // Number("") が 0 になるので、数の形を先に確かめる
-const NUMBER = /^-?\d+(\.\d+)?$/;
+const NUMBER = /^-?(\d+(\.\d*)?|\.\d+)$/;
 // バケット名と Firestore の文書のパスに使うので、形を確かめる（プロジェクト ID は infra/variables.tf と同じ規則）
 const PROJECT_ID = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
 const DOC_ID = /^(?!__.*__$)[A-Za-z0-9_-]{1,200}$/;
@@ -89,9 +89,10 @@ type SkipReason = (typeof SKIP_REASONS)[number][0];
 export type SiteReport = Readonly<{
   siteId: string; configured: Threshold; used: Threshold; uncounted?: string; flips: readonly Flip[]; same: number; skipped: Readonly<Partial<Record<SkipReason, number>>>;
 }>;
-export type RediffReport = Readonly<{ project: string; runId: string; kind: RunKind; env: string; state: string; sites: readonly SiteReport[] }>;
+/** imageDigest は run を取り込んだイメージ。比較は手元の checkout の diff.ts で行うので、同じ判定になるのは同じ commit のとき */
+export type RediffReport = Readonly<{ project: string; runId: string; kind: RunKind; env: string; state: string; imageDigest: string; sites: readonly SiteReport[] }>;
 
-const runSchema = runDocSchema.pick({ kind: true, env: true, state: true, siteIds: true, configSnapshot: true });
+const runSchema = runDocSchema.pick({ kind: true, env: true, state: true, siteIds: true, configSnapshot: true, imageDigest: true });
 type RunView = z.output<typeof runSchema>;
 // 取り込みが artifactImagePath で組み立てる形。端末に gs:// の場所として出し、人がシェルに貼るので、形の違う値を通さない
 const artifactPathSchema = z.string().regex(/^(public|confidential)\/[A-Za-z0-9_.\/-]+\.png$/);
@@ -144,7 +145,7 @@ export async function rediff(deps: RediffDeps, args: RediffArgs): Promise<Result
     }
     sites.push({ ...head, ...(await rediffSite(deps, args.runId, run, p.siteId, p.used, tick)) });
   }
-  return Result.succeed({ project: args.project, runId: args.runId, kind: run.kind, env: run.env, state: run.state, sites });
+  return Result.succeed({ project: args.project, runId: args.runId, kind: run.kind, env: run.env, state: run.state, imageDigest: run.imageDigest, sites });
 }
 
 type Source = ImageAt & Readonly<{ missing: SkipReason }>;
@@ -202,16 +203,17 @@ async function rediffSite(
       skip(shot);
       continue;
     }
-    let now;
+    // 数えるのはデコードの失敗だけにする。compare の例外（コードの不具合）まで「読めない画像」に数えると、全体を止めるべき失敗が件数に埋もれる
+    let decoded: readonly [Image, Image];
     try {
-      now = comparePng(base, shot, threshold);
+      decoded = [decodePng(base), decodePng(shot)];
     } catch (e) {
-      // メモリの確保の失敗（code の無い RangeError）まで「読めない画像」に数えると、全体を止めるべき失敗が件数に埋もれる。
-      // Buffer の範囲外の読み取り（code を持つ RangeError）は、壊れた PNG として数える
+      // メモリの確保の失敗（code の無い RangeError）も同じ理由で止める。Buffer の範囲外の読み取り（code を持つ RangeError）は壊れた PNG として数える
       if (e instanceof RangeError && !("code" in e)) throw e;
       skip("unreadable_image");
       continue;
     }
+    const now = compare(decoded[0], decoded[1], threshold);
     tick();
     const verdict: Verdict = now.changed ? "changed" : "unchanged";
     if (verdict === pair.was) {
@@ -241,7 +243,7 @@ export const bucketName = (project: string, purpose: ImageAt["bucket"]): string 
 const gsUri = (project: string, at: ImageAt): string => `gs://${bucketName(project, at.bucket)}/${at.path}`;
 
 export function formatReport(r: RediffReport): string {
-  const lines = [`run ${r.runId}（${r.kind}・${r.env}・${r.state}）`];
+  const lines = [`run ${r.runId}（${r.kind}・${r.env}・${r.state}）  取り込んだイメージ ${r.imageDigest}`];
   for (const s of r.sites) {
     const t = SHOWN_KEYS.map((k) => `${k}=${s.used[k]}${s.used[k] === s.configured[k] ? "" : `（設定 ${s.configured[k]}）`}`).join(" ");
     lines.push(`サイト ${s.siteId}: ${t}`);

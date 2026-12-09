@@ -531,7 +531,7 @@ function assertDecodes(png: Buffer, id: string): void {
 }
 
 /** 2 枚の PNG を比べる。デコードした画像はこの関数の中だけで持つ */
-export function comparePng(before: Buffer, after: Buffer, threshold: SiteConfig["threshold"]): DiffResult {
+function comparePng(before: Buffer, after: Buffer, threshold: SiteConfig["threshold"]): DiffResult {
   return compare(decodePng(before), decodePng(after), threshold);
 }
 

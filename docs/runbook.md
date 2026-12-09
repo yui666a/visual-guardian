@@ -621,14 +621,14 @@ pnpm vg rediff --project vg-example-123456 --run <runId> --site <siteId> --min-r
 - 閾値のオプションとサイト設定の `threshold` の名前は、`--pixel-threshold` が `pixelThreshold`、`--shift-tolerance` が `shiftTolerancePx`、`--dilate` が `dilatePx`、`--min-region-px` が `minRegionPx` に当たります。
 - `<runId>` は、結果画面の URL の `/runs/<runId>` です。結果画面の「状態」が「集計済み」の run を使います。撮影中の run や失敗した run は、結果が一部しか無いので件数が欠けます（rediff の出力の 1 行目の括弧の 3 つ目に、run の状態が `finalized`・`notified` などで出ます）。
 - `--site` を省くと、run の全サイトを比べ直します。1 ページずつ画像を読んで比べるので、`keepAllImages` のサイトを全部比べ直すと時間がかかります。調整するサイトに絞ってください。1 ページにつき画像を 2 枚、GCS から手元に読みます。比べ直すたびに読み直すので、繰り返すほど GCS からの下りの転送量（課金の対象）が増えます。サイトごとに始めるときと、100 件比べ直すごとに標準エラーに進み具合を出し、結果は最後にまとめて標準出力に出します。何も書き込まないので、途中で止めてやり直してかまいません。
-- 付けなかった閾値は、その run を取り込んだときの設定の値を使います。今の `config/sites` は読みません。閾値を何も付けなければ、取り込みと同じ判定になります（判定が変わるページは 0 件）。
+- 付けなかった閾値は、その run を取り込んだときの設定の値を使います。今の `config/sites` は読みません。閾値を何も付けなければ、取り込みと同じ判定になります（判定が変わるページは 0 件）。ただし比較は手元の checkout のコードで行うので、これが成り立つのは、その run を取り込んだイメージと同じ commit で実行したときです。出力の 1 行目に、その run を取り込んだイメージのダイジェスト（`取り込んだイメージ sha256:…`）を出します。
 - 閾値の範囲はサイト設定のスキーマと同じです。外れていれば、画像を読む前に終了コード 2 で止まります。
 - `--shift-tolerance` は、差のある画素ごとに周りの (2N+1)² 画素を調べるので、大きくするほど時間が急に延びます。1 ずつ上げて試してください。
 
 ### 出力の読み方
 
 ```
-run daily-20261201-1（daily・prod・notified）
+run daily-20261201-1（daily・prod・notified）  取り込んだイメージ sha256:<ダイジェスト>
 サイト s1: pixelThreshold=0.1 shiftTolerancePx=2（設定 1） dilatePx=8 minRegionPx=600（設定 400）
   changed → unchanged  https://s1.example.com/a  anon desktop  /runs/daily-20261201-1/results/s1_prod_anon_desktop_<pageKey>
   unchanged → changed  https://s1.example.com/b  anon mobile  /runs/daily-20261201-1/results/s1_prod_anon_mobile_<pageKey>

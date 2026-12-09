@@ -14,6 +14,9 @@ test("引数: --project と --run が要り、--site と 4 つの閾値を数と
   const bare = parseRediffArgs(BASE);
   assert.deepEqual(Result.isSuccess(bare) && bare.value, { project: "vg-example-123456", runId: "daily-20261201-1", overrides: {} });
   // 範囲（負の値を含む）はここでは見ず、run の設定に重ねてからスキーマで確かめる
+  // YAML と同じく、整数部を省いた小数も受け付ける
+  const fraction = parseRediffArgs([...BASE, "--pixel-threshold", ".05"]);
+  assert.deepEqual(Result.isSuccess(fraction) && fraction.value.overrides, { pixelThreshold: 0.05 });
   const negative = parseRediffArgs([...BASE, "--dilate=-1"]);
   assert.deepEqual(Result.isSuccess(negative) && negative.value.overrides, { dilatePx: -1 });
 });
@@ -56,7 +59,7 @@ test("バケット名は infra/main.tf と同じ <プロジェクト ID>-<用途
 test("出力: 上書きした閾値に設定の値を添え、判定が変わったページを結果画面のパスとともに出し、changed になったものには領域の大きい順 3 つまでと比較元・今回の画像の場所を添え、比べ直せなかった理由は決まった順に並べ、画面と集計が数えないシャードのサイトはその状態を出す", () => {
   const t = { pixelThreshold: 0.1, shiftTolerancePx: 1, dilatePx: 8, minRegionPx: 400, maxHeightPx: { desktop: 27000, mobile: 60000, tablet: 48000 } };
   const report: RediffReport = {
-    project: "vg-example-123456", runId: "daily-20261201-1", kind: "daily", env: "prod", state: "notified",
+    project: "vg-example-123456", runId: "daily-20261201-1", kind: "daily", env: "prod", state: "notified", imageDigest: "sha256:abc",
     sites: [
       {
         siteId: "s1", configured: t, used: { ...t, shiftTolerancePx: 2, minRegionPx: 600 }, same: 114,
@@ -78,7 +81,7 @@ test("出力: 上書きした閾値に設定の値を添え、判定が変わっ
     ],
   };
   assert.equal(formatReport(report), [
-    "run daily-20261201-1（daily・prod・notified）",
+    "run daily-20261201-1（daily・prod・notified）  取り込んだイメージ sha256:abc",
     "サイト s1: pixelThreshold=0.1 shiftTolerancePx=2（設定 1） dilatePx=8 minRegionPx=600（設定 400）",
     "  changed → unchanged  https://s1.example.com/a  anon desktop  /runs/daily-20261201-1/results/s1_prod_anon_desktop_k1",
     "  unchanged → changed  https://s1.example.com/b  anon mobile  /runs/daily-20261201-1/results/s1_prod_anon_mobile_k2",
