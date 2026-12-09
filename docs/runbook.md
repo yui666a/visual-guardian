@@ -17,7 +17,7 @@
 - 依存: リポジトリのルートで `pnpm install --frozen-lockfile`
 - 認証: `gcloud auth login` と `gcloud auth application-default login`。Terraform は後者の認証情報で `vg-tf-admin` を借ります
 - git 管理外のファイル（公開リポジトリに置けないため、デプロイ担当が手元に持ちます）
-  - `infra/terraform.tfvars`: `infra/terraform.tfvars.example` を写して値を入れます。`users_group`（画面を使う利用者のグループ）は必須で、2 名とも同じ値を書きます。書いていないと `scripts/deploy.sh` の plan が通りません（手で流す段 A・C では入力を求められます）。グループの作り方は 2 章の前提のとおりです
+  - `infra/terraform.tfvars`: `infra/terraform.tfvars.example` を写して値を入れます。`users_group`（画面を使う利用者のグループ）は必須で、2 名とも同じ値を書きます。書いていないと `scripts/deploy.sh` の plan が通りません（手で流す段 A・C では入力を求められます）。グループの作り方は 2 章の前提のとおりです。`alert_emails`（アラートと予算の通知の宛先。1〜5 件）と `billing_account`（予算を作る請求先アカウント。`create_project = false` でも要ります）も必須で、2 名とも同じ値を書きます。例ではコメントにしてあるので、写したら外して実際の宛先を書きます。宛先は個人のアドレスか、通知の受け取り専用のグループにし、`ops_group` のアドレスは使いません（グループで受けるには外部の送信元からの投稿を受け付ける設定が要り、IAM の権限を持つ運用チームのグループに外部からメールが届くようになるため）。請求先アカウントの通貨（Cloud Console の請求先アカウントの概要で見られます）が USD でなければ、`budget` にその通貨で $50 相当を書きます（通貨が違うと予算の作成が拒まれます）。Cloud NAT を入れた環境では、費用の上限が $50 を超えるので `budget` を上げます（spec 8 章）
   - `config/sites/*.yaml`: サイト設定（`example.yaml` は書式の見本で、撮影しません）
   - `config/mattermost-users.yaml`: メールから Mattermost の利用者 ID への対応表。空でも `users: {}` と書いたファイルを置きます（`vg config build` はファイルが無いと失敗します）。メールは小文字で書きます
 
@@ -32,7 +32,7 @@
 組織管理者に、次のものを依頼済みであること（計画 4.2-1）。
 
 - 段 A を行う人に、組織かフォルダの `roles/resourcemanager.projectCreator` と、請求先アカウントの `roles/billing.user` を一時的に付けること（プロジェクトを作り、請求先アカウントにつなぐため）
-- P4 の前までに、請求先アカウントの `roles/billing.costsManager` を `vg-tf-admin` に付けること（請求先アカウント単位の予算を Terraform で作るため。P1 の構築には要らない。P4 で予算をこのプロジェクトだけに限るなら、プロジェクトの owner で作れるので要らない）
+- 段 A で `vg-tf-admin` を作った後、段 C の前に、請求先アカウントの `roles/billing.costsManager` を `vg-tf-admin` に付けること（予算は請求先アカウントのリソースのため。spec 7 章。このプロジェクトに限った予算はプロジェクトの owner でも作れますが、spec 7 章のとおり付けてもらいます。段 A の前に依頼しても、付ける相手がまだいません）。付いたことは、`vg-tf-admin` を借りた `gcloud billing budgets list --billing-account=<id> --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` が権限のエラーにならないことで確かめます
 - 組織ポリシーの確認（`gcp.resourceLocations`、`iam.allowedPolicyMemberDomains`、`run.allowedIngress`）。あわせて `iam.disableServiceAccountKeyCreation` を有効にしてもらいます（`vg-tf-admin` は owner なので、鍵を作れると、借りる権限を外した人も鍵で使い続けられるため）
 
 あわせて、利用者のグループ（`users_group`）と運用チームのグループ（`ops_group`）を作ってあること。利用者のグループが無いと、段 C の apply が IAP の付与で失敗します。
@@ -111,6 +111,15 @@ unset GOOGLE_IMPERSONATE_SERVICE_ACCOUNT
 `google_logging_project_bucket_config.audit`（`vg-audit`）の作成が `locked` を理由に拒まれたときは、何度流しても同じ所で止まります。作成の要求でロックを受け付けないためなので（環境が 1 つで、ロック済みの環境が無い前提の手順です）、`infra/audit.tf` の `locked = true` を外す PR（`scripts/test/infra.test.ts` の `locked` の確認も一緒に外す）をマージし、この段の apply を流し直して作ります。`locked = true` を戻す PR は、段 E の手順 2 より前にマージし、段 E のデプロイで反映します。
 
 手で `terraform apply` するのは、この段の apply だけです。以後は `scripts/deploy.sh` から行います（ダイジェストの変数を取り違えないため）。シークレットや IAM の反映を待たずに Job を作ろうとして失敗したときは、もう一度実行します。
+
+この段の apply で、アラートと予算の通知（4 章「アラートの表」）が動き始めます。終わったら次の 2 つを行います。
+
+- `alert_emails` の受け取り手に、P1〜P3 の完了条件の確認で意図して起こす失敗（撮影ジョブを消す、ロックを壊す、完了確認を手で起動するなど）もメールになると先に断ります。断らないと、最初の数週間で試験のメールに慣れ、本物を読み流すようになります
+- 全ての宛先に届くことを確かめます。何も起動しない入力の検証の拒否で、Workflows の失敗を 1 回起こします（`kind` が未知なので `invalid_input` で実行が失敗します）。数分のうちに「vg: Workflows の失敗」のメールが全ての宛先に届くことを見ます
+
+  ```sh
+  gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-123456 --data='{"kind":"alert-test"}'
+  ```
 
 ### 段 D: 作った人の owner を外す
 
@@ -208,7 +217,7 @@ gcloud projects get-iam-policy vg-example-123456 --format='json(auditConfigs)' $
 - IAP の設定（`== settings` の 4 つ。上の段の設定は下の段に継承されるため、プロジェクトの段から読みます。組織・フォルダの段は、4 つ目の組と同じく組織管理者の信頼の範囲として読みません）: `accessSettings` に、組織外の利用者を通す設定（OAuth のクライアントの `oauthSettings`、外部 ID の `gcipSettings`、Workforce Identity Federation の `workforceIdentitySettings`・`identitySources`）が無いこと（Google 管理の OAuth クライアントのまま、組織のアカウントだけを通すため。https://docs.cloud.google.com/iap/docs/reference/rest/v1/IapSettings ）。あわせて、`corsSettings.allowHttpOptions` が true でないこと（true だと、認証を通らない OPTIONS のリクエストが `vg-web` に届くため）。curl がエラーで止まったら、確認できていません（プロジェクトの段は公式の例に合わせてプロジェクト ID で読みます。https://docs.cloud.google.com/iap/docs/customizing ）
 - managed folder: capture のバケットに `<サイト>/in/` と `<サイト>/out/` だけがあり、ほかのバケットには無いこと（どのバケットも UBLA なので、managed folder の付与が効き、Terraform も Policy Analyzer も見ないため）。ほかのフォルダがあれば、`gcloud storage managed-folders get-iam-policy gs://<バケット>/<フォルダ> $I` で付与を見て、組織管理者に確かめます（上のフォルダのポリシーは、名前の接頭辞が一致するオブジェクトに効くため）
 - ログビュー: `_AllLogs` だけであること
-- 監査の設定: `iam.googleapis.com` の `DATA_READ` だけで、`exemptedMembers` が無いこと。監査の設定はプロジェクト・祖先・`allServices` の和集合で決まり、Terraform が決めるのは `iam.googleapis.com` だけなので、`allServices` に除外を足されても apply で戻らないためです。このコマンドで見えるのはプロジェクトの設定だけです。組織とフォルダの設定の除外は、組織管理者の信頼の範囲として扱います
+- 監査の設定: `iam.googleapis.com` と `secretmanager.googleapis.com` の `DATA_READ` だけで、`exemptedMembers` が無いこと。監査の設定はプロジェクト・祖先・`allServices` の和集合で決まり、Terraform が決めるのはこの 2 つのサービスだけなので、`allServices` に除外を足されても apply で戻らないためです。このコマンドで見えるのはプロジェクトの設定だけです。組織とフォルダの設定の除外は、組織管理者の信頼の範囲として扱います
 - SA の鍵と SA ごとの付与: 4 章「デプロイ担当を替える」の 3 のコマンドを流します（「デプロイ担当を替える」の 4 から流しているときは、3 で流したので飛ばします）
 
 あわせて、段 A のために借りた `projectCreator` と `billing.user` を、組織管理者に外してもらいます。
@@ -329,6 +338,12 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
      ```
 
      足したのが Terraform でも知っている人でもなければ、組織管理者に知らせ、段 D の確認を流します。同じ差分がデプロイのたびに出るなら、Google が自動で足す付与なので、issue にして Terraform のポリシーに取り込むかを決めます。
+   - 2 名の `infra/terraform.tfvars` の `alert_emails` が同じなのに、アラートポリシー（`google_monitoring_alert_policy`）・通知チャンネル（`google_monitoring_notification_channel`）・予算（`google_billing_budget`）の更新が出たら、Terraform の外で変えられたものです（運用チームは `monitoring.editor` で変えられます）。上と同じく `yes` で戻し、誰が変えたかを確かめます。2 名の値が違うなら、先に替えた人の値に戻すことになるので、揃えてから進めます
+   - `vg-daily`・`vg-check-daily` の `paused` の変更が出たら、tfvars の `daily_paused`・`check_daily_paused` を変えたときか、誰かが `gcloud` で止めた・動かしたままのときです。tfvars を変えていないのに出たら、向きにかかわらず `yes` を押さずに止め、2 名の tfvars が揃っているか（片方の書き忘れが無いか）と、誰がなぜ止めた・動かしたかを確かめます（下の「Scheduler を止めて試し、再開する」）
+4. 終わったら、ブラウザで `vg-web` の URL を開き、一覧が出ること（401・503 でないこと）を確かめます。Cloud Run の Ready の確認では、IAP の JWT の検証の誤り（`VG_IAP_AUDIENCE` の取り違えなど）で全員が 401 になることに気づけないためです。デプロイ担当は `ops_group` にいる前提です。
+   - 401（「ログインを確かめられませんでした」）: vg-web のログの `iap_rejected` の `cause` を見ます（「アラートの表」の「vg: iap_rejected」）
+   - 503（「IAP の公開鍵を取得できません」）: 「アラートの表」の「vg: iap_keys_fetch_failed」
+   - IAP の 403: 開いた人が `users_group` にも `ops_group` にもいません。デプロイの失敗ではありません
 
 ### 止まったとき
 
@@ -336,6 +351,9 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
 |---|---|
 | HEAD が origin/main と一致しない、未コミットか未追跡のファイルがある | main の最新を取り、手元の変更を片付けてから実行し直します |
 | `*.auto.tfvars` などがある | Terraform だけが別の値を読むので、消してから実行し直します |
+| git で追跡していない設定ファイルがあります | `config/` に、追跡していない YAML（`git add -f` の付け忘れ、古い clone に残った設定、否定のパターンで無視から外れたもの）があります。運用する組織の複製で `git add -f` して PR でレビューしてからマージし、流し直します。要らないファイルなら消します（「運用する組織の複製」） |
+| skip-worktree か assume-unchanged の付いた設定ファイルがあります | 手元だけの変更を `git status` に出さなくする印が、`config/` のファイルに付いています。`git update-index --no-skip-worktree --no-assume-unchanged <ファイル>` で外し、手元の変更があれば PR でレビューしてから流し直します |
+| 環境変数 `GIT_...` があります | シェルに git の場所や設定を変える環境変数（`GIT_DIR` など）が残っていて、確認が別のリポジトリを調べるおそれがあります。`unset` してから実行し直します |
 | 別のデプロイがロックを持っている | 表示された持ち主に連絡します |
 | 実行中の run か組にできる「前」がある | 一覧の撮った人（`triggeredBy`）と最新の「後」を見て、本人に確かめます。デプロイで「前」が使えなくなってよければ `--force` を付けて実行し直します |
 | 実行中の run と「前」を確かめられない | `--force` でも続けません。時間をおいて実行し直します。最初の構築の直後は、Firestore の複合インデックスの作成が終わるまで（数分）この表示で止まることがあります |
@@ -348,6 +366,8 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
 | 切り替えは済んでいます。ロックが自分のものと確かめられないので、古い世代の削除だけを飛ばしました | デプロイは終わっています（終了コードは 0）。残った世代は次のデプロイが消します |
 | `sites/active` の書き込みで `412`（Precondition Failed）などのエラー | 切り替えの直前に別の書き込みがありました。`sites/active` は前の世代のままです（通常のデプロイなら apply は済んでいて、Job と service はもう新しいイメージです。`--config-only` はイメージも Terraform も変えていません）。ほかのデプロイが動いていないことを確かめてから、同じモードで流し直します |
 | 環境変数 `TF_...` があります | シェルに Terraform の環境変数が残っています。`unset` してから実行し直します。`TF_CLI_CONFIG_FILE` の中身（provider の mirror など）が要るなら、`~/.terraformrc` に移します |
+| `terraform plan`・`apply` が予算（`google_billing_budget`）の読み取りか作成で 403（`billing.budgets`） | `vg-tf-admin` に請求先アカウントの `roles/billing.costsManager` が付いていないか、外されています。2 章の前提のコマンドで確かめ、組織管理者に付けてもらいます。付くまで、Terraform を動かすデプロイ（通常・`--infra-only`）は止まります。サイト設定の反映は `--config-only` で流せます。apply の途中で止まったときは、Job と service が新しいイメージになっていることがあります（下の「`terraform apply` が途中で失敗した」） |
+| `terraform apply` が予算の作成で、通貨（`currency_code`）を理由に拒まれた | `budget` の通貨が請求先アカウントの通貨と違います。2 名の `infra/terraform.tfvars` の `budget` を請求先アカウントの通貨で書き（1 章）、流し直します |
 | `Error acquiring the state lock`（Terraform） | apply の途中で端末が落ちると、Terraform の state のロックが残ります。表示された Lock ID を、ほかのデプロイ担当が動かしていないことを確かめてから、`GOOGLE_IMPERSONATE_SERVICE_ACCOUNT=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com terraform -chdir=infra force-unlock <Lock ID>` で外します（デプロイのロックとは別のものです） |
 | 古い設定の世代を消せませんでした | デプロイは終わっています。残った世代は次のデプロイが消します |
 | `terraform apply` が途中で失敗した（`Error:` の後にリソース名） | apply が済んだリソースはそのまま残り、Job と service が新しいイメージになっていることがあります（`sites/active` は前の世代のままです）。表示された理由を直してから流し直します。IAP の付与（`google_iap_web_cloud_run_service_iam_policy`）で利用者のグループが見つからないときは、グループを作り（2 章の前提）、2 名の `users_group` を確かめてから流し直します。`vg-audit` の作成が `locked` を理由に拒まれたときは、2 章の段 C のとおり PR を 2 回に分けます。P3 の変更を戻すときは、表の下の「P3 の Terraform は戻さない」に従います |
@@ -386,13 +406,35 @@ P1・P2 を apply 済みの環境に、P3 の Terraform（IAP の付与、監査
    - 次の箇条の段 D の確認より先に、デプロイから 1 時間以上置いてから（gcloud が借りたトークンを使い回すと、新しい借用の記録が出ないため）、`gcloud projects describe vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` を 1 回流し、「監査ログを見る」で、デプロイの完了より後の時刻の `vg-tf-admin` への `GenerateAccessToken` の行が 1 件以上あること（監査の設定と sink は同じ apply で作られるので、デプロイそのものの借用は記録されないことがあるため）
    - 2 章の段 D の Policy Analyzer の問い（組織管理者に依頼）と「Policy Analyzer で見えないもの」を 1 回流すこと（段 D は P3 より前に済んでいるため）。managed folder の一覧に入れ子の `<サイト>/in/` と `<サイト>/out/` が出ることも見ます（出なければ、段 D のこの確認は上のフォルダしか見ていないことになります）
 
+### P4（監視と予算）を動いている環境に入れる
+
+P1〜P3 を apply 済みの環境に、P4 の Terraform（アラートと予算の通知、ログベースの指標、予算、Secret Manager の Data Access 監査ログと sink の条件、運用チームの `serviceUsageConsumer`、`vg-check-daily` の変数 `check_daily_paused`）と、`scripts/deploy.sh` の設定の確認（追跡していない設定の YAML と、skip-worktree・assume-unchanged の印で止める）を入れるときは、次の順に行います。
+
+P4 の変更が入った main をデプロイする前に、1〜3 を済ませます。`scripts/deploy.sh` は `origin/main` の最新しかデプロイしないので、準備の前に P4 が入ると、Terraform を動かす全てのデプロイが plan（必須の変数が無い）か予算の作成で止まり、apply が予算で止まると Job と service だけ新しいイメージになるためです。複製への移行の前に P4 が入ると、手元に追跡していないサイトの YAML がある clone で `deploy.sh` が止まります。
+
+1. 組織管理者に `vg-tf-admin` への請求先アカウントの `roles/billing.costsManager` を付けてもらい、2 章の前提のコマンドで確かめます。
+2. 2 名とも `infra/terraform.tfvars` に `alert_emails`・`billing_account`（`create_project = false` の環境では新たに）を書き、請求先アカウントが USD でなければ `budget` を書きます（1 章）。`gcloud billing projects describe vg-example-123456 --format='value(billingAccountName)' --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` の `billingAccounts/` の後ろが、tfvars の `billing_account` と一致することを確かめます（違っても予算は作れて、一度も鳴りません）。`vg-daily` を既に動かしている環境（`daily_paused = false`。一度集計まで終えている）では、`check_daily_paused = false` も書きます。まだ動かしていない環境では書かず、下の「毎日の見守りと完了確認を動かす・止める」で `vg-daily` と一緒に動かします。
+   - `check_daily_paused = false` を書いたなら、この後のどちらのデプロイでも `vg-check-daily` が動き始めうるので、ここで通知チャンネルに断っておきます。最初の完了確認は、P3 のあいだに送れずに残った集計の投稿をまとめて送り直しうるためです（送り直しに日数の上限はありません）。
+3. 運用する組織の複製へ移ります（「運用する組織の複製」の移行の手順。手元の `infra/terraform.tfvars` を新しい clone に写します）。
+4. 複製を P4 より前の upstream から作ったときは、P4 を含む upstream を取り込む PR をマージします（「運用する組織の複製」の取り込み）。複製を作った時点で P4 を含んでいれば、この手順はありません。
+5. その後の最初の Terraform を動かすデプロイを、モードを問わず P4 の導入として扱います。`terraform plan` には次のものが出ます。
+   - 通知チャンネル（`google_monitoring_notification_channel`）、アラートポリシー（`google_monitoring_alert_policy`）、ログベースの指標（`google_logging_metric`）、予算（`google_billing_budget`）の作成
+   - `secretmanager.googleapis.com` の監査の設定（`google_project_iam_audit_config`）の作成と、sink（`google_logging_project_sink.audit`）の条件の変更
+   - 運用チームの `roles/serviceusage.serviceUsageConsumer` の付与
+   - `check_daily_paused = false` を書いた環境では、`vg-check-daily` の `paused` の変更
+6. 終わったら、次を確かめます。
+   - `gcloud billing budgets list --billing-account=<id> --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` に `vg` の予算が出ること
+   - Cloud Console の Monitoring の「アラート」→「通知チャンネルを編集」の Email に、`alert_emails` の宛先が全て出ること（`gcloud` の `monitoring channels` は GA に無いため Console で見ます）。2 章の段 C の後と同じく、未知の `kind` の Workflows の失敗で全ての宛先に届くことも確かめます
+   - `gcloud scheduler jobs describe vg-daily --location=asia-northeast1 --project=vg-example-123456` と `vg-check-daily` の `state` が tfvars のとおりであること（手順 2 で `check_daily_paused = false` を書いたなら両方 `ENABLED`）。`vg-check-daily` を動かしたなら、最初の回（5:00 か 17:00）の後で、生存の指標に 1 点入ったことを Metrics Explorer（`logging.googleapis.com/user/vg_check_daily_alive`）で確かめます（1 点も入らないと、途絶のアラートは鳴りません）
+   - 「監査ログを見る」で、シークレットの値の読み取り（`AccessSecretVersion`）の行が出て、行に値（`payload`）が入っていないこと。Cloud Run の起動時のシークレットの解決が記録されるかは確かめられていないので、出なければデプロイ担当が使い捨てのシークレットを作って読み、確かめた後に消します（本番のシークレットは読みません）
+
 ### 最初の撮影の結果を基準画像にする
 
 P3 の結果画面を入れた後に行います。基準画像が無いあいだの毎日の見守りでは、全ページが「新しいページ」になります。承認するのは、この手順のために撮った run です（古い run を承認すると、翌朝はその古い画像と比べるので変化が出ます。P2 の完了条件を確かめた run は、壊した URL などで一部のページが欠けています）。
 
 1. 運用チームが、`gcloud workflows execute vg-run --location=asia-northeast1 --project=vg-example-123456 --data='{"kind":"daily","env":"prod","idempotencyKey":"ops-baseline-<日付>","triggeredBy":"ops:<実行者のメール>"}'` で全サイトを撮ります（run は `ops-all-baseline-<日付>`。`execute` は終わるまで待ちません）。
 2. 集計の投稿の `結果:` のリンクから、その run のチェック結果の画面（`/runs/<runId>`）を開き、サイトごとの「新しいページ」の「全て選ぶ」で選んで「選んだ結果を承認する」を押します。画面が 100 件ずつに分けて順に送り、進み具合と、記録できなかった結果の一覧を出します。承認した人は IAP の利用者として記録され、監査ログに残ります。P3 のデプロイの後の最初の承認なら、「監査ログを見る」で `approval` の行が出ることも確かめます。
-3. 承認し終えたら、デプロイ担当に伝え、下の「毎日の見守り（`vg-daily`）を動かす」に進んでもらいます。
+3. 承認し終えたら、デプロイ担当に伝え、下の「毎日の見守りと完了確認を動かす・止める」に進んでもらいます。
 
 - 投稿に「撮影ジョブが失敗しました」などの失敗の行があるサイトは、結果が一覧に出ません。計画 9 章のとおり、そのサイトを `ops-` のキーで撮り直し（`siteId` を指定した `daily`）、撮り直した run で承認します
 - 確認できなかったページ（`unconfirmed`）は、次の毎日の見守り（`ops-` のキーで撮り直した run か、`vg-daily` を動かした後の最初の朝の run）で新しいページとして出るので、その run で同じように承認します
@@ -402,21 +444,73 @@ P3 の結果画面を入れた後に行います。基準画像が無いあい�
 - 「先に別の判断が記録されています」と出た結果は、ほかの人か、止まる前の自分の送信が先に判断しています。開き直して、印の人と時刻を確かめます
 - 「より新しい結果で基準が更新されています」と出た結果は、開き直しても承認できません。次の毎日の見守りが今の基準と比べるので、そこで確かめます
 
-### 毎日の見守り（`vg-daily`）を動かす
+### 毎日の見守りと完了確認を動かす・止める
 
-`vg-daily` は Terraform の変数 `daily_paused`（既定 `true`）で止めてあります。最初の撮影の結果を基準画像にしてから（上の「最初の撮影の結果を基準画像にする」。P3 の結果画面が要ります）、次の手順で動かします。それより前に動かすと、毎朝全ページが「新しいページ」として届きます。
+`vg-daily`（毎日の見守り）は Terraform の変数 `daily_paused`、`vg-check-daily`（毎朝の完了確認）は `check_daily_paused` で止めてあります（どちらも既定 `true`）。最初の撮影の結果を基準画像にしてから（上の「最初の撮影の結果を基準画像にする」。P3 の結果画面が要ります）、次の手順で動かします。それより前に `vg-daily` を動かすと、毎朝全ページが「新しいページ」として届きます。`vg-daily` が結果を揃える前に `vg-check-daily` を動かすと、5:00 と 17:00 に `daily_overdue` のメールと「今朝のチェックが完了していません」の投稿が出ます。
 
-1. デプロイ担当の 2 名とも、手元の `infra/terraform.tfvars` に `daily_paused = false` を書きます。片方だけ書くと、もう 1 人のデプロイで既定の `true` に戻り、`vg-daily` が止まります。`vg-check-daily` を動かす P4 までは `daily_overdue` も出ないので、止まったことに気づく手がかりは朝の投稿が来ないことだけです。
-2. `scripts/deploy.sh --infra-only` で反映します。表示される `terraform plan` に `vg-daily` の `paused` の変更が出るのは、`daily_paused` を変えたときと、`gcloud` で Scheduler を一時停止・再開したままのときだけです。`daily_paused` を変えていないのに `paused` の変更が出たら、向きにかかわらず `yes` を押さずに止め、2 名の `terraform.tfvars` の `daily_paused` が意図どおり揃っているか（片方に書き忘れていないか）と、誰がなぜ `gcloud` で止めた・動かしたかを確かめます。
-3. `gcloud scheduler jobs describe vg-daily --location=asia-northeast1 --project=vg-example-123456` で `state: ENABLED` を確かめます。
+動かす順は `vg-daily` → `vg-check-daily` です。
 
-止めるときは、2 名とも `daily_paused = true` に戻してから同じ手順で反映します。
+1. デプロイ担当の 2 名とも、手元の `infra/terraform.tfvars` に `daily_paused = false` を書きます。片方だけ書くと、もう 1 人のデプロイで既定の `true` に戻り、`vg-daily` が止まります。
+2. `scripts/deploy.sh --infra-only` で反映し、`gcloud scheduler jobs describe vg-daily --location=asia-northeast1 --project=vg-example-123456` で `state: ENABLED` を確かめます。
+3. `vg-daily` が一度集計まで終えた後（翌朝の投稿が来た後）に、2 名とも `check_daily_paused = false` を書きます。外した日の昼間に書くと、その日の 17:00 の回が `daily_overdue` を出すので、`vg-daily` が集計まで終えた日に行います。初めて動かすときは、通知チャンネルに断っておきます（最初の完了確認が、送れずに残った集計の投稿をまとめて送り直しうるため）。
+4. `scripts/deploy.sh --infra-only` で反映し、`vg-check-daily` の `state: ENABLED` を確かめます。最初の回（5:00 か 17:00）の後で、生存の指標に 1 点入ったことを Metrics Explorer（`logging.googleapis.com/user/vg_check_daily_alive`）で確かめます。一度も点が入っていないと、途絶のアラートは鳴りません。
 
-デプロイ担当を替えるときと、端末を作り直して `terraform.tfvars` を例から写したときも、`daily_paused` に今の 2 名と同じ値を書きます。例のままでは既定の `true` になり、動かしている `vg-daily` が次のデプロイで止まります。
+片方が書き忘れると、そのデプロイで Scheduler が止まります。`vg-check-daily` が止まると、最後の生存のログから 13 時間後に「vg: check_daily_alive の途絶」が届きます。`vg-daily` だけが止まると、5:00 に `daily_overdue` が届きます。
+
+止めるときは逆の順に、2 名とも `check_daily_paused = true` → `daily_paused = true` に戻して、それぞれ `--infra-only` で反映します。`vg-check-daily` を止めると、最後の生存のログから 13 時間後に途絶のメールが 1 通届きます（想定どおりです。通知は開いたときの 1 回だけで、動かして最初の回で閉じます）。一度も動かしていない間（最初の構築から）は、途絶の条件が成り立たないので鳴りません。
+
+途絶のアラートポリシーを変える apply（`alert_emails` の変更、upstream の取り込みなど）の後は、次に 1 点書かれるまで途絶の条件が成り立ちません。同じ apply で片方の書き忘れにより `vg-check-daily` が止まると気づけないので、そうした apply の後は `vg-check-daily` の `state` を確かめます。
+
+デプロイ担当を替えるときと、端末を作り直して `terraform.tfvars` を例から写したときも、`daily_paused`・`check_daily_paused`・`alert_emails`・`budget` に今の 2 名と同じ値を書きます。例のままでは既定の `true` になり、動かしている Scheduler が次のデプロイで止まります（`budget` は既定の USD に戻り、請求先アカウントの通貨と違えば apply が予算で止まります）。
+
+### Scheduler を止めて試し、再開する
+
+計画 P4 の完了条件の確認（`vg-daily` を止めた日の `daily_overdue`、`vg-check-daily` を止めた後の途絶のメール）のように、Scheduler を一時的に止めて試すときは、デプロイ担当が `vg-tf-admin` を借りて行います（運用チームは Scheduler を参照しかできません）。変数ではなく `gcloud` で止めるのは、片方だけを短い間止めて、試した後に戻すためです。
+
+```sh
+I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+gcloud scheduler jobs pause vg-daily --location=asia-northeast1 --project=vg-example-123456 $I        # vg-check-daily を試すときは vg-check-daily
+# 試験（5:00 過ぎの daily_overdue のメールと投稿、13 時間後の途絶のメール）
+gcloud scheduler jobs resume vg-daily --location=asia-northeast1 --project=vg-example-123456 $I
+gcloud scheduler jobs describe vg-daily --location=asia-northeast1 --project=vg-example-123456 --format='value(state)'
+```
+
+最後のコマンドが `ENABLED` を返すことを確かめます。戻し忘れたまま次の `scripts/deploy.sh` を流すと、plan に `paused` の変更が出て、tfvars の値に戻ります（「実行する」の 3）。止めている間に `vg-check-daily` の途絶のメールが届くのは想定どおりです。
+
+### アラートの表
+
+アラートは、`alert_emails` の宛先にメールで届きます（計画 4 章「監視」）。件名の「vg: 〜」が、下の表の 1 列目です。メールの本文の Cloud Logging のクエリで、同じ時刻の行を全て探します。
+
+- メールに出た 1 件だけが起きたとは限りません。ログ一致のポリシーは、新しいアラートが毎分 2 件まで、開いているアラートへの追加の一致は 5 分おきの通知になり、1 日 20 件までです（https://docs.cloud.google.com/monitoring/quotas ）。全サイトのシャードが同じ朝に落ちても、メールは 1 通のことがあります
+- 黙らせるのは、Cloud Monitoring の期限付きの snooze だけにします。ポリシーと通知チャンネルを無効にしたり消したりしません。運用チームは `monitoring.editor` で変えられますが、次の apply まで黙ったままになり、チャンネルを消すと予算のメールも届きません
+- 条件は、送り元を `vg-ops` の Job と `vg-web` に限っています。撮影ジョブと `vg-ingest` が出した同じ名前の行では鳴りません（メールのクエリも同じ条件で探します）
+
+| アラート | 意味 | 最初に見るもの |
+|---|---|---|
+| vg: run_failed | 後始末が run を失敗にした（撮影が途中で止まった） | 同じ時刻の Workflows の ERROR のログ（下の「`vg-run` の失敗を見る」） |
+| vg: shard_failed | 撮影ジョブが落ちたか、出力を取り込めなかったシャードがある（finalize が出す。`busy`・`sitemap_failed`・`version_changed` では出さない） | 結果画面とそのシャードの取り込みのログ |
+| vg: lock_check_failed | ロックの持ち主の Workflows の実行の状態を確かめられなかった。check-daily では後始末をしなかった run（`runId` 付き）、prepare では拒否した要求、finalize では撮らなかったシャード（`shard` 付き）。手動の unlock はこの event を出さず、`unlock_skipped` を出す | `reason` を、下の「unlock の結果を読む」の `unknown` と同じく読む。prepare・finalize のものは、時間をおいて撮り直す（`ops-` のキー）か、続くなら Workflows API の障害を疑う |
+| vg: daily_overdue | 今日の毎日の見守りが揃っていない | その日の `vg-run` の実行と、下の「`vg-run` の失敗を見る」 |
+| vg: mattermost_post_failed | Mattermost への投稿に失敗した（`vg-ops`。P6 からは迂回の記録を投稿する `vg-web` も）。`post` が `summary`（集計）のものは、1 時間後から完了確認が 3 回まで送り直す（`vg-check-daily` を止めている間は、手で起動した完了確認だけが送り直す）。`stopped`・`rejected` などは送り直さない（止まった run は `run_failed` でも届き、拒否は画面に出る） | Mattermost の状態と `VG_MATTERMOST_*`（3 章）。`error` に理由。`error` が「集計の文書を読めません」で始まるときは Mattermost ではなく、`runSummaries/<runId>` と `runs/<runId>/shards` の形か、`runs/<runId>/results` の問い合わせを疑う（この失敗も送り直しの回数に数えられ、3 回で諦める） |
+| vg: dm_unresolved | 本人あての DM を送れず、通知チャンネルに宛先を書いて送った | `reason` が `not_found` なら `config/mattermost-users.yaml` にその人が無い。`lookup_error` なら Mattermost の状態と、設定の世代（`sites/active`）を読めるか。`dm_failed` なら Mattermost の状態と、対応表の ID が古くないか。メールに本文に書けない文字があると、宛先は「表示できない宛先」と出る（値はログにも出さない） |
+| vg: sitemap_failed_repeated | 同じサイトのサイトマップの取得の失敗が、毎日の見守りで 3 日続いた（`siteId`） | サイトマップの URL（`pages.sitemap`。リダイレクトは追わない）と WAF |
+| vg: login_failed_repeated | 同じサイト・ロールで、全ページが「ログインの失敗」の毎日の見守りが 3 日続いた（`siteId`、`roleId`） | 撮影用アカウントのパスワード（期限切れなど。「サイトのシークレット（ロールのログインと Basic 認証）」）と、シークレットの `vg-origin` |
+| vg: baseline_unreadable | 基準画像の文書（`baselines/<baselineKey>`）が読み取りのスキーマに合わず、撮るページの一覧から飛ばした（`baselineKey`）。そのページは後ろに回り、`maxPages` を超えるサイトでは撮られなくなりうる（見つからなくなったページにもならない） | Firestore のコンソールで `baselines/<baselineKey>` の形を見る。複数の文書に出ていれば、コードの版のずれ（読み取りのスキーマの変更）を疑う。1 件だけなら issue にする（文書 ID にはサイト id が入るので、issue には書かない） |
+| vg: run_unreadable | 毎日の見守りの run の文書（`runs/<runId>`）を読めず、完了確認の数えから外した（`runId`）。今日の揃いの確認では揃っていない側（`daily_overdue` が鳴る側）、3 日続きの確認では続いたとみなさない側（鳴らない側）に倒れる | Firestore のコンソールで `runs/<runId>` の形を見る。複数の run に出ていれば、コードの版のずれを疑う |
+| vg: orphan_capture | ロックの後始末で、ロックの外で動いていた撮影ジョブの実行を見つけ、取り消した（`runId`、`job`、`execution`） | 同じ時刻の unlock・check-daily・prepare のログ。取り消しに失敗したときは、別に `orphan_capture_cancel_failed` が出る（「vg: Workflows の失敗」の行） |
+| vg: finished_post_failed | 後始末で終わらせた run を読めず、「撮影が途中で止まりました」（または拒否）を投稿できなかった（`runId` 付き）。run が `failed` のときは `run_failed` は出ている（読めないので `failReason` は付かない）。`rejected` のときは拒否の投稿が落ちている | `runs/<runId>` の `state` と `failReason` を見る。prepare で出たときは Workflows の失敗にならないので、このアラートだけで届く。check-daily・unlock で出たときは、vg-ops が 1 で終わるので「vg: Workflows の失敗」（run が `failed` なら「vg: run_failed」）も届く |
+| vg: baseline_orphans_exhausted | 承認で基準画像の次の版のファイルを作ろうとして、既にあるファイル（前に落ちた承認の孤児）に 5 つ続けて当たった（`baselineKey`、`skipped` に飛ばしたファイルのパスと作成時刻）。同じ結果の承認が何度押しても失敗する | 同じ鍵の承認が 6 件以上同時に進んでいたのでなければ、承認し直しても直らない。`skipped` のファイルのうち、作ってから 1 時間を過ぎたものを、デプロイ担当が `gcloud storage rm gs://vg-example-123456-baselines/<パス> --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で消してから承認し直す。1 時間を過ぎていないものがあれば、過ぎるまで待つ（待つ間に承認し直しても直らない）。承認は、ファイルを作ってから 10 分を超えた試行では書かないので、1 時間を過ぎたファイルを指す版が後からコミットされることはない。消すのは `skipped` に出たパスだけ（パスにはサイト id が入るので、issue には書かない）。消す前に Console で `baselines/<baselineKey>` の `version`・`object` を確かめ、`object` と同じパスと、`version` 以下の番号のパスは除く（`skipped` を記録した後に、同時に進んでいた承認がそのファイルを現行の版にしていることがあるため）。作成時刻が `unknown` のパスは既に消えているので触らない。`skipped` には、写しの応答が失われてクライアントがやり直したときの、承認自身が作ったファイルが入ることもある（それも孤児なので同じ条件で消してよい） |
+| vg: web_error | 画面の要求が例外で 500 になった（`path`、`message`） | `message` で切り分ける。Firestore・GCS の一時的な失敗なら様子を見る。続くなら、直前にデプロイした版と、vg-web のサービスアカウントの権限を確かめる |
+| vg: decision_failed | 判断の記録の途中で例外になった（`runId`、`scope`、`resultId`（ID の形でなければ null）、一括承認なら要求の中の `index`、`message`）。画面には「記録できたか確かめられませんでした」と出る | 記録できたかは、比較の画面 `/runs/<runId>/results/<resultId>` の判断の記録で確かめる。`message` が Firestore・GCS の一時的な失敗なら、利用者に開き直して送り直してもらう。`message` が「結果の baselineKey（…）が」で始まるなら取り込みの不具合で、送り直しても直らないので issue にする（結果の ID とサイトは issue に書かない） |
+| vg: iap_keys_fetch_failed | IAP の JWT を検証する公開鍵（`https://www.gstatic.com/iap/verify/public_key`）を取得できなかった（`message`、`hasKeys`） | `hasKeys: true` は前に取れた鍵で動いていて、1 回だけなら次の取得で直るので様子を見てよい。続くと、最後に取れてから 24 時間で全員が 503（「IAP の公開鍵を取得できません」）になる。`hasKeys: false` は今、全員が 503。vg-web からその URL に届くか（外への通信）を確かめる |
+| vg: iap_rejected | IAP の JWT を拒み、401（「ログインを確かめられませんでした」）を返した（`cause`、`path`）。`cause` は、`shape`（JWT の形が崩れている）、`kid`（鍵の ID が公開鍵に無い。鍵の入れ替えの直後なら次の取得で直る）、`signature`（署名が合わない）、`iss`（発行者が IAP でない）、`aud`（audience が `VG_IAP_AUDIENCE` と違う）、`time`（期限切れか未来の時刻）、`email`（メールが無い） | IAP を通らない経路は無いので、利用者の操作では出ない。デプロイの直後に全員が 401 で `aud` なら、Terraform の `VG_IAP_AUDIENCE`（`infra/run.tf`）を確かめる。`signature`・`iss`・`aud` が続くなら、設定の誤りか改ざんを疑い、組織管理者に知らせる |
+| vg: Workflows の失敗 | `vg-run` の実行が失敗したか、撮影の種類で例外を後始末した（`workflow_error`・`cleanup_failed`・`ingest_cancel_failed`・`stop_failed` の ERROR のログ）。check-daily・unlock では、vg-ops が 1 で終わった（下の「vg-ops のログの event」の表の event）ときも届く。ロックを外した後も撮影ジョブが本番を撮り続けているかもしれない `orphan_capture_cancel_failed`・`orphan_capture_check_failed` も、check-daily・unlock ではここで届く（prepare で出たときは vg-ops を 1 で終えない（新しい run を失敗にしないため）ので届かず、ログの検索でだけ見つかる） | 下の「`vg-run` の失敗を見る」。同じ時刻の vg-ops のログで、下の表の event と `orphan_capture_*` を探す。`orphan_capture_*` なら、`gcloud run jobs executions list --job=vg-cap-<サイト> --region=asia-northeast1 --project=vg-example-123456` で終わっていない実行を確かめ、あればデプロイ担当が `gcloud run jobs executions cancel <実行名> --region=asia-northeast1 --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で取り消す（運用チームの権限では取り消せない） |
+| vg: check_daily_alive の途絶 | 毎朝の完了確認の生存のログ（`check_daily_alive`。完了確認の最後に、手順の成否に関わらず出る）が 13 時間無い。`vg-check-daily` を動かす前に手で check-daily を起動した後と、止めた後に 1 通届くのは想定どおり | `gcloud scheduler jobs describe vg-check-daily --location=asia-northeast1 --project=vg-example-123456` の `state`、check-daily の `vg-run` の実行の一覧、`gcloud run jobs executions list --job=vg-ops --region=asia-northeast1 --project=vg-example-123456` の実行の状態と、vg-ops のログ（クライアントの組み立ての失敗は `mode_failed`、落ちたときは stderr）。完了確認が長引いて遅れただけのこともある（5:00 と 17:00 の間隔 12 時間に対し、余裕は約 50 分）ので、check-daily の `vg-run` の実行の所要時間も見る |
+| 予算（50%・90%・100%） | このプロジェクトの月の費用が、予算（`budget`。既定 USD 50）の割合を超えた。請求先アカウントの管理者にも届く | 50% が月の後半なら想定どおり。月の前半の 50% と、90%・100% は、Cloud Console の請求のレポートで増えたサービスを確かめ、撮影の枚数か保存期間の設定を見直す。`create_project = false` の環境で一度も届かないときは、プロジェクトの請求先が `billing_account` と同じか（「P4（監視と予算）を動いている環境に入れる」の 2）を確かめる |
 
 ### `vg-run` の失敗を見る
 
-撮影の種類（`daily` など）の `vg-run` は、途中で例外になっても、`unlock` で後始末をしてから値（`outcome: error`）を返して終わります。そのため Workflows の実行の一覧では「成功」と表示されます。エラーは、Cloud Logging で `resource.type="workflows.googleapis.com/Workflow" severity>=ERROR` のログを見ます。ログの `event`（`workflow_error`・`cleanup_failed`・`ingest_cancel_failed`・`stop_failed`）と `error` に理由が出ます。Workflows の ERROR のアラートは P4 で監視を作ってから届き、それまでは check-daily も動いていません。毎日の見守りの朝の投稿が来なかった日と、「撮影が途中で止まりました」が届いた日は、このログを見ます。
+撮影の種類（`daily` など）の `vg-run` は、途中で例外になっても、`unlock` で後始末をしてから値（`outcome: error`）を返して終わります。そのため Workflows の実行の一覧では「成功」と表示されます。エラーは、Cloud Logging で `resource.type="workflows.googleapis.com/Workflow" severity>=ERROR` のログを見ます。ログの `event`（`workflow_error`・`cleanup_failed`・`ingest_cancel_failed`・`stop_failed`）と `error` に理由が出ます。この ERROR のログと失敗した実行は、「アラートの表」の「vg: Workflows の失敗」で届きます。毎日の見守りの朝の投稿が来なかった日と、「撮影が途中で止まりました」が届いた日は、このログを見ます。
 
 ERROR のログを見たら、そのログを出した Workflows の実行が一覧で動作中でなくなるのを待ってから、`vg-run` を `kind: unlock` で起動します（計画 2.2・9 章）。`runId` は、同じ実行の `workflow_error` のログに出ます（`stop_failed` などには出ません）。見つからなければ、`siteIds` と `env` で起動します。unlock は、持ち主の実行が動いていれば何もせず、終わっていればロックを外し、残ったロックと run の状態を返します。
 
@@ -435,7 +529,7 @@ gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-1234
 
 `runId` を指定したときは、戻り値の `locks` に、指定した `runId` が残っていなければ解放済みです（解放の後に別の run がロックを取ると、そこには別の `runId` が入ります）。`siteIds` と `env` で指定したときは、`locks` を見ても、どの run を後始末したかは分かりません。vg-ops のログの `event="unlock_site"` の `runId` と `outcome`（`done`・`no_lock`・`live`・`unknown`・`error` など）をサイトごとに見ます。
 
-解放されていなければ、vg-ops のログの `event="unlock_skipped"` の `liveness` と `reason` を見ます。vg-ops が 1 で終わったときは戻り値が無いので、vg-ops のログで下の 2 つ目の表の event（`mode_failed`・`cleanup_failed`・`orphan_capture_*`・`finished_post_failed`）を探します。
+解放されていなければ、vg-ops のログの `event="unlock_skipped"` の `liveness` と `reason` を見ます。vg-ops が 1 で終わったときは戻り値が無いので、vg-ops のログで、下の「vg-ops のログの event」の表の event（`mode_failed`・`cleanup_failed` など）と、`orphan_capture_cancel_failed`・`orphan_capture_check_failed`・`finished_post_failed`（「アラートの表」）を探します。
 
 - `liveness: live`（持ち主の Workflows の実行が動作中）: 取り消して押し直してよいのは、次の 3 つを全て満たすときだけです。満たさなければ、撮影中の毎日の見守りや開発者のチェックを止めてしまうので、取り消さずに待ちます。
   1. run の開始（`runs/<runId>.startedAt`。Firestore のコンソールで見る）から 7 時間（撮影の待ち 4 時間と取り込みの待ち 2 時間に余裕を足したもの）を超えても、その実行が `ACTIVE` のまま
@@ -458,41 +552,28 @@ gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-1234
 
 #### 毎朝の完了確認を手で起動する
 
-`vg-check-daily` が動く P4 までは、手で起動します。止まった run の失敗の記録とロックの解放、送れなかった集計の通知の送り直し、今日の結果が揃っているかの確認、監査ログを出せずに残った承認とデプロイ記録（`auditPending: true`）の出し直しを行います。
+`vg-check-daily` を止めている間（`check_daily_paused = true`）や、すぐに確かめたいときに手で起動します。止まった run の失敗の記録とロックの解放、送れなかった集計の通知の送り直し、今日の結果が揃っているかの確認、監査ログを出せずに残った承認とデプロイ記録（`auditPending: true`）の出し直しを行います。
 
 ```sh
 gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-123456 \
   --data='{"kind":"check-daily","env":"prod"}'
 ```
 
-その日の毎日の見守りが集計済みになる前（`vg-daily` を動かす前を含む）に起動すると、通知チャンネルに「今朝のチェックが完了していません」が投稿されます。P2 の完了条件の確認で起動するときは、チャンネルに先に断っておきます。
+その日の毎日の見守りが集計済みになる前（`vg-daily` を動かす前を含む）に起動すると、通知チャンネルに「今朝のチェックが完了していません」が投稿されます。P2 の完了条件の確認で起動するときは、チャンネルに先に断っておきます。`vg-check-daily` を動かす前に手で起動すると、その 13 時間後に「vg: check_daily_alive の途絶」が 1 通届きます（生存の指標に点が入り、その後の点が無いため。想定どおりです）。
 
 #### vg-ops のログの event
 
-計画 4 章のアラートのうち、vg-ops とその周りで受けるものと、最初に見るものです。
+アラートを持つ event は、上の「アラートの表」にあります。
 
-| アラート（event） | 意味 | 最初に見るもの |
-|---|---|---|
-| `run_failed` | 後始末が run を失敗にした（撮影が途中で止まった） | 同じ時刻の Workflows の ERROR のログ（上の「`vg-run` の失敗を見る」） |
-| `shard_failed` | 撮影ジョブが落ちたか、出力を取り込めなかったシャードがある（取り込みも出す） | 結果画面とそのシャードの取り込みのログ |
-| `lock_check_failed` | ロックの持ち主の Workflows の実行の状態を確かめられなかった。check-daily では後始末をしなかった run（`runId` 付き）、prepare では拒否した要求、finalize では撮らなかったシャード（`shard` 付き）。手動の unlock はこの event を出さず、`unlock_skipped` を出す | `reason` を、上の「unlock の結果を読む」の `unknown` と同じく読む。prepare・finalize のものは、時間をおいて撮り直す（`ops-` のキー）か、続くなら Workflows API の障害を疑う |
-| `daily_overdue` | 今日の毎日の見守りが揃っていない | その日の `vg-run` の実行と、上の「`vg-run` の失敗を見る」 |
-| `mattermost_post_failed` | Mattermost への投稿に失敗した。`post` が `summary`（集計）のものは、1 時間後から完了確認が 3 回まで送り直す（`vg-check-daily` が動く P4 までは、手で起動した完了確認だけが送り直す）。`stopped`・`rejected` などは送り直さない（止まった run は `run_failed` でも届き、拒否は画面に出る） | Mattermost の状態と `VG_MATTERMOST_*`（3 章）。`error` に理由。`error` が「集計の文書を読めません」で始まるときは Mattermost ではなく、`runSummaries/<runId>` と `runs/<runId>/shards` の形か、`runs/<runId>/results` の問い合わせを疑う（この失敗も送り直しの回数に数えられ、3 回で諦める） |
-| `dm_unresolved` | 本人あての DM を送れず、通知チャンネルに宛先を書いて送った | `reason` が `not_found` なら `config/mattermost-users.yaml` にその人が無い。`lookup_error` なら Mattermost の状態と、設定の世代（`sites/active`）を読めるか。`dm_failed` なら Mattermost の状態と、対応表の ID が古くないか。メールに本文に書けない文字があると、宛先は「表示できない宛先」と出る（値はログにも出さない） |
-| `sitemap_failed_repeated`・`login_failed_repeated` | 同じサイト（・ロール）の失敗が 3 日続いた | サイトマップの URL と、撮影用アカウントのパスワード |
-| `check_daily_alive` の途絶（13 時間） | 毎朝の完了確認が動いていない | `gcloud scheduler jobs describe vg-check-daily --location=asia-northeast1 --project=vg-example-123456` の `state`、check-daily の `vg-run` の実行の一覧、`gcloud run jobs executions list --job=vg-ops --region=asia-northeast1 --project=vg-example-123456` の実行の状態と、vg-ops のログ（クライアントの組み立ての失敗は `mode_failed`、落ちたときは stderr） |
-
-次の event は独自のアラートを持たず、vg-ops を 1 で終えて Workflows の実行の失敗として届きます。Workflows の実行の失敗を受けたら、同じ時刻の vg-ops のログでこれらを探します。
+次の event は独自のアラートを持たず、vg-ops を 1 で終えて Workflows の実行の失敗（「vg: Workflows の失敗」）として届きます。Workflows の実行の失敗を受けたら、同じ時刻の vg-ops のログでこれらを探します。
 
 | event | 意味 |
 |---|---|
 | `mode_failed` | モードが例外で落ちた（`mode` と `error` に理由）。prepare・finalize なら Workflows は後始末に回る |
 | `cleanup_failed` | run の後始末（撮影ジョブの取り消しとロックの解放）が失敗した。unlock を押し直す |
 | `notify_resend_error` | 通知の送り直しで、run か集計の記録を読めなかった。直すまで完了確認のたびに出る |
-| `orphan_capture_cancel_failed`・`orphan_capture_check_failed` | ロックを外した後も、撮影ジョブが本番を撮り続けているかもしれない。`gcloud run jobs executions list --job=vg-cap-<サイト> --region=asia-northeast1 --project=vg-example-123456` で終わっていない実行を確かめ、あればデプロイ担当が `gcloud run jobs executions cancel <実行名> --region=asia-northeast1 --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で取り消す（運用チームの権限では取り消せない）。prepare で出たときは vg-ops を 1 で終えない（新しい run を失敗にしないため）ので Workflows の失敗にならず、ログの検索でだけ見つかる（アラートは issue #100） |
 | `check_daily_step_failed` | 毎朝の完了確認の手順の 1 つが失敗した（`step` の番号と `error`）。番号は計画 2.4 の手順と同じで、1 は止まった run の後始末、2 は通知の送り直し、3 は今日の結果の揃い、4 は 3 日続きの失敗、5 は監査ログの出し直し（5 は同じ時刻の `audit_resend_failed` を見る） |
 | `audit_resend_failed` | 監査ログの出し直しで、1 件を出せなかった（`collection`、`docId`、`error` は理由のコード。`query_failed` では `docId` が `*` で、`detail` に例外の文）。印（`auditPending`）は残り、次の完了確認でもう一度試す。対処は下の「監査ログの出し直しの失敗」 |
-| `finished_post_failed` | 後始末で終わらせた run を読めず、「撮影が途中で止まりました」（または拒否）を投稿できなかった（`runId` 付き）。run が `failed` のときは `run_failed` は出ている（読めないので `failReason` は付かない）。`rejected` のときは拒否の投稿が落ちている。`runs/<runId>` の `state` と `failReason` を見る。prepare で出たときは Workflows の失敗にならないので、ログの検索でだけ見つかる |
 
 次の event は WARNING で、アラートを持ちません。どちらも投稿は続け、欠けるのは画像かリンクだけです（投稿そのものが失敗したときは、別に `mattermost_post_failed` が出ます）。通知の画像やリンクが無いと言われたときに、ログの検索で探します。`image_upload_failed` が出ていないのに画像が無ければ、添付する新しい変化が無かった（変化が持ち越しだけ、または `notify: false` のサイトだけ）か、結果に通知用の画像が作られていない（その run の取り込みのログを見ます）。毎日の見守り以外の種類と、本人あての投稿には、もともと画像を付けません。
 
@@ -525,14 +606,17 @@ issue に残すのは、コレクションと理由のコードと `audit_resend
 
 #### vg-web のログの event
 
-次の event は独自のアラートを持ちません。利用者からの問い合わせを受けたら、vg-web のログを `jsonPayload.event="<event>"` で探します。`baseline_orphans_exhausted`・`audit_emit_failed`・`decision_failed` は、画面で承認・差し戻し・確認不要を記録したとき（vg-web が `decide` を呼んだとき）に出ます。
+アラートを持つ vg-web の event（`web_error`・`decision_failed`・`baseline_orphans_exhausted`・`iap_keys_fetch_failed`・`iap_rejected`）は、上の「アラートの表」にあります。次の event は独自のアラートを持ちません。どれも 1 画面の一部が欠けるだけか、外から起こせるか、次の完了確認が直すものです。利用者からの問い合わせを受けたら、vg-web のログを `jsonPayload.event="<event>"` で探します。`audit_emit_failed` は、画面で承認・差し戻し・確認不要を記録したとき（vg-web が `decide` を呼んだとき）に出ます。
 
 | event | 意味 | 最初に見るもの |
 |---|---|---|
-| `baseline_orphans_exhausted` | 承認で基準画像の次の版のファイルを作ろうとして、既にあるファイル（前に落ちた承認の孤児）に 5 つ続けて当たった（`baselineKey`、`skipped` に飛ばしたファイルのパスと作成時刻）。同じ結果の承認が何度押しても失敗する、という問い合わせで見つかる | 同じ鍵の承認が 6 件以上同時に進んでいたのでなければ、承認し直しても直らない。`skipped` のファイルのうち、作ってから 1 時間を過ぎたものを、デプロイ担当が `gcloud storage rm gs://vg-example-123456-baselines/<パス> --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で消してから承認し直す。1 時間を過ぎていないものがあれば、過ぎるまで待つ（待つ間に承認し直しても直らない）。承認は、ファイルを作ってから 10 分を超えた試行では書かないので、1 時間を過ぎたファイルを指す版が後からコミットされることはない。消すのは `skipped` に出たパスだけ（パスにはサイト id が入るので、issue には書かない）。消す前に Console で `baselines/<baselineKey>` の `version`・`object` を確かめ、`object` と同じパスと、`version` 以下の番号のパスは除く（`skipped` を記録した後に、同時に進んでいた承認がそのファイルを現行の版にしていることがあるため）。作成時刻が `unknown` のパスは既に消えているので触らない。`skipped` には、写しの応答が失われてクライアントがやり直したときの、承認自身が作ったファイルが入ることもある（それも孤児なので同じ条件で消してよい） |
-| `decision_failed`（ERROR） | 判断の記録の途中で例外になった（`runId`、`scope`、`resultId`（ID の形でなければ null）、一括承認なら要求の中の `index`、`message`）。画面には「記録できたか確かめられませんでした」と出る | 記録できたかは、比較の画面 `/runs/<runId>/results/<resultId>` の判断の記録で確かめる。`message` が Firestore・GCS の一時的な失敗なら、利用者に開き直して送り直してもらう。`message` が「結果の baselineKey（…）が」で始まるなら取り込みの不具合で、送り直しても直らないので issue にする（結果の ID とサイトは issue に書かない） |
+| `web_site_status_failed`（WARNING） | トップの画面で、サイトごとの最新の状態を読めなかった（`siteId`、`message`）。そのサイトだけ状態が出ない | `message` が Firestore の一時的な失敗なら、開き直してもらう。続くなら、そのサイトの run の文書の形を疑う |
+| `web_config_unreadable`（WARNING） | サイト設定（`sites/active` の世代）を読めなかった（`message`）。画面はサイト名の代わりにサイト id を出し、「サイト設定を読めませんでした」と表示する | config バケットの `sites/active` と、それが指す世代のファイルがあるか。直前のデプロイが途中で止まっていないか |
+| `web_malformed_doc`（WARNING） | Firestore の文書が読み取りのスキーマに合わず、画面に出さなかった（`path`、合わなかった欄の `issues`） | 複数の文書に出ていれば、vg-web と vg-ops・vg-ingest の版のずれ（書く側と読む側のスキーマ）を疑う。1 件だけなら issue にする（`path` にはサイト id が入りうるので、issue には書かない） |
+| `relay_failed`（WARNING） | 画像や通信の一覧の中継で、GCS のファイルを開けず 502 を返した（`bucket`、`message`） | 保存期間を過ぎて消えたファイルは 404 で、この event は出ない。`message` が権限なら vg-web のバケットの付与、一時的な失敗なら開き直してもらう |
+| `web_before_unreadable`（WARNING） | 更新前後チェックの比較の画面で、「前」の run の文書を読めず、「前」の画像なしで出した（`beforeRunId`、`message`） | 「前」の run が消えていないか、文書の形が崩れていないか |
 | `origin_rejected`（WARNING） | 状態を変える要求の `Origin` が画面自身の origin（`https://<Host>`）と違ったので 403 にした（`origin`、`host`、`path`） | 利用者が「この操作は受け付けられません」と言うときは、`host` が開いた run.app の URL か、`origin` が `null` でないかを見る。外のサイトが利用者のブラウザから送らせても出るので、アラートにはしない |
-| `audit_emit_failed`（WARNING） | 承認は記録できたが、直後の監査ログの 1 行を出せなかったか、出した後に印（`auditPending`）を外せなかった（`auditId` 付き）。印が残る（出した後なら、出し直しで同じ承認がもう 1 行出る） | 対処は要らない。次の完了確認が `reemitted: true` 付きで出し直す（P4 までは手で起動した完了確認だけ）。同じ日に何件も出ていれば、`error` で切り分ける。`schema_mismatch`・`audit_id_mismatch` なら、書いた文書が読み取りのスキーマに合わないコードの不具合。それ以外なら Firestore の一時的な障害か stdout への書き出し（その間の承認は `reemitted` の行だけで監査ログに入る） |
+| `audit_emit_failed`（WARNING） | 承認は記録できたが、直後の監査ログの 1 行を出せなかったか、出した後に印（`auditPending`）を外せなかった（`auditId` 付き）。印が残る（出した後なら、出し直しで同じ承認がもう 1 行出る） | 対処は要らない。次の完了確認が `reemitted: true` 付きで出し直す（`vg-check-daily` を止めている間は、手で起動した完了確認だけ）。同じ日に何件も出ていれば、`error` で切り分ける。`schema_mismatch`・`audit_id_mismatch` なら、書いた文書が読み取りのスキーマに合わないコードの不具合。それ以外なら Firestore の一時的な障害か stdout への書き出し（その間の承認は `reemitted` の行だけで監査ログに入る） |
 
 #### 承認したのに基準が変わらない
 
@@ -540,7 +624,7 @@ issue に残すのは、コレクションと理由のコードと `audit_resend
 
 ### 監査ログを見る
 
-承認・デプロイ記録と、サービスアカウントを誰がいつ借りたか（`vg-tf-admin` を含む）の記録は、ロックしたログバケット `vg-audit` に 400 日残ります（計画 4 章）。運用チーム（デプロイ担当を含む）は、自分のアカウントで `_AllLogs` のビューを読みます。`--freshness` の既定は 1 日なので、遡る日数を付けます。
+承認・デプロイ記録と、サービスアカウントを誰がいつ借りたか（`vg-tf-admin` を含む）と、シークレットの値を誰がいつ読んだかの記録は、ロックしたログバケット `vg-audit` に 400 日残ります（計画 4 章）。運用チーム（デプロイ担当を含む）は、自分のアカウントで `_AllLogs` のビューを読みます。`--freshness` の既定は 1 日なので、遡る日数を付けます。
 
 ```sh
 gcloud logging read 'jsonPayload.event="approval" OR jsonPayload.event="deployment"' --project=vg-example-123456 \
@@ -548,9 +632,13 @@ gcloud logging read 'jsonPayload.event="approval" OR jsonPayload.event="deployme
 gcloud logging read 'protoPayload.serviceName="iamcredentials.googleapis.com"' --project=vg-example-123456 \
   --bucket=vg-audit --location=asia-northeast1 --view=_AllLogs --freshness=30d \
   --format='table(timestamp,protoPayload.authenticationInfo.principalEmail,resource.labels.email_id,protoPayload.methodName)'
+gcloud logging read 'protoPayload.serviceName="secretmanager.googleapis.com"' --project=vg-example-123456 \
+  --bucket=vg-audit --location=asia-northeast1 --view=_AllLogs --freshness=30d \
+  --format='table(timestamp,protoPayload.authenticationInfo.principalEmail,protoPayload.resourceName,protoPayload.methodName)'
 ```
 
 - 承認の行は監査 ID（`jsonPayload.auditId`）、デプロイ記録の行は記録の ID（`jsonPayload.deploymentId`）で重複を見分けます。毎朝の完了確認が、出し損ねた行を `reemitted: true` を付けて出し直すためです（計画 2.4）
+- シークレットの読み取りの行の `principalEmail` が読んだ主体、`resourceName` が読んだシークレットと版です。行に値は入りません。`vg-ops` の SA の読み取りには、同じ SA で動く `vg-ingest` からのものも含まれ、区別できません（#177）。コードは API でトークンを読まない（Job の起動時の解決だけ）ので、`vg-ops`・`vg-web` の SA の、デプロイや Job の起動と時刻の合わない読み取りは調べる対象です
 - 借用の記録の `principalEmail` が借りた人、`email_id` が借りられた SA です。人で絞るときは、フィルタに `AND protoPayload.authenticationInfo.principalEmail="<メール>"` を足します
 - 借用の記録が空のときは、「読めない」と「借用が無い」を見分けるため、先に直近の `scripts/deploy.sh` での借用（誰のものでもよい）が出ることを確かめます。`--freshness` は直近のデプロイが入る日数にします。出なければ読めていないので、デプロイ担当が `--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` を付けて読みます（借りた分だけ、自分の借用の行が増えます）。借りて読んでも出なければ、記録そのものが止まっています。段 D の「Policy Analyzer で見えないもの」の監査の設定と、`gcloud logging sinks describe vg-audit --project=vg-example-123456` を確かめます
 - 限界: 監査ログが守るのは、入った行を消せないことまでです。次の行は偽れるか、残りません（計画 4 章「監査ログ」）
@@ -561,7 +649,7 @@ gcloud logging read 'protoPayload.serviceName="iamcredentials.googleapis.com"' -
 
 ### デプロイ担当を替える
 
-1. 2 名とも、手元の `infra/terraform.tfvars` の `deployers` を新しい顔ぶれに替えます。片方だけ替えると、もう 1 人のデプロイで外した人の権限が付け直されます。
+1. 2 名とも、手元の `infra/terraform.tfvars` の `deployers` を新しい顔ぶれに替えます。片方だけ替えると、もう 1 人のデプロイで外した人の権限が付け直されます。新しい担当の tfvars には、`daily_paused`・`check_daily_paused`・`alert_emails`・`budget` に今の担当と同じ値を書きます。外した人の個人のアドレスが `alert_emails` にあれば、「通知の先を替える」で替えます。`create_project = false` の環境では、`gcloud billing projects describe` でプロジェクトの請求先が `billing_account` と同じかも確かめます（付け替えられると、予算は一度も鳴りません）。
 2. `scripts/deploy.sh --infra-only` で反映します。
 3. 外した人が `vg-tf-admin` を借りられないことと、どの SA にも利用者が作った鍵と知らない主体への付与（`serviceAccountTokenCreator`・`serviceAccountUser`）が無いことを確かめます（owner を借りていたあいだは、全ての SA の鍵を作り、借りる権限を付けられたため）。
 
@@ -578,6 +666,12 @@ gcloud logging read 'protoPayload.serviceName="iamcredentials.googleapis.com"' -
 4. 段 D の全てのロールの表、Policy Analyzer の結果（組織管理者に依頼）、段 D の「Policy Analyzer で見えないもの」をもう一度出し、外した人や知らない主体が無いことを確かめます。あわせて、次の 2 つを見ます。
    - 「監査ログを見る」の借用の記録で、外した人の借用が外した後に無いこと（`principalEmail` で絞ります）。外した直後は確かめられる時間が短いので、替えた担当が、運用チームの非公開の予定（カレンダーなど）に 7 日後の確認を入れ、その日にもう一度見ます。公開リポジトリの issue には、担当者のメールなどを書きません
    - 組織管理者に、`users_group` と `ops_group` の参加の設定（2 章の前提）を見てもらうこと。招待だけになっていなかったなら、2 つのグループの今のメンバーを、運用チームが把握している顔ぶれと突き合わせます（自分で入った人は、設定を直しても残り、Policy Analyzer にも出ないため）
+
+### 通知の先を替える
+
+- Mattermost のチャンネル: 先に bot を新しいチャンネルに入れてから、2 名とも `infra/terraform.tfvars` の `mattermost_channel_id` を替え、`scripts/deploy.sh --infra-only` で反映します（逆の順だと、そのあいだの投稿が失敗します）。試験運用のあいだは、運用チーム専用のチャンネルにします
+- アラートのメールの宛先: 2 名とも `alert_emails` を替え、`scripts/deploy.sh --infra-only` で反映します。個人のアドレスか、通知の受け取り専用のグループにし、`ops_group` のアドレスは使いません（1 章）。反映した後、「毎日の見守りと完了確認を動かす・止める」のとおり `vg-check-daily` の `state` を確かめ（途絶のポリシーが変わるため）、2 章の段 C の後と同じく、未知の `kind` の Workflows の失敗で全ての宛先に届くことを確かめます
+- 運用チームのメンバーやデプロイ担当が替わったら、`alert_emails` と、運用する組織の複製のアクセス権（「運用する組織の複製」）を見直します
 
 ### ロックを外す
 
