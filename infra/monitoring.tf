@@ -23,7 +23,7 @@ locals {
     "sitemap_failed_repeated"    = "jsonPayload.event=\"sitemap_failed_repeated\" AND ${local.src_ops}"
     "login_failed_repeated"      = "jsonPayload.event=\"login_failed_repeated\" AND ${local.src_ops}"
     "mattermost_post_failed"     = "jsonPayload.event=\"mattermost_post_failed\" AND (${local.src_ops} OR ${local.src_web})"
-    "dm_unresolved"              = "jsonPayload.event=\"dm_unresolved\" AND ${local.src_ops}"
+    "dm_unresolved"              = "jsonPayload.event=\"dm_unresolved\" AND (${local.src_ops} OR ${local.src_web})"
     "baseline_unreadable"        = "jsonPayload.event=\"baseline_unreadable\" AND ${local.src_ops}"
     "run_unreadable"             = "jsonPayload.event=\"run_unreadable\" AND ${local.src_ops}"
     "orphan_capture"             = "jsonPayload.event=\"orphan_capture\" AND ${local.src_ops}"

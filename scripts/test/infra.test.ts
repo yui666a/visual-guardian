@@ -167,7 +167,7 @@ const ALERT_SOURCES: Record<string, "ops" | "web" | "both"> = {
   sitemap_failed_repeated: "ops",
   login_failed_repeated: "ops",
   mattermost_post_failed: "both",
-  dm_unresolved: "ops",
+  dm_unresolved: "both",
   baseline_unreadable: "ops",
   run_unreadable: "ops",
   orphan_capture: "ops",
