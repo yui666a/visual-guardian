@@ -220,20 +220,24 @@ export type BasicAuth = Readonly<{ origin: string; credentials: Credentials }>;
 export type VersionFailure = Readonly<{ kind: "http_status"; status: number } | { kind: "network" | "too_large" }>;
 
 /**
- * versionUrl の本文を、そのまま返す（値の形は呼び出し側が releaseVersion で確かめる）。リダイレクトは追わず、3xx は失敗にする
- * （別の origin への転送で Basic 認証の値を送らないため。spec §5.2-1）。4KiB を超える本文は、切って返さずに失敗にする
+ * url を 1 回取り、Basic 認証の challenge の付いた 401 が返ったか（本文は読まない。リダイレクトは追わない）。通信の失敗は false。
+ * 401 だけで決めないのは、Basic 認証の内側のアプリが、ログインしていない要求に自分で 401 を返すことがあるため。
+ * 401 には WWW-Authenticate が必ず付き、スキームの名前は大文字小文字を区別せず、challenge はカンマで並ぶ（RFC 9110 §15.5.2・§11.1・§11.6.1）
  */
-/** url を 1 回取って HTTP のステータスだけを返す（本文は読まない）。リダイレクトは追わない。通信の失敗は undefined */
-export async function fetchStatus(url: string, fetcher: Fetcher): Promise<number | undefined> {
+export async function rejectsBasicAuth(url: string, fetcher: Fetcher): Promise<boolean> {
   try {
     const res = await fetcher(url, { redirect: "manual", signal: AbortSignal.timeout(VERSION_TIMEOUT_MS), headers: { "user-agent": USER_AGENT_TAG } });
     void res.body?.cancel().catch(() => {});
-    return res.status;
+    return res.status === 401 && /(?:^|,)\s*basic(?:\s|,|$)/i.test(res.headers.get("www-authenticate") ?? "");
   } catch {
-    return undefined;
+    return false;
   }
 }
 
+/**
+ * versionUrl の本文を、そのまま返す（値の形は呼び出し側が releaseVersion で確かめる）。リダイレクトは追わず、3xx は失敗にする
+ * （別の origin への転送で Basic 認証の値を送らないため。spec §5.2-1）。4KiB を超える本文は、切って返さずに失敗にする
+ */
 export async function fetchVersion(url: string, fetcher: Fetcher, basicAuth?: BasicAuth): Result.ResultAsync<string, VersionFailure> {
   const send = basicAuth ? withBasicAuth(fetcher, basicAuth.origin, basicAuth.credentials) : fetcher;
   let res: Response;

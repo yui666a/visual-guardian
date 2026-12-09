@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Result } from "@praha/byethrow";
 import { testSite, type TestSiteInput } from "./site.ts";
-import { collectUrls, fetchStatus, fetchVersion, isExcluded, normalizeUrl, orderUrls, parseSitemap, sitemapFailureText, V1_COLLECT, withBasicAuth, type Fetcher, type SitemapFailure } from "../src/urls.ts";
+import { collectUrls, fetchVersion, rejectsBasicAuth, isExcluded, normalizeUrl, orderUrls, parseSitemap, sitemapFailureText, V1_COLLECT, withBasicAuth, type Fetcher, type SitemapFailure } from "../src/urls.ts";
 
 const BASE = "https://www.example.co.jp/";
 // サイトマップを書かないサイトは kind: app（include だけを撮る）にする。wordpress は既定のサイトマップを取りに行くため
@@ -342,12 +342,20 @@ test("fetchVersion は、3xx・4xx・5xx・通信の失敗・4KiB を超える�
   assert.ok(Result.isSuccess(await fetchVersion(BASE + "v", fetcher)), "4KiB ちょうどは読む");
 });
 
-test("fetchStatus は、リダイレクトを追わずにステータスだけを返し、通信の失敗は undefined にする", async () => {
-  const { fetcher, seen } = authRecorder({
-    [BASE + "a"]: () => new Response(null, { status: 302, headers: { location: "https://evil.example.com/" } }),
-    [BASE + "b"]: () => new Response("unauthorized", { status: 401 }),
-    [BASE + "c"]: () => new Error("ECONNRESET"),
-  });
-  assert.deepEqual([await fetchStatus(BASE + "a", fetcher), await fetchStatus(BASE + "b", fetcher), await fetchStatus(BASE + "c", fetcher)], [302, 401, undefined]);
-  assert.deepEqual(seen.map((s) => [s.url, s.redirect]), [[BASE + "a", "manual"], [BASE + "b", "manual"], [BASE + "c", "manual"]]);
+test("rejectsBasicAuth は、Basic の challenge（大文字小文字を区別せず、複数の challenge の中を含む）の付いた 401 だけを拒否とみなし、リダイレクトを追わない", async () => {
+  const cases: [string, () => Response | Error, boolean][] = [
+    ["Basic の 401", () => new Response(null, { status: 401, headers: { "www-authenticate": 'Basic realm="stg"' } }), true],
+    ["小文字の basic", () => new Response(null, { status: 401, headers: { "www-authenticate": 'basic realm="stg"' } }), true],
+    ["複数の challenge の 2 つ目", () => new Response(null, { status: 401, headers: { "www-authenticate": 'Bearer realm="api", Basic realm="stg"' } }), true],
+    ["アプリ自身の 401（Basic 以外）", () => new Response("login", { status: 401, headers: { "www-authenticate": 'FormBased realm="app"' } }), false],
+    ["challenge の無い 401", () => new Response(null, { status: 401 }), false],
+    ["名前に basic を含む別のスキーム", () => new Response(null, { status: 401, headers: { "www-authenticate": 'BasicPlus realm="x"' } }), false],
+    ["302", () => new Response(null, { status: 302, headers: { location: "https://evil.example.com/" } }), false],
+    ["通信の失敗", () => new Error("ECONNRESET"), false],
+  ];
+  for (const [what, res, expected] of cases) {
+    const { fetcher, seen } = authRecorder({ [BASE]: res });
+    assert.equal(await rejectsBasicAuth(BASE, fetcher), expected, what);
+    assert.deepEqual(seen.map((s) => s.redirect), ["manual"], what);
+  }
 });

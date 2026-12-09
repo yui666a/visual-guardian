@@ -15,7 +15,7 @@ import {
 } from "@vg/shared/manifest";
 import { rulePath } from "./allow-post.ts";
 import type { Sink } from "./sink.ts";
-import { collectUrls, fetchStatus, V1_COLLECT, withBasicAuth, type Fetcher } from "./urls.ts";
+import { collectUrls, rejectsBasicAuth, V1_COLLECT, withBasicAuth, type Fetcher } from "./urls.ts";
 import type { Credentials, SecretSource } from "./secrets.ts";
 import { logIn, successSelector, type LoginTimeouts, type Role } from "./login.ts";
 
@@ -744,8 +744,8 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
 
   const fetcher = credentials ? withBasicAuth(a.fetcher ?? fetch, new URL(site.baseUrl).origin, credentials) : a.fetcher ?? fetch;
   // 値が通らない（パスワードの期限切れなど）と、全ページが 401 で写るか、サイトマップの失敗に見える。サイトの種類によらず、
-  // サイトマップの取得より前に 1 回だけ確かめて撮影ジョブの失敗にする（spec §6）。401 以外は止めず、ページごとの結果に残す
-  if (credentials && (await fetchStatus(site.baseUrl, fetcher)) === 401) {
+  // サイトマップの取得より前に 1 回だけ確かめて撮影ジョブの失敗にする（spec §6）。それ以外の応答は止めず、ページごとの結果に残す
+  if (credentials && (await rejectsBasicAuth(site.baseUrl, fetcher))) {
     a.log("basic_auth_failed", { severity: "ERROR", secret: env.basicAuthSecret, kind: "rejected" });
     return Result.fail({ kind: "basic_auth_failed", message: `Basic 認証のシークレット ${env.basicAuthSecret} の値が通りません（401）` });
   }

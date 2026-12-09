@@ -23,6 +23,7 @@ let crashOnStuck: (() => void) | undefined;
 // Basic 認証の要るパスが受けた Authorization（無ければ null）
 const basicSeen: { path: string; method: string; authorization: string | null }[] = [];
 const BASIC_CREDS = { username: "shooter", password: "pw-basic" };
+let appUnauthorized = false;
 const basicOnly = (body: (q: IncomingMessage, r: ServerResponse) => void) => (q: IncomingMessage, r: ServerResponse) => {
   basicSeen.push({ path: (q.url ?? "").split("?")[0]!, method: q.method ?? "", authorization: q.headers.authorization ?? null });
   if (q.headers.authorization !== `Basic ${Buffer.from("shooter:pw-basic").toString("base64")}`) {
@@ -34,8 +35,12 @@ const basicOnly = (body: (q: IncomingMessage, r: ServerResponse) => void) => (q:
   body(q, r);
 };
 const PAGES = {
-  // 撮る前の Basic 認証の確認は baseUrl（/）を取る
-  "/": basicOnly((_q, r) => html(r, "<h1>top</h1>")),
+  // 撮る前の Basic 認証の確認は baseUrl（/）を取る。appUnauthorized のときは、アプリ自身がログインのフォームを Basic 以外の 401 で返す
+  "/": basicOnly((_q, r) => {
+    if (!appUnauthorized) return html(r, "<h1>top</h1>");
+    r.writeHead(401, { "content-type": "text/html; charset=utf-8", "www-authenticate": 'FormBased realm="app"' });
+    r.end("<form>login</form>");
+  }),
   "/basic-sitemap.xml": basicOnly((_q, r) => {
     r.writeHead(200, { "content-type": "application/xml" });
     r.end(`<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>/basic</loc></url></urlset>`);
@@ -288,6 +293,16 @@ test("Basic 認証のシークレットが読めない・vg-origin が合わな�
       assert.deepEqual(events.map((e) => e.event), ["basic_auth_failed"]);
       assert.doesNotMatch(JSON.stringify(events), /pw-basic/);
     });
+  }
+});
+
+test("Basic 認証の値は通るが、アプリ自身が Basic 以外の 401 を返す baseUrl なら、止めずに撮る", async () => {
+  appUnauthorized = true;
+  try {
+    const { result } = await run({ env: { basicAuthSecret: "vg-t-prod-basic" } }, { secrets: fakeSecrets(Result.succeed(BASIC_CREDS)).secrets });
+    assert.deepEqual(result, Result.succeed("ok"));
+  } finally {
+    appUnauthorized = false;
   }
 });
 
