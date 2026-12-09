@@ -471,7 +471,7 @@ ${noticeBlock(input.done)}
 <dt>起動した人</dt><dd>${run.triggeredBy}</dd>
 <dt>状態</dt><dd>${STATE_TEXT[run.state]}</dd>
 </dl>
-${run.afterDeployment === undefined ? "" : html`<p class="box">リリース（${run.afterDeployment}）の後の最初のチェック</p>`}`;
+${run.siteIds.flatMap((id) => (run.afterDeployment !== undefined && Object.hasOwn(run.afterDeployment, id) ? [html`<p class="box">${siteName(sites, id)}：リリース（${run.afterDeployment[id]}）の後の最初のチェック</p>`] : []))}`;
 
   const body = (() => {
     switch (run.state) {

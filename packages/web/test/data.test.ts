@@ -172,9 +172,9 @@ const withoutResultId = (doc: Record<string, unknown>): Record<string, unknown> 
 const data = (db: Firestore, warn: Warn = () => {}) => firestoreData(db, async () => [site], warn);
 
 emulatorTest("run は run・集計・シャードをまとめて読み、無い run は undefined", async (db) => {
-  await seed(db, { [`runs/${RUN}`]: runDoc({ afterDeployment: "a".repeat(40) }), [`runSummaries/${RUN}`]: summaryDoc(), [`runs/${RUN}/shards/corp_prod`]: shardDoc({ requestLogPath: "public/runs/x.ndjson" }) });
+  await seed(db, { [`runs/${RUN}`]: runDoc({ afterDeployment: { corp: "a".repeat(40) } }), [`runSummaries/${RUN}`]: summaryDoc(), [`runs/${RUN}/shards/corp_prod`]: shardDoc({ requestLogPath: "public/runs/x.ndjson" }) });
   const page = await data(db).run(RUN);
-  assert.equal(page?.run.afterDeployment, "a".repeat(40));
+  assert.deepEqual(page?.run.afterDeployment, { corp: "a".repeat(40) });
   assert.equal(page?.summary?.imagesExpireAt["corp"]?.toMillis(), LATER.toMillis());
   assert.equal(page?.shards["corp_prod"]?.requestLogPath, "public/runs/x.ndjson");
   assert.equal(await data(db).run("nothing"), undefined);

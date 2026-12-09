@@ -6,7 +6,7 @@ import { z } from "zod";
 import { captureInputBytes, FIXED_TIME, runKindSchema, type CaptureInput } from "./capture-input.ts";
 import { ALL_SITES, ANON_ROLE, canonicalJson, configHash, envSchema, siteSchema, type Env, type SiteConfig, type SitesBundle } from "./config.ts";
 import { MANIFEST_MAX_BYTES, parseManifest, type ManifestExpect } from "./manifest.ts";
-import { pairCondition, type AfterTarget, type LatestDeployment } from "./release.ts";
+import { pairCondition, type AfterTarget } from "./release.ts";
 import {
   baselineUrlChunkId, captureConfigPath, captureManifestPath, captureOutDir, DEPLOY_LOCK_PATH, lockId, shardId,
   SHARD_ERRORS, type Baseline, type BaselineUrlChunk, type Deployment, type DeploymentGuard, type FailedCondition, type FailReason, type PrepareOutcome, type RejectReason, type ResultCounts, type ResultDoc, type ResultStatus, type Run, type RunKind, type RunState, type RunSummary,
@@ -163,6 +163,7 @@ export const runDocSchema = z.object({
   triggeredBy: z.string(),
   beforeRunId: z.string().optional(),
   releaseId: z.string().optional(),
+  afterDeployment: z.record(z.string(), z.string()).optional(),
   state: runStateSchema,
   rejectReason: rejectReasonSchema.optional(),
   failedCondition: failedConditionSchema.optional(),
@@ -676,6 +677,7 @@ export async function prepareRun(
   const targets = resolveTargets(req, bundle.sites);
   const urls = new Map<string, readonly string[]>();
   if (targets.kind === "ok") for (const site of targets.sites) urls.set(site.id, await readBaselineUrls(deps, site.id, req.env));
+  const afterDeployment = req.kind === "daily" && targets.kind === "ok" ? await readAfterDeployment(deps, req.runId, targets.sites) : {};
 
   const decided = await deps.db.runTransaction(async (tx): Promise<Decided> => {
     const outcomeRef = deps.db.collection("prepareOutcomes").doc(req.execId);
@@ -693,7 +695,7 @@ export async function prepareRun(
     const [only] = targets.kind === "ok" ? targets.sites : [];
     const failed = d.outcome === "created" && only !== undefined && isAfterKind(req.kind) ? await pairFailure(deps, tx, req, only, imageDigest) : undefined;
     tx.create(outcomeRef, { runId: req.runId, outcome: d.outcome, ...(d.rejectReason === undefined ? {} : { rejectReason: d.rejectReason }), createdAt: FieldValue.serverTimestamp() });
-    if (d.outcome === "created" && targets.kind === "ok") createRun(deps.db, tx, req, targets.sites, urls, imageDigest, failed);
+    if (d.outcome === "created" && targets.kind === "ok") createRun(deps.db, tx, req, targets.sites, urls, imageDigest, failed, afterDeployment);
     return d;
   });
 
@@ -738,7 +740,7 @@ async function pairFailure(deps: Pick<Deps, "db" | "now">, tx: Transaction, req:
  * deploymentGuards が指す最新のデプロイ記録。形の崩れた guard と、guard が指す記録が無いときは例外にする
  * （「記録が無い」と読むと、撮った後に本番に別の版が出た「前」を組にしてしまうため）
  */
-export async function readLatestDeployment(db: Firestore, tx: Transaction | undefined, siteId: string): Promise<LatestDeployment> {
+export async function readLatestDeployment(db: Firestore, tx: Transaction | undefined, siteId: string): Promise<z.output<typeof deploymentShaDocSchema> | undefined> {
   const read = (ref: DocumentReference) => (tx === undefined ? ref.get() : tx.get(ref));
   const guard = parseDoc(deploymentGuardDocSchema, await read(db.collection("deploymentGuards").doc(siteId)));
   const id = guard?.latestDeploymentId;
@@ -746,6 +748,31 @@ export async function readLatestDeployment(db: Firestore, tx: Transaction | unde
   const deployment = parseDoc(deploymentShaDocSchema, await read(db.collection("deployments").doc(id)));
   if (deployment === undefined) throw new Error(`deploymentGuards/${siteId} が指す deployments/${id} がありません`);
   return deployment;
+}
+
+const AFTER_DEPLOYMENT_DAILY_MAX = 10;
+
+/**
+ * 前回の見守りの後に本番デプロイを記録したサイトとその SHA（計画 3.1「本番デプロイの後の見守り」）。記録の後に始まった、そのサイトを含む集計済みの
+ * 毎日の見守りが無ければ、今回が最初のチェック。表示のための欄なので、読めないサイトは警告して飛ばし、毎日の見守りを止めない
+ */
+async function readAfterDeployment(deps: Pick<Deps, "db" | "warn">, runId: string, sites: readonly SiteConfig[]): Promise<Readonly<Record<string, string>>> {
+  const found: [string, string][] = [];
+  for (const site of sites) {
+    try {
+      const latest = await readLatestDeployment(deps.db, undefined, site.id);
+      if (latest === undefined || latest.initial === true) continue;
+      // ponytail: 新しい順の 10 件だけを見る。記録の後の見守りが 10 回続けて失敗したときは表示しない（失敗はアラートで気づく）
+      const snap = await deps.db.collection("runs").where("kind", "==", "daily").where("siteIds", "array-contains", site.id)
+        .where("startedAt", ">=", latest.recordedAt).orderBy("startedAt", "desc").limit(AFTER_DEPLOYMENT_DAILY_MAX).select("state").get();
+      const others = snap.docs.filter((d) => d.id !== runId);
+      const checked = others.some((d) => { const st = d.get("state"); return st === "finalized" || st === "notified"; });
+      if (!checked && others.length < AFTER_DEPLOYMENT_DAILY_MAX) found.push([site.id, latest.sha]);
+    } catch (e) {
+      deps.warn("after_deployment_unreadable", { siteId: site.id, message: messageOf(e) });
+    }
+  }
+  return Object.fromEntries(found);
 }
 
 function createRun(
@@ -756,6 +783,7 @@ function createRun(
   urls: ReadonlyMap<string, readonly string[]>,
   imageDigest: string,
   failed: FailedCondition | undefined,
+  afterDeployment: Readonly<Record<string, string>>,
 ): void {
   const ref = runRef(db, req.runId);
   const urlsOf = (siteId: string) => urls.get(siteId) ?? [];
@@ -775,6 +803,7 @@ function createRun(
     startedAt: FieldValue.serverTimestamp(),
     triggeredBy: req.triggeredBy,
     ...(req.acceptShrink === true ? { acceptShrink: true } : {}),
+    ...(Object.keys(afterDeployment).length > 0 ? { afterDeployment } : {}),
     ...(isAfterKind(req.kind) && req.beforeRunId !== undefined ? { beforeRunId: req.beforeRunId } : {}),
     ...(req.kind === "release-after" && req.releaseId !== undefined ? { releaseId: req.releaseId } : {}),
     ...(failed === undefined

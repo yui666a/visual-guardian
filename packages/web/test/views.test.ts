@@ -74,9 +74,11 @@ describe("runPage", () => {
     }
   });
 
-  test("afterDeployment があれば「リリース（SHA）の後の最初のチェック」を出す", async () => {
+  test("afterDeployment のあるサイトごとに「<サイト名>：リリース（SHA）の後の最初のチェック」を出す", async () => {
     const sha = "a".repeat(40);
-    assert.match(await render(runPage({ now: T1.toMillis(), page: page({ run: { afterDeployment: sha } }), results: [], approvals: [], sites: [site] })), new RegExp(`リリース（${sha}）の後の最初のチェック`));
+    const out = await render(runPage({ now: T1.toMillis(), page: page({ run: { siteIds: ["corp", "biz"], afterDeployment: { biz: sha } } }), results: [], approvals: [], sites: [site, biz] }));
+    assert.match(out, new RegExp(`業務システム：リリース（${sha}）の後の最初のチェック`));
+    assert.doesNotMatch(out, /会社 HP：リリース/);
   });
 
   test("拒否された run には理由の文言と次の操作、no_valid_before には満たさなかった条件と条件ごとの案内を出す", async () => {

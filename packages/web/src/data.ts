@@ -26,7 +26,6 @@ const count = z.number().int().nonnegative();
 export const runViewSchema = runDocSchema.extend({
   releaseId: z.string().optional(),
   beforeRunId: z.string().optional(),
-  afterDeployment: z.string().optional(),
   // 画面は知らない値も文言の無い値として出すので、列挙で絞らない
   failedCondition: z.string().optional(),
 });
