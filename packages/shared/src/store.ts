@@ -198,10 +198,12 @@ export type PrepareOutcomeDoc = z.output<typeof prepareOutcomeDocSchema>;
 type PrepareOutcomeFits = Fits<PrepareOutcome, PrepareOutcomeDoc>;
 
 // latestDeploymentId を省略できる欄にするのは、導入時の記録の前（文書はあるが欄が無い）を「記録が無い」と読むため
-export const deploymentGuardDocSchema = z.object({ latestDeploymentId: z.string().optional() });
+// ID の形を確かめるのは、/ を含む値で deployments の外の文書を読まないため
+export const deploymentGuardDocSchema = z.object({ latestDeploymentId: z.string().regex(/^[A-Za-z0-9_-]{1,200}$/).optional() });
 type DeploymentGuardFits = Fits<Partial<DeploymentGuard>, z.output<typeof deploymentGuardDocSchema>>;
-export const deploymentDocSchema = z.object({ sha: z.string(), recordedAt: timestampSchema, initial: z.boolean().optional() });
-type DeploymentFits = Fits<Pick<Deployment, "sha" | "recordedAt" | "initial">, z.output<typeof deploymentDocSchema>>;
+// approvals.ts の deploymentDocSchema（監査ログの欄を全て読む）と別にするのは、組の条件と表示に要る欄だけで読むため
+export const deploymentShaDocSchema = z.object({ sha: z.string(), recordedAt: timestampSchema, initial: z.boolean().optional() });
+type DeploymentFits = Fits<Pick<Deployment, "sha" | "recordedAt" | "initial">, z.output<typeof deploymentShaDocSchema>>;
 
 const failedShardsOnlySchema = z.object({ failedShards: z.array(z.string()) });
 
@@ -741,7 +743,7 @@ export async function readLatestDeployment(db: Firestore, tx: Transaction | unde
   const guard = parseDoc(deploymentGuardDocSchema, await read(db.collection("deploymentGuards").doc(siteId)));
   const id = guard?.latestDeploymentId;
   if (id === undefined) return undefined;
-  const deployment = parseDoc(deploymentDocSchema, await read(db.collection("deployments").doc(id)));
+  const deployment = parseDoc(deploymentShaDocSchema, await read(db.collection("deployments").doc(id)));
   if (deployment === undefined) throw new Error(`deploymentGuards/${siteId} が指す deployments/${id} がありません`);
   return deployment;
 }

@@ -578,6 +578,8 @@ test("撮り直しの対象外の run は、設定や「前」を読めなくて
   assert.deepEqual(offer(updateAfterRun(), pages(), unreadable), { kind: "none" });
   assert.deepEqual(offer(updateAfterRun({ kind: "daily" }), shardFailed, unreadable), { kind: "none" });
   assert.deepEqual(offer(updateAfterRun({ state: "active" }), shardFailed, unreadable), { kind: "none" });
+  assert.deepEqual(offer(updateAfterRun(), pages(), { config: { kind: "missing" }, before: "malformed" }), { kind: "none" });
+  assert.deepEqual(offer(updateAfterRun({ kind: "daily" }), shardFailed, { config: { kind: "missing" }, before: "malformed" }), { kind: "none" });
   assert.deepEqual(offer(updateAfterRun(), pages("u1"), { ...unreadable, reasons: new Map<string, UnconfirmedReason>([["u1", "no_before"]]) }), { kind: "none" });
 });
 
@@ -593,7 +595,6 @@ test("撮り直しは、「前」が組の条件を満たさなければ出さ�
 test("update-after の撮り直しは、「後」と「前」のイメージダイジェストの違いを問わない", () => {
   assert.deepEqual(offer(updateAfterRun({ imageDigest: "sha256:other" }), shardFailed), { kind: "offer" });
 });
-
 
 test("runDocSchema の出力は、releaseId を詰め替えずに releaseStatus の run として渡せない（型の検査）", () => {
   const typeOnly = (run: RunDoc): ReleaseRun => {

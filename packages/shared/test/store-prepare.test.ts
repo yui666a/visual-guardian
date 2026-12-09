@@ -396,7 +396,8 @@ emulatorTest("組にできない「前」なら、run を no_valid_before と満
     ["before_failed", (id) => db.doc(`runs/${id}`).set({ kind: "update-before", state: "finalized" }).then(() => undefined), undefined],
     ["not_found", async () => {}, undefined],
     ["not_found", async () => {}, "a/b"],
-    ["not_found", async () => {}, "x".repeat(101)],
+    ["not_found", (id) => seedBefore(db, id), "x".repeat(101)],
+    ["failed_shards", async (id) => { await seedBefore(db, id); await db.doc(`runSummaries/${id}`).set({ failedShards: "x" }); }, undefined],
   ];
   const capture = fakeCapture();
   for (const [i, [condition, seed, givenId]] of cases.entries()) {
@@ -469,8 +470,13 @@ emulatorTest("release-after は、「前」の撮影の開始以後に「前」�
 
 emulatorTest("release-after は、形の崩れた guard・guard が指す記録が無い・40 桁でない releaseId なら、何も書かずに例外で終える", async (db) => {
   await seedReleaseBefore(db, "rb1");
-  await db.doc("deploymentGuards/biz").set({ latestDeploymentId: 1 });
-  await assert.rejects(prepareRun(testDeps(db), releaseAfter("ui-biz-release-after-1", "rb1"), bundle, DIGEST));
+  for (const latestDeploymentId of [1, "biz/x/y"]) {
+    await db.doc("deploymentGuards/biz").set({ latestDeploymentId });
+    await assert.rejects(prepareRun(testDeps(db), releaseAfter("ui-biz-release-after-1", "rb1"), bundle, DIGEST), /latestDeploymentId/);
+  }
+  await db.doc("deploymentGuards/biz").set({ latestDeploymentId: "biz_bad" });
+  await db.doc("deployments/biz_bad").set({ recordedAt: at("2026-01-01T12:00:00Z") });
+  await assert.rejects(prepareRun(testDeps(db), releaseAfter("ui-biz-release-after-1", "rb1"), bundle, DIGEST), /sha/);
   await db.doc("deploymentGuards/biz").set({ latestDeploymentId: "biz_gone" });
   await assert.rejects(prepareRun(testDeps(db), releaseAfter("ui-biz-release-after-2", "rb1"), bundle, DIGEST), /biz_gone/);
   await db.doc("deploymentGuards/biz").delete();
@@ -480,6 +486,12 @@ emulatorTest("release-after は、形の崩れた guard・guard が指す記録�
   }
   assert.equal((await db.collection("runs").where("kind", "==", "release-after").get()).size, 0);
   assert.equal((await db.collection("prepareOutcomes").get()).size, 0);
+});
+
+emulatorTest("update-after は deploymentGuards を読まない（形の崩れた guard でも組になる）", async (db) => {
+  await seedBefore(db, "b1");
+  await db.doc("deploymentGuards/s1").set({ latestDeploymentId: 1 });
+  assert.equal((await prepareRun(testDeps(db), updateAfter("ui-s1-update-after-1", "b1"), bundle, DIGEST)).state, "active");
 });
 
 emulatorTest("guard の文書があっても latestDeploymentId が無ければ、記録が無いものとして組にする", async (db) => {
