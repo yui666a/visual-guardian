@@ -126,15 +126,20 @@ export async function newContext(
       opts.onRequest?.(logged);
       return route.abort("failed").catch(() => {});
     }
-    if (response.status() === 307 || response.status() === 308) {
-      log.blocked.push({ url: request.url(), method: request.method(), kind: "write" });
-      log.aborted.add(request);
-      await route.abort("blockedbyclient").catch(() => {});
-      opts.onRequest?.({ method: logged.method, url: logged.url, decision: "blocked", reason: "redirect" });
-      return;
+    // 本文と通信の記録（Set-Cookie の値を含む）を、コンテキストを閉じるまで撮影ジョブのメモリに残さない
+    try {
+      if (response.status() === 307 || response.status() === 308) {
+        log.blocked.push({ url: request.url(), method: request.method(), kind: "write" });
+        log.aborted.add(request);
+        await route.abort("blockedbyclient").catch(() => {});
+        opts.onRequest?.({ method: logged.method, url: logged.url, decision: "blocked", reason: "redirect" });
+        return;
+      }
+      opts.onRequest?.(logged);
+      await route.fulfill({ response }).catch(() => {});
+    } finally {
+      await response.dispose().catch(() => {});
     }
-    opts.onRequest?.(logged);
-    return route.fulfill({ response }).catch(() => {});
   };
 
   await context.route("**/*", async (route, request) => {
