@@ -201,6 +201,7 @@ export const V1_COLLECT: CollectMode = {
  */
 export function withBasicAuth(fetcher: Fetcher, origin: string, credentials: Credentials): Fetcher {
   const value = `Basic ${Buffer.from(`${credentials.username}:${credentials.password}`, "utf8").toString("base64")}`;
+  // 読めない origin で例外のままにするのは、スキーマを通った baseUrl から作る値なので、読めないのはプログラムの誤りのときだけだから
   const bound = new URL(origin).origin;
   return (url, init) => {
     if (URL.parse(url)?.origin !== bound) return fetcher(url, init);
