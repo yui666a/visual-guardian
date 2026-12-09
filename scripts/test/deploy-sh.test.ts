@@ -180,7 +180,7 @@ test("追跡していない設定で止まったときに案内する runbook �
   assert.match(deploy, /docs\/runbook\.md の「運用する組織の複製」/);
 });
 
-test("skip-worktree か assume-unchanged の付いた設定があれば、設定を組み立てる前・ロックを取る前に、ファイルを出して止める", () => {
+test("skip-worktree か assume-unchanged の付いたファイルがあれば、設定を組み立てる前・ロックを取る前に、ファイルを出して止める", () => {
   for (const mode of [[], ["--config-only"], ["--infra-only"]]) {
     for (const flagged of ["S config/sites/a.yaml\n", "h config/sites/a.yaml\n", "s config/sites/a.yaml\n"]) {
       const r = deploy(mode, { STUB_FLAGGED: `H config/sites/example.yaml\n${flagged}` });
@@ -202,7 +202,7 @@ test("git の場所を変える環境変数がシェルに残っていれば、g
   }
 });
 
-test("追跡していない設定の確認は、本物の git で、追跡していない YAML（無視されたもの・否定のパターンで無視から外れたもの・サブディレクトリ・非 ASCII・引用符を含む名前）だけを拾い、追跡しているものと YAML 以外を拾わない。印の確認は skip-worktree と assume-unchanged の付いた設定だけを拾う", () => {
+test("追跡していない設定の確認は、本物の git で、追跡していない YAML（無視されたもの・否定のパターンで無視から外れたもの・サブディレクトリ・非 ASCII・引用符を含む名前）だけを拾い、追跡しているものと YAML 以外を拾わない。印の確認は、設定に限らず skip-worktree と assume-unchanged の付いたファイルだけを拾う", () => {
   const line = readFileSync(join(SCRIPTS, "deploy.sh"), "utf8")
     .split("\n")
     .find((l) => l.startsWith("untracked=$("));
@@ -225,6 +225,9 @@ test("追跡していない設定の確認は、本物の git で、追跡して
   assert.equal(spawnSync("git", ["check-ignore", "-q", "config/sites/d.yaml"], { cwd: repo, env }).status, 1, "d.yaml は無視から外れている");
   assert.equal(spawnSync("git", ["check-ignore", "-q", "config/sites/a.yaml"], { cwd: repo, env }).status, 0, "a.yaml は無視されている");
   git("add", "-f", "config/sites/c.yaml");
+  mkdirSync(join(repo, "infra"));
+  writeFileSync(join(repo, "infra", "main.tf"), "");
+  git("add", "infra/main.tf");
   const flagLine = readFileSync(join(SCRIPTS, "deploy.sh"), "utf8")
     .split("\n")
     .find((l) => l.startsWith("flagged=$("));
@@ -233,8 +236,9 @@ test("追跡していない設定の確認は、本物の git で、追跡して
   assert.equal(flagged(), "");
   git("update-index", "--skip-worktree", "config/sites/c.yaml");
   git("update-index", "--assume-unchanged", "config/sites/example.yaml");
-  assert.deepEqual(flagged().split("\n").sort(), ["S config/sites/c.yaml", "h config/sites/example.yaml"]);
-  git("update-index", "--no-skip-worktree", "--no-assume-unchanged", "config/sites/c.yaml", "config/sites/example.yaml");
+  git("update-index", "--skip-worktree", "infra/main.tf");
+  assert.deepEqual(flagged().split("\n").sort(), ["S config/sites/c.yaml", "S infra/main.tf", "h config/sites/example.yaml"]);
+  git("update-index", "--no-skip-worktree", "--no-assume-unchanged", "config/sites/c.yaml", "config/sites/example.yaml", "infra/main.tf");
   for (const extra of [{}, { GIT_GLOB_PATHSPECS: "1" }, { GIT_LITERAL_PATHSPECS: "1" }] as Record<string, string>[]) {
     const r: SpawnSyncReturns<string> = spawnSync("bash", ["-c", `set -euo pipefail\n${line}\nprintf '%s' "$untracked"`], { cwd: repo, encoding: "utf8", env: { ...env, ...extra } });
     assert.equal(r.status, 0, r.stderr);

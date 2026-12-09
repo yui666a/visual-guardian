@@ -230,6 +230,8 @@ test("送り元を vg-ops に限る event は vg-web のコードに無く、vg-
     const root = join(import.meta.dirname, "../../packages", pkg, "src");
     return readdirSync(root, { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts")).map((f) => readFileSync(join(root, f), "utf8")).join("\n");
   };
+  // packages/shared から出す event（orphan_capture・baseline_unreadable・run_unreadable・baseline_orphans_exhausted）は、
+  // どのプロセスが呼ぶかを import の連鎖まで追わないと決まらないので、ここでは確かめない
   const code = { web: read("web"), capture: read("capture") };
   for (const [event, from] of Object.entries(ALERT_SOURCES)) {
     const re = new RegExp(`\\b(?:log|warn)\\(\\s*"${escape(event)}"`);

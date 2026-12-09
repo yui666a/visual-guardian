@@ -24,7 +24,7 @@ resource "google_billing_budget" "vg" {
     threshold_percent = 1.0
   }
 
-  # disable_default_iam_recipients を付けないのは、請求先アカウントの管理者への既定の通知も残すため
+  # disable_default_iam_recipients を付けないのは、請求先アカウントの管理者と利用者（billing.admin・billing.user）への既定の通知も残すため
   all_updates_rule {
     monitoring_notification_channels = local.alert_channels
   }

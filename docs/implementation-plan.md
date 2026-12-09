@@ -422,7 +422,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
   - 直接の権限: Firestore の全ての文書の読み書き（3.1 の全コレクション。承認・確認不要・デプロイ記録の偽造、`runSummaries.needsDecision` を書き換えた本番デプロイの判定の偽造、実行の記録の書き換え、ロックの外し・掛けっぱなし）、baselines の書き換えと削除（soft delete 0 日・versioning なしなので戻せない）、artifacts と config の読み取り、`mattermost-bot-token` の値（bot としての投稿・DM・履歴の読み取り）、`workflows.invoker` が含む `vg-run` の起動・全ての実行の取り消し・引数と結果の読み取り、監査ログへの偽の承認・デプロイ記録の行の追加（消すことはできない）
   - Firestore を読む主体を経て届きうるもの: `vg-ops`・`vg-launcher` が読む値（実行名、ロック、基準画像の URL）を通して、撮影ジョブと取り込みの実行の取り消しと、撮影するページの差し替え。ログイン情報が送り先の外へ出ないことは §6 の送り先の縛りに頼る。`vg-run` が撮影ジョブに上書きするのは args と taskCount だけなので、環境変数は差し込めない。ほかに何に届くかは確かめていない（#180）
   - （`vg-web` の範囲の外）`vg-ingest` は `vg-ops` の SA を共有するので、`vg-ingest` が侵害されたときの到達範囲は `vg-ops` と同じになる（#177）
-- **信頼境界の内側にいる主体**（§7「信頼境界」）: デプロイ担当の 2 名と、`vg-run` を起動できる主体（`vg-web`、`vg-scheduler`、運用チーム）です。`vg-web` はさらに上の「`vg-web` が侵害されたとき」の範囲まで届きます。撮影ジョブは、上の「撮影ジョブの隔離」の範囲まで届きます。
+- **信頼境界の内側にいる主体**（§7「信頼境界」）: デプロイ担当の 2 名と、`vg-run` を起動できる主体（`vg-web`、`vg-scheduler`、運用チーム）と、upstream（公開のリポジトリ）にマージできる人です。upstream にマージできる人のコードは、取り込みを経て複製の CI とデプロイで動くので、複製の側では取り込みの差分を push の前に読んで防ぎます（runbook「運用する組織の複製」）。`vg-web` はさらに上の「`vg-web` が侵害されたとき」の範囲まで届きます。撮影ジョブは、上の「撮影ジョブの隔離」の範囲まで届きます。
 
 ### 4.2 最初の構築
 
@@ -900,7 +900,7 @@ GCP の認証を持ちません（`id-token: write` を付けない）。外部�
 
 デプロイ担当は、PR のレビューを経てマージされた main を手元に取り、`ci.yml` が通っていることを確かめてから実行します。スクリプトは `vg-tf-admin` を impersonate して（`gcloud --impersonate-service-account`、Terraform の provider の `impersonate_service_account`）、次を順に行います。
 
-1. 作業ツリーが main の最新と一致し、未コミットの変更が無いことを確かめる（違えば止める）。`config/` に追跡していない YAML（`git add -f` の付け忘れや、古い clone に残った設定）と、skip-worktree・assume-unchanged の印の付いたファイル（設定に限らない）があっても止める。レビューを経ない設定がデプロイされないため
+1. 作業ツリーが main の最新と一致し、未コミットの変更が無いことを確かめる（違えば止める）。`config/` に追跡していない YAML（`git add -f` の付け忘れや、古い clone に残った設定）と、skip-worktree・assume-unchanged の印の付いたファイル（設定に限らない）があっても止める。レビューを経ない設定・Terraform・スクリプトがデプロイされないため
 2. デプロイごとに UUID を作り、Firestore の `systemLocks/deploy` をトランザクションで取る（`token` に UUID。別のロックがあれば、持ち主と取得時刻を表示して止める）。ロックに期限は無い（§5.5）。以後、prepare は新しい run を `deploying` で拒否する。スクリプトは終わりに（失敗しても `trap` で）、`token` が一致するときだけロックを消す。端末が落ちるなどで外れ損ねたら、デプロイ担当が `scripts/deploy.sh --unlock` で、持ち主と取得時刻を確かめてから消す。ロックを取ってから次の確認をするので、確認の後に新しい run が始まることはない（§5.5）。その上で Firestore を読み、`state: active` の run と、組の条件を満たす `release-before` と `update-before`（`finalized`・`notified`、`completedAt` から 24 時間以内、`failedShards` が空、`release-before` は `deployed_since_before` に当たらないもの）が無いことを確かめる。1 つの「前」は何度でも使えるので、組になったかどうかは問わない。デプロイでダイジェストや設定が変わると、その「前」はもう「後」の比較元に使えなくなりうるためである。どの「前」が影響を受けるかは割り出さず、一覧を出して止めるだけにする（`--force` で続けられる確認なので、判断はデプロイ担当に任せる）。あれば一覧を表示して止める。一覧には、撮った人（`triggeredBy`）と、その「前」を `beforeRunId` に持つ最新の「後」の有無と状態を出す。デプロイ担当が `--force` の前に、誰に確かめればよいかを判断できるようにするためである。一覧は `runs` を種類と `completedAt` の範囲で引き（既存のインデックス）、「最新の『後』」は `beforeRunId ==` の等価だけで引いて並べ替えはコードで行う（複合インデックスは要らない）。`--force` を付けると、一覧を表示したうえで続ける（§7）
 3. capture と web のイメージをビルドし、Artifact Registry に push してダイジェストを得る
 4. `vg config build` で `config/sites/*.yaml` と `config/mattermost-users.yaml` を検証して 1 つの `sites.json`（対応表は `mattermostUsers`）を作り、`gs://<p>-config/sites/<世代>.json` として新しい名前で置く（世代はデプロイの UUID）。この時点では、`sites/active` はまだ前の世代を指している
