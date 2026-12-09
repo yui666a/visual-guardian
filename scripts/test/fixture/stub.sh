@@ -23,7 +23,7 @@ case $cmd in
       status) printf '%s' "${STUB_DIRTY:-}" ;;
       ls-files)
         [[ -z ${STUB_LS_FILES_FAIL:-} ]] || exit 128
-        printf '%s' "${STUB_IGNORED:-}" | tr '\n' '\0'
+        if [[ $2 == -v ]]; then printf '%s' "${STUB_FLAGGED:-}"; else printf '%s' "${STUB_IGNORED:-}" | tr '\n' '\0'; fi
         ;;
     esac
     ;;

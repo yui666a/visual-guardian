@@ -168,7 +168,18 @@ test("git が無視しているのが YAML 以外だけなら止めず、git ls-
   assert.deepEqual(fsCalls(failed), []);
 });
 
-test("無視された設定の確認は、本物の git で、無視された YAML（サブディレクトリ・非 ASCII・引用符を含む名前）だけを拾い、追跡しているものと YAML 以外を拾わない", () => {
+test("skip-worktree か assume-unchanged の付いた設定があれば、設定を組み立てる前・ロックを取る前に、ファイルを出して止める", () => {
+  for (const flagged of ["S config/sites/a.yaml\n", "h config/sites/a.yaml\n", "s config/sites/a.yaml\n"]) {
+    const r = deploy([], { STUB_FLAGGED: `H config/sites/example.yaml\n${flagged}` });
+    assert.equal(r.status, 1, flagged);
+    assert.ok(r.stderr.includes("config/sites/a.yaml"), r.stderr);
+    assert.ok(!r.stderr.includes("example.yaml"), r.stderr);
+    assert.equal(indexOf(r, "pnpm vg config build"), -1);
+    assert.deepEqual(fsCalls(r), []);
+  }
+});
+
+test("無視された設定の確認は、本物の git で、無視された YAML（サブディレクトリ・非 ASCII・引用符を含む名前）だけを拾い、追跡しているものと YAML 以外を拾わない。印の確認は skip-worktree と assume-unchanged の付いた設定だけを拾う", () => {
   const line = readFileSync(join(SCRIPTS, "deploy.sh"), "utf8")
     .split("\n")
     .find((l) => l.startsWith("ignored=$("));
@@ -187,6 +198,16 @@ test("無視された設定の確認は、本物の git で、無視された YA
   for (const f of [...picked, "config/sites/.DS_Store", "config/trial-log.md", "config/sites/example.yaml", "config/sites/c.yaml"]) writeFileSync(join(repo, f), "");
   git("add", "config/sites/example.yaml");
   git("add", "-f", "config/sites/c.yaml");
+  const flagLine = readFileSync(join(SCRIPTS, "deploy.sh"), "utf8")
+    .split("\n")
+    .find((l) => l.startsWith("flagged=$("));
+  assert.ok(flagLine);
+  const flagged = () => spawnSync("bash", ["-c", `set -euo pipefail\n${flagLine}\nprintf '%s' "$flagged"`], { cwd: repo, encoding: "utf8", env }).stdout;
+  assert.equal(flagged(), "");
+  git("update-index", "--skip-worktree", "config/sites/c.yaml");
+  git("update-index", "--assume-unchanged", "config/sites/example.yaml");
+  assert.deepEqual(flagged().split("\n").sort(), ["S config/sites/c.yaml", "h config/sites/example.yaml"]);
+  git("update-index", "--no-skip-worktree", "--no-assume-unchanged", "config/sites/c.yaml", "config/sites/example.yaml");
   for (const extra of [{}, { GIT_GLOB_PATHSPECS: "1" }, { GIT_LITERAL_PATHSPECS: "1" }] as Record<string, string>[]) {
     const r: SpawnSyncReturns<string> = spawnSync("bash", ["-c", `set -euo pipefail\n${line}\nprintf '%s' "$ignored"`], { cwd: repo, encoding: "utf8", env: { ...env, ...extra } });
     assert.equal(r.status, 0, r.stderr);
