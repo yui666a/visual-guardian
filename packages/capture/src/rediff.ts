@@ -28,7 +28,7 @@ export type RediffArgs = Readonly<{ project: string; runId: string; siteId?: str
 const NUMBER = /^-?\d+(\.\d+)?$/;
 // バケット名と Firestore の文書のパスに使うので、形を確かめる（プロジェクト ID は infra/variables.tf と同じ規則）
 const PROJECT_ID = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
-const DOC_ID = /^[A-Za-z0-9_-]{1,200}$/;
+const DOC_ID = /^(?!__.*__$)[A-Za-z0-9_-]{1,200}$/;
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
@@ -153,6 +153,8 @@ type Pair = Readonly<{ was: Verdict; shot: Source; base: Source }>;
 async function rediffSite(
   deps: RediffDeps, runId: string, run: RunView, siteId: string, threshold: Threshold, tick: () => void,
 ): Promise<Pick<SiteReport, "flips" | "same" | "skipped">> {
+  // 件数と判定の変わったページを可変の入れ物に足していくのは、1 ページずつ画像を読んで手放す順を 1 つのループで読めるようにするため
+  // （docs/development.md「規範から外すとき」）
   const flips: Flip[] = [];
   let same = 0;
   const skipped: Partial<Record<SkipReason, number>> = {};
@@ -204,8 +206,9 @@ async function rediffSite(
     try {
       now = comparePng(base, shot, threshold);
     } catch (e) {
-      // メモリの確保の失敗まで「読めない画像」に数えると、全体を止めるべき失敗が件数に埋もれる
-      if (e instanceof RangeError) throw e;
+      // メモリの確保の失敗（code の無い RangeError）まで「読めない画像」に数えると、全体を止めるべき失敗が件数に埋もれる。
+      // Buffer の範囲外の読み取り（code を持つ RangeError）は、壊れた PNG として数える
+      if (e instanceof RangeError && !("code" in e)) throw e;
       skip("unreadable_image");
       continue;
     }

@@ -32,6 +32,7 @@ for (const [name, argv] of [
   ["プロジェクト ID の形でない", ["--project", "../x", "--run", "r1"]],
   ["run の ID にスラッシュ", ["--project", "vg-example-123456", "--run", "r1/results/x"]],
   ["--site の ID にスラッシュ", [...BASE, "--site", "a/b"]],
+  ["Firestore が予約する形の run の ID", ["--project", "vg-example-123456", "--run", "__x__"]],
 ] as const satisfies readonly (readonly [string, readonly string[]])[]) {
   test(`引数の誤り（${name}）は、依存を作らずに使い方を出して 2 で終わる`, async () => {
     assert.ok(Result.isFailure(parseRediffArgs(argv)));
