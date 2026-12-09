@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { after, before, test } from "node:test";
-import type { Browser } from "playwright";
+import { chromium, type Browser } from "playwright";
 import { launch, newContext, type RequestLogEntry, type ShootSite } from "../src/browser.ts";
 import { healthIssues, shootPage } from "../src/shoot.ts";
 import { startFixture } from "./fixture/server.ts";
@@ -327,6 +327,52 @@ test("WebTransport・WebSocketStream・Worker・SharedWorker は、ページの�
     assert.deepEqual(found, { secure: true, top: none, syncIframe: none, syncPopup: none, blank: none, srcdoc: none, blob: none });
   } finally {
     await context.close();
+  }
+});
+
+test("FedCM の IdentityCredential・IdentityProvider は無く、navigator.credentials.get は identity の有無によらず拒否される（作った直後の iframe も）", async () => {
+  const { context } = await newContext(browser, site(), "desktop");
+  try {
+    const page = await context.newPage();
+    await page.goto(fx.baseUrl);
+    const found = await page.evaluate(async () => {
+      const check = async (w: Window) => {
+        const globals = ["IdentityCredential", "IdentityProvider"].map((k) => `${k}:${typeof (w as unknown as Record<string, unknown>)[k]}`).join(" ");
+        const get = (options: CredentialRequestOptions) => w.navigator.credentials.get(options).then(() => "resolved", (e: unknown) => (e as { name?: string }).name ?? String(e));
+        return `${globals} identity:${await get({ identity: { providers: [{ configURL: "https://idp.example.com/config.json", clientId: "x" }] } } as CredentialRequestOptions)} password:${await get({ password: true } as CredentialRequestOptions)}`;
+      };
+      const f = document.createElement("iframe");
+      document.body.append(f);
+      return { secure: isSecureContext, top: await check(window), iframe: await check(f.contentWindow!) };
+    });
+    const none = "IdentityCredential:undefined IdentityProvider:undefined identity:NotAllowedError password:NotAllowedError";
+    assert.deepEqual(found, { secure: true, top: none, iframe: none });
+  } finally {
+    await context.close();
+  }
+});
+
+test("navigator.credentials の無い安全でない文脈（http の localhost 以外）でも、初期化スクリプトの固定（keepalive の書き込みと Worker）は効く", async () => {
+  // 名前の解決をフィクスチャに向け、http の localhost 以外の名前で開く
+  const insecure = await chromium.launch({ args: ["--host-resolver-rules=MAP insecure.test 127.0.0.1"] });
+  const base = `http://insecure.test:${new URL(fx.baseUrl).port}/`;
+  const { context } = await newContext(insecure, { ...site(), baseUrl: base }, "desktop");
+  try {
+    const page = await context.newPage();
+    await page.goto(base);
+    const found = await page.evaluate(async () => ({
+      secure: isSecureContext,
+      credentials: typeof navigator.credentials,
+      worker: typeof Worker,
+      keepalive: await fetch("/session", { method: "POST", body: "x", keepalive: true }).then(() => "sent", (e: unknown) => String(e)),
+    }));
+    assert.equal(found.secure, false);
+    assert.equal(found.credentials, "undefined");
+    assert.equal(found.worker, "undefined");
+    assert.match(found.keepalive, /visual-guardian/);
+  } finally {
+    await context.close();
+    await insecure.close();
   }
 });
 
