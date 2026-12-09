@@ -259,7 +259,8 @@ async function captureOnce(page: Page, site: ShootSite, viewport: Viewport, url:
   // 撮り終えた時点でも成功の要素があるか。開いた直後はナビを手元の利用者情報で先に描き、撮っているあいだに API の 401 で URL を
   // 変えずにログインのフォームへ差し替える SPA がある。初回の撮影でその画像が基準画像になると、その後は毎日「異常なし」になるため。
   // パスワードの欄の有無で判定しないのは、ログインしていてもパスワード変更の画面にはその欄があるため
-  if (limits.loginCheck && (await page.locator(limits.loginCheck.success).count()) === 0) {
+  // 開いた直後と同じく待って確かめる（撮り終えた直後にナビを描き直す SPA を、ログイン切れと取り違えないため）
+  if (limits.loginCheck && !(await attached(page, limits.loginCheck.success, limits.loginCheckMs))) {
     return Result.succeed({ kind: "skipped", reason: "logged_out", httpStatus: status, finalUrl: page.url() });
   }
   return Result.succeed({ kind: "captured", png, clip: { w: clipW, h: clipH }, after, httpStatus: status });
@@ -880,7 +881,7 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
           return again;
         };
         // 最初のログインを締め切りと競わせないのは、締め切りの writeLimitMs 前までに始めるので、締め切りをはみ出すのは
-        // ログインの手順の上限（LOGIN_TIMEOUTS の時間切れで約 330 秒と、ページを閉じる上限の 10 秒）− writeLimitMs（240 秒）までで、その後の requests.ndjson と
+        // ログインの手順の上限（LOGIN_TIMEOUTS の時間切れで約 330 秒と、ページを閉じる上限の 10 秒）− writeLimitMs（240 秒）までで、単位の終わりにコンテキストを閉じる上限（10 秒）を足しても、その後の requests.ndjson と
         // manifest.json の書き込み（それぞれ最長 writeLimitMs）と合わせても、締め切りの後の余白（TASK_MARGIN_MS）に収まるため。
         // ログインの時間切れを延ばすときは、この見積もりも直す
         if (!(await Promise.all(unit.viewports.map(signIn))).every(Boolean)) {

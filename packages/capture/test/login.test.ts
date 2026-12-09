@@ -115,6 +115,8 @@ const PAGES = {
     if (expireOnce.delete("/spa-shell")) sessions.clear();
     html(r, `${signedInPage("SPA の外枠")}<script>addEventListener("load", () => setTimeout(() => fetch("/api/me").then((res) => { if (res.status === 401) document.body.innerHTML = ${JSON.stringify(loginForm("/session")).replaceAll("</", "<\\/")}; }), 150));</script>`);
   },
+  // ログインしていて、パスワードの欄もある画面（パスワードの変更）
+  "/password-change": (q: IncomingMessage, r: ServerResponse) => (signedIn(q) ? html(r, `${signedInPage("パスワードの変更")}<input id="password" type="password">`) : toLogin(q, r)),
   "/api/me": (q: IncomingMessage, r: ServerResponse) => { r.writeHead(signedIn(q) ? 200 : 401, { "content-type": "application/json" }); r.end("{}"); },
   // 入力欄の無いログインのページ（設定のセレクタの書き誤り）
   "/login-noform": (_q: IncomingMessage, r: ServerResponse) => html(r, "<p>メンテナンス中</p>"),
@@ -358,6 +360,12 @@ test("撮っているあいだに URL を変えずにログインのフォーム
   const { manifest } = await run({ include: ["/spa-shell"], roles: [role("admin")] });
   assert.deepEqual(outcome(manifest).map(([, , , r]) => r), ["ok"]);
   assert.equal(sessionPosts(), 2, "差し替わりに気づいてログインし直す");
+});
+
+test("ログインしていてパスワードの欄もある画面（パスワードの変更）は、ログイン切れとみなさずに撮る", async () => {
+  const { manifest } = await run({ include: ["/password-change"], roles: [role("admin")] });
+  assert.deepEqual(outcome(manifest).map(([, , , r]) => r), ["ok"]);
+  assert.equal(sessionPosts(), 1);
 });
 
 test("成功の要素がログインのページにもある設定は、送信の前から成功と判定せず、ログインを送らずに login_failed にする", async () => {
