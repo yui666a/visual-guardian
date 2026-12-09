@@ -28,7 +28,7 @@ visual-guardian/
 ├─ pnpm-workspace.yaml          # packages, minimumReleaseAge
 ├─ pnpm-lock.yaml
 ├─ tsconfig.json                # module nodenext, noEmit, erasableSyntaxOnly, allowImportingTsExtensions
-├─ config/sites/*.yaml          # サイト設定（§4.1）
+├─ config/sites/*.yaml          # サイト設定（§4.1。このリポジトリは example.yaml だけ。実際の設定は運用する組織の複製で git add -f して追跡する）
 ├─ packages/
 │  ├─ shared/src/
 │  │  ├─ config.ts              # zod スキーマ、YAML 読み込み、サイト単位の configHash
@@ -393,9 +393,9 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
 | IAP | 利用者グループ（変数 `users_group`）と運用チームに `roles/iap.httpsResourceAccessor` を付ける。`google_iap_web_cloud_run_service_iam_policy` で `vg-web` の IAP のポリシー全体を決める（IAP のポリシーは Policy Analyzer の分析の対象外で、Terraform の外で足された付与を Policy Analyzer では見つけられず、apply のたびに外すため）。OAuth のクライアントは作らず、Google 管理のものを使うので、通れるのは組織のアカウントだけ（https://docs.cloud.google.com/run/docs/securing/identity-aware-proxy-cloud-run ） |
 | Workflows | `vg-run`（`infra/workflows/vg-run.yaml`、2 章の手順。サービスアカウントは `vg-launcher`） |
 | Scheduler | `vg-daily`（`0 3 * * *`、引数 `{"kind":"daily","env":"prod"}`）と `vg-check-daily`（`0 5,17 * * *`、引数 `{"kind":"check-daily","env":"prod"}`。2.4）。どちらも `time_zone = "Asia/Tokyo"` を必ず指定する（指定しないと UTC で動く）。どちらも Workflow Executions API を `vg-scheduler` で呼ぶ。本文は `{"argument": "<引数の JSON を文字列にしたもの>"}` の形にする（https://docs.cloud.google.com/scheduler/docs/tut-workflows ） |
-| 監査ログ | `google_logging_project_bucket_config` `vg-audit`（保持 400 日、`locked = true`）と、sink（`(jsonPayload.event="approval" OR jsonPayload.event="deployment") AND ((resource.type="cloud_run_revision" AND resource.labels.service_name="vg-web") OR (resource.type="cloud_run_job" AND resource.labels.job_name="vg-ops"))`。デプロイ記録と迂回の理由も送る。送り元を vg-web の service と vg-ops の Job に限る（撮影ジョブと `vg-ingest` は信頼しない入力を扱うため）。2.4）。同じ sink で、サービスアカウントの借用の記録（`logName="projects/<p>/logs/cloudaudit.googleapis.com%2Fdata_access" AND protoPayload.serviceName="iamcredentials.googleapis.com"`）も送る。2 つの条件はそれぞれ括弧でくくって OR でつなぐ（Logging のクエリは OR が AND より強く結びつくため）。借用の記録のために `google_project_iam_audit_config` で `iam.googleapis.com` の `DATA_READ` を有効にする（iamcredentials は単独では有効にできない。https://docs.cloud.google.com/iam/docs/audit-logging/audit-logging-iamcreds ）。`vg-tf-admin` に限らずプロジェクトの全ての SA を送るのは、owner は別の SA を借りられるため。`_AllLogs` のビューの IAM は `google_logging_log_view_iam_policy` でポリシー全体を決める。sink の送り元の絞り込みで防げないもの: `logging.logEntries.create` を持つ主体（`vg-launcher`・`vg-tf-admin` など。runbook 段 D）はリソースを名乗った行を書ける。Firestore に書ける主体は `auditPending` の文書を書いて check-daily に偽の行を出し直させられる。`vg-ops`・`vg-web` が stdout に出す素の文字列に、外から来た改行と JSON が入ると、偽の行が入りうる（stdout は全て 1 行の JSON で出す。#179）。廃止予定の IAM API の `signJwt`・`signBlob` で SA に署名させた操作は監査ログに残らない（https://docs.cloud.google.com/iam/docs/audit-logging ） |
-| 監視 | メールの通知チャンネルと、`check_daily_alive` のログベースの指標に付ける 13 時間の metric-absence アラート（2.4）と、次の 9 つのログ一致アラート: `event="daily_overdue"`、`event="sitemap_failed_repeated"`（同じサイトのサイトマップの取得の失敗が 3 日続いた。2.4）、`event="login_failed_repeated"`（同じサイト・ロールの全ページのログインの失敗が 3 日続いた。2.4）、`event="run_failed"`、`event="shard_failed"`（ingest と finalize が、撮影ジョブが落ちたシャード、出力の検証で取り込まなかったシャード、取り込みの task が落ちたシャードがあった実行で出す。`busy`・`sitemap_failed`・`version_changed` では出さない）、`event="mattermost_post_failed"`、`event="dm_unresolved"`（本人あての DM の宛先を引けなかった、または DM の作成・投稿に失敗した。2.3）、`event="lock_check_failed"`（ロックの状態を確かめられなかったシャード・拒否。§7）、Workflows の実行の失敗（`resource.type="workflows.googleapis.com/Workflow" severity>=ERROR`） |
-| 予算 | `google_billing_budget`（$50。50%・90%・100% で通知） |
+| 監査ログ | `google_logging_project_bucket_config` `vg-audit`（保持 400 日、`locked = true`）と、sink（`(jsonPayload.event="approval" OR jsonPayload.event="deployment") AND ((resource.type="cloud_run_revision" AND resource.labels.service_name="vg-web") OR (resource.type="cloud_run_job" AND resource.labels.job_name="vg-ops"))`。デプロイ記録と迂回の理由も送る。送り元を vg-web の service と vg-ops の Job に限る（撮影ジョブと `vg-ingest` は信頼しない入力を扱うため）。2.4）。同じ sink で、サービスアカウントの借用の記録とシークレットの値の読み取り（`logName="projects/<p>/logs/cloudaudit.googleapis.com%2Fdata_access" AND (protoPayload.serviceName="iamcredentials.googleapis.com" OR protoPayload.serviceName="secretmanager.googleapis.com")`）も送る。2 つの条件はそれぞれ括弧でくくって OR でつなぐ（Logging のクエリは OR が AND より強く結びつくため）。借用の記録のために `google_project_iam_audit_config` で `iam.googleapis.com` の `DATA_READ` を有効にする（iamcredentials は単独では有効にできない。https://docs.cloud.google.com/iam/docs/audit-logging/audit-logging-iamcreds ）。侵害の調査で、どのシークレットをいつ誰が読んだかを承認の記録と同じ期間たどるため、`secretmanager.googleapis.com` の `DATA_READ`（値の読み取りの `AccessSecretVersion`）も有効にする。値に届かないメタデータの読み取り（ADMIN_READ）は有効にしない（https://docs.cloud.google.com/secret-manager/docs/audit-logging ）。`vg-tf-admin` に限らずプロジェクトの全ての SA を送るのは、owner は別の SA を借りられるため。`_AllLogs` のビューの IAM は `google_logging_log_view_iam_policy` でポリシー全体を決める。sink の送り元の絞り込みで防げないもの: `logging.logEntries.create` を持つ主体（`vg-launcher`・`vg-tf-admin` など。runbook 段 D）はリソースを名乗った行を書ける。Firestore に書ける主体は `auditPending` の文書を書いて check-daily に偽の行を出し直させられる。`vg-ops`・`vg-web` が stdout に出す素の文字列に、外から来た改行と JSON が入ると、偽の行が入りうる（stdout は全て 1 行の JSON で出す。#179）。廃止予定の IAM API の `signJwt`・`signBlob` で SA に署名させた操作は監査ログに残らない（https://docs.cloud.google.com/iam/docs/audit-logging ） |
+| 監視 | 通知先は変数 `alert_emails`（1〜5 件。予算の通知のチャンネルが 5 つまでのため）のメールのチャンネル。`check_daily_alive` のログベースの指標（`vg-ops` の Job だけを数える）に付ける 13 時間の metric-absence アラート（2.4。`check_daily_paused` に連動させない。開いたときだけ通知する）と、event ごとに 1 つのログ一致アラート（ログ一致のポリシーは通知が 1 日 20 件・新しいアラートが毎分 2 件までとポリシーごとに数えられ、まとめると騒がしい event が他を落とすため）: `daily_overdue`、`sitemap_failed_repeated`（同じサイトのサイトマップの取得の失敗が 3 日続いた。2.4）、`login_failed_repeated`（同じサイト・ロールの全ページのログインの失敗が 3 日続いた。2.4）、`run_failed`、`shard_failed`（finalize が、撮影ジョブが落ちたシャード、出力の検証で取り込まなかったシャード、取り込みの task が落ちたシャードがあった実行で出す。`busy`・`sitemap_failed`・`version_changed` では出さない）、`mattermost_post_failed`、`dm_unresolved`（本人あての DM の宛先を引けなかった、または DM の作成・投稿に失敗した。2.3）、`lock_check_failed`（ロックの状態を確かめられなかったシャード・拒否。§7）、`baseline_unreadable`・`run_unreadable`（文書を読めず飛ばした）、`orphan_capture`（ロックの外で撮影ジョブが動いていた）、`finished_post_failed`、`vg-web` の `baseline_orphans_exhausted`・`web_error`・`decision_failed`・`iap_keys_fetch_failed`・`iap_rejected`、Workflows の失敗（`resource.type="workflows.googleapis.com/Workflow" AND resource.labels.workflow_id="vg-run" AND (severity>=ERROR OR jsonPayload.state="FAILED")`。失敗した実行の終わりのログの severity が公式に書かれていないため `state` でも受ける。`orphan_capture_cancel_failed`・`orphan_capture_check_failed` は check-daily・unlock で vg-ops を 1 で終えるのでここで届く）。event の条件は送り元を `vg-ops` の Job と `vg-web` に限り（撮影ジョブと `vg-ingest` は信頼しない出力を扱うので、同じ event を出して通知を使い切らせない）、送り元ごとに括弧でくくる。`label_extractors` は使わない（ラベルの組ごとに別のアラートになり、毎分 2 件の上限で同時の失敗を落とし、外から来た値がメールに入るため） |
+| 予算 | `google_billing_budget`（このプロジェクトに限る。$50 相当を請求先アカウントの通貨で変数 `budget` に指定。既定 USD 50。50%・90%・100% で `alert_emails` と請求先アカウントの既定の受け取り手に通知） |
 | カスタムロール | `vgExecCanceller`: `run.executions.get`、`run.executions.list`、`run.executions.cancel`。全ての `vg-cap-<siteId>` の Job と `vg-ingest` の Job に、`vg-ops` のサービスアカウントへ付ける（ロックの解放で撮影ジョブを取り消すため。2.2）。Job 単位で付けて executions に効くかは P1 で実測し、効かなければプロジェクト単位に付ける<br>`vgJobWatcher`: `run.executions.get`、`run.operations.get`。`vg-launcher` にプロジェクト単位で付ける（撮影ジョブの Execution の状態を自前でポーリングするため。2.1-4）<br>`vgSecretEditor`: `secretmanager.secrets.create`、`.update`、`.get`、`.list`、`secretmanager.versions.add`、`.list`、`.get`。値を読む `secretmanager.versions.access` は含めない |
 
 ### 4.1 サービスアカウントと IAM
@@ -408,7 +408,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
 | `vg-scheduler` | Scheduler からの起動 | `workflows.invoker`（プロジェクト。`vg-run` を起動するため） |
 | `vg-web` | 画面 | `datastore.user`、artifacts と config に `storage.objectViewer`、baselines に `storage.objectAdmin`、`workflows.invoker`（プロジェクト。`vg-run` を起動するため）、シークレット `mattermost-bot-token` だけに `secretmanager.secretAccessor`（迂回の記録を投稿するため。2.5）。ログイン情報のシークレットと Job には触れない（直接の権限では）。侵害されたときに届く範囲は下の「`vg-web` が侵害されたとき」 |
 | `vg-tf-admin` | `terraform apply` と `scripts/deploy.sh` | `owner`（`scripts/deploy.sh` が `systemLocks/deploy` を書き、`--unlock` で消す権限を含む）。請求先アカウントの `roles/billing.costsManager`（予算の作成と更新のため。組織管理者が付ける。https://docs.cloud.google.com/billing/docs/how-to/budget-api-access-control ）。`iam.serviceAccountTokenCreator` を、運用チームのうち指名した 2 名（デプロイ担当）だけに付ける。誰がいつ借りたかは、IAM の Data Access の監査ログで `vg-audit` に 400 日残る（4 章「監査ログ」） |
-| 運用チームのグループ | 日々の運用 | `run.viewer`、`workflows.invoker`（プロジェクト）、`workflows.viewer`、`datastore.viewer`、`storage.objectViewer`、`logging.viewer`、`vg-audit` バケットの `_AllLogs` ビューに限った `logging.viewAccessor`（ユーザー定義のバケットは `logging.viewer` では読めないため。https://docs.cloud.google.com/logging/docs/access-control 。ビューのポリシー全体を Terraform が決める）、`monitoring.editor`、`cloudscheduler.viewer`、`vgSecretEditor`、`iap.httpsResourceAccessor` |
+| 運用チームのグループ | 日々の運用 | `run.viewer`、`workflows.invoker`（プロジェクト）、`workflows.viewer`、`datastore.viewer`、`storage.objectViewer`、`logging.viewer`、`vg-audit` バケットの `_AllLogs` ビューに限った `logging.viewAccessor`（ユーザー定義のバケットは `logging.viewer` では読めないため。https://docs.cloud.google.com/logging/docs/access-control 。ビューのポリシー全体を Terraform が決める）、`monitoring.editor`、`cloudscheduler.viewer`、`serviceusage.serviceUsageConsumer`（手元の ADC で `vg rediff` を動かすとき、このプロジェクトをクォータプロジェクトにするため）、`vgSecretEditor`、`iap.httpsResourceAccessor` |
 | 利用者のグループ | 画面を使う | `iap.httpsResourceAccessor` だけ |
 
 - **Firestore に書けるのは、`vg-ops`、`vg-web`、`vg-launcher`（ロックと run の `jobExecutions`・`ingestExecution`・`ingestShards` だけを書く）です。** どれもブラウザを動かしません。撮影ジョブ（`vg-cap-<siteId>`）と人のアカウントは書けません。人のアカウントには `datastore.viewer` だけを付けます。そのため、画面を通らずに承認やデプロイ記録を書き込む経路は、これらの SA の中のコードだけになります。
@@ -427,12 +427,12 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
 
 1. 組織管理者に、次のものを用意してもらいます。
    - プロジェクト作成の権限
-   - 請求先アカウントの `roles/billing.costsManager` を `vg-tf-admin` に付けること（予算アラートを Terraform で作るため）
+   - 請求先アカウントの `roles/billing.costsManager` を `vg-tf-admin` に付けること（予算アラートを Terraform で作るため）。`vg-tf-admin` ができる段 A の後、全体の apply（予算を作る）の前に付けてもらう
    - 組織ポリシーの確認（`gcp.resourceLocations`、`iam.allowedPolicyMemberDomains`、`run.allowedIngress`）
 2. 運用チームが、手元の認証情報で `terraform apply` を実行します。
    - 最初は local backend で、プロジェクト、API、tfstate バケット、`vg-tf-admin` の SA を作ります。この最初の 1 回だけは、組織管理者から借りた権限で行います。以降は `vg-tf-admin` を impersonate します。
    - Job と service は、P1 で作るスタブイメージ（起動したらすぐ正常に終わる）で作ります。
-   - Scheduler は `paused = true` で作ります。`vg-daily` は P2 で、`vg-check-daily` は P4 で停止を外します。
+   - Scheduler は `paused = true` で作ります。`vg-daily` は P3 で変数 `daily_paused`、`vg-check-daily` は P4 で変数 `check_daily_paused` を `false` にして停止を外します。
 3. `terraform init -migrate-state` で、state を GCS に移します。
 4. ログバケットはロックするので、`terraform destroy` では消えません。プロジェクトを消すまで残ります（runbook に書きます）。
 
@@ -446,7 +446,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
 - **作業**
   - GitHub リポジトリの作成。書き込み権限は運用チームに限る（Free プランの private リポジトリではブランチ保護を使えないため、PR のレビューは運用で守る）
   - デプロイ担当（2 名）の指名
-  - 組織管理者への 4.2-1 の依頼（請求先アカウントの `roles/billing.costsManager` を `vg-tf-admin` に付けることを含む）
+  - 組織管理者への 4.2-1 の依頼（請求先アカウントの `roles/billing.costsManager` を `vg-tf-admin` に付けることを含む。付けるのは段 A で `vg-tf-admin` を作った後）
   - Mattermost の bot アカウントとチャンネルの用意（本運用用と、試験運用用の運用チーム専用チャンネル）。bot のロールは Member のままにし、System Admin と `post:all`・`post:channels` は付けない（Mattermost では bot の権限をこれ以上絞れず、届く範囲は一般の利用者と同じ。§5.7）
   - 8 章の質問を、開発者と顧客に送る
 - **完了条件**
@@ -479,8 +479,8 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
     `threshold` の既定値は `minRegionPx: 400`、`pixelThreshold: 0.1`、`shiftTolerancePx: 1`、`dilatePx: 8` です。撮影の上限のうち `threshold` に持つのは `maxHeightPx`（数値か `{ desktop, mobile, tablet }`。既定 desktop 27,000、mobile 60,000、tablet 48,000。正の整数。オブジェクトで一部の画面幅だけを書いたときは、残りに既定値を補う）だけで、画面幅 × `maxHeightPx` が `MAX_PIXELS` を超える値は弾きます。幅の倍率 `MAX_WIDTH_FACTOR`（4）と画素数の `MAX_PIXELS`（40,000,000）は `shared` の定数です（§4.1）。ingest は `maxHeightPx` を `config.json` から読みます。
   - `fixedClock`（既定 `true`）を受け付ける。`false` のサイトは、`shoot.ts` が時計を入れない（§4.1・§5.2-4）
   - `notify`（既定 `true`）を受け付ける。`false` のサイトは、`notify.ts` が毎日の見守り・各チェックの投稿から除く（撮影ジョブ自体の失敗と取り込みの失敗、迂回の記録、本人あての DM（2.3）は除かない。§4.1）
-  - `config/sites/corphp.yaml`（公開の WP 1 サイト）
-  - `config/mattermost-users.yaml`（メール → Mattermost の利用者 ID の対応表。zod の strict スキーマで検証する。空でもよい。2.3）
+  - `config/sites/corphp.yaml`（公開の WP 1 サイト。運用する組織の複製で `git add -f` して追跡する）
+  - `config/mattermost-users.yaml`（メール → Mattermost の利用者 ID の対応表。zod の strict スキーマで検証する。空でもよい。2.3。運用する組織の複製で `git add -f` して追跡する）
   - `mattermost-bot-token` のシークレットを、runbook の手順で手で作る。Terraform がこのシークレットに IAM を付けるので、`terraform apply` より前に作る
   - `infra/*.tf`（4 章のうち、監査ログ、監視、予算、IAP 以外）
   - `.github/workflows/ci.yml`（10 章。GCP の認証を持たない）、`scripts/deploy.sh`（10 章。`systemLocks/deploy` の取得・解放と `--unlock` を含む）、`packages/capture/Dockerfile`。外部の action は commit SHA で参照する
@@ -622,10 +622,9 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
 
 - **目的**: 誤報を集め始める。
 - **作業**
-  - `config/sites/*.yaml`: WP の全サイトを追加する。本番は PC とスマホで撮り、サイトによってはタブレットも撮る。シークレットを使うサイトは、先にシークレットを手で作る
+  - `config/sites/*.yaml`: WP の全サイトを、運用する組織の複製で追加する（runbook の「サイトを追加する・削除する」）。本番は PC とスマホで撮り、サイトによってはタブレットも撮る。シークレットを使うサイトは、先にシークレットを手で作る
   - スマホの条件: 390px、`isMobile`、`hasTouch`、deviceScaleFactor 1
-  - Terraform: 監視、予算。Scheduler `vg-check-daily` は P1 で停止したまま作ってあり、`infra/main.tf` で `paused` を `true` に固定しているので、次の項ではこの固定を `vg-daily` の `daily_paused` と同じく変数にして外す（`gcloud scheduler jobs resume` で外すと、次のデプロイで止まり直すため）
-  - `vg-check-daily` の Scheduler の `paused` を外す（`vg-daily` は P3 で最初の撮影の結果を基準画像にした後に外してある）
+  - Terraform: 監視、予算、Secret Manager の Data Access 監査ログ（4 章）。Scheduler `vg-check-daily` は P1 で停止したまま作ってあり、`infra/main.tf` で `paused` を `true` に固定しているので、この固定を変数 `check_daily_paused`（既定 `true`）にし、`false` にして停止を外す（`gcloud scheduler jobs resume` で外すと、次のデプロイで止まり直すため。`vg-daily` は P3 で最初の撮影の結果を基準画像にした後に `daily_paused` で外してある）。動いている環境への入れ方は runbook の「P4（監視と予算）を動いている環境に入れる」
   - `vg rediff`（9 章）
   - `docs/runbook.md`: シークレットの作り方（`vg-origin` を付ける）、サイトの追加（`deploy.sh --infra-only` でサイトの撮影ジョブとサービスアカウントを作ってから `--config-only`。その後 spec 7 章の手順 6 のコマンドで初回を撮る）、STG の通信確認（6 章）、パスワードの更新、基盤の更新、ロックの解放、試験運用の記録の付け方、ページが正当に半分以上減ったときの縮小の受け入れ（9 章の `acceptShrink` の撮り直し → 「見つからなくなったページ」を一括承認）、URL が 5,000 件を超えて `too_many_urls` になったサイトは `exclude` で絞ること、ignore や閾値を変える設定を同期したときの撮り直し（基準画像は旧設定で撮ったものなので、`deploy.sh --config-only` の後に `ops-` キーで毎日の見守りを撮り直し、出た変化を一括承認する）
   - 通知先を、変数 `mattermost_channel_id` で、運用チーム専用のチャンネルにする
@@ -634,8 +633,8 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
   - 存在しないホスト名を設定したテスト用サイトで手動実行すると、そのシャードの失敗が Mattermost に届く
   - `vg-daily` を一時停止した日は、5:00 過ぎに `daily_overdue` のメールと Mattermost の投稿が届く。一時停止と再開は、デプロイ担当が `vg-tf-admin` を借りて行う（運用チームは Scheduler を参照しかできない）
   - `vg-check-daily` を一時停止すると（同じくデプロイ担当が行う）、13 時間を過ぎたところで `check_daily_alive` の途絶のメールが届く。止めていない間は、このメールが届かない（5:00 と 17:00 の 2 回で生存のログが途切れない）
-  - 試験の後、一時停止した Scheduler を同じ担当が手で再開し、`gcloud scheduler jobs describe` で `ENABLED` に戻ったことを確かめる。Terraform の状態とずれたまま次の `deploy.sh` を実行しないため、この手順を runbook に書く
-  - `gcloud billing budgets list --billing-account=<id>` に、$50 の予算が出る
+  - 試験の後、一時停止した Scheduler を同じ担当が手で再開し、`gcloud scheduler jobs describe` で `ENABLED` に戻ったことを確かめる。Terraform の状態とずれたまま次の `deploy.sh` を実行しないため、この手順を runbook の「Scheduler を止めて試し、再開する」に書く
+  - `gcloud billing budgets list --billing-account=<id>` に、$50 相当の予算が出る
   - 撮影ジョブが落ちたシャードのある実行で `shard_failed` のメールが届く。`busy` と `sitemap_failed` のシャードだけの実行では届かない
   - スマホ幅で高さ 60,000px、タブレット幅で高さ 48,000px の試験ページを撮り、最下部まで正しく写っている（16,384px より下が繰り返しや空白になっていない）。崩れていれば、その画面幅の `maxHeightPx` の既定を崩れない高さまで下げる
 
@@ -644,7 +643,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
 §7 の試験運用です。利用者のチャンネルには通知しません。
 
 - **設定変更の波**: ignore や閾値を変えた設定を同期すると、基準画像が旧設定で撮ったものなので、翌朝に該当ページが一斉に「変化あり」になる。runbook の手順（`ops-` で撮り直して一括承認）で片付け、試験運用の誤報の件数にはこの波を数えない。
-- **毎朝やること**: 「変化あり」「新しいページ」「見つからなくなったページ」「確認できなかった」を全部見て、`docs/runbook.md` の末尾の表に 1 行ずつ記録します（日付、サイト、ページ、本物か誤報か、原因、対処）。
+- **毎朝やること**: 「変化あり」「新しいページ」「見つからなくなったページ」「確認できなかった」を全部見て、運用する組織の複製の `config/trial-log.md` に 1 行ずつ記録します（日付、サイト、ページ、本物か誤報か、原因、対処。runbook の「試験運用の記録」）。
 
   | 原因 | 対処 |
   |---|---|
@@ -680,8 +679,8 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
   - Basic 認証は、`httpCredentials: { username, password, origin }` で渡す
   - `browser.ts`: `allowPost` の本文の条件（§5.3）。GraphQL は `graphql` パッケージの `parse` で `query` を解析し、`mutation` と `subscription` の操作が 1 つでもあれば止める。`operationName` が無い、または許可リストに無ければ止める。フォームは指定したフィールドがちょうど 1 回だけ現れることを確かめてから、値を許可リストと比べる（2 回以上なら止める）。本文を解析できなければ止める
   - ログに入力値、Cookie、Authorization を出さないため、構造化ログの出力関数で該当するキーを伏せる
-  - 業務システムの YAML を、`environments` に `stg` だけ書いて追加し、6 章の STG の通信確認を行う。確認が終わったら、本番を足す PR を出す
-  - 本番を足した日から 2 週間、業務システムの試験運用を行う（§7）。通知先は運用チーム専用のチャンネルのままにする。`dataClass: confidential` なので `keepAllImages` は使えない。見逃しは、開発者のリリース履歴と、「変化あり」の画像と結果の記録を突き合わせて確かめ、`docs/runbook.md` の試験運用の表に記録する
+  - 業務システムの YAML を、運用する組織の複製で `environments` に `stg` だけ書いて追加し、6 章の STG の通信確認を行う。確認が終わったら、本番を足す PR を出す
+  - 本番を足した日から 2 週間、業務システムの試験運用を行う（§7）。通知先は運用チーム専用のチャンネルのままにする。`dataClass: confidential` なので `keepAllImages` は使えない。見逃しは、開発者のリリース履歴と、「変化あり」の画像と結果の記録を突き合わせて確かめ、runbook の「試験運用の記録」のとおり記録する
 - **完了条件**
   - フィクスチャのログインのテストと、`vg-origin` が一致しないときに値を読まないテストが通る
   - `login.postUrl` に別の origin を書いた設定はスキーマで弾かれる。スキーマを通った後で別の origin へ送信しようとしても、撮影ジョブが止める
@@ -899,7 +898,7 @@ GCP の認証を持ちません（`id-token: write` を付けない）。外部�
 
 デプロイ担当は、PR のレビューを経てマージされた main を手元に取り、`ci.yml` が通っていることを確かめてから実行します。スクリプトは `vg-tf-admin` を impersonate して（`gcloud --impersonate-service-account`、Terraform の provider の `impersonate_service_account`）、次を順に行います。
 
-1. 作業ツリーが main の最新と一致し、未コミットの変更が無いことを確かめる（違えば止める）
+1. 作業ツリーが main の最新と一致し、未コミットの変更が無いことを確かめる（違えば止める）。`config/` に追跡していない YAML（`git add -f` の付け忘れや、古い clone に残った設定）と、skip-worktree・assume-unchanged の印の付いた設定があっても止める。レビューを経ない設定がデプロイされないため
 2. デプロイごとに UUID を作り、Firestore の `systemLocks/deploy` をトランザクションで取る（`token` に UUID。別のロックがあれば、持ち主と取得時刻を表示して止める）。ロックに期限は無い（§5.5）。以後、prepare は新しい run を `deploying` で拒否する。スクリプトは終わりに（失敗しても `trap` で）、`token` が一致するときだけロックを消す。端末が落ちるなどで外れ損ねたら、デプロイ担当が `scripts/deploy.sh --unlock` で、持ち主と取得時刻を確かめてから消す。ロックを取ってから次の確認をするので、確認の後に新しい run が始まることはない（§5.5）。その上で Firestore を読み、`state: active` の run と、組の条件を満たす `release-before` と `update-before`（`finalized`・`notified`、`completedAt` から 24 時間以内、`failedShards` が空、`release-before` は `deployed_since_before` に当たらないもの）が無いことを確かめる。1 つの「前」は何度でも使えるので、組になったかどうかは問わない。デプロイでダイジェストや設定が変わると、その「前」はもう「後」の比較元に使えなくなりうるためである。どの「前」が影響を受けるかは割り出さず、一覧を出して止めるだけにする（`--force` で続けられる確認なので、判断はデプロイ担当に任せる）。あれば一覧を表示して止める。一覧には、撮った人（`triggeredBy`）と、その「前」を `beforeRunId` に持つ最新の「後」の有無と状態を出す。デプロイ担当が `--force` の前に、誰に確かめればよいかを判断できるようにするためである。一覧は `runs` を種類と `completedAt` の範囲で引き（既存のインデックス）、「最新の『後』」は `beforeRunId ==` の等価だけで引いて並べ替えはコードで行う（複合インデックスは要らない）。`--force` を付けると、一覧を表示したうえで続ける（§7）
 3. capture と web のイメージをビルドし、Artifact Registry に push してダイジェストを得る
 4. `vg config build` で `config/sites/*.yaml` と `config/mattermost-users.yaml` を検証して 1 つの `sites.json`（対応表は `mattermostUsers`）を作り、`gs://<p>-config/sites/<世代>.json` として新しい名前で置く（世代はデプロイの UUID）。この時点では、`sites/active` はまだ前の世代を指している
@@ -907,7 +906,7 @@ GCP の認証を持ちません（`id-token: write` を付けない）。外部�
 6. apply と疎通確認（`vg-web` の最新のリビジョンが Ready でトラフィックの 100% を受け、`vg-ops` の `--self-check` が通る。`vg-web` は IAP の JWT が無い要求に 401 を返すので、応答のステータスでは確かめない）の後で、`sites/active` を手順 4 の世代に切り替える。切り替えは、読んだときの `sites/active` の generation を `ifGenerationMatch` に付けて書く（CAS）。apply か確認が失敗したら、`sites/active` は前の世代のまま残してロックを外す。新しい設定と古い Job・IAM が混ざった状態で撮影が動かないためである（https://docs.cloud.google.com/storage/docs/request-preconditions ）
 7. `gs://<p>-config/sites/` の世代のうち、`sites/active` が指す世代と直前の世代以外を削除する（config バケットには lifecycle を付けないため。3.2）。直前の世代は、手順 6 の切り替えの前に `sites/active` が指していた世代で、手順 6 で読んだ値を使う。世代の名前は UUID で順序を持たず、失敗したデプロイが残した世代を直前とみなさないため
 
-サイトを追加・削除したときは、サイト別の撮影ジョブとサービスアカウントを作るため、`--infra-only` か通常のデプロイで Terraform を適用します。`--config-only` だけでは新しいサイトのジョブが無く、撮影が失敗します。
+サイトを追加したときは、サイト別の撮影ジョブとサービスアカウントを作るため、先に `--infra-only` で Terraform を適用してから `--config-only` で設定を切り替えます。`--config-only` だけでは新しいサイトのジョブが無く、撮影が失敗します。サイトを削除したときは逆の順に、先に `--config-only` で今の設定から外してから `--infra-only` で撮影ジョブとサービスアカウントを消します。どちらもコードの変更と同じデプロイに含めません（runbook の「サイトを追加する・削除する」）。
 
 `--config-only` を付けると、手順 1、2、4、6（疎通確認は `vg-ops` の `--self-check` だけ）を行います（Terraform もイメージも触らない。手順 2 ではロックを取り、手順 2 と同じ確認をする）。サイト設定か `config/mattermost-users.yaml` だけを変えたときに使います。`--infra-only` は、手順 1、手順 2 のロックの取得、手順 5 を行います。ロックを取った後、`state: active` の run が 0 件になるまで待ちます（最大 60 分。超えたら止まる。リリース前チェックの「後」1 回が、版の待ち合わせを含めて 45 分前後かかるため）。撮影ジョブ・取り込みの Job・サービスアカウント・IAM を作り替えるので、実行中の run が途中で権限を失うためです（https://cloud.google.com/iam/docs/access-change-propagation ）。イメージが変わらないので、「前」の確認は行いません。runbook にも書きます。
 
@@ -928,7 +927,7 @@ GCP の認証を持ちません（`id-token: write` を付けない）。外部�
 | 自動ロールバック | 対象外 | 本番を書き換えない原則と衝突する |
 | 月次レポート | v2 | データは v1 から Firestore に残る |
 | 表示の遅さ、差分の自然言語説明、傾向分析 | v2 | |
-| URL を入れるだけでサイトを追加 | 対象外 | 設定ファイルへの PR で追加する |
+| URL を入れるだけでサイトを追加 | 対象外 | 運用する組織の複製の設定ファイルへの PR で追加する |
 | チャットでの問い合わせ | 対象外 | |
 | 無視する領域を画面上で描いて指定 | 対象外 | CSS セレクタで指定する（画面幅が変わると座標がずれる） |
 | 権限の区分（閲覧のみ・承認者） | 対象外 | v1 は、IAP を通った全員が承認できる |
