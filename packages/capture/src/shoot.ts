@@ -212,11 +212,12 @@ async function captureOnce(page: Page, site: ShootSite, viewport: Viewport, url:
   const finalUrl = page.url();
   if (new URL(finalUrl).origin !== new URL(site.baseUrl).origin) return Result.succeed({ kind: "skipped", reason: "off_origin", httpStatus: status, finalUrl });
   if (status >= 500) return Result.fail({ kind: "server_error", httpStatus: status });
-  if (status >= 400) return Result.succeed({ kind: "skipped", reason: "http_error", httpStatus: status, finalUrl });
-  // ログインの画面を撮った画像を結果にしない（基準画像がログインの画面になると、その後は毎日「異常なし」になる）
+  // ログインの画面を撮った画像を結果にしない（基準画像がログインの画面になると、その後は毎日「異常なし」になる）。
+  // 4xx より先に見るのは、セッションが切れると 401・403 でログインのフォームを返す業務システムがあるため
   if (limits.loginCheck && !(await signedIn(page, limits.loginCheck, limits.loginCheckMs))) {
     return Result.succeed({ kind: "skipped", reason: "logged_out", httpStatus: status, finalUrl });
   }
+  if (status >= 400) return Result.succeed({ kind: "skipped", reason: "http_error", httpStatus: status, finalUrl });
 
   const maxH = site.threshold.maxHeightPx[viewport];
   const vw = VIEWPORTS[viewport].width;
@@ -528,6 +529,24 @@ export const TASK_MARGIN_MS = 10 * 60_000;
 export const taskDeadline = (nowMs: number, uptimeMs: number): number => nowMs - uptimeMs + TASK_TIMEOUT_MS - TASK_MARGIN_MS;
 const REQUEST_LOG_MAX_BYTES = 5 * 1024 * 1024;
 
+const LOGIN_GONE_WAIT_MS = 200;
+
+/** ブラウザが落ちたら例外にする。Playwright 1.64.1 では、newPage の最中にブラウザが落ちると newPage が返らない（shootPage と同じ） */
+async function whileConnected<T>(browser: Browser, work: Promise<T>): Promise<T> {
+  const gone = Promise.withResolvers<undefined>();
+  const onGone = () => gone.resolve(undefined);
+  browser.once("disconnected", onGone);
+  try {
+    const done = await Promise.race([work.then((value) => ({ value })), gone.promise]);
+    // ブラウザが閉じかけていると、ページの操作の失敗が切断の知らせより先に届き、ログインの失敗に見える。知らせを少しだけ待ってから決める
+    if (done) await Promise.race([gone.promise, sleep(LOGIN_GONE_WAIT_MS)]);
+    if (!done || !browser.isConnected()) throw new Error("ログイン中にブラウザが落ちました");
+    return done.value;
+  } finally {
+    browser.off("disconnected", onGone);
+  }
+}
+
 /** 撮る単位。login はロールのとき（画面幅は 1 つずつ） */
 type Unit = Readonly<{ role: string; viewports: readonly Viewport[]; login?: Role }>;
 /** ロールごとの状態。failed になったら、そのロールの残りを全て「ログインの失敗」にする */
@@ -737,8 +756,9 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
   const deadlineFrom = (k: number, from: number) => {
     for (const [j, unit] of units.entries()) {
       if (j < k) continue;
-      for (const url of urls.selected.slice(j === k ? from : 0)) timedOutUrls.add(url);
-      markUnit(unit, j === k ? from : 0, "timeout");
+      const failed = roles.get(unit.role)?.failed === true;
+      if (!failed) for (const url of urls.selected.slice(j === k ? from : 0)) timedOutUrls.add(url);
+      markUnit(unit, j === k ? from : 0, failed ? "login_failed" : "timeout");
     }
   };
   // 締め切りの、書き込み 1 回の最長の時間だけ前からは画像を書かない。余白の 10 分は requests.ndjson と manifest.json の書き込みに残す
@@ -747,7 +767,6 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
   const roleState = async (login: Role): Promise<RoleState> => {
     const known = roles.get(login.id);
     if (known) return known;
-    // 送り先の全て（spec §6）。どれかの origin が vg-origin と違えば、値を読まずにそのロールをログインの失敗にする
     const origins = [site.baseUrl, login.login.url, login.login.postUrl ?? login.login.url].map((u) => new URL(u, site.baseUrl).origin);
     const name = secretName(login.secret, input.env);
     const read = a.secrets ? await a.secrets.read(name, origins) : Result.fail({ kind: "unreadable" as const, name });
@@ -763,22 +782,25 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
   try {
     started = performance.now();
     units: for (const [k, unit] of units.entries()) {
-      // 書き込みに間に合わない時刻から、本番へのログインを送らない。ログインの無い単位は、書き込みの要らない結果（404 など）を残せるので撮る
-      if (unit.login && tooLateToWrite()) {
-        deadlineFrom(k, 0);
-        break;
-      }
+      // 書き込みに間に合わない時刻から、本番へのログインを送らない。ログインの無い単位は、書き込みの要らない結果（404 など）を残せるので撮る。
+      // 失敗の分かっているロールは、締め切りより先に「ログインの失敗」にする（3 日続いたときのアラートから漏らさないため）
       const state = unit.login ? await roleState(unit.login) : undefined;
       if (state?.failed) {
         markUnit(unit, 0, "login_failed");
         continue;
       }
+      if (unit.login && tooLateToWrite()) {
+        deadlineFrom(k, 0);
+        break;
+      }
+      // 画面幅をまたいで数えないのは、別の画面幅の先頭のページが、前の画面幅の末尾と続けて数えられて打ち切られないため
+      if (state) state.loggedOutInRow = 0;
       const opened = new Map<Viewport, Awaited<ReturnType<typeof newContext>>>();
       try {
         for (const v of unit.viewports) opened.set(v, await newContext(browser, site, v, { onRequest: requests.add, ...(credentials ? { httpCredentials: credentials } : {}) }));
         const signIn = async (v: Viewport): Promise<boolean> => {
           if (!unit.login || !state?.credentials) return true;
-          const failed = await logIn(opened.get(v)!.context, opened.get(v)!.gate, site.baseUrl, unit.login, v, state.credentials, a.loginTimeouts);
+          const failed = await whileConnected(browser, logIn(opened.get(v)!.context, opened.get(v)!.gate, site.baseUrl, unit.login, v, state.credentials, a.loginTimeouts));
           if (failed === undefined) return true;
           a.log("login_failed", { severity: "ERROR", role: unit.role, viewport: v, kind: failed });
           // 失敗を繰り返すと撮影用アカウントがロックされるので、そのロールは他の画面幅でも試さない（spec §5.2-2）
@@ -794,7 +816,6 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
             if (state) state.loggedOutInRow = 0;
             return first;
           }
-          // ログインが切れていたら、1 回だけログインし直して撮り直す
           if (!(await signIn(v))) return "login_failed";
           const again = await shootPage(c.context, c.log, site, v, url, undefined, options);
           if (again.kind === "unconfirmed" && again.reason === "logged_out") {
@@ -854,7 +875,6 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
             deadlineFrom(k, i + 1);
             break units;
           }
-          // ログインし直しの失敗と、ログイン状態を確かめられないページの連続で打ち切ったロールは、残りを撮らない
           if (state?.failed) {
             markUnit(unit, i + 1, "login_failed");
             continue units;

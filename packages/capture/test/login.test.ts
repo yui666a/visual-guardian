@@ -10,7 +10,8 @@ import type { SiteInput } from "@vg/shared/config";
 import { FIXED_TIME } from "@vg/shared/capture-input";
 import { parseManifest, type Manifest, type ManifestPage } from "@vg/shared/manifest";
 import { runCaptureJob, type CaptureJobArgs } from "../src/shoot.ts";
-import { localSink } from "../src/sink.ts";
+import { localSink, type Sink } from "../src/sink.ts";
+import { launch } from "../src/browser.ts";
 import type { SecretFailure, SecretSource } from "../src/secrets.ts";
 import { startFixture } from "./fixture/server.ts";
 
@@ -32,8 +33,10 @@ const html = (r: ServerResponse, body: string, status = 200) => {
   r.end(`<!doctype html><html><head><meta name="viewport" content="width=device-width"><style>
     body{margin:0;font-family:sans-serif} @media (max-width: 500px) { .user-menu { display: none } }</style></head><body>${body}</body></html>`);
 };
+// 入力があったことを /typed への GET でサーバーに知らせる（別のサイトの文書に入力していないかを数えるため）
 const loginForm = (action: string, hiddenPassword = false) => `<form method="post" action="${action}"><input id="email" name="email">
-  <input id="password" name="password" type="password"${hiddenPassword ? ' style="display:none"' : ""}><button type="submit">ログイン</button></form>`;
+  <input id="password" name="password" type="password"${hiddenPassword ? ' style="display:none"' : ""}><button type="submit">ログイン</button></form>
+  <script>document.addEventListener("input", () => fetch("/typed").catch(() => {}), { once: true });</script>`;
 // スマホ幅ではユーザーメニューが display:none で隠れる（成功の要素は DOM にあるかで見る）
 const signedInPage = (title: string) => `<nav><a class="user-menu">利用者</a></nav><h1>${title}</h1>`;
 const toLogin = (q: IncomingMessage, r: ServerResponse) => { r.writeHead(302, { location: `/login?return_to=${encodeURIComponent(q.url ?? "/")}` }); r.end(); };
@@ -48,8 +51,10 @@ const protectedPage = (title: string) => (q: IncomingMessage, r: ServerResponse)
   html(r, signedInPage(title));
 };
 
+/** ログインの画面が開かれたら呼ぶ（ログインの途中でブラウザを落とすテストのため） */
+let onLoginPage: (() => void) | undefined;
 const PAGES = {
-  "/login": (_q: IncomingMessage, r: ServerResponse) => html(r, loginForm("/session")),
+  "/login": (_q: IncomingMessage, r: ServerResponse) => { onLoginPage?.(); html(r, loginForm("/session")); },
   "/session": async (q: IncomingMessage, r: ServerResponse) => {
     const body = await readBody(q);
     logins.push({ path: "/session", host: q.headers.host ?? "", body });
@@ -66,6 +71,19 @@ const PAGES = {
   "/dashboard": protectedPage("ダッシュボード"),
   "/orders": protectedPage("注文"),
   "/expire": protectedPage("切れる"),
+  // ログインが切れたら、リダイレクトせずに 401 でログインのフォームを返す
+  "/expire401": (q: IncomingMessage, r: ServerResponse) => {
+    if (signedIn(q) && !expireOnce.delete("/expire401")) return html(r, signedInPage("401 で切れる"));
+    if (signedIn(q)) sessions.clear();
+    html(r, loginForm("/session"), 401);
+  },
+  // ログインしている画面から、ページの JS がログインの送信先へ POST する（ログアウトなど）
+  "/post-session": (q: IncomingMessage, r: ServerResponse) => {
+    if (!signedIn(q)) return toLogin(q, r);
+    html(r, `${signedInPage("送信")}<script>fetch("/session", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "logout=1" }).catch(() => {});</script>`);
+  },
+  // 入力欄の無いログインのページ（設定のセレクタの書き誤り）
+  "/login-noform": (_q: IncomingMessage, r: ServerResponse) => html(r, "<p>メンテナンス中</p>"),
   // ログインが切れたら、URL を変えずにログインのフォームを出す
   "/spa": (q: IncomingMessage, r: ServerResponse) => {
     if (signedIn(q) && !expireOnce.delete("/spa")) return html(r, signedInPage("SPA"));
@@ -102,7 +120,7 @@ const PAGES = {
 let fx: Awaited<ReturnType<typeof startFixture>>;
 before(async () => { fx = await startFixture(PAGES); });
 after(async () => { await fx?.close(); });
-beforeEach(() => { sessions.clear(); passwordOk = true; logins.length = 0; expireOnce.clear(); });
+beforeEach(() => { sessions.clear(); passwordOk = true; logins.length = 0; expireOnce.clear(); onLoginPage = undefined; });
 
 // ---- 撮影ジョブを流す
 
@@ -127,7 +145,7 @@ function fakeSecrets(failures: Record<string, SecretFailure["kind"]> = {}) {
   return { secrets, calls };
 }
 
-type Run = Readonly<{ include: string[]; roles: Role[]; viewports?: ("desktop" | "mobile")[]; secrets?: SecretSource; extra?: Partial<CaptureJobArgs> }>;
+type Run = Readonly<{ include: string[]; roles: Role[]; viewports?: ("desktop" | "mobile")[]; secrets?: SecretSource; extra?: Partial<CaptureJobArgs>; wrapSink?: (s: Sink) => Sink }>;
 
 async function run(o: Run) {
   const dir = await mkdtemp(join(tmpdir(), "vg-login-"));
@@ -139,7 +157,7 @@ async function run(o: Run) {
   }));
   const result = await runCaptureJob({
     runId: "daily-20260101-1", siteId: "t", execution: EXEC, imageDigest: DIGEST, config,
-    openSink: (outDir) => localSink(join(dir, outDir)), deadline: Date.now() + 10 * 60_000, writeLimitMs: 0,
+    openSink: (outDir) => (o.wrapSink ?? ((s) => s))(localSink(join(dir, outDir))), deadline: Date.now() + 10 * 60_000, writeLimitMs: 0,
     log: (event, fields) => events.push({ event, fields }), secrets: o.secrets ?? fakeSecrets().secrets,
     loginTimeouts: { pageMs: 10_000, stepMs: 3_000 }, limits: { loginCheckMs: 1_000 }, ...o.extra,
   });
@@ -250,10 +268,68 @@ test("ログインの手順の例外（隠れたパスワードの欄で入力�
 });
 
 test("ログインのページが同じ origin のリダイレクトで別の origin へ移ると、入力も送信もせずに login_failed にする", async () => {
+  const from = fx.hits.length;
   const { manifest, events } = await run({ include: ["/dashboard"], roles: [role("admin", { url: "/login-moved" })] });
   assert.deepEqual(outcome(manifest).map(([, , , r]) => r), ["login_failed"]);
   assert.ok(events.some((e) => e.event === "login_failed" && e.fields?.kind === "login_page_moved"));
   assert.deepEqual(logins, [], "どの origin にも送信しない");
+  assert.deepEqual(fx.hits.slice(from).filter((h) => h.path === "/typed"), [], "移った先の文書に入力しない");
+});
+
+test("ログインのページに入力欄が無ければ、入力の時間切れと分けて login_form_missing を残す", async () => {
+  const { manifest, events } = await run({ include: ["/dashboard"], roles: [role("admin", { url: "/login-noform" })] });
+  assert.deepEqual(outcome(manifest).map(([, , , r]) => r), ["login_failed"]);
+  assert.ok(events.some((e) => e.event === "login_failed" && e.fields?.kind === "login_form_missing"), JSON.stringify(events));
+});
+
+test("セッションが切れると 401 でログインのフォームを返すページも、ログイン切れとみなしてログインし直して撮り直す", async () => {
+  expireOnce.add("/expire401");
+  const { manifest } = await run({ include: ["/dashboard", "/expire401"], roles: [role("admin")] });
+  assert.deepEqual(outcome(manifest).map(([p, , , r]) => [p, r]), [["/dashboard", "ok"], ["/expire401", "ok"]]);
+  assert.equal(sessionPosts(), 2);
+});
+
+test("ログインの手順が終わった後は、撮るページの JS がログインの送信先へ送る POST を止める", async () => {
+  const { manifest, requestsText } = await run({ include: ["/post-session"], roles: [role("admin")] });
+  assert.deepEqual(outcome(manifest).map(([, , , r]) => r), ["ok"]);
+  assert.deepEqual(logins.map((l) => l.body.includes("logout")), [false], "届いたのはログインの 1 回だけ");
+  assert.match(requestsText, /"method":"POST","url":"[^"]*\/session","decision":"blocked","reason":"write"/);
+});
+
+test("logged_out の連続は、撮れたページで数え直す", async () => {
+  const { manifest } = await run({ include: ["/nonav1", "/nonav2", "/dashboard", "/nonav3", "/orders"], roles: [role("admin")] });
+  assert.deepEqual(outcome(manifest).map(([p, , , r]) => [p, r]), [
+    ["/nonav1", "logged_out"], ["/nonav2", "logged_out"], ["/dashboard", "ok"], ["/nonav3", "logged_out"], ["/orders", "ok"],
+  ]);
+});
+
+test("ログインの途中でブラウザが落ちたら、manifest.json を書かずに例外にする", async () => {
+  const browser = await launch();
+  onLoginPage = () => { void browser.close(); };
+  await assert.rejects(run({ include: ["/dashboard"], roles: [role("admin")], extra: { launchBrowser: async () => browser } }), /ブラウザが落ちました/);
+});
+
+test("撮影の途中で締め切りに当たったら、そのロールの残りと後のロールのページを timeout にし、manifest は取り込みの検査を通る", { timeout: 90_000 }, async () => {
+  const deadline = Date.now() + 20_000;
+  let written = 0;
+  // 2 つ目のロールの最初の画像を書いた後、締め切りを過ぎるまで待つ
+  const stall = (inner: Sink): Sink => ({
+    put: async (name, data, type) => {
+      await inner.put(name, data, type);
+      if (name.endsWith(".png") && ++written === 3) await new Promise((r) => setTimeout(r, Math.max(0, deadline - Date.now() + 10)));
+    },
+  });
+  const { manifest, events } = await run({ include: ["/dashboard", "/orders"], roles: [role("admin"), role("viewer")], extra: { deadline }, wrapSink: stall });
+  assert.deepEqual(outcome(manifest).map(([p, r, , o]) => [p, r, o]), [
+    ["/dashboard", "admin", "ok"], ["/orders", "admin", "ok"], ["/dashboard", "viewer", "ok"], ["/orders", "viewer", "timeout"],
+  ]);
+  assert.ok(events.some((e) => e.event === "task_deadline" && e.fields?.timedOutUrls === 1));
+});
+
+test("締め切りを過ぎてから始まった撮影でも、ログインに失敗すると分かっているロールは timeout ではなく login_failed にする", async () => {
+  const { secrets } = fakeSecrets({ "vg-t-prod-admin": "origin_mismatch" });
+  const { manifest } = await run({ include: ["/dashboard"], roles: [role("admin"), role("viewer")], secrets, extra: { deadline: Date.now() - 1 } });
+  assert.deepEqual(outcome(manifest).map(([, r, , o]) => [r, o]), [["admin", "login_failed"], ["viewer", "timeout"]]);
 });
 
 test("締め切りを過ぎてから始まった撮影は、全てのロールと画面幅のページを timeout にし、manifest は取り込みの検査を通る", async () => {

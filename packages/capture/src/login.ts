@@ -6,7 +6,7 @@ import type { Credentials } from "./secrets.ts";
 export type Role = SiteConfig["roles"][number];
 
 /** 決まった種類だけを返す。Playwright の例外の文には、Call log に入力した値が載るため（spec §6） */
-export type LoginFailure = "login_page_failed" | "login_page_moved" | "login_timeout" | "login_not_confirmed";
+export type LoginFailure = "login_page_failed" | "login_page_moved" | "login_form_missing" | "login_timeout" | "login_not_confirmed";
 
 /** その画面幅で、ログインしている画面にだけある要素のセレクタ（spec §4.1。スキーマで画面幅ごとの指定が揃っている） */
 export const successSelector = (role: Role, viewport: Viewport): string => {
@@ -27,8 +27,8 @@ export async function logIn(
   const loginUrl = new URL(role.login.url, baseUrl);
   const page = await context.newPage().catch(() => undefined);
   if (!page) return "login_page_failed";
-  // 入力と送信の直前に、開いているのがログインのページかを確かめる。同じ origin のリダイレクトで別のサイトへ移ると（リダイレクトの後の
-  // 要求は route を通らない）、別のサイトの文書にパスワードを入力することになるため（spec §6）
+  // 同じ origin のリダイレクトで別のサイトへ移ると（リダイレクトの後の要求は route を通らない）、別のサイトの文書にパスワードを
+  // 入力することになるため（spec §6）
   const onLoginPage = () => {
     const now = URL.parse(page.url());
     return now !== null && now.origin === loginUrl.origin && now.pathname === loginUrl.pathname;
@@ -36,6 +36,9 @@ export async function logIn(
   try {
     await page.goto(loginUrl.href, { waitUntil: "load", timeout: timeouts.pageMs });
     if (!onLoginPage()) return "login_page_moved";
+    // 欄が無いこと（セレクタの書き誤りなど）を、入力の時間切れ（サーバーが遅い）と分けて残す
+    const attached = (selector: string) => page.locator(selector).first().waitFor({ state: "attached", timeout: timeouts.stepMs }).then(() => true, () => false);
+    if (!(await attached(role.login.username)) || !(await attached(role.login.password))) return "login_form_missing";
     await page.locator(role.login.username).fill(credentials.username, { timeout: timeouts.stepMs });
     await page.locator(role.login.password).fill(credentials.password, { timeout: timeouts.stepMs });
     if (!onLoginPage()) return "login_page_moved";
