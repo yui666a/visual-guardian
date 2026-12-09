@@ -80,6 +80,18 @@ const roleSchema = z.strictObject({
 });
 
 const maxHeightObjectSchema = z.strictObject({ desktop: positiveInt.default(27000), mobile: positiveInt.default(60000), tablet: positiveInt.default(48000) });
+// 画面幅 × maxHeightPx と MAX_PIXELS の突き合わせはしない。画面幅を知る siteSchema の superRefine が行う
+export const thresholdSchema = z
+  .strictObject({
+    pixelThreshold: z.number().min(0).max(1).default(0.1),
+    shiftTolerancePx: z.number().int().min(0).default(1),
+    dilatePx: z.number().int().min(0).default(8),
+    minRegionPx: positiveInt.default(400),
+    maxHeightPx: z
+      .union([positiveInt.transform((n) => ({ desktop: n, mobile: n, tablet: n })), maxHeightObjectSchema])
+      .prefault({}),
+  })
+  .prefault({});
 
 export const secretName = (template: string, env: Env): string => template.replaceAll("{env}", env);
 
@@ -128,17 +140,7 @@ export const siteSchema = z
     notify: z.boolean().default(true),
     fixedClock: z.boolean().default(true),
     roles: z.array(roleSchema).default([]),
-    threshold: z
-      .strictObject({
-        pixelThreshold: z.number().min(0).max(1).default(0.1),
-        shiftTolerancePx: z.number().int().min(0).default(1),
-        dilatePx: z.number().int().min(0).default(8),
-        minRegionPx: positiveInt.default(400),
-        maxHeightPx: z
-          .union([positiveInt.transform((n) => ({ desktop: n, mobile: n, tablet: n })), maxHeightObjectSchema])
-          .prefault({}),
-      })
-      .prefault({}),
+    threshold: thresholdSchema,
   })
   .superRefine((s, ctx) => {
     const issue = (path: (string | number)[], message: string) => ctx.addIssue({ code: "custom", path, message });
