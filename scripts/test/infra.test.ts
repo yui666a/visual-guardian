@@ -321,10 +321,13 @@ test("運用チームは、手元の ADC のクォータプロジェクトにす
   assert.match(tf("iam.tf"), /^\s*"roles\/serviceusage\.serviceUsageConsumer",$/m);
 });
 
-test("tfvars の例は check_daily_paused と budget を示し、alert_emails は写したままでは使えないようコメントにしておく", () => {
+test("tfvars の例は check_daily_paused と budget を示し、alert_emails と billing_account は写したままでは使えないようコメントにしておく", () => {
   const example = readFileSync(join(infraDir, "terraform.tfvars.example"), "utf8");
   assert.match(example, /^#\s*check_daily_paused\s*=\s*false$/m);
   assert.match(example, /^#\s*budget\s*=/m);
   assert.match(example, /^#\s*alert_emails\s*=/m);
   assert.doesNotMatch(example, /^\s*alert_emails\s*=/m);
+  // 例の請求先は validation を通るので、写したまま誤った請求先で予算を作らないようコメントにしておく
+  assert.match(example, /^#\s*billing_account\s*=/m);
+  assert.doesNotMatch(example, /^\s*billing_account\s*=/m);
 });
