@@ -437,7 +437,7 @@ P4 の変更が入った main をデプロイする前に、1〜3 を済ませ�
    - `gcloud billing budgets list --billing-account=<id> --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` に `vg` の予算が出ること
    - Cloud Console の Monitoring の「アラート」→「通知チャンネルを編集」の Email に、`alert_emails` の宛先が全て出ること（`gcloud` の `monitoring channels` は GA に無いため Console で見ます）。2 章の段 C の後と同じく、未知の `kind` の Workflows の失敗で全ての宛先に届くことも確かめます
    - `gcloud scheduler jobs describe vg-daily --location=asia-northeast1 --project=vg-example-123456` と `vg-check-daily` の `state` が tfvars のとおりであること（手順 2 で `check_daily_paused = false` を書いたなら両方 `ENABLED`）。`vg-check-daily` を動かしたなら、最初の回（5:00 か 17:00）の後で、生存の指標に 1 点入ったことを Metrics Explorer（`logging.googleapis.com/user/vg_check_daily_alive`）で確かめます（1 点も入らないと、途絶のアラートは鳴りません）
-   - 「監査ログを見る」で、シークレットの値の読み取り（`AccessSecretVersion`）の行が出て、行に値（`payload`）が入っていないこと。監査の設定と sink の条件はこの apply で入り、送り始めるまで数分かかるので、apply から 10 分ほど置いてから読み、出なければ数分後にもう一度読みます。Cloud Run の起動時のシークレットの解決が記録されるかは確かめられていないので、出なければデプロイ担当が使い捨てのシークレットを作って読み、確かめた後に消します（本番のシークレットは読みません）。名前は `vg-` で始めません（`vg-<サイト>-` で始まる名前は、そのサイトの撮影ジョブが読めるため）
+   - 「監査ログを見る」で、シークレットの値の読み取り（`AccessSecretVersion`）の行が出て、行に値（`payload`）が入っていないこと。表の形式では値の欄が出ないので、その行を `--format=json` で読み、`payload` の欄が無いことを確かめます。値が入っていたら、そのシークレットの値を替えて issue にします。監査の設定と sink の条件はこの apply で入り、送り始めるまで数分かかるので、apply から 10 分ほど置いてから読み、出なければ数分後にもう一度読みます。Cloud Run の起動時のシークレットの解決が記録されるかは確かめられていないので、出なければデプロイ担当が使い捨てのシークレットを作って読み、確かめた後に消します（本番のシークレットは読みません）。名前は `vg-` で始めません（`vg-<サイト>-` で始まる名前は、そのサイトの撮影ジョブが読めるため）
 
      ```sh
      I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
@@ -807,7 +807,7 @@ rm -rf vg-upstream.git
 
 `push --mirror` はリポジトリの設定を写さないので、複製で次を設定します。
 
-- 読み書きできるのは運用チームとデプロイ担当だけにする（メンバーが替わったら見直す。4 章「通知の先を替える」）
+- 読み書きできるのは運用チームとデプロイ担当だけにする（メンバーが替わったら見直す。4 章「通知の先を替える」）。業務システムを追加するときは、そのシステムの開発者に Read だけを付ける（計画 6 章の手順 1 の一覧と STG の通信確認の承認を、複製の PR のコメントで受けるため）。導入が終わったら外す
 - Pull Request のマージは「merge commit」だけを許し、squash と rebase を無効にする（下の取り込みのため）
 - Actions を有効にし、最初の CI（`.github/workflows/ci.yml`）が通ることを確かめる。サイト設定のスキーマは CI の `pnpm check:config` で確かめます
 - 組織のプランで使えるなら、main の保護（PR と CI の通過を必須にする）。使えないプランでは、レビュー済みの main だけをデプロイする運用で守ります（spec 4.1）
