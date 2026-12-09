@@ -1021,7 +1021,7 @@ export async function markNotified(deps: Pick<Deps, "db">, runId: string): Promi
   });
 }
 
-const NOTIFY_MAX_ATTEMPTS = 3;
+export const NOTIFY_MAX_ATTEMPTS = 3;
 
 // 通知済みの run に数えないのは、重なった送り直しの片方が成功した後に、もう片方の失敗で notifyFailed が付かないようにするため
 export async function recordNotifyFailure(
@@ -1064,7 +1064,7 @@ export async function cleanupActiveRuns(deps: Deps, execId: string): Promise<rea
   return reports;
 }
 
-const NOTIFY_RESEND_AFTER_MS = 60 * 60 * 1000;
+export const NOTIFY_RESEND_AFTER_MS = 60 * 60 * 1000;
 
 export type ResendReport = Readonly<{ runId: string; result: "notified" | "failed" | "gave_up" | "skipped" | "error"; error?: string }>;
 
