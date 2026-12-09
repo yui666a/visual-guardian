@@ -97,6 +97,13 @@ test("値が {username, password} の JSON でなければ invalid_value で、�
   }
 });
 
+test("手元のファイルでも、値が {username, password} でなければ invalid_value", async () => {
+  for (const [what, value] of [["password が無い", { username: "shooter" }], ["文字列", "pw-secret-1"], ["値が無い", undefined]] as const) {
+    await writeFile(join(dir, "vg-biz-stg-bad.json"), JSON.stringify({ "vg-origin": ORIGIN, value }));
+    assert.deepEqual(await fileSource(dir).read("vg-biz-stg-bad", [ORIGIN]), Result.fail({ kind: "invalid_value", name: "vg-biz-stg-bad" }), what);
+  }
+});
+
 test("値の JSON は文字列で返ってきても読む", async () => {
   const { api } = fakeApi({ annotations: { "vg-origin": ORIGIN }, data: JSON.stringify(VALUE) });
   assert.deepEqual(await secretManagerSource(api, "p").read("vg-biz-stg-admin", [ORIGIN]), Result.succeed(VALUE));
