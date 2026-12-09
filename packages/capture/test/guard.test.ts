@@ -7,13 +7,13 @@ import { healthIssues, shootPage } from "../src/shoot.ts";
 import { startFixture } from "./fixture/server.ts";
 import { testSite, type TestSiteInput } from "./site.ts";
 
-type Received = { method: string; path: string; body: string };
+type Received = { method: string; path: string; body: string; cookie?: string };
 const received: Received[] = [];
 const record = (req: IncomingMessage, res: ServerResponse) => {
   let body = "";
   req.on("data", (c: Buffer) => { body += c.toString("utf8"); });
   req.on("end", () => {
-    received.push({ method: req.method ?? "", path: (req.url ?? "").split("?")[0], body });
+    received.push({ method: req.method ?? "", path: (req.url ?? "").split("?")[0], body, ...(req.headers.cookie === undefined ? {} : { cookie: req.headers.cookie }) });
     res.writeHead(200, { "content-type": "application/json", "set-cookie": "sid=secret-cookie; Path=/" });
     res.end("{}");
   });
@@ -23,6 +23,20 @@ const PAGES = {
   "/graphql": record,
   "/ajax": record,
   "/session": record,
+  "/sink": record,
+  // 許した POST に、同じ本文を別のパスへ送り直させる転送を返す
+  "/r307": (q: IncomingMessage, r: ServerResponse) => { q.resume(); r.writeHead(307, { location: "/sink" }); r.end(); },
+  "/r308": (q: IncomingMessage, r: ServerResponse) => { q.resume(); r.writeHead(308, { location: "/sink" }); r.end(); },
+  // ログインの送信先の典型（302 でセッションの Cookie を置き、トップへ戻す）
+  "/login302": (q: IncomingMessage, r: ServerResponse) => {
+    q.resume();
+    r.writeHead(302, { location: "/whoami", "set-cookie": "sid=login-session; Path=/; HttpOnly" });
+    r.end();
+  },
+  "/whoami": record,
+  "/set-session": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(200, { "content-type": "text/html", "set-cookie": "sess=http-only; Path=/; HttpOnly" }); r.end("<p>set</p>"); },
+  // 応答の前に接続を切る
+  "/reset": (q: IncomingMessage) => { q.socket.destroy(); },
   "/wp-json/analytics/hit": record,
   "/api": record,
   // 別の origin から呼ばれたときも、CORS で止まらずに 500 として届くようにする
@@ -67,7 +81,11 @@ after(async () => { await browser?.close(); await fx?.close(); });
 
 const site = (extra: Partial<TestSiteInput> = {}) => testSite({
   id: "t", name: "t", kind: "app", baseUrl: fx.baseUrl, pages: { include: ["/"] },
-  allowPost: [{ path: "/graphql", graphql: { operations: ["Search"] } }, { path: "/ajax", form: { field: "action", values: ["search"] } }],
+  allowPost: [
+    { path: "/graphql", graphql: { operations: ["Search"] } }, { path: "/ajax", form: { field: "action", values: ["search"] } },
+    { path: "/r307", form: { field: "action", values: ["search"] } }, { path: "/r308", form: { field: "action", values: ["search"] } },
+    { path: "/reset", form: { field: "action", values: ["search"] } },
+  ],
   block: { paths: ["/wp-json/analytics/"] },
   ...extra,
 });
@@ -127,6 +145,43 @@ test("ログインの送信先への POST は、フラグを開いている間�
   const opened = await during(send, { login: "/session?next=/" });
   assert.equal(opened.got.length, 1);
   assert.deepEqual(opened.entries.find((e) => e.method === "POST"), { method: "POST", url: `${fx.baseUrl}session`, decision: "allowed", reason: "login" });
+});
+
+test("許した POST とログインの送信に 307・308 が返ると、転送先に本文を送らずに止め、止めた書き込みとして記録する", async () => {
+  const form = (path: string) => post(path, "application/x-www-form-urlencoded", "action=search");
+  const { got, entries, blocked } = await during(`${form("/r307")}\n${form("/r308")}`);
+  assert.deepEqual(got.map((g) => g.path), [], "転送先の /sink に届かない");
+  assert.deepEqual(entries.filter((e) => e.method === "POST").map((e) => [e.url.replace(fx.baseUrl, "/"), e.decision, e.reason]), [
+    ["/r307", "blocked", "redirect"], ["/r308", "blocked", "redirect"],
+  ]);
+  assert.deepEqual(blocked.map((b) => [new URL(b.url).pathname, b.kind]), [["/r307", "write"], ["/r308", "write"]]);
+  const login = await during(post("/r307", "application/x-www-form-urlencoded", "user=a&password=p"), { login: "/r307" });
+  assert.deepEqual(login.got, []);
+  assert.deepEqual(login.entries.find((e) => e.method === "POST")?.reason, "redirect");
+});
+
+test("ログインの送信先が 302 で置いたセッションの Cookie は保存され、転送先を GET で開く", async () => {
+  const { got } = await during(`await fetch("/login302", { method: "POST", body: "user=a&password=p" }).catch(() => {});`, { login: "/login302" });
+  assert.deepEqual(got.map((g) => [g.method, g.path, g.cookie]), [["GET", "/whoami", "sid=login-session"]]);
+});
+
+test("許した POST には、ブラウザが付けた Cookie（HttpOnly のセッションを含む）がそのまま届く", async () => {
+  const { got } = await during(`await fetch("/set-session"); document.cookie = "pref=1; path=/";\n${post("/ajax", "application/x-www-form-urlencoded", "action=search")}`);
+  assert.deepEqual(got.map((g) => [g.path, g.cookie]), [["/ajax", "sess=http-only; pref=1"]]);
+});
+
+test("判定の後にページの JS が同じ名前の Cookie を置いても、その Cookie を付けたフォームはサーバーに届かない", async () => {
+  const sends = [0, 1, 5].map((ms) => `{ const p = fetch("/ajax", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "action=search" }).catch(() => {});
+setTimeout(() => { document.cookie = "action=delete; path=/"; }, ${ms}); await p; document.cookie = "action=; path=/; max-age=0"; }`).join("\n");
+  const { got } = await during(sends);
+  assert.ok(got.every((g) => !(g.cookie ?? "").includes("action=delete")), JSON.stringify(got));
+});
+
+test("許した POST の送信が接続の失敗で終わると、ページには失敗として返し、処理を落とさない", async () => {
+  const { got, entries } = await during(`const r = await fetch("/reset", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "action=search" }).then(() => "ok", () => "failed");
+await fetch(r === "failed" ? "/whoami" : "/sink");`);
+  assert.deepEqual(got.map((g) => g.path), ["/whoami"], "ページの fetch は失敗で返る");
+  assert.deepEqual(entries.filter((e) => e.method === "POST").map((e) => [e.decision, e.reason]), [["allowed", "allow_post"]]);
 });
 
 test("許可したパスやログインの送信先でも、POST 以外の書き込みと、UTF-8 として読めない本文は届かない", async () => {

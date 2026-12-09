@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { matchAllowPost, nameSkeletons, type AllowPostRule, type PostRequest } from "../src/allow-post.ts";
+import { cookieNamesFromHeader, matchAllowPost, nameSkeletons, type AllowPostRule, type PostRequest } from "../src/allow-post.ts";
 
 const BASE = "https://www.example.com/";
 const RULES: AllowPostRule[] = [
@@ -140,4 +140,11 @@ test("設定のパスは要求と同じ形にそろえ、読み直すと別の�
     ["/\\evil.example/api", null], ["/a\\b", null], ["/\uD800", null],
   ];
   for (const [path, want] of cases) assert.equal(rulePath(path, origin), want, path);
+});
+
+test("Cookie ヘッダーの文字列から、サーバーが読む名前を取り出す（名前の空の Cookie は値の = より前を名前にする）", () => {
+  assert.deepEqual(cookieNamesFromHeader("sess=http-only; pref=1"), ["sess", "pref"]);
+  assert.deepEqual(cookieNamesFromHeader("action"), ["action"]);
+  assert.deepEqual(cookieNamesFromHeader("a=b=c;  ; x="), ["a", "x"]);
+  assert.deepEqual(cookieNamesFromHeader(""), []);
 });

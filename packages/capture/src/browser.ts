@@ -1,8 +1,8 @@
-import { chromium, devices, type Browser, type BrowserContext, type Request as PwRequest } from "playwright";
+import { chromium, devices, type APIResponse, type Browser, type BrowserContext, type Request as PwRequest, type Route } from "playwright";
 import { FIXED_TIME } from "@vg/shared/capture-input";
 import { VIEWPORTS, type EnvironmentConfig, type SiteConfig, type Viewport } from "@vg/shared/config";
 import { listUrl } from "@vg/shared/manifest";
-import { matchAllowPost } from "./allow-post.ts";
+import { cookieNamesFromHeader, matchAllowPost } from "./allow-post.ts";
 import { USER_AGENT_TAG } from "./urls.ts";
 
 // apiOrigins・expectedErrors を省略できるのは、PoC が環境の設定を渡さないため（PoC は「注意あり」を作らない）
@@ -34,7 +34,7 @@ export type RequestLogEntry = Readonly<{
   method: string;
   url: string;
   decision: "allowed" | "blocked";
-  reason?: Blocked["kind"] | "login" | "allow_post";
+  reason?: Blocked["kind"] | "login" | "allow_post" | "redirect";
   matchedBy?: string;
 }>;
 
@@ -113,6 +113,30 @@ export async function newContext(
     return u.origin === loginTarget.origin && u.pathname === loginTarget.pathname;
   };
 
+  /**
+   * 許した POST を撮影ジョブが送り、応答をページに返す（spec §5.3）。route.continue で送らないのは、307・308 の転送先への要求が
+   * route を通らず、同じ本文がそのまま転送先へ届くため。Cookie は判定に使ったヘッダーを明示して送る（渡さないと送る時点の Cookie を付け直す）。
+   * 例外の文は捨てる（Call log に送ったヘッダーが載るため）
+   */
+  const sendAllowed = async (route: Route, request: PwRequest, headers: Record<string, string>, body: Buffer | null, logged: RequestLogEntry) => {
+    let response: APIResponse;
+    try {
+      response = await route.fetch({ headers, postData: body ?? undefined, maxRedirects: 0 });
+    } catch {
+      opts.onRequest?.(logged);
+      return route.abort("failed").catch(() => {});
+    }
+    if (response.status() === 307 || response.status() === 308) {
+      log.blocked.push({ url: request.url(), method: request.method(), kind: "write" });
+      log.aborted.add(request);
+      await route.abort("blockedbyclient").catch(() => {});
+      opts.onRequest?.({ method: logged.method, url: logged.url, decision: "blocked", reason: "redirect" });
+      return;
+    }
+    opts.onRequest?.(logged);
+    return route.fulfill({ response }).catch(() => {});
+  };
+
   await context.route("**/*", async (route, request) => {
     const method = request.method();
     const url = request.url();
@@ -120,12 +144,13 @@ export async function newContext(
     // 解析タグの一覧は、撮るページの本文の文書には当てない（/collect のような名前の固定ページを撮れるように）。iframe の文書には当てる。
     // メソッドで分けずに先に当てるのは、block に書いた第一者の計測の POST を「注意あり」の write にしないため
     const kind = !isMainDocument(request) && isTracker(url, site.block) ? "tracker" : method === "GET" || method === "HEAD" ? null : "write";
-    if (kind === "write" && method === "POST") {
-      if (isLoginTarget(url)) {
-        opts.onRequest?.({ ...entry, decision: "allowed", reason: "login" });
-        return route.continue().catch(() => {});
-      }
+    if (kind === "write" && method === "POST" && (isLoginTarget(url) || site.allowPost.length > 0)) {
+      // ブラウザがこの要求に付けた Cookie を、判定と送信の両方に使う（spec §5.3。ページの JS が後から置いた Cookie を混ぜない）
+      const sent = await request.allHeaders().then((h) => h, () => null);
+      // HTTP/2 の擬似ヘッダー（:authority など）は送るヘッダーとして渡せない
+      const headers = sent && { ...Object.fromEntries(Object.entries(sent).filter(([name]) => !name.startsWith(":"))), cookie: sent.cookie ?? "" };
       const body = request.postDataBuffer();
+      if (headers && isLoginTarget(url)) return sendAllowed(route, request, headers, body, { ...entry, decision: "allowed", reason: "login" });
       // 不正な UTF-8 を U+FFFD に読み替えて判定すると、不正なバイトを捨てるサーバーと読み方が食い違うので、読めない本文は止める
       let text: string | null = null;
       try {
@@ -133,15 +158,9 @@ export async function newContext(
       } catch {
         text = null;
       }
-      // Cookie はページの JS が送る直前にも書けるので、ここで見ても防ぎきれない（issue #72）。先に置いた Cookie だけを止める。
-      // 名前が空の Cookie は値だけで送られ、PHP はその値（最初の = より前）を名前として読むので、そこを名前として扱う
-      const cookieNames = site.allowPost.length > 0 ? (await context.cookies(url).catch(() => null))?.map((c) => (c.name === "" ? c.value.split("=")[0] : c.name)) : [];
-      const allowed = cookieNames && matchAllowPost(site.allowPost, site.baseUrl, { url, headers: request.headers(), body: text, cookieNames });
-      if (allowed) {
-        opts.onRequest?.({ ...entry, decision: "allowed", reason: "allow_post", matchedBy: allowed.matchedBy });
-        // 判定したバイト列だけを送る。Playwright は本文のうちバイト列でない部分（File など）を postDataBuffer から落とすため
-        return route.continue({ postData: body ?? undefined }).catch(() => {});
-      }
+      const allowed = headers && matchAllowPost(site.allowPost, site.baseUrl, { url, headers, body: text, cookieNames: cookieNamesFromHeader(headers.cookie) });
+      // 判定したバイト列だけを送る。Playwright は本文のうちバイト列でない部分（File など）を postDataBuffer から落とすため
+      if (headers && allowed) return sendAllowed(route, request, headers, body, { ...entry, decision: "allowed", reason: "allow_post", matchedBy: allowed.matchedBy });
     }
     // ページを閉じた後は continue・abort が失敗する。離脱時に送られうる通信は初期化スクリプトで止めているので、失敗は捨ててよい
     if (kind === null) {
