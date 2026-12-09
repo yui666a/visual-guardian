@@ -23,6 +23,9 @@ importers:
       '@google-cloud/firestore':
         specifier: 9.4.1
         version: 9.4.1
+      '@google-cloud/secret-manager':
+        specifier: 8.0.0
+        version: 8.0.0
       '@google-cloud/storage':
         specifier: 9.0.0
         version: 9.0.0
@@ -125,6 +128,10 @@ packages:
 
   '@google-cloud/promisify@6.2.1':
     resolution: {integrity: sha512-/+RvLJ5u+WhGay6Z3aY6OApDQmNqq1427Mmt7Eov9kYp69gdUiGSwFnygeTxfz69XBtYZLAnWikGMIoFXtKt+A==}
+    engines: {node: '>=22'}
+
+  '@google-cloud/secret-manager@8.0.0':
+    resolution: {integrity: sha512-RUvUiFBuhsNvK8Mj9Mo116rLB3TsS+8r+LufOWiFvyF8r4A8m/l5Tx5+8PcfL4OTrHjGdCBdcERsvuDFGD/pMw==}
     engines: {node: '>=22'}
 
   '@google-cloud/storage@9.0.0':
@@ -522,6 +529,12 @@ snapshots:
       extend: 3.0.2
 
   '@google-cloud/promisify@6.2.1': {}
+
+  '@google-cloud/secret-manager@8.0.0':
+    dependencies:
+      google-gax: 6.17.0
+    transitivePeerDependencies:
+      - supports-color
 
   '@google-cloud/storage@9.0.0':
     dependencies:

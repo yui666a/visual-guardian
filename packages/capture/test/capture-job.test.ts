@@ -11,6 +11,7 @@ import { pageKey } from "@vg/shared/models";
 import { LIST_KEYS, listItemBytes, parseManifest, type Manifest } from "@vg/shared/manifest";
 import { runCaptureJob, taskDeadline, TASK_MARGIN_MS, TASK_TIMEOUT_MS, type CaptureJobArgs } from "../src/shoot.ts";
 import { localSink, type Sink } from "../src/sink.ts";
+import type { SecretSource } from "../src/secrets.ts";
 import { launch } from "../src/browser.ts";
 import { startFixture } from "./fixture/server.ts";
 
@@ -19,7 +20,36 @@ const html = (r: ServerResponse, body: string, status = 200) => {
   r.end(`<!doctype html><html><body style="margin:0">${body}</body></html>`);
 };
 let crashOnStuck: (() => void) | undefined;
+// Basic 認証の要るパスが受けた Authorization（無ければ null）
+const basicSeen: { path: string; method: string; authorization: string | null }[] = [];
+const BASIC_CREDS = { username: "shooter", password: "pw-basic" };
+let appUnauthorized = false;
+const basicOnly = (body: (q: IncomingMessage, r: ServerResponse) => void) => (q: IncomingMessage, r: ServerResponse) => {
+  basicSeen.push({ path: (q.url ?? "").split("?")[0]!, method: q.method ?? "", authorization: q.headers.authorization ?? null });
+  if (q.headers.authorization !== `Basic ${Buffer.from("shooter:pw-basic").toString("base64")}`) {
+    q.resume();
+    r.writeHead(401, { "www-authenticate": 'Basic realm="stg"' });
+    r.end();
+    return;
+  }
+  body(q, r);
+};
 const PAGES = {
+  // 撮る前の Basic 認証の確認は baseUrl（/）を取る。appUnauthorized のときは、アプリ自身がログインのフォームを Basic 以外の 401 で返す
+  "/": basicOnly((_q, r) => {
+    if (!appUnauthorized) return html(r, "<h1>top</h1>");
+    r.writeHead(401, { "content-type": "text/html; charset=utf-8", "www-authenticate": 'FormBased realm="app"' });
+    r.end("<form>login</form>");
+  }),
+  "/basic-sitemap.xml": basicOnly((_q, r) => {
+    r.writeHead(200, { "content-type": "application/xml" });
+    r.end(`<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>/basic</loc></url></urlset>`);
+  }),
+  // 同じ origin の許した POST と、別の origin（127.0.0.1）の Basic 認証の要る画像を読む
+  "/basic": basicOnly((_q, r) => html(r, `<h1>basic</h1><img src="${fx.baseUrl.replace("localhost", "127.0.0.1")}basic-other.png" width="10" height="10">
+    <script>fetch("/basic-post", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "action=search" })</script>`)),
+  "/basic-post": basicOnly((q, r) => { q.resume(); r.writeHead(200, { "content-type": "application/json" }); r.end("{}"); }),
+  "/basic-other.png": basicOnly((_q, r) => { r.writeHead(200, { "content-type": "image/png" }); r.end(); }),
   "/a": (_q: IncomingMessage, r: ServerResponse) => html(r, `<h1>a</h1>`),
   // 1 回目だけ 503 を返し、再試行で撮れる
   "/flaky": (_q: IncomingMessage, r: ServerResponse, n: number) => (n === 1 ? html(r, "混雑", 503) : html(r, `<h1>flaky</h1>`)),
@@ -204,8 +234,6 @@ test("撮らずに終える条件では、何も書かずに理由を返す", as
     ["runId が引数と違う", { config: { runId: "daily-20260101-2" } }, {}, "run_mismatch"],
     ["実行名にパスの区切り", {}, { execution: "../x" }, "run_mismatch"],
     ["別のサイトの config.json", { site: { id: "other" } }, {}, "site_mismatch"],
-    ["ログインのあるサイト", { site: { roles: [{ id: "admin", label: "a", secret: "vg-t-{env}-admin", login: { url: "/login", username: "#u", password: "#p", submit: "button", success: "nav" } }] } }, {}, "unsupported"],
-    ["Basic 認証のある環境", { env: { basicAuthSecret: "vg-t-prod-basic" } }, {}, "unsupported"],
     ["リリース前チェックの「前」", { config: { kind: "release-before" } }, {}, "unsupported"],
     ["リリース前チェックの「後」", { config: { kind: "release-after" } }, {}, "unsupported"],
     ["versionHeader のある環境", stg({ versionHeader: "X-V" }), {}, "unsupported"],
@@ -219,6 +247,80 @@ test("撮らずに終える条件では、何も書かずに理由を返す", as
       assert.ok(Result.isFailure(result));
       assert.equal(result.error.kind, kind);
       assert.deepEqual(files, []);
+    });
+  }
+});
+
+/** 偽のシークレットの口。読んだ名前と送り先を記録する */
+function fakeSecrets(result: Awaited<ReturnType<SecretSource["read"]>>) {
+  const calls: { name: string; origins: readonly string[] }[] = [];
+  const secrets: SecretSource = { read: async (name, origins) => { calls.push({ name, origins }); return result; } };
+  return { secrets, calls };
+}
+
+test("Basic 認証の環境では、シークレットを baseUrl の origin で読み、サイトマップ・ページ・許した POST に認証を付けて撮り、別の origin には送らない", async () => {
+  basicSeen.length = 0;
+  const { secrets, calls } = fakeSecrets(Result.succeed(BASIC_CREDS));
+  const { result, manifest } = await run({
+    env: { basicAuthSecret: "vg-t-prod-basic" },
+    site: { kind: "wordpress", pages: { sitemap: "/basic-sitemap.xml" }, allowPost: [{ path: "/basic-post", form: { field: "action", values: ["search"] } }] },
+  }, { secrets });
+  assert.deepEqual(result, Result.succeed("ok"));
+  assert.deepEqual(calls, [{ name: "vg-t-prod-basic", origins: [new URL(fx.baseUrl).origin] }]);
+  assert.deepEqual(okPages(manifest).map((p) => [new URL(p.url).pathname, p.httpStatus, p.unconfirmedReason]), [["/basic", 200, undefined]]);
+  const basic = `Basic ${Buffer.from("shooter:pw-basic").toString("base64")}`;
+  assert.ok(basicSeen.some((s) => s.path === "/basic-sitemap.xml" && s.authorization === basic), "サイトマップに認証が付く");
+  // 安定を確かめるためにページを開き直すので、POST はページを開いた回数だけ届く。401 を受けて送り直した認証の無い要求は無い
+  const posts = basicSeen.filter((s) => s.path === "/basic-post").map((s) => s.authorization);
+  assert.ok(posts.length > 0 && posts.every((a) => a === basic), `許した POST は 401 を待たずに認証を付けて届く: ${JSON.stringify(posts)}`);
+  const other = basicSeen.filter((s) => s.path === "/basic-other.png");
+  assert.ok(other.length > 0 && other.every((s) => s.authorization === null), `別の origin には送らない: ${JSON.stringify(other)}`);
+});
+
+test("Basic 認証のシークレットが読めない・vg-origin が合わない・口が無いときは、何も書かずに basic_auth_failed を返し、値をログに出さない", async (t) => {
+  const cases: [string, Partial<CaptureJobArgs>][] = [
+    ["vg-origin が合わない", { secrets: fakeSecrets(Result.fail({ kind: "origin_mismatch", name: "vg-t-prod-basic" })).secrets }],
+    ["読めない", { secrets: fakeSecrets(Result.fail({ kind: "unreadable", name: "vg-t-prod-basic" })).secrets }],
+    ["値の形が違う", { secrets: fakeSecrets(Result.fail({ kind: "invalid_value", name: "vg-t-prod-basic" })).secrets }],
+    ["口が無い", {}],
+  ];
+  for (const [name, extra] of cases) {
+    await t.test(name, async () => {
+      const { result, files, events } = await run({ env: { basicAuthSecret: "vg-t-prod-basic" } }, extra);
+      assert.ok(Result.isFailure(result));
+      assert.equal(result.error.kind, "basic_auth_failed");
+      assert.deepEqual(files, []);
+      assert.deepEqual(events.map((e) => e.event), ["basic_auth_failed"]);
+      assert.doesNotMatch(JSON.stringify(events), /pw-basic/);
+    });
+  }
+});
+
+test("Basic 認証の値は通るが、アプリ自身が Basic 以外の 401 を返す baseUrl なら、止めずに撮る", async () => {
+  appUnauthorized = true;
+  try {
+    const { result } = await run({ env: { basicAuthSecret: "vg-t-prod-basic" } }, { secrets: fakeSecrets(Result.succeed(BASIC_CREDS)).secrets });
+    assert.deepEqual(result, Result.succeed("ok"));
+  } finally {
+    appUnauthorized = false;
+  }
+});
+
+test("Basic 認証の値が通らない（401）なら、サイトの種類によらず、サイトマップを取る前に何も書かずに basic_auth_failed を返す", async (t) => {
+  const wrong = fakeSecrets(Result.succeed({ username: "shooter", password: "expired" })).secrets;
+  const cases: [string, Overrides][] = [
+    ["kind: app", { env: { basicAuthSecret: "vg-t-prod-basic" } }],
+    ["kind: wordpress", { env: { basicAuthSecret: "vg-t-prod-basic" }, site: { kind: "wordpress", pages: { sitemap: "/basic-sitemap.xml" } } }],
+  ];
+  for (const [name, o] of cases) {
+    await t.test(name, async () => {
+      basicSeen.length = 0;
+      const { result, files, events } = await run(o, { secrets: wrong });
+      assert.ok(Result.isFailure(result));
+      assert.equal(result.error.kind, "basic_auth_failed");
+      assert.deepEqual(files, []);
+      assert.deepEqual(events.map((e) => [e.event, e.fields?.kind]), [["basic_auth_failed", "rejected"]]);
+      assert.deepEqual(basicSeen.map((s) => [s.path, s.method]), [["/", "GET"]], "確かめるのは baseUrl の 1 回だけ");
     });
   }
 });

@@ -1,8 +1,9 @@
-import { chromium, devices, type Browser, type BrowserContext, type Request as PwRequest } from "playwright";
+import { chromium, devices, type APIResponse, type Browser, type BrowserContext, type Page, type Request as PwRequest, type Route } from "playwright";
 import { FIXED_TIME } from "@vg/shared/capture-input";
 import { VIEWPORTS, type EnvironmentConfig, type SiteConfig, type Viewport } from "@vg/shared/config";
 import { listUrl } from "@vg/shared/manifest";
-import { matchAllowPost } from "./allow-post.ts";
+import { cookieNamesFromHeader, matchAllowPost } from "./allow-post.ts";
+import type { Credentials } from "./secrets.ts";
 import { USER_AGENT_TAG } from "./urls.ts";
 
 // apiOrigins・expectedErrors を省略できるのは、PoC が環境の設定を渡さないため（PoC は「注意あり」を作らない）
@@ -26,15 +27,15 @@ const TRACKER_PATHS = ["/gtag/js", "/gtm.js", "/analytics.js", "/collect", "/g/c
 
 export type Blocked = { url: string; method: string; kind: "write" | "tracker" | "websocket" };
 
-/** ページごとに入れ替える、止めた通信の記録先。 */
-export type NetLog = { blocked: Blocked[]; aborted: WeakSet<PwRequest> };
+/** ページごとに入れ替える、止めた通信の記録先。leftOrigin は、トップレベルが別の origin へ移ろうとして止めたページと、その移り先の URL。 */
+export type NetLog = { blocked: Blocked[]; aborted: WeakSet<PwRequest>; leftOrigin: WeakMap<Page, string> };
 
 /** 通信の一覧の 1 行（spec §6）。本文・ヘッダーは持たず、url はクエリ・フラグメント・ユーザー情報を落として 2,048 文字で切った値（listUrl）。 */
 export type RequestLogEntry = Readonly<{
   method: string;
   url: string;
   decision: "allowed" | "blocked";
-  reason?: Blocked["kind"] | "login" | "allow_post";
+  reason?: Blocked["kind"] | "login" | "allow_post" | "redirect" | "navigation";
   matchedBy?: string;
 }>;
 
@@ -64,12 +65,36 @@ function isMainDocument(request: PwRequest): boolean {
   }
 }
 
+/** 要求を出したフレームの文書が origin のものか。フレームを持たない要求（ウィンドウができる前のもの）は違うとみなす */
+function fromOrigin(request: PwRequest, origin: string): boolean {
+  try {
+    return URL.parse(request.frame().url())?.origin === origin;
+  } catch {
+    return false;
+  }
+}
+
+/** トップレベルを origin の外へ移す遷移の要求なら、そのページを返す。フレームを持たない遷移（ウィンドウができる前のもの。起動引数で起きないはずのもの）は止める側に倒す */
+function leavingTopLevel(request: PwRequest, origin: string): { page: Page | null } | null {
+  if (!request.isNavigationRequest()) return null;
+  try {
+    const frame = request.frame();
+    return frame.parentFrame() === null && new URL(request.url()).origin !== origin ? { page: frame.page() } : null;
+  } catch {
+    return { page: null };
+  }
+}
+
 // 名前を挙げて外さないのは、VG_ の環境変数に Mattermost の webhook やトークン（投稿の認証情報）が増えても、ブラウザのプロセスに渡さないため
 export const browserEnv = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv => Object.fromEntries(Object.entries(env).filter(([name]) => !name.startsWith("VG_")));
 
+export const LAUNCH_ARGS: readonly string[] = ["--block-new-web-contents"];
+
 export function launch(): Promise<Browser> {
-  // 撮るサイトの JS は信頼しない入力なので、レンダラーを OS のサンドボックスに閉じ込める（Playwright の既定は false）
-  return chromium.launch({ chromiumSandbox: true, env: browserEnv(process.env) });
+  // 撮るサイトの JS は信頼しない入力なので、レンダラーを OS のサンドボックスに閉じ込める（Playwright の既定は false）。
+  // ページに新しいウィンドウを作らせない（spec §5.3）。window.open を差し替えないのは、リンク・フォーム・javascript: の URL
+  // からもウィンドウができ、経路を漏れなく並べられないため。headless shell が読む引数なので、起動の形を変えたらテストで確かめ直す
+  return chromium.launch({ chromiumSandbox: true, env: browserEnv(process.env), args: [...LAUNCH_ARGS] });
 }
 
 /** 画面幅ごとのコンテキストを作り、書き込みの通信と解析タグを止める（spec §5.3）。onRequest には route を通った全ての要求が届く（止める要求は止めた後に）。
@@ -79,9 +104,10 @@ export async function newContext(
   browser: Browser,
   site: ShootSite,
   viewport: Viewport,
-  opts: { onRequest?: (entry: RequestLogEntry) => void } = {},
+  opts: { onRequest?: (entry: RequestLogEntry) => void; httpCredentials?: Credentials } = {},
 ): Promise<{ context: BrowserContext; log: NetLog; gate: Gate }> {
   const v = VIEWPORTS[viewport];
+  const baseOrigin = new URL(site.baseUrl).origin;
   const context = await browser.newContext({
     viewport: { width: v.width, height: v.height },
     isMobile: v.mobile,
@@ -92,9 +118,11 @@ export async function newContext(
     reducedMotion: "reduce",
     serviceWorkers: "block",
     userAgent: `${UA_BASE[viewport]} ${USER_AGENT_TAG}`,
+    // origin を付けて、ほかのドメインには送らない（spec §6）。send: "always" が効くのは route.fetch（許した POST）だけで、
+    // 401 を受けてから送り直して同じ書き込みを 2 回届けないため。ブラウザの要求は 401 を受けてから送る
+    ...(opts.httpCredentials ? { httpCredentials: { ...opts.httpCredentials, origin: baseOrigin, send: "always" as const } } : {}),
   });
-  const log: NetLog = { blocked: [], aborted: new WeakSet() };
-  const baseOrigin = new URL(site.baseUrl).origin;
+  const log: NetLog = { blocked: [], aborted: new WeakSet(), leftOrigin: new WeakMap() };
   let loginTarget: URL | null = null;
   const gate: Gate = {
     openLogin(url) {
@@ -113,19 +141,68 @@ export async function newContext(
     return u.origin === loginTarget.origin && u.pathname === loginTarget.pathname;
   };
 
+  /**
+   * 許した POST を撮影ジョブが送り、応答をページに返す（spec §5.3）。route.continue で送らないのは、307・308 の転送先への要求が
+   * route を通らず、同じ本文がそのまま転送先へ届くため。Cookie は判定に使ったヘッダーを明示して送る（渡さないと送る時点の Cookie を付け直す）。
+   * 例外の文は捨てる（Call log に送ったヘッダーが載るため）
+   */
+  const sendAllowed = async (route: Route, request: PwRequest, headers: Record<string, string>, body: Buffer | null, logged: RequestLogEntry) => {
+    let response: APIResponse;
+    try {
+      response = await route.fetch({ headers, postData: body ?? undefined, maxRedirects: 0 });
+    } catch {
+      opts.onRequest?.(logged);
+      return route.abort("failed").catch(() => {});
+    }
+    // 本文と通信の記録（Set-Cookie の値を含む）を、コンテキストを閉じるまで撮影ジョブのメモリに残さない
+    try {
+      if (response.status() === 307 || response.status() === 308) {
+        log.blocked.push({ url: request.url(), method: request.method(), kind: "write" });
+        log.aborted.add(request);
+        await route.abort("blockedbyclient").catch(() => {});
+        opts.onRequest?.({ method: logged.method, url: logged.url, decision: "blocked", reason: "redirect" });
+        return;
+      }
+      opts.onRequest?.(logged);
+      await route.fulfill({ response }).catch(() => {});
+    } finally {
+      await response.dispose().catch(() => {});
+    }
+  };
+
   await context.route("**/*", async (route, request) => {
     const method = request.method();
     const url = request.url();
     const entry = { method, url: listUrl(url) };
+    // トップレベルを別の origin の文書に置き換えさせない（spec §5.3。内部のアドレスに解決させた文書は LNA の外になる）
+    const leaving = leavingTopLevel(request, baseOrigin);
+    if (leaving) {
+      if (leaving.page) log.leftOrigin.set(leaving.page, url);
+      log.aborted.add(request);
+      await route.abort("blockedbyclient").catch(() => {});
+      opts.onRequest?.({ ...entry, decision: "blocked", reason: "navigation" });
+      return;
+    }
     // 解析タグの一覧は、撮るページの本文の文書には当てない（/collect のような名前の固定ページを撮れるように）。iframe の文書には当てる。
     // メソッドで分けずに先に当てるのは、block に書いた第一者の計測の POST を「注意あり」の write にしないため
     const kind = !isMainDocument(request) && isTracker(url, site.block) ? "tracker" : method === "GET" || method === "HEAD" ? null : "write";
-    if (kind === "write" && method === "POST") {
-      if (isLoginTarget(url)) {
-        opts.onRequest?.({ ...entry, decision: "allowed", reason: "login" });
-        return route.continue().catch(() => {});
-      }
+    // 別の origin の文書（第三者の埋め込み）の fetch・XHR が出した POST は通さない。撮影ジョブが送り直すと、ブラウザならその要求に
+    // 付けない Basic 認証の値（route.fetch が付ける）を付けて代わりに送ることになるため。フォームの送信で baseUrl の文書のフレームを
+    // 遷移させる POST は、遷移するフレームで判定されて通るが、応答はそのフレームに入り、送った側からは読めない
+    // 送信先かどうかは 1 回だけ決める（下の await のあいだにゲートが開き閉めされても、判定と送信を食い違わせないため）
+    const login = isLoginTarget(url);
+    if (kind === "write" && method === "POST" && (login || site.allowPost.length > 0) && fromOrigin(request, baseOrigin)) {
+      // 1 回使い切りにし、判定したその場で閉じる。下の await のあいだに来た 2 件目と、送信の後に開いた画面の JS が成功の要素を
+      // 待つあいだに送る POST を、送信先へ通さないため（ヘッダーが取れずに送れなかったときも、開け直さずに止める側に倒す）
+      if (login) loginTarget = null;
+      // ブラウザがこの要求に付けた Cookie を、判定と送信の両方に使う（spec §5.3。ページの JS が後から置いた Cookie を混ぜない）
+      const sent = await request.allHeaders().then((h) => h, () => null);
+      // HTTP/2 の擬似ヘッダー（:authority など）は送るヘッダーとして渡せない
+      const headers = sent && { ...Object.fromEntries(Object.entries(sent).filter(([name]) => !name.startsWith(":"))), cookie: sent.cookie ?? "" };
       const body = request.postDataBuffer();
+      if (headers && login) {
+        return sendAllowed(route, request, headers, body, { ...entry, decision: "allowed", reason: "login" });
+      }
       // 不正な UTF-8 を U+FFFD に読み替えて判定すると、不正なバイトを捨てるサーバーと読み方が食い違うので、読めない本文は止める
       let text: string | null = null;
       try {
@@ -133,15 +210,9 @@ export async function newContext(
       } catch {
         text = null;
       }
-      // Cookie はページの JS が送る直前にも書けるので、ここで見ても防ぎきれない（issue #72）。先に置いた Cookie だけを止める。
-      // 名前が空の Cookie は値だけで送られ、PHP はその値（最初の = より前）を名前として読むので、そこを名前として扱う
-      const cookieNames = site.allowPost.length > 0 ? (await context.cookies(url).catch(() => null))?.map((c) => (c.name === "" ? c.value.split("=")[0] : c.name)) : [];
-      const allowed = cookieNames && matchAllowPost(site.allowPost, site.baseUrl, { url, headers: request.headers(), body: text, cookieNames });
-      if (allowed) {
-        opts.onRequest?.({ ...entry, decision: "allowed", reason: "allow_post", matchedBy: allowed.matchedBy });
-        // 判定したバイト列だけを送る。Playwright は本文のうちバイト列でない部分（File など）を postDataBuffer から落とすため
-        return route.continue({ postData: body ?? undefined }).catch(() => {});
-      }
+      const allowed = headers && matchAllowPost(site.allowPost, site.baseUrl, { url, headers, body: text, cookieNames: cookieNamesFromHeader(headers.cookie) });
+      // 判定したバイト列だけを送る。Playwright は本文のうちバイト列でない部分（File など）を postDataBuffer から落とすため
+      if (headers && allowed) return sendAllowed(route, request, headers, body, { ...entry, decision: "allowed", reason: "allow_post", matchedBy: allowed.matchedBy });
     }
     // ページを閉じた後は continue・abort が失敗する。離脱時に送られうる通信は初期化スクリプトで止めているので、失敗は捨ててよい
     if (kind === null) {
@@ -203,6 +274,15 @@ export async function newContext(
       get: () => current,
       set: (v: unknown) => { current = typeof v === "function" ? guard(v) : current; },
     });
+    // FedCM の要求はブラウザのプロセスが IdP に送り、route を通るか確かめられない（spec §5.3）。credentials.get を identity の有無で
+    // 分けずに常に拒否するのは、ページの JS が渡す options の中身を、判定と送信で同じ値に固定できないため。
+    // 最後に置くのは、CredentialsContainer の無い安全でない文脈で何か起きても、前の固定を巻き込まないため。
+    // undefined の値で固定せずに消すのは、'IdentityCredential' in window で FedCM の有無を調べるサイトに、無いものを有ると見せないため
+    if (typeof CredentialsContainer === "function") {
+      Reflect.deleteProperty(window, "IdentityCredential");
+      Reflect.deleteProperty(window, "IdentityProvider");
+      lock(CredentialsContainer.prototype, "get", () => Promise.reject(new DOMException("visual-guardian: credentials.get は使わない", "NotAllowedError")));
+    }
   });
   if (site.fixedClock) await context.clock.install({ time: FIXED_TIME });
   return { context, log, gate };
