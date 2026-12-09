@@ -249,7 +249,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
   3. 対象の SHA の `release-after` のうち、`finalized`・`notified` で `failedShards` が空で、比べたページ（`perSite.unchanged` か、`scope: visual` の最新の判断が `approve` の結果）が 1 件以上あり、`scope: run` の確認不要を使わずに 4 の完了の条件を満たすものが 1 つ以上ある（区切りの前に完了したものでもよい。`scope: run` の確認不要が無ければ完了の条件を満たさなかったものは、確認不要の理由を問わず数えない。§5.6-3）
   4. `completedAt` が区切りより後の `release-after`（`finalized`・`notified`）と、`startedAt` が区切りより後の `failed` の `release-after` と、全ての `active` の `release-after`（`startedAt` を問わない）が全て完了している。`rejected` は対象にしない。完了の条件は §5.6-4 で、`runSummaries.needsDecision` と `approvals` の最新の判断で決める（visual の ID は `scope: visual`、health の ID は `scope: health`、unconfirmed の ID は `scope: unconfirmed` の判断だけを見る。`scope: run` の確認不要がある run は完了）。見た目の結果ごとの状態は、`scope: visual` の最新の判断が `approve` なら判断済み、`reject` か判断が無ければ「残っている」とする（`resultState` の 1 つの関数で決め、結果画面と判定が共通で使う）。見た目の判断が残っているとは、`needsDecision.visual` に「残っている」結果があることをいう
 - **読み取りの量**: 判定は `results` を読まず、`runSummaries.needsDecision` と `approvals` だけを見ます。読むのは、対象の SHA の `release-after` と、区切りより後の `release-after` と、`active` の `release-after` だけなので、1 回の判定は数十件の読み取りで済みます。
-- **記録**（「本番に出した」）: 入力はサイト、commit SHA（前後の空白を除き、小文字に直してから `^[0-9a-f]{40}$` で検証し、記録する）、画面を開いたときの最新の記録の ID、冪等キー（`ui-`。画面を描いたときに作り、hidden で持たせる）、迂回の理由（任意。CRLF を LF にそろえて前後の空白を除き、1,000 コードポイントまで）です。フォームから判定の結果は受け取りません。
+- **記録**（「本番に出した」）: 入力はサイト、commit SHA（前後の空白を除き、小文字に直してから `^[0-9a-f]{40}$` で検証し、記録する）、画面を開いたときの最新の記録の ID、冪等キー（`ui-`。画面を描いたときに作り、hidden で持たせる。記録の処理が例外になって記録できたか分からないときは、戻り先に `?key=` で送ったキーを付けて `done=unknown` の画面だけがそれを引き継ぐ。§5.6）、迂回の理由（任意。CRLF を LF にそろえて前後の空白を除き、1,000 コードポイントまで）です。フォームから判定の結果は受け取りません。
   1. `deployments/{siteId}_{キーの ui- 以降}` を読む。既にあって内容が同じなら、判定をせずに成功として返す。違えば失敗とする（二度押し）
   2. 判定に使う文書を、読み取り専用のトランザクションで同じ時点の状態として読む（`deployments/{siteId}_{キーの ui- 以降}` も読み直し、あれば 1 と同じく扱う）。`deploymentGuards/{siteId}.latestDeploymentId` がフォームの「最新の記録の ID」と違えば、判定をせずに 4 と同じく拒否する（別の人の記録の後に、そのことではなく理由の入力を求めて、重ねて記録させないため）。`releaseStatus` を計算し、未完了で迂回の理由が空なら、記録せず理由の入力を求める
   3. ここから 1 つの読み書きのトランザクションで行う。もう一度 `deployments/{siteId}_{キーの ui- 以降}` を読み、既にあれば 1 と同じく扱う
@@ -320,7 +320,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
   | 毎日の見守り（Scheduler） | 無し。`vg-run` が `daily-<YYYYMMDD>-1` を作る（番号 2 以上は作らない） | `daily-<YYYYMMDD>-1` |
   | 運用チームの手動実行（毎日の見守りの撮り直しを含む） | `ops-<任意>`。やり直すときは別の値 | `ops-<siteId か all>-<キーの ops- 以降>` |
   | 画面（リリース前チェック・更新前後チェックを含む） | `ui-<画面を描いたときに作る uuid>`（hidden で持たせる。二度押しは同じキーになる） | `ui-<siteId>-<kind>-<uuid>` |
-  | 本番デプロイの判定と記録 | — | 撮影をしないので run を作らない（2.5） |
+  | 本番デプロイの判定と記録 | `ui-<画面を描いたときに作る uuid>`（記録できたか分からないときの戻り先だけは送ったキーを引き継ぐ。2.5） | 撮影をしないので run を作らない（2.5） |
 
   - 「後」は、「前」の runId を `beforeRunId` に持ちます。画面の「後を撮って比べる」は、組の条件を満たす最新の「前」を既定で `beforeRunId` に入れて起動します（1 つの「前」を何度でも使える）。リリース前チェックだけは、起動した本人が撮ったものに限ります（2.3）。
   - runId の最長は `ops-` の行で 4 + 20 + 1 + 66 = 91 文字、`ui-` の行で 3 + 20 + 1 + 14（`release-before`）+ 1 + 36 = 75 文字で、どちらも 100 文字に収まります。

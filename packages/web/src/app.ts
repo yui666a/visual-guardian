@@ -18,7 +18,7 @@ import {
   cachedSites, expiresAtOf, firestoreData, gcsBlobs, isCountableResult, loadActiveBundle, loadActiveSites,
   type Blobs, type ResultView, type RunPage, type SummaryView, type WebData, type Warn,
 } from "./data.ts";
-import { releasePort, returnSha, type ReleasePort } from "./deploy.ts";
+import { DEPLOY_KEY, releasePort, returnSha, type ReleasePort } from "./deploy.ts";
 import { AUDIENCE_PATTERN, IAP_JWT_HEADER, keyStoreFromEnv, verifyIap, type IapError, type IapUser } from "./iap.ts";
 import { releasePage } from "./release-page.ts";
 import { APP_CSS, APP_JS } from "./static.ts";
@@ -71,7 +71,6 @@ const RELAY_COMMON = { "x-content-type-options": "nosniff", "content-security-po
  * __.*__ は Firestore が文書 ID に使わせないので、読みに行かずに 404 にする（approve の ID の規則と同じ）
  */
 const ID_PATTERN = /^(?!__.*__$)[A-Za-z0-9_-]{1,200}$/;
-const DEPLOY_KEY = /^ui-[0-9a-f-]{36}$/;
 
 type Env = { Variables: { user: IapUser } };
 
@@ -373,7 +372,7 @@ export function createApp(deps: AppDeps): Hono<Env> {
     const rawSha = c.req.query("sha");
     // 記録できたか分からない（unknown）ときは同じキーを引き継ぎ、押し直しを二度押しとして 1 件にまとめる。
     // 新しいキーで押し直すと、1 本目がコミット済みなら記録が重なり、区切りが後ろへずれて間の「後」が判定から外れるため
-    const kept = c.req.query("key");
+    const kept = c.req.query("done") === "unknown" ? c.req.query("key") : undefined;
     const key = kept !== undefined && DEPLOY_KEY.test(kept) ? kept : `ui-${randomUUID()}`;
     return page(c, releasePage({ siteId, siteName: site.name, view, key, ...(rawSha === undefined ? {} : { rawSha }), done: c.req.query("done") }));
   });

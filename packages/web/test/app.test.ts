@@ -749,7 +749,7 @@ describe("本番デプロイの判定と記録", () => {
     assert.deepEqual(h.logs.find((l) => l.event === "deployment_failed")?.fields, { severity: "ERROR", siteId: "biz", message: "deadline exceeded" });
   });
 
-  test("unknown で戻った画面は、送ったキーを引き継いで記録のフォームに持たせ、書式の違うキーは使わない", async () => {
+  test("unknown で戻った画面だけが、送ったキーを引き継いで記録のフォームに持たせ、書式の違うキーは使わない", async () => {
     const latestView: ReleaseView = {
       ...emptyView,
       latest: { id: "biz_x", doc: { auditId: "a", auditPending: false, siteId: "biz", sha: C, recordedAt: T1, recordedBy: { sub: "u", email: "dev@example.com" } } },
@@ -759,9 +759,11 @@ describe("本番デプロイの判定と記録", () => {
     const h = harness(baseDocs, { release: { ...noRelease, view: async () => latestView } }, { sites: [site, biz] });
     const kept = await (await h.get(`/sites/biz/release?sha=${C}&key=ui-00000000-0000-0000-0000-000000000000&done=unknown`)).text();
     assert.match(kept, /name="key" value="ui-00000000-0000-0000-0000-000000000000"/);
-    const fresh = await (await h.get(`/sites/biz/release?sha=${C}&key=ui-x`)).text();
+    const fresh = await (await h.get(`/sites/biz/release?sha=${C}&key=ui-x&done=unknown`)).text();
     assert.doesNotMatch(fresh, /value="ui-x"/);
     assert.match(fresh, /name="key" value="ui-[0-9a-f-]{36}"/);
+    const reopened = await (await h.get(`/sites/biz/release?sha=${C}&key=ui-00000000-0000-0000-0000-000000000000`)).text();
+    assert.doesNotMatch(reopened, /value="ui-00000000-0000-0000-0000-000000000000"/);
   });
 
   test("画面自身の origin でない記録の要求は 403 で、記録を呼ばない", async () => {
