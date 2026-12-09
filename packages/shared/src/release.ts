@@ -94,7 +94,8 @@ type Judged = Readonly<{ blockers: readonly RunBlocker[]; compared: boolean; wai
 
 /**
  * 1 つの「後」の完了（§5.6-4）。blockers は実行ごとの確認不要を見ない未完了の理由、waived は実行ごとの確認不要で完了にしたか（撮影中は付けられないので偽）、
- * canVerify は判断や撮影の完了を待てば条件 3 を満たしうるか（失敗・期限切れ・比べるページが無い「後」は、何をしても満たさない。条件 3 は実行ごとの確認不要を見ないので、確認不要の有無は問わない）
+ * canVerify は判断や撮影の完了を待てば条件 3 を満たしうるか（失敗・期限切れ・比べるページが無い「後」は、何をしても満たさない）。条件 3 は実行ごとの確認不要を見ないので、
+ * 確認不要を付けた「後」も満たしうるとするが、差し戻しが残るものは除く。差し戻した結果を承認に覆すことを案内しないため
  */
 function judgeRun(runId: string, run: ReleaseRun, summary: ReleaseSummary | undefined, approvals: readonly ReleaseApproval[], siteId: string, now: Date): Judged {
   const latest = latestDecisions(approvals);
@@ -119,7 +120,7 @@ function judgeRun(runId: string, run: ReleaseRun, summary: ReleaseSummary | unde
   add("unconfirmed", states("unconfirmed", summary.needsDecision.unconfirmed).filter((v) => v.state !== "settled").map((v) => v.id));
   add("attention", states("health", summary.needsDecision.health).filter((v) => v.state !== "settled").map((v) => v.id));
   const unchanged = Object.hasOwn(summary.perSite, siteId) ? (summary.perSite[siteId]?.unchanged ?? 0) : 0;
-  return { blockers, compared: unchanged > 0 || visual.some((v) => v.state === "settled"), waived, canVerify: !expired && (unchanged > 0 || visual.length > 0) };
+  return { blockers, compared: unchanged > 0 || visual.some((v) => v.state === "settled"), waived, canVerify: !expired && !(waived && remaining.some((v) => v.state === "rejected")) && (unchanged > 0 || visual.length > 0) };
 }
 
 /**
@@ -153,8 +154,10 @@ export function releaseStatus(siteId: string, sha: string, docs: ReleaseDocs, no
   const verified = target.some((r) => r.judged.compared && r.judged.blockers.length === 0);
 
   const listed = runs.filter((r) => afterCutoff(r.run) || (!verified && r.run.releaseId === sha));
-  // 実行ごとの確認不要で完了にした今回の SHA の「後」も、判断を足せば条件 3 を満たしうるなら、その判断を案内するために理由を並べる
-  const shown = (r: (typeof runs)[number]): boolean => !r.judged.waived || (!verified && r.run.releaseId === sha && r.judged.canVerify);
+  // 実行ごとの確認不要で完了にした今回の SHA の「後」も、判断を足せば条件 3 を満たしうるなら、その判断を案内するために理由を並べる。
+  // 確認不要の無い今回の SHA の「後」（撮り直しなど）で満たしうるものがあれば、片付けた「後」は並べない
+  const pendingRetake = target.some((t) => !t.judged.waived && t.judged.canVerify);
+  const shown = (r: (typeof runs)[number]): boolean => !r.judged.waived || (!verified && !pendingRetake && r.run.releaseId === sha && r.judged.canVerify);
   const runBlockers = listed.flatMap((r) => (shown(r) ? r.judged.blockers : []));
   const head: Blocker[] = [];
   if (!verified) {
