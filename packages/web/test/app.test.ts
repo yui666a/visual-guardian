@@ -1006,13 +1006,45 @@ describe("チェック結果の画面の更新前後チェックの表示", () =
     assert.match(failed, /満たさなかった条件：撮影できなかった部分がある/);
     assert.doesNotMatch(failed, /更新後を撮って比べる<\/a>/);
     assert.match(await view({ runs: { [BEFORE]: beforeRun({ configHashes: { corp: "old" } }) } }, BEFORE), /満たさなかった条件：設定の違い/);
-    assert.match(await view({ runs: { [BEFORE]: beforeRun() } }, BEFORE, { sites: null }), /「後」と組にできるかを確かめられませんでした。開き直してください。/);
+    assert.match(await view({ runs: { [BEFORE]: beforeRun() } }, BEFORE, { sites: null }), /サイト設定を読めないため、「後」と組にできるかを確かめられませんでした。開き直してください。/);
   });
 
   test("確認できなかったページのある「後」には「同じ『前』で撮り直す」を出し、理由が全て「前」で撮れなかったなら出さない", async () => {
     const docs = (reason: string): Docs => ({ runs: { [BEFORE]: beforeRun(), [AFTER]: afterRun({ needsDecision: { visual: [], health: [], unconfirmed: [U] } }, reason) } });
     assert.match(await view(docs("timeout"), AFTER), new RegExp(`<a href="/sites/corp/update\\?env=prod&amp;before=${BEFORE}&amp;retake=1">同じ「前」で撮り直す</a>`));
     assert.doesNotMatch(await view(docs("no_before"), AFTER), /同じ「前」で撮り直す/);
+  });
+
+  test("失敗したシャードだけの「後」にも撮り直しを出し、release-after には出さない（記録を読むリリース前チェックの画面が出す）", async () => {
+    const shardFailed = { failedShards: ["corp_prod"] };
+    assert.match(await view({ runs: { [BEFORE]: beforeRun(), [AFTER]: afterRun(shardFailed) } }, AFTER), /同じ「前」で撮り直す<\/a>/);
+    const rel = { ...afterRun(shardFailed), run: runDoc({ kind: "release-after", beforeRunId: BEFORE, releaseId: "a".repeat(40) }) };
+    assert.doesNotMatch(await view({ runs: { [BEFORE]: beforeRun({ kind: "release-before" }), [AFTER]: rel } }, AFTER), /撮り直/);
+  });
+
+  test("撮り直しは、設定を読めなければ設定のせいと出し、サイトが設定に無い・「前」の設定が違う・集計が崩れていれば、条件と次にすることを出す", async () => {
+    const shardFailed = { failedShards: ["corp_prod"] };
+    const docs: Docs = { runs: { [BEFORE]: beforeRun(), [AFTER]: afterRun(shardFailed) } };
+    assert.match(await view(docs, AFTER, { sites: null }), /サイト設定を読めないため、撮り直せるかを確かめられませんでした。開き直してください。/);
+    const missing = await view(docs, AFTER, { sites: [biz] });
+    assert.match(missing, /満たさなかった条件：設定の違い/);
+    assert.match(missing, /次にすること：WP は更新済みなので/);
+    assert.match(await view({ runs: { [BEFORE]: beforeRun({ configHashes: { corp: "old" } }), [AFTER]: afterRun(shardFailed) } }, AFTER), /満たさなかった条件：設定の違い/);
+    const brokenSummary = { ...beforeRun(), summary: { failedShards: "x" } };
+    assert.match(await view({ runs: { [BEFORE]: brokenSummary, [AFTER]: afterRun(shardFailed) } }, AFTER), /満たさなかった条件：撮影できなかった部分がある/);
+  });
+
+  test("「後」の beforeRunId が ID の形でなければ「前」を読まず、無い「前」として次にすることを出さない", async () => {
+    const h = harness({ runs: { [AFTER]: afterRun({ failedShards: ["corp_prod"] }, "timeout", "a/b") } });
+    const out = await (await h.get(`/runs/${AFTER}`)).text();
+    assert.match(out, /同じ「前」では撮り直せません（満たさなかった条件：指定した「前」が無い）。/);
+    assert.doesNotMatch(out, /次にすること：WP/);
+    assert.deepEqual(h.data.reads.filter((r) => r.startsWith("beforeDocs")), []);
+  });
+
+  test("撮影中の「前」では、本文の「撮影中です。」を重ねて出さない", async () => {
+    const out = await view({ runs: { [BEFORE]: beforeRun({ state: "active", completedAt: undefined }) } }, BEFORE);
+    assert.equal(out.match(/撮影中です。/g)?.length, 1);
   });
 
   test("「前」が期限切れ・形が崩れている・読めないときは、ボタンを出さずにそれぞれの案内を出す", async () => {
@@ -1022,6 +1054,7 @@ describe("チェック結果の画面の更新前後チェックの表示", () =
     assert.match(expired, /次にすること：WP は更新済みなので、今から「前」を撮っても比べられません/);
     const malformed = await view({ runs: { [BEFORE]: { run: { kind: "update-before" }, shards: {}, results: {} }, [AFTER]: afterRun(shardFailed) } }, AFTER);
     assert.match(malformed, /満たさなかった条件：「前」が撮影できなかった・受け付けられなかった/);
+    assert.match(malformed, /次にすること：WP は更新済みなので/);
     const h = harness({ runs: { [AFTER]: afterRun(shardFailed) } });
     Object.assign(h.data, { beforeDocs: async () => { throw new Error("down"); } });
     assert.match(await (await h.get(`/runs/${AFTER}`)).text(), /「前」の状態を確かめられませんでした。開き直してください。/);

@@ -389,7 +389,6 @@ function approveEffectText(run: RunRow["run"], status: ResultView["status"] | "b
   return status === "missing" ? "承認しても基準の画像は外しません" : "承認すると、条件を満たせばこの画像を基準の画像にします（戻せません）";
 }
 
-/** 更新前後チェックの「後」で「前」が期限切れのときは、WP は更新済みで「前」を撮り直せない（§5.1） */
 /**
  * 満たさなかった組の条件ごとの次にすること（計画 3.1 の拒否の表）。「前」を撮り直す案内を「後」の種類で分けるのは、
  * 更新前後チェックは更新済みで「前」を撮り直せず、リリース前チェックは STG に今回の版が入っていてそのまま撮ると same_version になるため
@@ -407,6 +406,7 @@ function conditionNext(kind: RunKind, env: Env, cond: string): string | undefine
   return CONDITION_NEXTS.get(cond);
 }
 
+/** 更新前後チェックの「後」で「前」が期限切れのときは、WP は更新済みで「前」を撮り直せない（§5.1） */
 export const updateAfterExpiredNext = (env: Env): string =>
   env === "prod" ? "WP は更新済みなので、今から「前」を撮っても比べられません。次の毎日の見守りで確認されます" : "更新済みなので「前」を撮り直せません";
 
@@ -500,7 +500,8 @@ ${input.extra ?? ""}`;
   const body = (() => {
     switch (run.state) {
       case "active":
-        return html`<p>撮影中です。</p>`;
+        // 種類ごとの表示が撮影中を出すときは重ねて出さない
+        return input.extra ? "" : html`<p>撮影中です。</p>`;
       case "rejected":
         return rejectBlock(run, input.versions ?? {});
       case "failed":

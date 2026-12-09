@@ -142,6 +142,8 @@ const configNow = (sites: readonly SiteConfig[] | undefined, siteId: string | un
   return site === undefined ? { kind: "missing" } : { kind: "ok", configHash: configHash(site) };
 };
 
+const CHOOSE_AGAIN: ReadonlySet<FailedCondition> = new Set(["not_found", "site_env_mismatch", "kind_mismatch"]);
+
 const updatePath = (siteId: string, env: Env, query: string): string => `/sites/${encodeURIComponent(siteId)}/update?env=${env}${query}`;
 
 /** 更新前後チェックの「前」の撮影中・完了の表示 */
@@ -149,13 +151,12 @@ function updateBeforeBlock(input: RunExtrasInput, siteId: string): Html | "" {
   const { run, summary } = input.page;
   if (run.state === "active") return html`<p class="box warn">撮影中です。終わるまで更新しないでください。</p>`;
   if (run.state !== "finalized" && run.state !== "notified") return "";
-  const config = configNow(input.sites, siteId);
   const site = input.sites?.find((s) => s.id === siteId);
   const failed: FailedCondition | "unreadable" | undefined =
-    config.kind === "unreadable" ? "unreadable" : config.kind === "missing" || site === undefined ? "config_mismatch" : updatePairing(site, run.env, { run, summary }, input.now);
+    input.sites === undefined ? "unreadable" : site === undefined ? "config_mismatch" : updatePairing(site, run.env, { run, summary }, input.now);
   const unconfirmed = summary !== undefined && Object.hasOwn(summary.perSite, siteId) ? summary.perSite[siteId]?.unconfirmed : undefined;
-  const facts = html`<p>確認できなかったページ：${unconfirmed ?? "—"} 件／有効期限：${run.completedAt === undefined ? "—" : when(Timestamp.fromMillis(run.completedAt.toMillis() + DAY_MS))}</p>`;
-  if (failed === "unreadable") return html`<section class="box warn"><p>「後」と組にできるかを確かめられませんでした。開き直してください。</p>${facts}</section>`;
+  const facts = html`<p>確認できなかったページ：${unconfirmed ?? "—"} 件／有効期限：${expiryOf(run)}</p>`;
+  if (failed === "unreadable") return html`<section class="box warn"><p>サイト設定を読めないため、「後」と組にできるかを確かめられませんでした。開き直してください。</p>${facts}</section>`;
   if (failed !== undefined) {
     return html`<section class="box warn"><p><strong>この撮影は使えません。更新せずに撮り直してください。</strong></p><p>満たさなかった条件：${FAILED_CONDITION_TEXT[failed]}</p>${facts}</section>`;
   }
@@ -172,7 +173,8 @@ function retakeBlock(input: RunExtrasInput, siteId: string): Html | "" {
     : input.before === "unreadable" ? "unreadable"
     : input.before.run === "malformed" ? "malformed"
     : { run: input.before.run, summary: input.before.summary === "malformed" ? undefined : input.before.summary };
-  const offer = retakeOffer(run, configNow(input.sites, siteId), page.summary, reasons, before, undefined, new Date(input.now));
+  const config = configNow(input.sites, siteId);
+  const offer = retakeOffer(run, config, page.summary, reasons, before, undefined, new Date(input.now));
   switch (offer.kind) {
     case "none":
       return "";
@@ -180,10 +182,11 @@ function retakeBlock(input: RunExtrasInput, siteId: string): Html | "" {
       return html`<section class="box"><p>撮影できなかった部分か、確認できなかったページがあります。</p>
 <p><a href="${updatePath(siteId, run.env, `&before=${encodeURIComponent(run.beforeRunId ?? "")}&retake=1`)}">同じ「前」で撮り直す</a></p></section>`;
     case "unreadable":
-      return html`<p class="box warn">「前」の状態を確かめられませんでした。開き直してください。</p>`;
+      return html`<p class="box warn">${config.kind === "unreadable" ? "サイト設定を読めないため、撮り直せるかを確かめられませんでした" : "「前」の状態を確かめられませんでした"}。開き直してください。</p>`;
     case "blocked":
+      // 組にできない「前」は、指定の誤り（無い・別のサイトや種類）でなければ撮り直しても組にならず、更新済みなので「前」も撮れない
       return html`<section class="box warn"><p>同じ「前」では撮り直せません（満たさなかった条件：${FAILED_CONDITION_TEXT[offer.condition]}）。</p>
-${offer.condition === "expired" ? html`<p>次にすること：${updateAfterExpiredNext(run.env)}</p>` : ""}</section>`;
+${CHOOSE_AGAIN.has(offer.condition) ? "" : html`<p>次にすること：${updateAfterExpiredNext(run.env)}</p>`}</section>`;
   }
 }
 
