@@ -186,8 +186,15 @@ const hclString = (src: string, name: string) => {
 };
 const logAlerts = () => {
   const src = tf("monitoring.tf");
-  const body = src.slice(src.indexOf("log_alerts = {"), src.indexOf("\n  }", src.indexOf("log_alerts = {")));
-  return new Map([...body.matchAll(/^\s*"([^"]+)"\s*=\s*"(.*)"$/gm)].map((m) => [m[1], m[2]]));
+  const start = src.indexOf("log_alerts = {");
+  const lines = src
+    .slice(src.indexOf("\n", start) + 1, src.indexOf("\n  }", start))
+    .split("\n")
+    .filter((l) => l.trim() !== "" && !l.trim().startsWith("#"));
+  // 読めない形の行（引用符の無いキー、行末のコメント）を黙って飛ばすと、送り元を絞らないポリシーを足してもテストが通るため
+  const entries = lines.map((l) => /^\s*"([^"]+)"\s*=\s*"(.*)"$/.exec(l));
+  for (const [i, m] of entries.entries()) assert.ok(m, `log_alerts の行を読めない: ${lines[i]}`);
+  return new Map(entries.map((m) => [m![1], m![2]]));
 };
 
 test("ログ一致のアラートは、仕様 3.2 の 17 件の event と Workflows の失敗だけで、event ごとに送り元を括弧でくくって絞る", () => {
@@ -242,14 +249,16 @@ test("完了確認の生存の指標は vg-ops だけを数え、途絶のポリ
   assert.match(policy, /alignment_period\s*=\s*"600s"/);
   assert.match(policy, /per_series_aligner\s*=\s*"ALIGN_SUM"/);
   assert.match(policy, /notification_prompts\s*=\s*\["OPENED"\]/);
-  assert.doesNotMatch(policy, /^\s*(auto_close|enabled)\s*=/m);
+  assert.doesNotMatch(policy, /^\s*auto_close\s*=/m);
+  assert.doesNotMatch(policy, /^ {2}(enabled|count|for_each)\s*=/m);
+  assert.doesNotMatch(policy, /check_daily_paused/);
 });
 
 test("全てのアラートと予算は、alert_emails の全ての宛先に送り、新しいリソースは API の有効化の後に作る", () => {
   const src = tf("monitoring.tf");
   assert.match(src, /^\s*alert_channels\s*=\s*\[for c in google_monitoring_notification_channel\.email : c\.id\]$/m);
   assert.match(block(src, 'resource "google_monitoring_notification_channel" "email"'), /for_each\s*=\s*toset\(var\.alert_emails\)/);
-  const policies = [...src.matchAll(/resource "google_monitoring_alert_policy" "([^"]+)"/g)].map((m) => m[1]);
+  const policies = [...allTf().matchAll(/resource "google_monitoring_alert_policy" "([^"]+)"/g)].map((m) => m[1]);
   assert.deepEqual(policies, ["log_match", "check_daily_absent"]);
   for (const name of policies) {
     assert.match(block(src, `resource "google_monitoring_alert_policy" "${name}"`), /notification_channels\s*=\s*local\.alert_channels/, name);
@@ -282,7 +291,7 @@ test("alert_emails は既定を持たず null を受け付けず、1〜5 件の�
   const emails = block(variables, 'variable "alert_emails"');
   assert.doesNotMatch(emails, /^\s*default\s*=/m);
   assert.match(emails, /nullable\s*=\s*false/);
-  assert.match(emails, /length\(var\.alert_emails\) >= 1 && length\(var\.alert_emails\) <= 5/);
+  assert.match(emails, /length\(var\.alert_emails\) >= 1 && length\(var\.alert_emails\) <= 5 && alltrue\(\[for e in var\.alert_emails : can\(regex\(/);
   const condition = /can\(regex\("(.*)", e\)\)/.exec(emails);
   assert.ok(condition);
   const source = condition[1].replaceAll("\\\\", "\\");
@@ -295,6 +304,10 @@ test("alert_emails は既定を持たず null を受け付けず、1〜5 件の�
   const budget = block(variables, 'variable "budget"');
   assert.match(budget, /nullable\s*=\s*false/);
   assert.match(budget, /default\s*=\s*\{ currency = "USD", units = 50 \}/);
+  assert.match(
+    budget,
+    /^\s*condition\s*=\s*can\(regex\("\^\[A-Z\]\{3\}\$", var\.budget\.currency\)\) && var\.budget\.units >= 1 && floor\(var\.budget\.units\) == var\.budget\.units$/m,
+  );
   assert.match(
     block(variables, 'variable "billing_account"'),
     /^\s*condition\s*=\s*can\(regex\("\^\[0-9A-Z\]\{6\}-\[0-9A-Z\]\{6\}-\[0-9A-Z\]\{6\}\$", var\.billing_account\)\)$/m,
