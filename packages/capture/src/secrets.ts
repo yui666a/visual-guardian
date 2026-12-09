@@ -72,7 +72,7 @@ export function secretManagerSource(api: SecretManagerApi, project: string): Sec
  * annotation と値が同じファイルなので「一致するまで値を読まない」は成り立たないが、手元には権限の境界が無いので、確かめる順だけをそろえる
  */
 export function fileSource(dir: string): SecretSource {
-  const fileSchema = z.object({ [VG_ORIGIN]: z.string().optional(), value: z.unknown() });
+  const fileSchema = z.object({ [VG_ORIGIN]: z.string().optional(), value: z.unknown().optional() });
   return {
     async read(name, origins) {
       const unreadable = Result.fail({ kind: "unreadable", name } as const);
