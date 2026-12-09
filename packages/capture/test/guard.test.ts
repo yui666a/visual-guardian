@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { after, before, test } from "node:test";
 import type { Browser } from "playwright";
-import { launch, newContext, type RequestLogEntry, type ShootSite } from "../src/browser.ts";
+import { listUrl } from "@vg/shared/manifest";
+import { isInternalUrl, launch, newContext, type RequestLogEntry, type ShootSite } from "../src/browser.ts";
 import { healthIssues, shootPage } from "../src/shoot.ts";
 import { startFixture } from "./fixture/server.ts";
 import { testSite, type TestSiteInput } from "./site.ts";
@@ -51,6 +52,10 @@ const PAGES = {
   "/report-globals.html": (_q: IncomingMessage, r: ServerResponse) => html(r, `<script>
     parent.postMessage(["WebTransport", "WebSocketStream", "Worker", "SharedWorker"].map((k) => k + ":" + typeof window[k]).join(" "), "*");
   </script>`),
+  // 読み込みの後に本文を移す。leave は別の origin（127.0.0.1）へ、stay は同じ origin へ
+  "/leave.html": (_q: IncomingMessage, r: ServerResponse) => html(r, `<script>addEventListener("load", () => setTimeout(() => { location.href = location.href.replace("localhost", "127.0.0.1").replace("/leave.html", "/landed"); }))</script>`),
+  "/stay.html": (_q: IncomingMessage, r: ServerResponse) => html(r, `<script>addEventListener("load", () => setTimeout(() => { location.href = "/landed"; }))</script>`),
+  "/landed": (_q: IncomingMessage, r: ServerResponse) => html(r, "<h1>landed</h1>"),
   "/self-abort.html": (_q: IncomingMessage, r: ServerResponse) => html(r, `<h1>abort</h1><script>
     const c = new AbortController(); fetch("/hang", { signal: c.signal }).catch(() => {}); setTimeout(() => c.abort(), 100);
   </script>`),
@@ -185,6 +190,42 @@ await new Promise((r) => setTimeout(r, 300));`;
   assert.ok(entries.some((e) => e.method === "GET" && e.url === `${fx.baseUrl}api` && e.decision === "allowed"));
   assert.ok(entries.some((e) => e.method === "POST" && e.reason === "write"));
   assert.ok(entries.some((e) => e.method === "WEBSOCKET" && e.reason === "websocket"));
+});
+
+test("メタデータサーバー・リンクローカル・プライベートの宛先と、撮るサイトが手元でないときのループバックを内部の宛先とみなす", () => {
+  for (const url of [
+    "http://169.254.169.254/computeMetadata/v1/", "http://2852039166/", "http://[::ffff:a9fe:a9fe]/", "http://metadata.google.internal./",
+    "http://metadata/", "http://10.0.0.1/", "http://172.31.0.1/", "http://192.168.1.1/", "http://0/", "http://[fe80::1]/", "http://[fd00::1]/",
+  ]) assert.equal(isInternalUrl(url, true), true, url);
+  for (const url of ["http://127.0.0.1:8080/", "http://localhost/", "http://a.localhost/", "http://[::1]/"]) {
+    assert.equal(isInternalUrl(url, false), true, url);
+    assert.equal(isInternalUrl(url, true), false, url);
+  }
+  for (const url of ["https://example.com/", "http://172.32.0.1/", "http://8.8.8.8/", "data:text/plain,x", "about:blank"]) assert.equal(isInternalUrl(url, false), false, url);
+});
+
+test("ページの JS からメタデータサーバーとリンクローカルの IP への通信は止める", async () => {
+  const targets = ["http://169.254.169.254/computeMetadata/v1/", "http://[::ffff:a9fe:a9fe]/x", "http://metadata.google.internal/x"];
+  const { entries, blocked } = await during(targets.map((u) => `await fetch(${JSON.stringify(u)}, { signal: AbortSignal.timeout(3000) }).catch(() => {});`).join("\n"));
+  for (const u of targets) assert.equal(entries.find((e) => e.url === listUrl(u))?.reason, "internal", u);
+  assert.deepEqual(blocked.map((b) => b.kind), ["internal", "internal", "internal"]);
+});
+
+test("読み込みの後に本文を別の origin へ移すのは止め、同じ origin へ移すのは止めない", async () => {
+  const { context, log } = await newContext(browser, site(), "desktop");
+  try {
+    const page = await context.newPage();
+    const from = fx.hits.length;
+    await page.goto(new URL("/leave.html", fx.baseUrl).href);
+    await page.waitForTimeout(500);
+    assert.equal(page.url(), new URL("/leave.html", fx.baseUrl).href);
+    assert.ok(!fx.hits.slice(from).some((h) => h.path === "/landed"), "別の origin の要求はサーバーに届かない");
+    assert.deepEqual(log.blocked.map((b) => b.kind), ["navigation"]);
+    await page.goto(new URL("/stay.html", fx.baseUrl).href);
+    await page.waitForURL(new URL("/landed", fx.baseUrl).href, { timeout: 3000 });
+  } finally {
+    await context.close();
+  }
 });
 
 async function shoot(path: string, s: ShootSite) {

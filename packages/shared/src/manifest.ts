@@ -114,7 +114,7 @@ const method = text(TEXT_MAX.method);
 const url = z.string().max(URL_MAX_BYTES).refine(isListUrl, "listUrl の形ではない URL");
 const resourceType = text(TEXT_MAX.resourceType);
 
-const blockedRequestSchema = z.strictObject({ reason: z.enum(["write", "tracker", "websocket"]), method, url });
+const blockedRequestSchema = z.strictObject({ reason: z.enum(["write", "tracker", "websocket", "internal", "navigation"]), method, url });
 const httpStatusFailure = (maxStatus: number) =>
   z.strictObject({ cause: z.literal("http_status"), method, url, resourceType, status: z.number().int().min(400).max(maxStatus) });
 const requestFailure = z.strictObject({ cause: z.literal("request_failed"), method, url, resourceType, errorText: text(TEXT_MAX.errorText) });
@@ -122,7 +122,7 @@ const failedResourceSchema = z.discriminatedUnion("cause", [httpStatusFailure(99
 const healthIssueSchema = z.discriminatedUnion("cause", [
   httpStatusFailure(599),
   requestFailure,
-  z.strictObject({ cause: z.literal("blocked"), reason: z.enum(["write", "websocket"]), method, url }),
+  z.strictObject({ cause: z.literal("blocked"), reason: z.enum(["write", "websocket", "internal", "navigation"]), method, url }),
 ]);
 const ignoreCandidateSchema = z.strictObject({
   selector: text(TEXT_MAX.selector),

@@ -120,7 +120,7 @@ const RESOURCE_TEXT: ReadonlyMap<string, string> = new Map([
   ["xhr", "API"], ["fetch", "API"], ["websocket", "WebSocket"], ["other", "その他"],
 ]);
 const resourceText = (t: string): string => RESOURCE_TEXT.get(t) ?? t;
-const BLOCKED_TEXT: ReadonlyMap<string, string> = new Map([["write", "書き込み"], ["tracker", "解析・広告"], ["websocket", "WebSocket"]]);
+const BLOCKED_TEXT: ReadonlyMap<string, string> = new Map([["write", "書き込み"], ["tracker", "解析・広告"], ["websocket", "WebSocket"], ["internal", "内部の宛先"], ["navigation", "別のサイトへの移動"]]);
 /** 承認したのに基準を更新しなかった理由の文。exists・missing_after は基準が今のまま正しいので出さない */
 export const KEPT_TEXT = {
   before_mismatch: "更新前の時点で基準の画像と違っていたため、基準は更新しません（次の毎日の見守りで確認してください）",
