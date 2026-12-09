@@ -15,7 +15,7 @@ import {
 } from "@vg/shared/manifest";
 import { rulePath } from "./allow-post.ts";
 import type { Sink } from "./sink.ts";
-import { collectUrls, V1_COLLECT, withBasicAuth, type Fetcher } from "./urls.ts";
+import { collectUrls, fetchStatus, V1_COLLECT, withBasicAuth, type Fetcher } from "./urls.ts";
 import type { Credentials, SecretSource } from "./secrets.ts";
 import { logIn, successSelector, type LoginTimeouts, type Role } from "./login.ts";
 
@@ -726,8 +726,14 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
     await sink.put("manifest.json", encoded.value, "application/json");
   };
 
-  const fetcher = a.fetcher ?? fetch;
-  const collected = await collectUrls(site, new Set(input.baselineUrls), credentials ? withBasicAuth(fetcher, new URL(site.baseUrl).origin, credentials) : fetcher, V1_COLLECT);
+  const fetcher = credentials ? withBasicAuth(a.fetcher ?? fetch, new URL(site.baseUrl).origin, credentials) : a.fetcher ?? fetch;
+  // 値が通らない（パスワードの期限切れなど）と、全ページが 401 で写るか、サイトマップの失敗に見える。サイトの種類によらず、
+  // サイトマップの取得より前に 1 回だけ確かめて撮影ジョブの失敗にする（spec §6）。401 以外は止めず、ページごとの結果に残す
+  if (credentials && (await fetchStatus(site.baseUrl, fetcher)) === 401) {
+    a.log("basic_auth_failed", { severity: "ERROR", secret: env.basicAuthSecret, kind: "rejected" });
+    return Result.fail({ kind: "basic_auth_failed", message: `Basic 認証のシークレット ${env.basicAuthSecret} の値が通りません（401）` });
+  }
+  const collected = await collectUrls(site, new Set(input.baselineUrls), fetcher, V1_COLLECT);
   if (Result.isFailure(collected)) {
     const f = collected.error;
     a.log("sitemap_failed", { kind: f.kind, url: listUrl(f.url), ...(f.kind === "http_status" ? { status: f.status } : {}) });

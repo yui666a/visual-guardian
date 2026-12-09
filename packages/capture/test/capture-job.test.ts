@@ -34,6 +34,8 @@ const basicOnly = (body: (q: IncomingMessage, r: ServerResponse) => void) => (q:
   body(q, r);
 };
 const PAGES = {
+  // 撮る前の Basic 認証の確認は baseUrl（/）を取る
+  "/": basicOnly((_q, r) => html(r, "<h1>top</h1>")),
   "/basic-sitemap.xml": basicOnly((_q, r) => {
     r.writeHead(200, { "content-type": "application/xml" });
     r.end(`<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>/basic</loc></url></urlset>`);
@@ -285,6 +287,25 @@ test("Basic 認証のシークレットが読めない・vg-origin が合わな�
       assert.deepEqual(files, []);
       assert.deepEqual(events.map((e) => e.event), ["basic_auth_failed"]);
       assert.doesNotMatch(JSON.stringify(events), /pw-basic/);
+    });
+  }
+});
+
+test("Basic 認証の値が通らない（401）なら、サイトの種類によらず、サイトマップを取る前に何も書かずに basic_auth_failed を返す", async (t) => {
+  const wrong = fakeSecrets(Result.succeed({ username: "shooter", password: "expired" })).secrets;
+  const cases: [string, Overrides][] = [
+    ["kind: app", { env: { basicAuthSecret: "vg-t-prod-basic" } }],
+    ["kind: wordpress", { env: { basicAuthSecret: "vg-t-prod-basic" }, site: { kind: "wordpress", pages: { sitemap: "/basic-sitemap.xml" } } }],
+  ];
+  for (const [name, o] of cases) {
+    await t.test(name, async () => {
+      basicSeen.length = 0;
+      const { result, files, events } = await run(o, { secrets: wrong });
+      assert.ok(Result.isFailure(result));
+      assert.equal(result.error.kind, "basic_auth_failed");
+      assert.deepEqual(files, []);
+      assert.deepEqual(events.map((e) => [e.event, e.fields?.kind]), [["basic_auth_failed", "rejected"]]);
+      assert.deepEqual(basicSeen.map((s) => [s.path, s.method]), [["/", "GET"]], "確かめるのは baseUrl の 1 回だけ");
     });
   }
 });

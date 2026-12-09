@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Result } from "@praha/byethrow";
 import { testSite, type TestSiteInput } from "./site.ts";
-import { collectUrls, fetchVersion, isExcluded, normalizeUrl, orderUrls, parseSitemap, sitemapFailureText, V1_COLLECT, withBasicAuth, type Fetcher, type SitemapFailure } from "../src/urls.ts";
+import { collectUrls, fetchStatus, fetchVersion, isExcluded, normalizeUrl, orderUrls, parseSitemap, sitemapFailureText, V1_COLLECT, withBasicAuth, type Fetcher, type SitemapFailure } from "../src/urls.ts";
 
 const BASE = "https://www.example.co.jp/";
 // サイトマップを書かないサイトは kind: app（include だけを撮る）にする。wordpress は既定のサイトマップを取りに行くため
@@ -340,4 +340,14 @@ test("fetchVersion は、3xx・4xx・5xx・通信の失敗・4KiB を超える�
   }
   const { fetcher } = authRecorder({ [BASE + "v"]: () => new Response("a".repeat(4 * 1024)) });
   assert.ok(Result.isSuccess(await fetchVersion(BASE + "v", fetcher)), "4KiB ちょうどは読む");
+});
+
+test("fetchStatus は、リダイレクトを追わずにステータスだけを返し、通信の失敗は undefined にする", async () => {
+  const { fetcher, seen } = authRecorder({
+    [BASE + "a"]: () => new Response(null, { status: 302, headers: { location: "https://evil.example.com/" } }),
+    [BASE + "b"]: () => new Response("unauthorized", { status: 401 }),
+    [BASE + "c"]: () => new Error("ECONNRESET"),
+  });
+  assert.deepEqual([await fetchStatus(BASE + "a", fetcher), await fetchStatus(BASE + "b", fetcher), await fetchStatus(BASE + "c", fetcher)], [302, 401, undefined]);
+  assert.deepEqual(seen.map((s) => [s.url, s.redirect]), [[BASE + "a", "manual"], [BASE + "b", "manual"], [BASE + "c", "manual"]]);
 });

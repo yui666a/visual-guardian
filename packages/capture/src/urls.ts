@@ -223,6 +223,17 @@ export type VersionFailure = Readonly<{ kind: "http_status"; status: number } | 
  * versionUrl の本文を、そのまま返す（値の形は呼び出し側が releaseVersion で確かめる）。リダイレクトは追わず、3xx は失敗にする
  * （別の origin への転送で Basic 認証の値を送らないため。spec §5.2-1）。4KiB を超える本文は、切って返さずに失敗にする
  */
+/** url を 1 回取って HTTP のステータスだけを返す（本文は読まない）。リダイレクトは追わない。通信の失敗は undefined */
+export async function fetchStatus(url: string, fetcher: Fetcher): Promise<number | undefined> {
+  try {
+    const res = await fetcher(url, { redirect: "manual", signal: AbortSignal.timeout(VERSION_TIMEOUT_MS), headers: { "user-agent": USER_AGENT_TAG } });
+    void res.body?.cancel().catch(() => {});
+    return res.status;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function fetchVersion(url: string, fetcher: Fetcher, basicAuth?: BasicAuth): Result.ResultAsync<string, VersionFailure> {
   const send = basicAuth ? withBasicAuth(fetcher, basicAuth.origin, basicAuth.credentials) : fetcher;
   let res: Response;
