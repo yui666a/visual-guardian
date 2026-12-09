@@ -279,7 +279,8 @@ test("全てのアラートと予算は、alert_emails の全ての宛先に送�
 test("予算はこのプロジェクトだけに限り、変数 budget の金額で 50%・90%・100% に通知し、請求先アカウントの既定の受け取り手も残す", () => {
   const budget = block(tf("budget.tf"), 'resource "google_billing_budget" "vg"');
   assert.match(budget, /billing_account\s*=\s*var\.billing_account/);
-  assert.match(budget, /projects\s*=\s*\["projects\/\$\{local\.project_number\}"\]/);
+  // 計上の基準（クレジットの扱い、サービスやラベルでの絞り込み）を既定から変えない
+  assert.match(budget, /budget_filter \{\n\s*projects\s*=\s*\["projects\/\$\{local\.project_number\}"\]\n\s*\}/);
   assert.match(budget, /currency_code\s*=\s*var\.budget\.currency/);
   assert.match(budget, /units\s*=\s*tostring\(var\.budget\.units\)/);
   assert.deepEqual([...budget.matchAll(/threshold_percent\s*=\s*([0-9.]+)/g)].map((m) => Number(m[1])), [0.5, 0.9, 1]);

@@ -142,10 +142,10 @@ test("Terraform の override ファイルがあれば、git が無視してい�
   assert.deepEqual(fsCalls(r), []);
 });
 
-test("git が無視している設定の YAML があれば、どのモードでも設定を組み立てる前・ロックを取る前に、ファイルと複製の節を出して止める", () => {
+test("git で追跡していない設定の YAML があれば、どのモードでも設定を組み立てる前・ロックを取る前に、ファイルと複製の節を出して止める", () => {
   for (const mode of [[], ["--config-only"], ["--infra-only"]]) {
     for (const file of ["config/sites/a.yaml", "config/sites/sub/b.yml"]) {
-      const r = deploy(mode, { STUB_IGNORED: `config/trial-log.md\n${file}\n` });
+      const r = deploy(mode, { STUB_UNTRACKED: `config/trial-log.md\n${file}\n` });
       assert.equal(r.status, 1, `${mode} ${file}`);
       assert.ok(r.stderr.includes(file), r.stderr);
       assert.ok(!r.stderr.includes("trial-log.md"), r.stderr);
@@ -159,30 +159,43 @@ test("git が無視している設定の YAML があれば、どのモードで�
   }
 });
 
-test("git が無視しているのが YAML 以外だけなら止めず、git ls-files が失敗したら止める", () => {
-  const other = deploy([], { STUB_IGNORED: "config/trial-log.md\nconfig/sites/.DS_Store\n", STUB_ACTIVE: "old" });
+test("追跡していないのが YAML 以外だけなら止めず、git ls-files が失敗したら止める", () => {
+  const other = deploy([], { STUB_UNTRACKED: "config/trial-log.md\nconfig/sites/.DS_Store\n", STUB_ACTIVE: "old" });
   assert.equal(other.status, 0, other.stderr);
-  const failed = deploy([], { STUB_LS_FILES_FAIL: "1" });
-  assert.notEqual(failed.status, 0);
-  assert.equal(indexOf(failed, "pnpm vg config build"), -1);
-  assert.deepEqual(fsCalls(failed), []);
-});
-
-test("skip-worktree か assume-unchanged の付いた設定があれば、設定を組み立てる前・ロックを取る前に、ファイルを出して止める", () => {
-  for (const flagged of ["S config/sites/a.yaml\n", "h config/sites/a.yaml\n", "s config/sites/a.yaml\n"]) {
-    const r = deploy([], { STUB_FLAGGED: `H config/sites/example.yaml\n${flagged}` });
-    assert.equal(r.status, 1, flagged);
-    assert.ok(r.stderr.includes("config/sites/a.yaml"), r.stderr);
-    assert.ok(!r.stderr.includes("example.yaml"), r.stderr);
-    assert.equal(indexOf(r, "pnpm vg config build"), -1);
-    assert.deepEqual(fsCalls(r), []);
+  for (const env of [{ STUB_LS_FILES_FAIL: "1" }, { STUB_LS_FILES_V_FAIL: "1" }] as Record<string, string>[]) {
+    const failed = deploy([], env);
+    assert.notEqual(failed.status, 0, JSON.stringify(env));
+    assert.equal(indexOf(failed, "pnpm vg config build"), -1);
+    assert.deepEqual(fsCalls(failed), []);
   }
 });
 
-test("無視された設定の確認は、本物の git で、無視された YAML（サブディレクトリ・非 ASCII・引用符を含む名前）だけを拾い、追跡しているものと YAML 以外を拾わない。印の確認は skip-worktree と assume-unchanged の付いた設定だけを拾う", () => {
+test("skip-worktree か assume-unchanged の付いた設定があれば、設定を組み立てる前・ロックを取る前に、ファイルを出して止める", () => {
+  for (const mode of [[], ["--config-only"], ["--infra-only"]]) {
+    for (const flagged of ["S config/sites/a.yaml\n", "h config/sites/a.yaml\n", "s config/sites/a.yaml\n"]) {
+      const r = deploy(mode, { STUB_FLAGGED: `H config/sites/example.yaml\n${flagged}` });
+      assert.equal(r.status, 1, `${mode} ${flagged}`);
+      assert.ok(r.stderr.includes("config/sites/a.yaml"), r.stderr);
+      assert.ok(!r.stderr.includes("example.yaml"), r.stderr);
+      assert.equal(indexOf(r, "pnpm vg config build"), -1);
+      assert.deepEqual(fsCalls(r), []);
+    }
+  }
+});
+
+test("git の場所を変える環境変数がシェルに残っていれば、git を呼ぶ前に止める", () => {
+  for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR"]) {
+    const r = deploy([], { [name]: "/tmp/x" });
+    assert.equal(r.status, 1, name);
+    assert.ok(r.stderr.includes(name), r.stderr);
+    assert.ok(!r.log.some((l) => l.startsWith("git ")), name);
+  }
+});
+
+test("追跡していない設定の確認は、本物の git で、追跡していない YAML（無視されたもの・否定のパターンで無視から外れたもの・サブディレクトリ・非 ASCII・引用符を含む名前）だけを拾い、追跡しているものと YAML 以外を拾わない。印の確認は skip-worktree と assume-unchanged の付いた設定だけを拾う", () => {
   const line = readFileSync(join(SCRIPTS, "deploy.sh"), "utf8")
     .split("\n")
-    .find((l) => l.startsWith("ignored=$("));
+    .find((l) => l.startsWith("untracked=$("));
   assert.ok(line);
   const repo = mkdtempSync(join(tmpdir(), "vg-ignored-"));
   const home = mkdtempSync(join(tmpdir(), "vg-ignored-home-"));
@@ -194,7 +207,9 @@ test("無視された設定の確認は、本物の git で、無視された YA
   git("init", "-q");
   copyFileSync(join(SCRIPTS, "..", ".gitignore"), join(repo, ".gitignore"));
   mkdirSync(join(repo, "config", "sites", "sub"), { recursive: true });
-  const picked = ["config/sites/a.yaml", "config/sites/sub/b.yml", "config/mattermost-users.yaml", "config/sites/あ.yaml", 'config/sites/a"b.yaml'];
+  const picked = ["config/sites/a.yaml", "config/sites/sub/b.yml", "config/mattermost-users.yaml", "config/sites/あ.yaml", 'config/sites/a"b.yaml', "config/sites/d.yaml"];
+  // 否定のパターンで無視から外れた未追跡の YAML（git status にも出るが、端末の設定で隠れうる）
+  writeFileSync(join(repo, ".git", "info", "exclude"), "!config/sites/d.yaml\n");
   for (const f of [...picked, "config/sites/.DS_Store", "config/trial-log.md", "config/sites/example.yaml", "config/sites/c.yaml"]) writeFileSync(join(repo, f), "");
   git("add", "config/sites/example.yaml");
   git("add", "-f", "config/sites/c.yaml");
@@ -209,7 +224,7 @@ test("無視された設定の確認は、本物の git で、無視された YA
   assert.deepEqual(flagged().split("\n").sort(), ["S config/sites/c.yaml", "h config/sites/example.yaml"]);
   git("update-index", "--no-skip-worktree", "--no-assume-unchanged", "config/sites/c.yaml", "config/sites/example.yaml");
   for (const extra of [{}, { GIT_GLOB_PATHSPECS: "1" }, { GIT_LITERAL_PATHSPECS: "1" }] as Record<string, string>[]) {
-    const r: SpawnSyncReturns<string> = spawnSync("bash", ["-c", `set -euo pipefail\n${line}\nprintf '%s' "$ignored"`], { cwd: repo, encoding: "utf8", env: { ...env, ...extra } });
+    const r: SpawnSyncReturns<string> = spawnSync("bash", ["-c", `set -euo pipefail\n${line}\nprintf '%s' "$untracked"`], { cwd: repo, encoding: "utf8", env: { ...env, ...extra } });
     assert.equal(r.status, 0, r.stderr);
     assert.deepEqual(r.stdout.split("\n").sort(), [...picked].sort(), JSON.stringify(extra));
   }
