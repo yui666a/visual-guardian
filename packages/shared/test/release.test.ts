@@ -420,6 +420,18 @@ test("今回の SHA の「後」が失敗だけなら、no_verified_check と fa
   assert.deepEqual(reasons(judge([failed])), ["no_verified_check", "failed:f"]);
 });
 
+test("今回の SHA の「後」が、異常なしが 0 件でも見た目の判断を残していれば、no_verified_check ではなく承認待ちを出す", () => {
+  assert.deepEqual(reasons(judge([done("p", C, CUT + DAY, { unchanged: 0, visual: ["v1"] })])), ["pending_approval:p"]);
+});
+
+test("実行ごとの確認不要を付けた今回の SHA の「後」でも、判断を足せば条件 3 を満たすなら、撮り直しではなくその判断を案内する", () => {
+  const w = done("w", C, CUT + DAY, { unchanged: 0, visual: ["v1"] }, [decide("w", "run", "waive")]);
+  assert.deepEqual(reasons(judge([w])), ["pending_approval:w"]);
+  assert.deepEqual(reasons(judge([{ ...w, approvals: [...(w.approvals ?? []), decide("w", "visual", "approve", "v1", CUT + 2 * DAY)] }])), []);
+  // 今回の SHA でない「後」は、確認不要で完了のまま理由を並べない
+  assert.deepEqual(reasons(judge([okC, { ...w, id: "w2", run: { ...w.run, releaseId: OLD }, approvals: [decide("w2", "run", "waive")] }])), []);
+});
+
 test("今回の SHA の「後」が比べるページを持たなければ、確認できなかったページの判断を終える前から no_verified_check を出す", () => {
   const allUnconfirmed = done("u", C, CUT + DAY, { unchanged: 0, unconfirmed: ["u1", "u2"] });
   assert.deepEqual(reasons(judge([allUnconfirmed])), ["no_verified_check", "unconfirmed:u"]);

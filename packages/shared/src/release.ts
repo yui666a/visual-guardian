@@ -94,7 +94,7 @@ type Judged = Readonly<{ blockers: readonly RunBlocker[]; compared: boolean; wai
 
 /**
  * 1 つの「後」の完了（§5.6-4）。blockers は実行ごとの確認不要を見ない未完了の理由、waived は実行ごとの確認不要で完了にしたか（撮影中は付けられないので偽）、
- * canVerify は判断や撮影の完了を待てば条件 3 を満たしうるか（失敗・期限切れ・比べるページが無い「後」は、何をしても満たさない）
+ * canVerify は判断や撮影の完了を待てば条件 3 を満たしうるか（失敗・期限切れ・比べるページが無い「後」は、何をしても満たさない。条件 3 は実行ごとの確認不要を見ないので、確認不要の有無は問わない）
  */
 function judgeRun(runId: string, run: ReleaseRun, summary: ReleaseSummary | undefined, approvals: readonly ReleaseApproval[], siteId: string, now: Date): Judged {
   const latest = latestDecisions(approvals);
@@ -119,7 +119,7 @@ function judgeRun(runId: string, run: ReleaseRun, summary: ReleaseSummary | unde
   add("unconfirmed", states("unconfirmed", summary.needsDecision.unconfirmed).filter((v) => v.state !== "settled").map((v) => v.id));
   add("attention", states("health", summary.needsDecision.health).filter((v) => v.state !== "settled").map((v) => v.id));
   const unchanged = Object.hasOwn(summary.perSite, siteId) ? (summary.perSite[siteId]?.unchanged ?? 0) : 0;
-  return { blockers, compared: unchanged > 0 || visual.some((v) => v.state === "settled"), waived, canVerify: !waived && !expired && (unchanged > 0 || visual.length > 0) };
+  return { blockers, compared: unchanged > 0 || visual.some((v) => v.state === "settled"), waived, canVerify: !expired && (unchanged > 0 || visual.length > 0) };
 }
 
 /**
@@ -153,7 +153,9 @@ export function releaseStatus(siteId: string, sha: string, docs: ReleaseDocs, no
   const verified = target.some((r) => r.judged.compared && r.judged.blockers.length === 0);
 
   const listed = runs.filter((r) => afterCutoff(r.run) || (!verified && r.run.releaseId === sha));
-  const runBlockers = listed.flatMap((r) => (r.judged.waived ? [] : r.judged.blockers));
+  // 実行ごとの確認不要で完了にした今回の SHA の「後」も、判断を足せば条件 3 を満たしうるなら、その判断を案内するために理由を並べる
+  const shown = (r: (typeof runs)[number]): boolean => !r.judged.waived || (!verified && r.run.releaseId === sha && r.judged.canVerify);
+  const runBlockers = listed.flatMap((r) => (shown(r) ? r.judged.blockers : []));
   const head: Blocker[] = [];
   if (!verified) {
     if (target.length === 0) head.push({ reason: "no_check" });
