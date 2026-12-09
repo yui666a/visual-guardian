@@ -250,10 +250,11 @@ export async function newContext(
     });
     // FedCM の要求はブラウザのプロセスが IdP に送り、route を通るか確かめられない（spec §5.3）。credentials.get を identity の有無で
     // 分けずに常に拒否するのは、ページの JS が渡す options の中身を、判定と送信で同じ値に固定できないため。
-    // 最後に置くのは、CredentialsContainer の無い安全でない文脈で何か起きても、前の固定を巻き込まないため
-    lock(window, "IdentityCredential", undefined);
-    lock(window, "IdentityProvider", undefined);
+    // 最後に置くのは、CredentialsContainer の無い安全でない文脈で何か起きても、前の固定を巻き込まないため。
+    // undefined の値で固定せずに消すのは、'IdentityCredential' in window で FedCM の有無を調べるサイトに、無いものを有ると見せないため
     if (typeof CredentialsContainer === "function") {
+      Reflect.deleteProperty(window, "IdentityCredential");
+      Reflect.deleteProperty(window, "IdentityProvider");
       lock(CredentialsContainer.prototype, "get", () => Promise.reject(new DOMException("visual-guardian: credentials.get は使わない", "NotAllowedError")));
     }
   });
