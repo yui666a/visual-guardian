@@ -486,13 +486,15 @@ test("Local Network Access: 公開のアドレスから読んだ文書と、ロ�
     const insecure = await newContext(lna, { ...site(), baseUrl: insecureBase }, "desktop");
     const insecurePage = await insecure.context.newPage();
     await insecurePage.goto(insecureBase);
-    await insecurePage.evaluate(async (ip) => {
+    const insecureSecure = await insecurePage.evaluate(async (ip) => {
       await Promise.all([`http://127.0.0.1:${ip}/insecure-ip`, `http://inner.test:${ip}/insecure-name`].map((t) => fetch(t).catch(() => {})));
       const f = document.createElement("iframe");
       f.src = `http://inner.test:${ip}/insecure-frame`;
       document.body.append(f);
       await new Promise((r) => setTimeout(r, 500));
+      return isSecureContext;
     }, innerPort);
+    assert.equal(insecureSecure, false, "安全でない文脈の経路を確かめている");
   } finally {
     await context.close();
     await lna.close();
