@@ -35,7 +35,6 @@ export const REJECT_TEXT = {
   unknown_target: { text: "このサイト・環境ではこのチェックを使えません", next: "サイト・環境を選び直してください（WP は更新前後チェックを使います）" },
 } as const satisfies Record<RejectReason, { text: string; next: string }>;
 
-
 const FAILED_CONDITION_NEXT: Partial<Record<FailedCondition, string>> = {
   same_version: "入力の誤りなら、同じ「前」で正しい SHA を入れて押し直してください。入力が正しければ、STG を前の版に戻して「デプロイ前を撮る」から行ってください",
   deployed_since_before: "STG を、本番に出た版を含む版（多くは本番の版。他の人の未リリースの版が入っていればその版）に戻して「デプロイ前を撮る」から行ってください。戻せなければ迂回で出してください",

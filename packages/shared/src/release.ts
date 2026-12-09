@@ -50,7 +50,7 @@ export function pairCondition(after: AfterTarget, before: BeforeDocs, latest: La
   return Result.succeed();
 }
 
-/** 満たさなかった組の条件の文言（計画 3.1。画面と拒否の投稿で使う） */
+/** 満たさなかった組の条件の文言（計画 3.1） */
 export const FAILED_CONDITION_TEXT = {
   site_env_mismatch: "サイト・環境が違う",
   kind_mismatch: "種類が対にならない",
@@ -69,31 +69,34 @@ export const FAILED_CONDITION_TEXT = {
 
 export type RetakeAfter = Pick<Run, "kind" | "state" | "siteIds" | "env" | "imageDigest">;
 export type RetakeSummary = Pick<RunSummary, "failedShards"> & Readonly<{ needsDecision: Pick<RunSummary["needsDecision"], "unconfirmed"> }>;
-/** 画面が読んだ今のサイト設定。missing はサイトが設定に無いとき */
 export type SiteConfigNow = Readonly<{ kind: "ok"; configHash: string } | { kind: "unreadable" } | { kind: "missing" }>;
 export type RetakeOffer = Readonly<{ kind: "none" } | { kind: "offer" } | { kind: "unreadable" } | { kind: "blocked"; condition: FailedCondition }>;
 
 /**
- * 「同じ『前』で撮り直す」を出すか。reasons は確認できなかった結果の理由（読めた結果だけ）で、無い ID は no_before でないとして扱う
- * （読めなかった結果でボタンを消さないため）。「前」の条件は今の設定と時計で確かめ直す
+ * 「同じ『前』で撮り直す」を出すか。reasons は読めた結果の理由だけで、無い ID を no_before とみなさないのは、読めなかった結果でボタンを消さないため。
+ * 「後」を組にしたときの判定を使い回さないのは、その後に設定が変わり、期限が切れ、本番に別の版が出うるため。
+ * before の malformed は、文書はあるが読めない「前」（開き直しても直らないので、unreadable にしない）
  */
 export function retakeOffer(
   after: RetakeAfter,
   config: SiteConfigNow,
   summary: RetakeSummary | undefined,
   reasons: ReadonlyMap<string, UnconfirmedReason | undefined>,
-  before: BeforeDocs | "unreadable",
+  before: BeforeDocs | "unreadable" | "malformed",
   latest: LatestDeployment,
   now: Date,
 ): RetakeOffer {
   const [siteId, ...others] = after.siteIds;
   if ((after.kind !== "update-after" && after.kind !== "release-after") || (after.state !== "finalized" && after.state !== "notified")) return { kind: "none" };
+  // 集計の無い集計済みの run は形の崩れで、撮り直して直るかを判断できないので出さない
   if (siteId === undefined || others.length > 0 || summary === undefined) return { kind: "none" };
   const { failedShards } = summary;
   const { unconfirmed } = summary.needsDecision;
   if (failedShards.length === 0 && unconfirmed.every((id) => reasons.get(id) === "no_before")) return { kind: "none" };
-  if (config.kind === "unreadable" || before === "unreadable") return { kind: "unreadable" };
+  // 開き直しても直らないもの（設定に無いサイト、読めない「前」）を、一時的な読み取りの失敗より先に返す
   if (config.kind === "missing") return { kind: "blocked", condition: "config_mismatch" };
+  if (before === "malformed") return { kind: "blocked", condition: "before_failed" };
+  if (config.kind === "unreadable" || before === "unreadable") return { kind: "unreadable" };
   const r = beforeCondition({ kind: after.kind, siteId, env: after.env, configHash: config.configHash, imageDigest: after.imageDigest }, before, latest, now);
   return Result.isFailure(r) ? { kind: "blocked", condition: r.error } : { kind: "offer" };
 }

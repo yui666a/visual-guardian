@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { Timestamp } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { latestDecisions } from "../src/approvals.ts";
-import type { FailedCondition } from "../src/models.ts";
+import type { FailedCondition, UnconfirmedReason } from "../src/models.ts";
 import {
   beforeCondition, deployedSinceBefore, pairCondition, releaseStatus, resultState, retakeOffer,
   type AfterTarget, type BeforeDocs, type BeforeRun, type DecisionRowOf, type LatestDeployment, type ReleaseApproval, type ReleaseRun, type ReleaseStatus, type ReleaseSummary, type RetakeAfter, type SiteConfigNow,
@@ -539,17 +539,17 @@ const pages = (...ids: string[]) => ({ failedShards: [], needsDecision: { unconf
 const offer = (
   after: RetakeAfter,
   summary: Parameters<typeof retakeOffer>[2],
-  o: Partial<{ config: SiteConfigNow; reasons: ReadonlyMap<string, string>; before: BeforeDocs | "unreadable"; latest: LatestDeployment; now: Date }> = {},
-) => retakeOffer(after, o.config ?? CONFIG_OK, summary, (o.reasons ?? new Map()) as Parameters<typeof retakeOffer>[3], o.before ?? docs(after.kind === "update-after" ? updateBefore() : releaseBefore()), o.latest, o.now ?? soon);
+  o: Partial<{ config: SiteConfigNow; reasons: ReadonlyMap<string, UnconfirmedReason>; before: Parameters<typeof retakeOffer>[4]; latest: LatestDeployment; now: Date }> = {},
+) => retakeOffer(after, o.config ?? CONFIG_OK, summary, o.reasons ?? new Map(), o.before ?? docs(after.kind === "update-after" ? updateBefore() : releaseBefore()), o.latest, o.now ?? soon);
 
 test("撮り直しは、失敗したシャードか確認できなかったページのある集計済みの「後」に出す", () => {
   assert.deepEqual(offer(updateAfterRun(), shardFailed), { kind: "offer" });
-  assert.deepEqual(offer(updateAfterRun({ state: "notified" }), pages("u1"), { reasons: new Map([["u1", "timeout"]]) }), { kind: "offer" });
-  assert.deepEqual(offer(releaseAfterRun(), pages("u1"), { reasons: new Map([["u1", "version_changed"]]) }), { kind: "offer" });
+  assert.deepEqual(offer(updateAfterRun({ state: "notified" }), pages("u1"), { reasons: new Map<string, UnconfirmedReason>([["u1", "timeout"]]) }), { kind: "offer" });
+  assert.deepEqual(offer(releaseAfterRun(), pages("u1"), { reasons: new Map<string, UnconfirmedReason>([["u1", "version_changed"]]) }), { kind: "offer" });
 });
 
 test("撮り直しは、「後」でない・集計済みでない・失敗も確認できなかったページも無い・集計が無い・サイトが 1 つでない run には出さない", () => {
-  for (const after of [updateAfterRun({ kind: "daily" }), updateAfterRun({ kind: "update-before" }), updateAfterRun({ state: "failed" }), updateAfterRun({ state: "active" }), updateAfterRun({ state: "rejected" }), updateAfterRun({ siteIds: ["app1", "app2"] })]) {
+  for (const after of [updateAfterRun({ kind: "daily" }), updateAfterRun({ kind: "update-before" }), updateAfterRun({ state: "failed" }), updateAfterRun({ state: "active" }), updateAfterRun({ state: "rejected" }), updateAfterRun({ siteIds: ["app1", "app2"] }), updateAfterRun({ siteIds: [] })]) {
     assert.deepEqual(offer(after, shardFailed), { kind: "none" }, JSON.stringify(after));
   }
   assert.deepEqual(offer(updateAfterRun(), pages()), { kind: "none" });
@@ -557,17 +557,27 @@ test("撮り直しは、「後」でない・集計済みでない・失敗も�
 });
 
 test("確認できなかった理由が全て「前」で撮れなかった（no_before）なら出さず、理由の分からない ID があれば出す", () => {
-  const noBefore = new Map([["u1", "no_before"], ["u2", "no_before"]]);
+  const noBefore = new Map<string, UnconfirmedReason>([["u1", "no_before"], ["u2", "no_before"]]);
   assert.deepEqual(offer(updateAfterRun(), pages("u1", "u2"), { reasons: noBefore }), { kind: "none" });
   assert.deepEqual(offer(updateAfterRun(), pages("u1", "u2", "u3"), { reasons: noBefore }), { kind: "offer" });
   assert.deepEqual(offer(updateAfterRun(), { failedShards: ["app1_prod"], needsDecision: { unconfirmed: ["u1"] } }, { reasons: noBefore }), { kind: "offer" });
 });
 
-test("撮り直しは、「前」かサイト設定を読めなければ確かめられないとし、サイトが設定に無ければ設定の違いにする", () => {
+test("撮り直しは、「前」かサイト設定を読めなければ確かめられないとし、サイトが設定に無ければ設定の違い、「前」の形が崩れていれば撮れなかった「前」にする", () => {
   assert.deepEqual(offer(updateAfterRun(), shardFailed, { before: "unreadable" }), { kind: "unreadable" });
   assert.deepEqual(offer(updateAfterRun(), shardFailed, { config: { kind: "unreadable" } }), { kind: "unreadable" });
-  assert.deepEqual(offer(updateAfterRun(), pages(), { config: { kind: "unreadable" } }), { kind: "none" });
   assert.deepEqual(offer(updateAfterRun(), shardFailed, { config: { kind: "missing" } }), { kind: "blocked", condition: "config_mismatch" });
+  assert.deepEqual(offer(updateAfterRun(), shardFailed, { before: "malformed" }), { kind: "blocked", condition: "before_failed" });
+  assert.deepEqual(offer(updateAfterRun(), shardFailed, { config: { kind: "missing" }, before: "unreadable" }), { kind: "blocked", condition: "config_mismatch" });
+  assert.deepEqual(offer(updateAfterRun(), shardFailed, { config: { kind: "unreadable" }, before: "malformed" }), { kind: "blocked", condition: "before_failed" });
+});
+
+test("撮り直しの対象外の run は、設定や「前」を読めなくても出さない", () => {
+  const unreadable = { config: { kind: "unreadable" }, before: "unreadable" } as const;
+  assert.deepEqual(offer(updateAfterRun(), pages(), unreadable), { kind: "none" });
+  assert.deepEqual(offer(updateAfterRun({ kind: "daily" }), shardFailed, unreadable), { kind: "none" });
+  assert.deepEqual(offer(updateAfterRun({ state: "active" }), shardFailed, unreadable), { kind: "none" });
+  assert.deepEqual(offer(updateAfterRun(), pages("u1"), { ...unreadable, reasons: new Map<string, UnconfirmedReason>([["u1", "no_before"]]) }), { kind: "none" });
 });
 
 test("撮り直しは、「前」が組の条件を満たさなければ出さず、外れた条件を返す（期限はちょうど 24 時間まで有効）", () => {
