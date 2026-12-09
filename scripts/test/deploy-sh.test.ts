@@ -175,7 +175,8 @@ test("追跡していないのが YAML 以外だけなら止めず、git ls-file
 test("追跡していない設定で止まったときに案内する runbook の節がある", () => {
   const deploy = readFileSync(join(SCRIPTS, "deploy.sh"), "utf8");
   const runbook = readFileSync(join(SCRIPTS, "..", "docs", "runbook.md"), "utf8");
-  for (const [, name] of deploy.matchAll(/docs\/runbook\.md の「([^」]+)」/g)) assert.match(runbook, new RegExp(`^#+ ${name}$`, "m"), name);
+  const headings = new Set([...runbook.replace(/^```[\s\S]*?^```$/gm, "").matchAll(/^#+ (.+)$/gm)].map((m) => m[1]));
+  for (const [, name] of deploy.matchAll(/docs\/runbook\.md の「([^」]+)」/g)) assert.ok(headings.has(name), name);
   assert.match(deploy, /docs\/runbook\.md の「運用する組織の複製」/);
 });
 
