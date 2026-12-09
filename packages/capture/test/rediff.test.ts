@@ -15,8 +15,10 @@ test("引数: --project と --run が要り、--site と 4 つの閾値を数と
   assert.deepEqual(Result.isSuccess(bare) && bare.value, { project: "vg-example-123456", runId: "daily-20261201-1", overrides: {} });
   // 範囲（負の値を含む）はここでは見ず、run の設定に重ねてからスキーマで確かめる
   // YAML と同じく、整数部を省いた小数も受け付ける
-  const fraction = parseRediffArgs([...BASE, "--pixel-threshold", ".05"]);
-  assert.deepEqual(Result.isSuccess(fraction) && fraction.value.overrides, { pixelThreshold: 0.05 });
+  for (const [given, value] of [[".05", 0.05], ["5.", 5], ["-.5", -0.5]] as const) {
+    const parsed = parseRediffArgs([...BASE, `--pixel-threshold=${given}`]);
+    assert.deepEqual(Result.isSuccess(parsed) && parsed.value.overrides, { pixelThreshold: value }, given);
+  }
   const negative = parseRediffArgs([...BASE, "--dilate=-1"]);
   assert.deepEqual(Result.isSuccess(negative) && negative.value.overrides, { dilatePx: -1 });
 });
@@ -32,6 +34,8 @@ for (const [name, argv] of [
   ["数でない値", [...BASE, "--min-region-px", "abc"]],
   ["空の値", [...BASE, "--pixel-threshold="]],
   ["指数の表記", [...BASE, "--min-region-px", "1e3"]],
+  ["小数点だけ", [...BASE, "--pixel-threshold", "."]],
+  ["符号だけ", [...BASE, "--pixel-threshold=-"]],
   ["プロジェクト ID の形でない", ["--project", "../x", "--run", "r1"]],
   ["run の ID にスラッシュ", ["--project", "vg-example-123456", "--run", "r1/results/x"]],
   ["--site の ID にスラッシュ", [...BASE, "--site", "a/b"]],

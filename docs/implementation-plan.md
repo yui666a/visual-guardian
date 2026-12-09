@@ -874,7 +874,7 @@ GitHub Actions での実行方法は次のとおりです。
 pnpm vg rediff --project <projectId> --run <runId> [--site <siteId>] [--min-region-px N] [--shift-tolerance N] [--dilate N] [--pixel-threshold X]
     保存済みの画像で比べ直す。何も書き込まない。運用チームの権限（手元の ADC）で動く。
     付けなかった閾値は、その run を取り込んだときの設定（configSnapshot）の値を使い、比較と画像の検証は取り込みと同じ関数を使う。
-    上書きしなければ、取り込みと同じ判定になる。使い方は runbook 5 章
+    上書きしなければ、取り込みと同じ判定になる（比較は手元の checkout のコードで行うので、その run を取り込んだイメージと同じ commit で実行したとき）。使い方は runbook 5 章
 pnpm check:config（pnpm vg config check と同じ）| pnpm vg config build --out sites.json    # 前者を ci.yml、後者を scripts/deploy.sh が使う
 ```
 
@@ -891,7 +891,7 @@ gcloud workflows run vg-run --location=asia-northeast1 \
 
 GCP の認証を持ちません（`id-token: write` を付けない）。外部の action は commit SHA で参照します。
 
-- `pnpm install --frozen-lockfile`、typecheck、`node --test`、`vg config check`
+- `pnpm install --frozen-lockfile`、typecheck、`node --test`、`pnpm check:config`（`pnpm vg config check` と同じ）
 - Playwright のコンテナでのテスト、Firestore emulator でのテスト
 - `terraform fmt -check`、`terraform validate`（`-backend=false`）
 
