@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { IncomingMessage, ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { after, before, test } from "node:test";
 import { chromium, type Browser } from "playwright";
 import { launch, newContext, type RequestLogEntry, type ShootSite } from "../src/browser.ts";
@@ -62,6 +62,17 @@ const PAGES = {
   "/e600": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(600); r.end(); },
   "/odd-status.html": (_q: IncomingMessage, r: ServerResponse) => html(r, `<img src="/odd.png"><script>fetch("/e599"); fetch("/e600")</script>`),
   // 別の origin（127.0.0.1）から開かれ、自分の大域を親に知らせる
+  // 読み込みの後に、ページの JS がトップレベルを別の origin（127.0.0.1）へ移そうとする
+  "/jump.html": (_q: IncomingMessage, r: ServerResponse) => html(r, `<h1>jump</h1><script>
+    addEventListener("load", () => { location.href = location.href.replace("localhost", "127.0.0.1").replace("/jump.html", "/jumped"); });
+  </script>`),
+  "/jumped": (_q: IncomingMessage, r: ServerResponse) => html(r, "<h1>移った先</h1>"),
+  // ログインの送信先が 200 の文書を返し、その文書が内部の宛先（クエリの inner のポート）へ要求を送る
+  "/login-doc": (q: IncomingMessage, r: ServerResponse) => {
+    q.resume();
+    const inner = new URL(q.url ?? "/", "http://x").searchParams.get("inner");
+    html(r, `<h1>logged in</h1><script>fetch("http://127.0.0.1:${inner}/from-fulfilled").catch(() => {});</script>`);
+  },
   "/report-globals.html": (_q: IncomingMessage, r: ServerResponse) => html(r, `<script>
     parent.postMessage(["WebTransport", "WebSocketStream", "Worker", "SharedWorker"].map((k) => k + ":" + typeof window[k]).join(" "), "*");
   </script>`),
@@ -293,7 +304,7 @@ test("400〜999 のステータスを読み込めなかったに記録し、注�
   assert.deepEqual(healthIssues(shot.net, site()).map((i) => new URL(i.url).pathname), ["/e599"]);
 });
 
-test("WebTransport・WebSocketStream・Worker・SharedWorker は、ページの本体、作った直後の iframe と window.open のページ、JS で作った iframe（about:blank・srcdoc・blob:）のどれからも作れない", async () => {
+test("WebTransport・WebSocketStream・Worker・SharedWorker は、ページの本体、作った直後の iframe、JS で作った iframe（about:blank・srcdoc・blob:）のどれからも作れず、window.open はウィンドウを返さない", async () => {
   const { context } = await newContext(browser, site(), "desktop");
   try {
     const page = await context.newPage();
@@ -324,7 +335,7 @@ test("WebTransport・WebSocketStream・Worker・SharedWorker は、ページの�
     });
     assert.equal(found.secure, true, "WebTransport が使える安全な文脈で確かめる");
     const none = "WebTransport:undefined WebSocketStream:undefined Worker:undefined SharedWorker:undefined";
-    assert.deepEqual(found, { secure: true, top: none, syncIframe: none, syncPopup: none, blank: none, srcdoc: none, blob: none });
+    assert.deepEqual(found, { secure: true, top: none, syncIframe: none, syncPopup: "null", blank: none, srcdoc: none, blob: none });
   } finally {
     await context.close();
   }
@@ -374,6 +385,101 @@ test("navigator.credentials の無い安全でない文脈（http の localhost 
     await context.close();
     await insecure.close();
   }
+});
+
+test("route の無いコンテキストでも、起動引数だけで、window.open・target=_blank のリンクとフォーム・rel=opener の javascript: URL からウィンドウができない", async () => {
+  const from = fx.hits.length;
+  const context = await browser.newContext();
+  try {
+    const page = await context.newPage();
+    await page.goto(fx.baseUrl);
+    const opened = await page.evaluate(async () => {
+      const w = [window.open("/popup-open"), window.open()];
+      const click = (href: string, rel: string) => {
+        const a = document.createElement("a");
+        a.href = href;
+        a.target = "_blank";
+        a.rel = rel;
+        document.body.append(a);
+        a.click();
+      };
+      click("/popup-link", "");
+      click("/popup-opener", "opener");
+      click("javascript:opener.document.body.append('opener-reached')", "opener");
+      const f = document.createElement("form");
+      f.action = "/popup-form";
+      f.target = "_blank";
+      document.body.append(f);
+      f.submit();
+      await new Promise((r) => setTimeout(r, 500));
+      return { open: w.map(String), body: document.body.textContent };
+    });
+    assert.deepEqual(opened.open, ["null", "null"]);
+    assert.ok(!opened.body?.includes("opener-reached"), "javascript: URL のウィンドウのスクリプトが開いた側に届かない");
+    assert.equal(context.pages().length, 1);
+    assert.deepEqual(fx.hits.slice(from).filter((h) => h.path.startsWith("/popup")), []);
+  } finally {
+    await context.close();
+  }
+});
+
+test("読み込みの後にページの JS が別の origin へ移そうとすると、移り先に要求を送らずに止め、そのページを off_origin にする", async () => {
+  const from = fx.hits.length;
+  const entries: RequestLogEntry[] = [];
+  const s = site();
+  const { context, log } = await newContext(browser, s, "desktop", { onRequest: (e) => entries.push(e) });
+  try {
+    const shot = await shootPage(context, log, s, "desktop", new URL("/jump.html", fx.baseUrl).href);
+    assert.equal(shot.kind === "unconfirmed" && shot.reason, "off_origin");
+    assert.ok(!("image" in shot), "止めた後の画面の画像を出さない");
+  } finally {
+    await context.close();
+  }
+  assert.deepEqual(fx.hits.slice(from).filter((h) => h.path === "/jumped"), []);
+  assert.ok(entries.some((e) => e.decision === "blocked" && e.reason === "navigation" && e.url.endsWith("/jumped")));
+});
+
+test("Local Network Access: 公開のアドレスから読んだ文書と、ログインの送信先が返した文書から、ループバックの別のサーバーへの fetch と iframe（IP の直書きとホスト名）が届かない", async () => {
+  const innerHits: string[] = [];
+  const inner = createServer((q, r) => { innerHits.push(q.url ?? ""); r.writeHead(200, { "access-control-allow-origin": "*" }); r.end("inner"); });
+  await new Promise<void>((ok) => inner.listen(0, "127.0.0.1", ok));
+  const innerPort = (inner.address() as { port: number }).port;
+  const port = new URL(fx.baseUrl).port;
+  // フィクスチャのポートだけを公開のアドレスとして扱わせる。ページは 127.0.0.1 の直書きで開く（安全な文脈になり、LNA の許可を求める側の判定を通る）
+  const lna = await chromium.launch({ args: [`--ip-address-space-overrides=127.0.0.1:${port}=public`, "--host-resolver-rules=MAP *.test 127.0.0.1", "--block-new-web-contents"] });
+  const base = `http://127.0.0.1:${port}/`;
+  const s = { ...site(), baseUrl: base };
+  const { context, gate } = await newContext(lna, s, "desktop");
+  try {
+    const page = await context.newPage();
+    await page.goto(base);
+    await page.evaluate(async (ip) => {
+      const targets = [`http://127.0.0.1:${ip}/fetch-ip`, `http://inner.test:${ip}/fetch-name`];
+      await Promise.all(targets.map((t) => fetch(t, { headers: { "Metadata-Flavor": "Google" } }).catch(() => {})));
+      for (const t of [`http://127.0.0.1:${ip}/frame-ip`, `http://inner.test:${ip}/frame-name`]) {
+        const f = document.createElement("iframe");
+        f.src = t;
+        document.body.append(f);
+      }
+      await new Promise((r) => setTimeout(r, 500));
+    }, innerPort);
+    gate.openLogin("/login-doc");
+    await page.evaluate((ip) => {
+      const f = document.createElement("form");
+      f.method = "post";
+      f.action = `/login-doc?inner=${ip}`;
+      document.body.append(f);
+      f.submit();
+    }, innerPort);
+    await page.waitForURL("**/login-doc**");
+    await page.waitForTimeout(500);
+    gate.closeLogin();
+  } finally {
+    await context.close();
+    await lna.close();
+    await new Promise<void>((ok) => inner.close(() => ok()));
+  }
+  assert.deepEqual(innerHits, []);
 });
 
 test("ページの JS が WebSocketStream で接続しようとしても、サーバーに接続が届かない", async () => {

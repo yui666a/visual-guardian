@@ -1,4 +1,4 @@
-import { chromium, devices, type APIResponse, type Browser, type BrowserContext, type Request as PwRequest, type Route } from "playwright";
+import { chromium, devices, type APIResponse, type Browser, type BrowserContext, type Page, type Request as PwRequest, type Route } from "playwright";
 import { FIXED_TIME } from "@vg/shared/capture-input";
 import { VIEWPORTS, type EnvironmentConfig, type SiteConfig, type Viewport } from "@vg/shared/config";
 import { listUrl } from "@vg/shared/manifest";
@@ -26,15 +26,15 @@ const TRACKER_PATHS = ["/gtag/js", "/gtm.js", "/analytics.js", "/collect", "/g/c
 
 export type Blocked = { url: string; method: string; kind: "write" | "tracker" | "websocket" };
 
-/** ページごとに入れ替える、止めた通信の記録先。 */
-export type NetLog = { blocked: Blocked[]; aborted: WeakSet<PwRequest> };
+/** ページごとに入れ替える、止めた通信の記録先。leftOrigin は、トップレベルが別の origin へ移ろうとして止めたページ。 */
+export type NetLog = { blocked: Blocked[]; aborted: WeakSet<PwRequest>; leftOrigin: WeakSet<Page> };
 
 /** 通信の一覧の 1 行（spec §6）。本文・ヘッダーは持たず、url はクエリ・フラグメント・ユーザー情報を落として 2,048 文字で切った値（listUrl）。 */
 export type RequestLogEntry = Readonly<{
   method: string;
   url: string;
   decision: "allowed" | "blocked";
-  reason?: Blocked["kind"] | "login" | "allow_post" | "redirect";
+  reason?: Blocked["kind"] | "login" | "allow_post" | "redirect" | "navigation";
   matchedBy?: string;
 }>;
 
@@ -64,12 +64,25 @@ function isMainDocument(request: PwRequest): boolean {
   }
 }
 
+/** トップレベルを origin の外へ移す遷移の要求なら、そのページを返す。フレームを持たない遷移（ウィンドウができる前のもの。起動引数で起きないはずのもの）は止める側に倒す */
+function leavingTopLevel(request: PwRequest, origin: string): { page: Page | null } | null {
+  if (!request.isNavigationRequest()) return null;
+  try {
+    const frame = request.frame();
+    return frame.parentFrame() === null && new URL(request.url()).origin !== origin ? { page: frame.page() } : null;
+  } catch {
+    return { page: null };
+  }
+}
+
 // 名前を挙げて外さないのは、VG_ の環境変数に Mattermost の webhook やトークン（投稿の認証情報）が増えても、ブラウザのプロセスに渡さないため
 export const browserEnv = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv => Object.fromEntries(Object.entries(env).filter(([name]) => !name.startsWith("VG_")));
 
 export function launch(): Promise<Browser> {
-  // 撮るサイトの JS は信頼しない入力なので、レンダラーを OS のサンドボックスに閉じ込める（Playwright の既定は false）
-  return chromium.launch({ chromiumSandbox: true, env: browserEnv(process.env) });
+  // 撮るサイトの JS は信頼しない入力なので、レンダラーを OS のサンドボックスに閉じ込める（Playwright の既定は false）。
+  // ページに新しいウィンドウを作らせない（spec §5.3）。window.open を差し替えないのは、リンク・フォーム・javascript: の URL
+  // からもウィンドウができ、経路を漏れなく並べられないため。headless shell が読む引数なので、起動の形を変えたらテストで確かめ直す
+  return chromium.launch({ chromiumSandbox: true, env: browserEnv(process.env), args: ["--block-new-web-contents"] });
 }
 
 /** 画面幅ごとのコンテキストを作り、書き込みの通信と解析タグを止める（spec §5.3）。onRequest には route を通った全ての要求が届く（止める要求は止めた後に）。
@@ -93,7 +106,7 @@ export async function newContext(
     serviceWorkers: "block",
     userAgent: `${UA_BASE[viewport]} ${USER_AGENT_TAG}`,
   });
-  const log: NetLog = { blocked: [], aborted: new WeakSet() };
+  const log: NetLog = { blocked: [], aborted: new WeakSet(), leftOrigin: new WeakSet() };
   const baseOrigin = new URL(site.baseUrl).origin;
   let loginTarget: URL | null = null;
   const gate: Gate = {
@@ -146,6 +159,14 @@ export async function newContext(
     const method = request.method();
     const url = request.url();
     const entry = { method, url: listUrl(url) };
+    // トップレベルを別の origin の文書に置き換えさせない（spec §5.3。内部のアドレスに解決させた文書は LNA の外になる）
+    const leaving = leavingTopLevel(request, baseOrigin);
+    if (leaving) {
+      if (leaving.page) log.leftOrigin.add(leaving.page);
+      await route.abort("blockedbyclient").catch(() => {});
+      opts.onRequest?.({ ...entry, decision: "blocked", reason: "navigation" });
+      return;
+    }
     // 解析タグの一覧は、撮るページの本文の文書には当てない（/collect のような名前の固定ページを撮れるように）。iframe の文書には当てる。
     // メソッドで分けずに先に当てるのは、block に書いた第一者の計測の POST を「注意あり」の write にしないため
     const kind = !isMainDocument(request) && isTracker(url, site.block) ? "tracker" : method === "GET" || method === "HEAD" ? null : "write";

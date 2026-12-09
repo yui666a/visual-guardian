@@ -317,13 +317,21 @@ async function shootWithRetries(
         failed.length = 0;
         consoleErrors.length = 0;
         const visited = Result.pipe(await tryOnPage(() => captureOnce(page, site, viewport, url, removeCss.value, limits)), Result.andThen((inner) => inner));
-        if (Result.isFailure(visited)) {
+        // 読み込みの後にページの JS が別の origin へ移そうとしたページは、止めた遷移の後の画面（エラーの画面）を撮るか、
+        // 文書が入れ替わって撮る途中の処理が落ちる。どちらも撮り直さずに「別のドメインへ移動した」にする（spec §5.2-2）
+        // URL で見るのは http(s) の URL だけにする。ブラウザが落ちた後の URL（about:blank など）で、落ちたことを「移動した」と取り違えないため
+        const now = URL.parse(page.url());
+        const left = log.leftOrigin.has(page) || (now !== null && /^https?:$/.test(now.protocol) && now.origin !== new URL(site.baseUrl).origin);
+        if (Result.isFailure(visited) && !left) {
           fail(visited.error);
           continue attempts;
         }
-        const raw = visited.value;
-        if (raw.kind === "skipped") {
+        const raw = Result.isSuccess(visited) ? visited.value : undefined;
+        if (raw?.kind === "skipped") {
           return { ...base, kind: "unconfirmed", reason: raw.reason, httpStatus: raw.httpStatus, finalUrl: raw.finalUrl, shots: n - 1, ...records() };
+        }
+        if (left || raw === undefined) {
+          return { ...base, kind: "unconfirmed", reason: "off_origin", ...(raw ? { httpStatus: raw.httpStatus } : {}), finalUrl: page.url(), shots: n - 1, ...records() };
         }
         const got = toCapture(raw, site.threshold.maxHeightPx[viewport]);
         // 開き直して確かめないのは、基準画像と同じに写った時点で、揺れる場所があっても「異常なし」と決まるため
