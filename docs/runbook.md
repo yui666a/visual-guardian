@@ -819,9 +819,10 @@ rm -rf vg-upstream.git
 git clone <複製の URL> vg && cd vg
 git remote add upstream <このリポジトリの URL>
 git remote set-url --push upstream no_push
-gh repo set-default <複製のオーナー>/<複製の名前>   # gh を使うなら。gh は remote の upstream を PR の宛先の候補の先頭に置くため
 git remote -v   # upstream の (push) が no_push であること
 ```
+
+gh を使う端末では、あわせて `gh repo set-default <複製のオーナー>/<複製の名前>` を実行し、`gh repo set-default --view` で複製が出ることを確かめます（後から gh を入れたときも、その clone で実行します）。gh は remote の upstream を PR の宛先の候補の先頭に置き、upstream に書けない人には fork を作るよう勧めることがあり、fork は public になるためです。
 
 `no_push` は、この clone から upstream（public）へ push できなくします。複製のブランチにはサイト設定が入っているので、誤って push すると公開の履歴に残り、取り消せないためです。
 
@@ -836,23 +837,24 @@ git remote -v   # upstream の (push) が no_push であること
 
 1. 取り込む前に、取り込む範囲を見ます。
    - 新しい必須の変数と「〜を動いている環境に入れる」の節が無いか。あれば、その準備（tfvars、組織管理者への依頼）を先に済ませます。マージした後は、誰がどのモードでデプロイしても導入になるためです
-   - CI と依存（`.github/`、`package.json`、`pnpm-workspace.yaml`、`pnpm-lock.yaml`）に知らない変更が無いか。取り込みの PR の CI は、サイト設定と対応表の入った複製で動き、マージの後はデプロイ担当の端末で `pnpm install` するためです。知らない変更があれば、取り込まずに upstream で確かめます
+   - CI と依存（`.github/`、全ての `package.json`、`pnpm-workspace.yaml`、`pnpm-lock.yaml`、`.npmrc`、`.pnpmfile.cjs`。pnpm が install のときに読む・実行するもの）に知らない変更が無いか。取り込みの PR の CI は、サイト設定と対応表の入った複製で動き、マージの後はデプロイ担当の端末で `pnpm install` するためです。知らない変更があれば、取り込まずに upstream で確かめます
 
    ```sh
    git fetch origin && git fetch upstream
-   git diff origin/main...upstream/main -- infra/variables.tf docs/runbook.md .github/ package.json pnpm-workspace.yaml pnpm-lock.yaml
+   git diff origin/main...upstream/main -- infra/variables.tf docs/runbook.md .github/ ':(glob)**/package.json' pnpm-workspace.yaml pnpm-lock.yaml .npmrc .pnpmfile.cjs
    ```
 
 2. 取り込みのブランチを作り、PR を出します。
 
    ```sh
    git switch -c sync-upstream-<日付> origin/main
+   git revert <revert のコミット>   # 戻した取り込みがあるときだけ（手順 4）
    git merge upstream/main
    git push -u origin HEAD
    ```
 
 3. PR は merge commit でマージします。squash すると upstream のコミットが複製の祖先にならず、次の取り込みで同じ行が何度も競合するためです。
-4. 取り込んだ変更を revert で戻したときは、次の取り込みのブランチで、`git merge upstream/main` の前にその revert を revert します（単独の PR で先に戻すと、直っていない変更がそのまま main に戻るため）。merge を revert したままだと、後の取り込みで同じ変更が戻ってこないためです（https://git-scm.com/docs/git-revert ）。
+4. 取り込んだ変更を revert で戻したときは、upstream で直っていることを確かめてから、次の取り込みのブランチで、`git merge upstream/main` の前にその revert を revert します（直っていなければ取り込みを待ちます。単独の PR で先に戻すと、直っていない変更がそのまま main に戻るため）。merge を revert したままだと、後の取り込みで同じ変更が戻ってこないためです（https://git-scm.com/docs/git-revert ）。
 
 #### 汎用の修正を upstream に出す
 
@@ -862,7 +864,7 @@ git remote -v   # upstream の (push) が no_push であること
 git clone <このリポジトリの URL> vg-upstream && cd vg-upstream   # remote の origin が upstream
 git fetch origin && git switch -c fix-<名前> origin/main
 # 複製で直したコミットを使うときは、複製を remote に登録せずに取って cherry-pick する
-git fetch <複製の URL> <複製のブランチ> && git cherry-pick FETCH_HEAD   # 1 つ前のコミットだけなら FETCH_HEAD、ほかは <コミット>
+git fetch <複製の URL> <複製のブランチ> && git cherry-pick FETCH_HEAD   # ブランチの先頭の 1 コミットだけなら FETCH_HEAD、ほかは <コミット>
 ```
 
 push の前に、次の 3 つを確かめます。どれかに当たれば push しません。
@@ -879,7 +881,7 @@ cherry-pick はコミットのメッセージも運ぶので、3 つ目を省き
 
 デプロイ担当が手元に持っていたサイト設定を、複製に移します。
 
-1. 2 名とも、手元の設定が今の世代（`sites/active`）と同じことを確かめます。差があれば、今動いている `sites/active` を正とし、手元の差は複製に移した後に PR で直します。`scripts/deploy.sh` では確かめません（P4 以降の main では、手元に追跡していない YAML があると差を出す前に止まるため）。
+1. 2 名とも、手元の設定が今の世代（`sites/active`）と同じことを確かめます。差があれば、手元の YAML を今動いている `sites/active` に合わせ、2 名とも `same` になってから次へ進みます（手元の差を直したいときは、複製に移した後に PR で直します）。`scripts/deploy.sh` では確かめません（P4 以降の main では、手元に追跡していない YAML があると差を出す前に止まるため）。
 
    ```sh
    I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
@@ -890,7 +892,7 @@ cherry-pick はコミットのメッセージも運ぶので、3 つ目を省き
    rm /tmp/vg-sites.json /tmp/vg-active.json   # 対応表のメールを含むため
    ```
 
-2. 差が無ければ、複製を作り（上の「作る」）、2 名とも「自分の clone を作る」で clone を作ります。片方の担当がその設定を複製の clone に写して `git add -f` し、PR でもう 1 人が確かめてからマージします。
+2. 複製を作り（上の「作る」）、2 名とも「自分の clone を作る」で clone を作ります。片方の担当がその設定を複製の clone に写して `git add -f` し、PR でもう 1 人が確かめてからマージします。
 3. 2 名とも、古い clone の `config/sites/` の `example.yaml` 以外と `config/mattermost-users.yaml` を消し、以後は複製の clone で作業します。`infra/terraform.tfvars` は新しい clone に写します。
 
 ### サイトのシークレット（ロールのログインと Basic 認証）
@@ -922,7 +924,7 @@ gcloud secrets update vg-<サイト id>-<環境>-<用途> --update-annotations=v
 撮影用アカウントのパスワードは 90 日ごとに変えます（spec 6 章）。
 
 1. 業務システムで撮影用アカウントのパスワードを変えます。
-2. 運用チームが、上の 2 つ目のコマンドで新しい版を足します。1 と 2 は続けて行い、毎日の見守りの時間帯（3:00〜5:00）と、そのサイトのチェックが動いている間を避けます（あいだに撮影が走ると、古いパスワードでログインに失敗し、業務システムが失敗の回数を数えるため）。
+2. 運用チームが、上の `gcloud secrets versions add` のコマンドで新しい版を足します。1 と 2 は続けて行い、毎日の見守りの時間帯（3:00〜5:00）と、そのサイトのチェックが動いている間を避けます（あいだに撮影が走ると、古いパスワードでログインに失敗し、業務システムが失敗の回数を数えるため）。
 3. 次の撮影でログインできることを確かめてから、デプロイ担当が古い版を無効にします（運用チームの `vgSecretEditor` は無効にする権限を持ちません）。
 
    ```sh
@@ -934,13 +936,13 @@ gcloud secrets update vg-<サイト id>-<環境>-<用途> --update-annotations=v
 
 ### サイトを追加する・削除する
 
-サイト設定の変更は、運用する組織の複製への PR で行います。PR をマージしてから手順が終わるまで、ほかの PR（試験運用の記録の PR を含む）をマージせず、もう 1 人のデプロイ担当にデプロイを流さないよう伝えます。main を共有しているので、途中でほかのデプロイ（`--config-only` を含む）が流れると、撮影ジョブの無いサイトが設定に入るか、設定にあるのに撮影ジョブが消えるためです。
+サイト設定の変更は、運用する組織の複製への PR で行います。サイト設定の PR をマージしてから、それを反映するデプロイ（追加の手順 3、業務システムで本番を足すときの `--config-only`、削除の手順 2）が終わるまで、ほかの PR（試験運用の記録の PR を含む）をマージせず、もう 1 人のデプロイ担当にデプロイを流さないよう伝えます。main を共有しているので、途中でほかのデプロイ（`--config-only` を含む）が流れると、撮影ジョブの無いサイトが設定に入るか、設定にあるのに撮影ジョブが消えるためです。
 
 #### 追加する
 
 1. ログインか Basic 認証の要るサイトなら、先に「サイトのシークレット（ロールのログインと Basic 認証）」の手順でシークレットを作ります。
 2. 複製で `config/sites/<サイト id>.yaml` を書き（`config/sites/example.yaml` が書式の見本です。spec 4.1）、`git add -f` して PR を出します。CI がスキーマを確かめ、運用チームがレビューします（設定は認証情報の送り先を決めるため）。本運用の後に足すサイトは、試験運用のあいだ `notify: false` で書き、終わる日を運用チームの非公開の予定に入れます（戻し忘れると、そのサイトの変化が通知チャンネルに出ず、何も届かないことを正常と取り違えるため）。
-   - 業務システムは、まず `environments` に `stg` だけを書いて手順 3 まで進め、手順 4〜6 の代わりに下の「STG の通信確認」（計画 6 章）を行います。確かめ終わったら本番を足す PR を出し、マージした後は `scripts/deploy.sh --config-only` で反映して（撮影ジョブとサービスアカウントは手順 3 で作ってあるため）、手順 4〜6 を行います
+   - 業務システムは、まず `environments` に `stg` だけを書き、計画 6 章の手順 1 の一覧をこの PR に書きます。手順 3 まで進め、手順 4〜6 の代わりに下の「STG の通信確認」（計画 6 章）を行います。確かめ終わったら、本番のシークレットを作ってから（手順 1）本番を足す PR を出し、マージした後は `scripts/deploy.sh --config-only` で反映して（撮影ジョブとサービスアカウントは手順 3 で作ってあるため）、手順 4〜6 を行います。この `--config-only` にも手順 3 の時刻の注意が当てはまります。STG の「前」が 24 時間以内なら `scripts/deploy.sh` の確認の一覧に出るので、一覧を確かめて `--force` で続けます（計画 6 章の手順 3）
 3. マージしたら、デプロイ担当が `scripts/deploy.sh --infra-only` で撮影ジョブとサービスアカウントを作り、続けて `scripts/deploy.sh --config-only` で設定を切り替えます（逆の順だと、そのあいだの撮影が撮影ジョブの無いサイトで失敗します）。手順 3・4 は、手順 4 の撮影が 17:00 の完了確認までに集計まで終わる時刻に行います（間に合わないと、その日の 17:00 の回が `daily_overdue` を出すため）。17:00 を過ぎて手順 3 を終えたときは、手順 4 を省いて翌朝 3:00 の毎日の見守りに任せてもかまいません。
 4. 運用チームが、毎日の見守りの種類で、そのサイトを 1 回撮ります（別の種類で撮ると、その日の完了確認が `daily_overdue` を出すため。spec 7 章）。
 

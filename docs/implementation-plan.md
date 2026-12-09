@@ -773,7 +773,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
 3. **運用チーム**が、STG で手動で撮影します。
 
    ```
-   gcloud workflows run vg-run --location=asia-northeast1 \
+   gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-123456 \
      --data='{"kind":"update-before","siteId":"biz","env":"stg","idempotencyKey":"ops-onboard-1","triggeredBy":"ops:<実行者のメール>"}'
    ```
 
