@@ -1,6 +1,7 @@
 # infra/terraform.tfvars にコピーして値を入れる（terraform.tfvars はコミットしない）
 project_id      = "vg-example-123456"
-billing_account = "000000-000000-000000"
+# 予算を作る請求先アカウント（XXXXXX-XXXXXX-XXXXXX）。必須。create_project = false でも書く。例のまま写して誤った請求先で予算を作らないよう、コメントを外して実際の値を書く
+# billing_account = "000000-000000-000000"
 org_id          = "000000000000"
 
 mattermost_url           = "https://mattermost.example.com"

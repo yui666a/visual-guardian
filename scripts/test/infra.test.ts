@@ -158,7 +158,8 @@ test("利用者のグループは group:<メール> の形だけを受け付け�
   assert.doesNotMatch(variable, /^\s*default\s*=/m);
 });
 
-// 仕様 3.2 の表（event → 送り元）。送り元は vg-ops の Job と vg-web だけで、撮影ジョブと vg-ingest は入れない
+// event → 送り元（docs/implementation-plan.md 4 章「監視」）。送り元は vg-ops の Job と vg-web だけで、撮影ジョブと vg-ingest は入れない。
+// mattermost_post_failed・dm_unresolved は Mattermost のクライアントを vg-web と共有するので両方
 const ALERT_SOURCES: Record<string, "ops" | "web" | "both"> = {
   run_failed: "ops",
   shard_failed: "ops",
@@ -197,7 +198,7 @@ const logAlerts = () => {
   return new Map(entries.map((m) => [m![1], m![2]]));
 };
 
-test("ログ一致のアラートは、仕様 3.2 の 17 件の event と Workflows の失敗だけで、event ごとに送り元を括弧でくくって絞る", () => {
+test("ログ一致のアラートは、計画 4 章「監視」の 17 件の event と Workflows の失敗だけで、event ごとに送り元を括弧でくくって絞る", () => {
   const src = tf("monitoring.tf");
   assert.equal(hclString(src, "src_ops"), '(resource.type=\\"cloud_run_job\\" AND resource.labels.job_name=\\"vg-ops\\")');
   assert.equal(hclString(src, "src_web"), '(resource.type=\\"cloud_run_revision\\" AND resource.labels.service_name=\\"${local.web_name}\\")');
