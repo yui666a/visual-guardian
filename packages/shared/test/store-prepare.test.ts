@@ -340,6 +340,28 @@ emulatorTest("毎日の見守りは、記録の後に集計済みの見守りが
   assert.equal((await readRun(db, "daily-20260103-1")).afterDeployment, undefined);
 });
 
+emulatorTest("afterDeployment は、記録より前に始まった見守り・ほかの種類・ほかのサイトの集計済みの run を数えず、導入時の記録は入れない", async (db) => {
+  const T = "2026-01-01T10:00:00Z";
+  const ts = (iso: string) => Timestamp.fromDate(new Date(iso));
+  await db.doc("deployments/s1_1").set({ sha: "a".repeat(40), recordedAt: ts(T), siteId: "s1" });
+  await db.doc("deploymentGuards/s1").set({ latestDeploymentId: "s1_1" });
+  await db.doc("deployments/s2_1").set({ sha: "b".repeat(40), recordedAt: ts(T), siteId: "s2", initial: true });
+  await db.doc("deploymentGuards/s2").set({ latestDeploymentId: "s2_1" });
+  await seedRun(db, "daily-early", { state: "finalized", siteIds: ["s1", "s2"], startedAt: ts("2026-01-01T09:59:59.999Z") });
+  await seedRun(db, "update-later", { kind: "update-after", state: "finalized", siteIds: ["s1"], startedAt: ts("2026-01-01T11:00:00Z") });
+  await seedRun(db, "daily-other", { state: "finalized", siteIds: ["s2"], startedAt: ts("2026-01-01T11:00:00Z") });
+  await prepareRun(testDeps(db), daily(), bundle, DIGEST);
+  assert.deepEqual((await readRun(db)).afterDeployment, { s1: "a".repeat(40) });
+});
+
+emulatorTest("afterDeployment は、記録と同じ時刻に始まった集計済みの見守りを、記録の後の見守りとして数える", async (db) => {
+  await db.doc("deployments/s1_1").set({ sha: "a".repeat(40), recordedAt: Timestamp.fromDate(new Date("2026-01-01T10:00:00Z")), siteId: "s1" });
+  await db.doc("deploymentGuards/s1").set({ latestDeploymentId: "s1_1" });
+  await seedRun(db, "daily-same", { state: "notified", siteIds: ["s1"], startedAt: Timestamp.fromDate(new Date("2026-01-01T10:00:00Z")) });
+  await prepareRun(testDeps(db), daily(), bundle, DIGEST);
+  assert.equal((await readRun(db)).afterDeployment, undefined);
+});
+
 emulatorTest("毎日の見守りの afterDeployment は、読めないサイトを警告して飛ばし、ほかのサイトには入れる", async (db) => {
   await db.doc("deploymentGuards/s1").set({ latestDeploymentId: 1 });
   await db.doc("deployments/s2_1").set({ sha: "b".repeat(40), recordedAt: Timestamp.fromDate(new Date("2026-01-01T10:00:00Z")), siteId: "s2" });

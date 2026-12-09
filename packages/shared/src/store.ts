@@ -762,7 +762,7 @@ async function readAfterDeployment(deps: Pick<Deps, "db" | "warn">, runId: strin
     try {
       const latest = await readLatestDeployment(deps.db, undefined, site.id);
       if (latest === undefined || latest.initial === true) continue;
-      // ponytail: 新しい順の 10 件だけを見る。記録の後の見守りが 10 回続けて失敗したときは表示しない（失敗はアラートで気づく）
+      // 記録の後の見守りを全て読まないのは、記録から日がたつほど読む量が増えるため。10 回続けて失敗したときは表示しない（失敗はアラートで気づく）
       const snap = await deps.db.collection("runs").where("kind", "==", "daily").where("siteIds", "array-contains", site.id)
         .where("startedAt", ">=", latest.recordedAt).orderBy("startedAt", "desc").limit(AFTER_DEPLOYMENT_DAILY_MAX).select("state").get();
       const others = snap.docs.filter((d) => d.id !== runId);
