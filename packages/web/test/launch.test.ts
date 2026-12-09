@@ -33,3 +33,31 @@ test("実行の名前が返らなければ例外にする", async () => {
   const launch = workflowsLauncher({ project: "p", location: "l", workflow: "w" }, { createExecution: async () => [{ name: null }] });
   await assert.rejects(launch({ kind: "update-before", siteId: "corp", env: "prod", idempotencyKey: KEY, triggeredBy: "dev@example.com" }), /名前/);
 });
+
+test("起動の入力のキーは、4 つの種類それぞれで vg-run.yaml の allowedKeys・requiredKeys と同じ組になる", async () => {
+  const yaml = readFileSync(join(import.meta.dirname, "../../../infra/workflows/vg-run.yaml"), "utf8");
+  const keysOf = (table: string, kind: string): readonly string[] => {
+    const section = yaml.slice(yaml.indexOf(`- ${table}:`));
+    const line = new RegExp(`^\\s+${kind}: \\[([^\\]]*)\\]`, "m").exec(section)?.[1];
+    assert.ok(line !== undefined, `${table}.${kind}`);
+    return line.split(",").map((k) => k.trim()).sort();
+  };
+  const sent: Record<string, unknown>[] = [];
+  const launch = workflowsLauncher({ project: "p", location: "l", workflow: "w" }, {
+    createExecution: async (request) => {
+      sent.push(JSON.parse(request.execution.argument) as Record<string, unknown>);
+      return [{ name: "x/executions/e" }];
+    },
+  });
+  const base = { siteId: "corp", env: "stg", idempotencyKey: KEY, triggeredBy: "dev@example.com" } as const;
+  await launch({ ...base, kind: "release-before" });
+  await launch({ ...base, kind: "release-after", beforeRunId: "b1", releaseId: "a".repeat(40) });
+  await launch({ ...base, kind: "update-before" });
+  await launch({ ...base, kind: "update-after", beforeRunId: "b1" });
+  for (const input of sent) {
+    const kind = String(input["kind"]);
+    const keys = Object.keys(input).sort();
+    assert.deepEqual(keys, keysOf("allowedKeys", kind), kind);
+    assert.deepEqual(keys, keysOf("requiredKeys", kind), kind);
+  }
+});

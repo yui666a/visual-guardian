@@ -912,10 +912,10 @@ describe("更新前後チェックの画面", () => {
     const expired = (await open(docs, "&before=old")).out;
     assert.deepEqual(checked(expired), []);
     assert.deepEqual(radios(expired), ["b2", "b1"]);
-    assert.match(expired, /指定した「前」は組にできません（満たさなかった条件: 期限切れ）。WP は更新済みなので、今から「前」を撮っても比べられません。次の毎日の見守りで確認されます/);
+    assert.match(expired, /指定した「前」は組にできません（満たさなかった条件：期限切れ）。更新済みなら、WP は更新済みなので、今から「前」を撮っても比べられません。次の毎日の見守りで確認されます/);
     for (const q of ["&before=a%2Fb", "&before=gone"]) {
       const out = (await open(docs, q)).out;
-      assert.match(out, /指定した「前」は組にできません（満たさなかった条件: 指定した「前」が無い）/, q);
+      assert.match(out, /指定した「前」は組にできません（満たさなかった条件：指定した「前」が無い）/, q);
       assert.deepEqual(checked(out), [], q);
       assert.doesNotMatch(out, /<td>gone<\/td>/, q);
     }
@@ -934,7 +934,7 @@ describe("更新前後チェックの画面", () => {
     const docs: Docs = { runs: { b1: before(2), bad: { run: { kind: "update-before", siteIds: ["corp"], env: "prod" }, shards: {}, results: {} } } };
     const { res, out } = await open(docs, "&before=bad");
     assert.equal(res.status, 200);
-    assert.match(out, /指定した「前」は組にできません（満たさなかった条件: 「前」が撮影できなかった・受け付けられなかった）/);
+    assert.match(out, /指定した「前」は組にできません（満たさなかった条件：「前」が撮影できなかった・受け付けられなかった）/);
     assert.deepEqual(radios(out), ["b1"]);
   });
 

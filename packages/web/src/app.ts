@@ -10,7 +10,7 @@ import {
 } from "@vg/shared/approvals";
 import { VIEWPORTS } from "@vg/shared/config";
 import { baselineObjectPath, type ApprovalScope } from "@vg/shared/models";
-import { workflowsApi } from "@vg/shared/store";
+import { BEFORE_RUN_ID_PATTERN, workflowsApi } from "@vg/shared/store";
 import { ExecutionsClient } from "@google-cloud/workflows";
 import { GoogleAuth } from "google-auth-library";
 import { Hono, type Context } from "hono";
@@ -176,7 +176,6 @@ async function updateAfterBefore(data: WebData, warn: Warn, p: RunPage): Promise
 const ENDED: ReadonlySet<string> = new Set(["SUCCEEDED", "FAILED", "CANCELLED"]);
 const KEY_PATTERN = /^ui-[0-9a-f-]{36}$/;
 const BEFORES_LISTED = 10;
-const BEFORE_RUN_ID_PATTERN = /^[A-Za-z0-9-]{1,100}$/;
 const EMAIL_PATTERN = /^[^@\s]+@[^@\s]+$/;
 const envOf = (v: unknown): "prod" | "stg" | undefined => (v === "prod" || v === "stg" ? v : undefined);
 

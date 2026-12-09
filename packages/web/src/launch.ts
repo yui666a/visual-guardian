@@ -1,9 +1,9 @@
-import { shortExecutionName, type WorkflowExecutionState } from "@vg/shared/store";
+import { GCP_REGION, RUN_WORKFLOW, shortExecutionName, type WorkflowExecutionState } from "@vg/shared/store";
 import type { Env } from "@vg/shared/config";
 
-// vg-ops（capture/src/main.ts）と同じ値。環境変数にしないのは、Terraform が決める名前と別の値を指す設定の誤りを作らないため
-export const REGION = "asia-northeast1";
-export const WORKFLOW = "vg-run";
+// 環境変数にしないのは、Terraform が決める名前と別の値を指す設定の誤りを作らないため
+export const REGION = GCP_REGION;
+export const WORKFLOW = RUN_WORKFLOW;
 
 export type LaunchKind = "release-before" | "release-after" | "update-before" | "update-after";
 

@@ -93,7 +93,7 @@ export function retakeOffer(
   const { failedShards } = summary;
   const { unconfirmed } = summary.needsDecision;
   if (failedShards.length === 0 && unconfirmed.every((id) => reasons.get(id) === "no_before")) return { kind: "none" };
-  // 開き直しても直らないもの（設定に無いサイト、読めない「前」）を、一時的な読み取りの失敗より先に返す
+  // 一時的な読み取りの失敗を先に返さないのは、開き直しても直らないもの（設定に無いサイト、読めない「前」）に開き直しを案内しないため
   if (config.kind === "missing") return { kind: "blocked", condition: "config_mismatch" };
   if (before === "malformed") return { kind: "blocked", condition: "before_failed" };
   if (config.kind === "unreadable" || before === "unreadable") return { kind: "unreadable" };

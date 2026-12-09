@@ -398,13 +398,16 @@ function conditionNext(kind: RunKind, env: Env, cond: string): string | undefine
   if (cond === "not_found" || cond === "site_env_mismatch" || cond === "kind_mismatch") return "組にする「前」を選び直してください";
   if (kind === "update-after") {
     if (cond === "expired") return updateAfterExpiredNext(env);
-    if (cond === "failed_shards" || cond === "before_failed" || cond === "config_mismatch") return `更新の前なら「更新前を撮る」から撮り直してください。更新済みなら、${updateAfterExpiredNext(env)}`;
+    if (cond === "failed_shards" || cond === "before_failed" || cond === "config_mismatch") return updateRedoNext(env);
   }
   if (kind === "release-after" && (cond === "expired" || cond === "failed_shards" || cond === "before_failed" || cond === "config_mismatch" || cond === "digest_mismatch")) {
     return "STG を前の版に戻して「デプロイ前を撮る」から行ってください";
   }
-  return CONDITION_NEXTS.get(cond);
+  return CONDITION_NEXTS.get(cond) ?? (kind === "update-after" ? updateRedoNext(env) : undefined);
 }
+
+/** 条件が分からない update-after の拒否にも「前」を撮り直す一般の案内を出さないのは、更新済みなら「前」を撮り直せないため */
+const updateRedoNext = (env: Env): string => `更新の前なら「更新前を撮る」から撮り直してください。更新済みなら、${updateAfterExpiredNext(env)}`;
 
 /** 更新前後チェックの「後」で「前」が期限切れのときは、WP は更新済みで「前」を撮り直せない（§5.1） */
 export const updateAfterExpiredNext = (env: Env): string =>
@@ -421,7 +424,7 @@ function rejectBlock(run: RunRow["run"], versions: RejectVersions): Html {
   const t = REJECT_TEXT[reason];
   const cond = run.failedCondition;
   const condText = cond === undefined ? undefined : (CONDITION_TEXTS.get(cond) ?? cond);
-  const condNext = cond === undefined ? undefined : conditionNext(run.kind, run.env, cond);
+  const condNext = cond === undefined ? (reason === "no_valid_before" && run.kind === "update-after" ? updateRedoNext(run.env) : undefined) : conditionNext(run.kind, run.env, cond);
   // 「後」が拒否されたときだけ、撮ってある「前」をそのまま使える（「前」自身が拒否されたときは使える「前」が無い）
   const next = reason === "running" && run.kind.endsWith("-after") ? `${t.next}（「前」はそのまま使えます）` : t.next;
   return html`<section class="box warn"><p><strong>${t.text}</strong></p>

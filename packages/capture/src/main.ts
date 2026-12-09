@@ -16,7 +16,7 @@ import { IMAGE_MAX_BYTES } from "@vg/shared/manifest";
 import { runKindSchema } from "@vg/shared/capture-input";
 import { captureConfigPath, CONFIG_ACTIVE_PATH, configGenerationPath, DEPLOY_LOCK_PATH, shardId, type RejectReason, type RunKind, type RunState } from "@vg/shared/models";
 import {
-  captureBucketApi, cleanupActiveRuns, cleanupRun, cloudRunJobsApi, finalizeRun, googleAuthRequest, markNotified, missingDailySites, prepareRun, repeatedFailures,
+  GCP_REGION, RUN_WORKFLOW, captureBucketApi, cleanupActiveRuns, cleanupRun, cloudRunJobsApi, finalizeRun, googleAuthRequest, markNotified, missingDailySites, prepareRun, repeatedFailures,
   resendNotifications, runDocSchema, unlockSites, workflowsApi, type CaptureBucket, type CleanupOutcome, type Deps, type GcsBucketLike, type PrepareRequest, type RunDoc,
 } from "@vg/shared/store";
 import { launch } from "./browser.ts";
@@ -269,7 +269,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
     const read = await (async () => {
       const summary = summaryViewSchema.parse((await db.collection("runSummaries").doc(runId).get()).data());
       // 持ち越しと通知の画像は ingest が毎日の見守りにしか作らないので、ほかの種類では読み取りの失敗で完了の投稿を遅らせないよう読まない
-      // finalize の前に読んだ run には completedAt が無いので、「前」の有効期限のために読み直す（読めなければ期限を出さない）
+      // 読み直しの失敗で例外にしないのは、有効期限が出ないだけで、完了の投稿そのものを遅らせないため
       const completedAt = run.completedAt ?? (run.kind === "update-before" ? await readRun(runId).then((r) => r?.completedAt, () => undefined) : undefined);
       return { summary, completedAt, shards: await readShards(runId, run.shards), changes: run.kind === "daily" ? await readChanges(runId) : [] };
     })().catch((e: unknown) => {
@@ -446,8 +446,8 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
 
 // ---- 本物の依存 ----
 
-const REGION = "asia-northeast1";
-const WORKFLOW = "vg-run";
+const REGION = GCP_REGION;
+const WORKFLOW = RUN_WORKFLOW;
 
 /** Cloud Run は JSON 1 行の severity を重大度として読む */
 export const jsonLog: Log = (event, fields) => {

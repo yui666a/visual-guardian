@@ -1,6 +1,7 @@
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import { canonicalJson, envSchema, siteSchema } from "./config.ts";
+import { RELEASE_SHA } from "./manifest.ts";
 import type { RunKind } from "./models.ts";
 
 export const FIXED_TIME = "2026-01-01T12:00:00+09:00";
@@ -19,8 +20,8 @@ export const captureInputSchema = z.strictObject({
   site: siteSchema,
   baselineUrls: z.array(z.string()).refine((urls) => urls.every((u, i) => i === 0 || urls[i - 1] < u), "重複の無い辞書順"),
   // 「後」が版を確かめる値（計画 2.1-2）。release-after だけが持つ
-  releaseId: z.string().regex(/^[0-9a-f]{40}$/).optional(),
-  stgVersionBefore: z.string().regex(/^[0-9a-f]{40}$/).optional(),
+  releaseId: z.string().regex(RELEASE_SHA).optional(),
+  stgVersionBefore: z.string().regex(RELEASE_SHA).optional(),
 }).refine((c) => (c.kind === "release-after") === (c.releaseId !== undefined) && (c.kind === "release-after") === (c.stgVersionBefore !== undefined), {
   message: "releaseId と stgVersionBefore は release-after だけが持ち、release-after では必須",
 });

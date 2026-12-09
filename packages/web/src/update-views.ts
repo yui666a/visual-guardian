@@ -2,7 +2,7 @@ import { Timestamp } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { configHash, type Env, type SiteConfig } from "@vg/shared/config";
 import type { FailedCondition, RejectReason } from "@vg/shared/models";
-import { beforeCondition, FAILED_CONDITION_TEXT, retakeOffer, type BeforeDocs, type SiteConfigNow } from "@vg/shared/release";
+import { BEFORE_VALID_MS, beforeCondition, FAILED_CONDITION_TEXT, retakeOffer, type BeforeDocs, type SiteConfigNow } from "@vg/shared/release";
 import { html } from "hono/html";
 import type { BeforeDocsView, ResultRow, RunPage, RunView } from "./data.ts";
 import { ENV_TEXT, layout, REJECT_TEXT, runPath, STATE_TEXT, updateAfterExpiredNext, when } from "./views.ts";
@@ -53,7 +53,6 @@ export type UpdatePageInput = Readonly<{
   now: number;
 }>;
 
-const DAY_MS = 24 * 60 * 60 * 1000;
 const NOTICE_USED = "この「前」は既に別の更新の比較に使われています。間の更新で起きた変化を見逃すおそれがあります";
 const NOTICE_RETAKE = "撮り直しなら問題ありません。別の更新の後なら「更新前を撮る」から";
 
@@ -65,7 +64,7 @@ export function updatePairing(site: SiteConfig, env: Env, docs: BeforeDocsView, 
   return Result.isFailure(r) ? r.error : undefined;
 }
 
-const expiryOf = (run: RunView): string => (run.completedAt === undefined ? "—" : when(Timestamp.fromMillis(run.completedAt.toMillis() + DAY_MS)));
+const expiryOf = (run: RunView): string => (run.completedAt === undefined ? "—" : when(Timestamp.fromMillis(run.completedAt.toMillis() + BEFORE_VALID_MS)));
 const unconfirmedOf = (docs: BeforeDocsView, siteId: string): number | undefined => {
   const perSite = docs.summary === undefined || docs.summary === "malformed" ? undefined : docs.summary.perSite;
   return perSite === undefined || !Object.hasOwn(perSite, siteId) ? undefined : perSite[siteId]?.unconfirmed;
@@ -83,7 +82,7 @@ export function updatePage(input: UpdatePageInput): Html {
     input.requestedInvalid ? "not_found" : input.requested === undefined ? undefined : requested === undefined ? "not_found" : requested.failed;
   const selected = input.requested !== undefined || input.requestedInvalid ? (requestedFailed === undefined ? input.requested : undefined) : pairable[0]?.id;
   const listed = rows.filter((r) => r.listed);
-  // 撮影中の「前」は終われば組にできるので、撮り直しより待つことを案内する
+  // 撮影中の「前」で撮り直しを案内しないのは、終われば組にできる「前」を捨てさせるため
   const capturing = listed.some((r) => r.failed === "not_finished");
   const notice = (r: (typeof rows)[number]): string | undefined => (input.retake && r.id === input.requested ? NOTICE_RETAKE : r.usedByOtherAfter ? NOTICE_USED : undefined);
 
@@ -119,7 +118,7 @@ ${pairable.map((r) => {
 <form method="post" action="${action}">${hidden("kind", "update-before")}${hidden("env", env)}${hidden("key", input.keys.before)}
 <p class="buttons"><button type="submit">更新前を撮る</button></p></form></section>
 <section class="box"><h2>更新後を撮って比べる</h2>
-${requestedFailed === undefined ? "" : html`<p class="warn">指定した「前」は組にできません（満たさなかった条件: ${FAILED_CONDITION_TEXT[requestedFailed]}）${requestedFailed === "expired" ? `。${updateAfterExpiredNext(env)}` : ""}</p>`}
+${requestedFailed === undefined ? "" : html`<p class="warn">指定した「前」は組にできません（満たさなかった条件：${FAILED_CONDITION_TEXT[requestedFailed]}）${CHOOSE_AGAIN.has(requestedFailed) ? "" : `。更新済みなら、${updateAfterExpiredNext(env)}`}</p>`}
 ${afterForm}</section>
 <h2>撮った「前」</h2>
 ${listed.length === 0 ? html`<p>まだありません。</p>` : list}`);

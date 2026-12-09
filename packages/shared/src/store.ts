@@ -5,7 +5,7 @@ import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import { captureInputBytes, FIXED_TIME, runKindSchema, type CaptureInput } from "./capture-input.ts";
 import { ALL_SITES, ANON_ROLE, canonicalJson, configHash, envSchema, siteSchema, type Env, type SiteConfig, type SitesBundle } from "./config.ts";
-import { MANIFEST_MAX_BYTES, parseManifest, type ManifestExpect } from "./manifest.ts";
+import { MANIFEST_MAX_BYTES, parseManifest, RELEASE_SHA, type ManifestExpect } from "./manifest.ts";
 import { pairCondition, type AfterTarget } from "./release.ts";
 import {
   baselineUrlChunkId, captureConfigPath, captureManifestPath, captureOutDir, DEPLOY_LOCK_PATH, lockId, shardId,
@@ -691,7 +691,7 @@ export async function prepareRun(
         : deployLock.exists ? { outcome: "rejected", rejectReason: "deploying" }
         : targets.kind === "rejected" ? { outcome: "rejected", rejectReason: targets.reason }
         : { outcome: "created" };
-    // 書き込みの前に読み終える（Firestore のトランザクションは書き込みの後の読み取りを許さない）
+    // 組の条件を書き込みの後で読まないのは、Firestore のトランザクションが書き込みの後の読み取りを許さないため
     const [only] = targets.kind === "ok" ? targets.sites : [];
     const failed = d.outcome === "created" && only !== undefined && isAfterKind(req.kind) ? await pairFailure(deps, tx, req, only, imageDigest) : undefined;
     tx.create(outcomeRef, { runId: req.runId, outcome: d.outcome, ...(d.rejectReason === undefined ? {} : { rejectReason: d.rejectReason }), createdAt: FieldValue.serverTimestamp() });
@@ -710,8 +710,12 @@ export async function prepareRun(
   };
 }
 
-const SHA_PATTERN = /^[0-9a-f]{40}$/;
-const BEFORE_RUN_ID_PATTERN = /^[A-Za-z0-9-]{1,100}$/;
+const SHA_PATTERN = RELEASE_SHA;
+/** vg-run の入力検証（runIdPattern）と同じ「前」の runId の形。画面も起動の前に同じ形を確かめる */
+export const BEFORE_RUN_ID_PATTERN = /^[A-Za-z0-9-]{1,100}$/;
+/** vg-run を動かす Workflows の場所と名前（Terraform が決める値。vg-ops と vg-web が使う） */
+export const GCP_REGION = "asia-northeast1";
+export const RUN_WORKFLOW = "vg-run";
 const isAfterKind = (kind: RunKind): kind is "release-after" | "update-after" => kind === "release-after" || kind === "update-after";
 
 /** 「後」の組の条件（計画 2.3）。満たせば undefined */

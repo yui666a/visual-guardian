@@ -117,6 +117,9 @@ describe("runPage", () => {
     for (const c of ["expired", "failed_shards", "before_failed", "config_mismatch", "digest_mismatch"]) {
       assert.equal(await next("release-after", "stg", c), "STG を前の版に戻して「デプロイ前を撮る」から行ってください", c);
     }
+    assert.equal(await next("update-after", "prod", "brand_new"), "更新の前なら「更新前を撮る」から撮り直してください。更新済みなら、WP は更新済みなので、今から「前」を撮っても比べられません。次の毎日の見守りで確認されます");
+    const noCondition = await render(runPage({ now: T1.toMillis(), page: page({ run: { kind: "update-after", env: "stg", shards: ["corp_stg"], state: "rejected", rejectReason: "no_valid_before" }, summary: null }), results: [], approvals: [], sites: [site] }));
+    assert.match(noCondition, /次にすること：更新の前なら「更新前を撮る」から撮り直してください。更新済みなら、更新済みなので「前」を撮り直せません/);
     for (const kind of ["update-after", "release-after"]) {
       assert.equal(await next(kind, "stg", "not_finished"), "「前」の撮影が終わるのを待ってから、同じ「前」を選んで押し直してください", kind);
       for (const c of ["not_found", "site_env_mismatch", "kind_mismatch"]) assert.equal(await next(kind, "stg", c), "組にする「前」を選び直してください", `${kind} ${c}`);
