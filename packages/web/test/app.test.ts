@@ -912,7 +912,7 @@ describe("更新前後チェックの画面", () => {
     const expired = (await open(docs, "&before=old")).out;
     assert.deepEqual(checked(expired), []);
     assert.deepEqual(radios(expired), ["b2", "b1"]);
-    assert.match(expired, /指定した「前」は組にできません（満たさなかった条件：期限切れ）。更新済みなら、WP は更新済みなので、今から「前」を撮っても比べられません。次の毎日の見守りで確認されます/);
+    assert.match(expired, /指定した「前」は組にできません（満たさなかった条件：期限切れ）。更新の前なら「更新前を撮る」から撮り直してください。更新済みなら、今から「前」を撮っても比べられません。次の毎日の見守りで確認されます/);
     for (const q of ["&before=a%2Fb", "&before=gone"]) {
       const out = (await open(docs, q)).out;
       assert.match(out, /指定した「前」は組にできません（満たさなかった条件：指定した「前」が無い）/, q);
@@ -941,6 +941,7 @@ describe("更新前後チェックの画面", () => {
   test("撮影中の「前」しか無ければ、撮り直しより先に終わるのを待つよう案内する", async () => {
     const { out } = await open({ runs: { b1: before(1, { state: "active" }) } });
     assert.match(out, /組にできる「前」がありません。撮影中の「前」は、終わるのを待ってから開き直してください。更新の前なら/);
+    assert.match((await open({ runs: { b1: before(1, { state: "active" }) } }, "&before=b1")).out, /満たさなかった条件：「前」がまだ撮影中）。撮影が終わるのを待ってから開き直してください<\/p>/);
   });
 
   test("一覧の外の ?before の「前」だけが組にできるときも、フォームを出してそれを既定にし、表には出さない", async () => {

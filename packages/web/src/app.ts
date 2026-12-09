@@ -10,7 +10,7 @@ import {
 } from "@vg/shared/approvals";
 import { VIEWPORTS } from "@vg/shared/config";
 import { baselineObjectPath, type ApprovalScope } from "@vg/shared/models";
-import { BEFORE_RUN_ID_PATTERN, workflowsApi } from "@vg/shared/store";
+import { BEFORE_RUN_ID_PATTERN, GCP_REGION, RUN_WORKFLOW, workflowsApi } from "@vg/shared/store";
 import { ExecutionsClient } from "@google-cloud/workflows";
 import { GoogleAuth } from "google-auth-library";
 import { Hono, type Context } from "hono";
@@ -20,7 +20,7 @@ import {
   type BeforeDocsView, type Blobs, type ResultView, type RunPage, type SummaryView, type WebData, type Warn,
 } from "./data.ts";
 import { AUDIENCE_PATTERN, IAP_JWT_HEADER, keyStoreFromEnv, verifyIap, type IapError, type IapUser } from "./iap.ts";
-import { REGION, runIdOf, WORKFLOW, workflowsLauncher, type ExecutionState, type Launcher, type LaunchInput } from "./launch.ts";
+import { runIdOf, workflowsLauncher, type ExecutionState, type Launcher, type LaunchInput } from "./launch.ts";
 import { APP_CSS, APP_JS } from "./static.ts";
 import { pendingPage, runExtras, updatePage, updatePairing, type BeforeEntry, type Pending } from "./update-views.ts";
 import {
@@ -517,8 +517,8 @@ async function main(): Promise<void> {
     warn: jsonLog,
     decide: (by, input) => decide(approvals, by, input),
     decideBatch: (by, inputs) => decideBatch(approvals, by, inputs),
-    launch: workflowsLauncher({ project, location: REGION, workflow: WORKFLOW }, executions),
-    executionState: workflowsApi({ project, location: REGION, workflow: WORKFLOW }, executions).executionState,
+    launch: workflowsLauncher({ project, location: GCP_REGION, workflow: RUN_WORKFLOW }, executions),
+    executionState: workflowsApi({ project, location: GCP_REGION, workflow: RUN_WORKFLOW }, executions).executionState,
     scheme: "https",
   });
   const server = serve({ fetch: app.fetch, port: port.data }, (info) => console.log(`listening on ${info.port}`));

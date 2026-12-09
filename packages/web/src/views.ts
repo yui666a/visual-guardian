@@ -407,7 +407,10 @@ function conditionNext(kind: RunKind, env: Env, cond: string): string | undefine
 }
 
 /** 条件が分からない update-after の拒否にも「前」を撮り直す一般の案内を出さないのは、更新済みなら「前」を撮り直せないため */
-const updateRedoNext = (env: Env): string => `更新の前なら「更新前を撮る」から撮り直してください。更新済みなら、${updateAfterExpiredNext(env)}`;
+export const updateRedoNext = (env: Env): string => `更新の前なら「更新前を撮る」から撮り直してください。更新済みなら、${updatedNext(env)}`;
+
+/** 更新済みのときの次にすること（「更新済みなら、」に続ける。updateAfterExpiredNext から「更新済みなので」を除いた形） */
+const updatedNext = (env: Env): string => (env === "prod" ? "今から「前」を撮っても比べられません。次の毎日の見守りで確認されます" : "「前」を撮り直せません");
 
 /** 更新前後チェックの「後」で「前」が期限切れのときは、WP は更新済みで「前」を撮り直せない（§5.1） */
 export const updateAfterExpiredNext = (env: Env): string =>

@@ -5,7 +5,7 @@ import type { FailedCondition, RejectReason } from "@vg/shared/models";
 import { BEFORE_VALID_MS, beforeCondition, FAILED_CONDITION_TEXT, retakeOffer, type BeforeDocs, type SiteConfigNow } from "@vg/shared/release";
 import { html } from "hono/html";
 import type { BeforeDocsView, ResultRow, RunPage, RunView } from "./data.ts";
-import { ENV_TEXT, layout, REJECT_TEXT, runPath, STATE_TEXT, updateAfterExpiredNext, when } from "./views.ts";
+import { ENV_TEXT, layout, REJECT_TEXT, runPath, STATE_TEXT, updateAfterExpiredNext, updateRedoNext, when } from "./views.ts";
 
 type Html = ReturnType<typeof html>;
 
@@ -118,7 +118,7 @@ ${pairable.map((r) => {
 <form method="post" action="${action}">${hidden("kind", "update-before")}${hidden("env", env)}${hidden("key", input.keys.before)}
 <p class="buttons"><button type="submit">更新前を撮る</button></p></form></section>
 <section class="box"><h2>更新後を撮って比べる</h2>
-${requestedFailed === undefined ? "" : html`<p class="warn">指定した「前」は組にできません（満たさなかった条件：${FAILED_CONDITION_TEXT[requestedFailed]}）${CHOOSE_AGAIN.has(requestedFailed) ? "" : `。更新済みなら、${updateAfterExpiredNext(env)}`}</p>`}
+${requestedFailed === undefined ? "" : html`<p class="warn">指定した「前」は組にできません（満たさなかった条件：${FAILED_CONDITION_TEXT[requestedFailed]}）${requestedFailed === "not_finished" ? "。撮影が終わるのを待ってから開き直してください" : CHOOSE_AGAIN.has(requestedFailed) ? "" : `。${updateRedoNext(env)}`}</p>`}
 ${afterForm}</section>
 <h2>撮った「前」</h2>
 ${listed.length === 0 ? html`<p>まだありません。</p>` : list}`);

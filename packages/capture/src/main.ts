@@ -446,8 +446,6 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
 
 // ---- 本物の依存 ----
 
-const REGION = GCP_REGION;
-const WORKFLOW = RUN_WORKFLOW;
 
 /** Cloud Run は JSON 1 行の severity を重大度として読む */
 export const jsonLog: Log = (event, fields) => {
@@ -484,11 +482,11 @@ async function gcpClients() {
 
 async function realContext(): Promise<ModeContext & Readonly<{ close: () => Promise<void> }>> {
   const { auth, project, db, bucket } = await gcpClients();
-  const where = { project, location: REGION };
+  const where = { project, location: GCP_REGION };
   const loadBundle = onceOnSuccess(() => loadActiveBundle(bucket("config")));
   return {
     db,
-    workflows: workflowsApi({ ...where, workflow: WORKFLOW }, new ExecutionsClient()),
+    workflows: workflowsApi({ ...where, workflow: RUN_WORKFLOW }, new ExecutionsClient()),
     jobs: cloudRunJobsApi(where, googleAuthRequest(await auth.getClient())),
     capture: captureBucketApi(bucket("capture")),
     now: () => new Date(),

@@ -673,7 +673,7 @@ export async function prepareRun(
   imageDigest: string,
 ): Promise<PrepareResult> {
   // Workflows の入力検証が必須にしている値なので、ここに来るのは呼び出しの誤り（拒否にすると、誤った起動が拒否の投稿に見える）
-  if (req.kind === "release-after" && (req.releaseId === undefined || !SHA_PATTERN.test(req.releaseId))) throw new Error(`release-after の releaseId が 40 桁の SHA ではありません: ${req.releaseId}`);
+  if (req.kind === "release-after" && (req.releaseId === undefined || !RELEASE_SHA.test(req.releaseId))) throw new Error(`release-after の releaseId が 40 桁の SHA ではありません: ${req.releaseId}`);
   const targets = resolveTargets(req, bundle.sites);
   const urls = new Map<string, readonly string[]>();
   if (targets.kind === "ok") for (const site of targets.sites) urls.set(site.id, await readBaselineUrls(deps, site.id, req.env));
@@ -710,10 +710,9 @@ export async function prepareRun(
   };
 }
 
-const SHA_PATTERN = RELEASE_SHA;
 /** vg-run の入力検証（runIdPattern）と同じ「前」の runId の形。画面も起動の前に同じ形を確かめる */
 export const BEFORE_RUN_ID_PATTERN = /^[A-Za-z0-9-]{1,100}$/;
-/** vg-run を動かす Workflows の場所と名前（Terraform が決める値。vg-ops と vg-web が使う） */
+/** vg-run を動かす Workflows の場所と名前（Terraform が決める値。vg-ops と vg-web が使う）。環境変数にしないのは、Terraform と別の値を指す設定の誤りを作らないため */
 export const GCP_REGION = "asia-northeast1";
 export const RUN_WORKFLOW = "vg-run";
 const isAfterKind = (kind: RunKind): kind is "release-after" | "update-after" => kind === "release-after" || kind === "update-after";
