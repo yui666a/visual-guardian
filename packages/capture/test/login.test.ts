@@ -108,6 +108,14 @@ const PAGES = {
     sessions.clear();
     html(r, `${signedInPage("あとで切れる")}<script>setTimeout(() => { location.href = "/login?return_to=/late-logout"; }, 300);</script>`);
   },
+  // SPA の外枠。セッションによらず 200 で返し、手元の利用者情報でナビを先に描いてから（開いた直後のログイン切れの判定の後に）API を呼び、
+  // 401 ならログインのフォームへ差し替える。
+  // 1 回目の外枠の要求でセッションを切る（絶対期限で切れた状態）
+  "/spa-shell": (_q: IncomingMessage, r: ServerResponse) => {
+    if (expireOnce.delete("/spa-shell")) sessions.clear();
+    html(r, `${signedInPage("SPA の外枠")}<script>addEventListener("load", () => setTimeout(() => fetch("/api/me").then((res) => { if (res.status === 401) document.body.innerHTML = ${JSON.stringify(loginForm("/session")).replaceAll("</", "<\\/")}; }), 150));</script>`);
+  },
+  "/api/me": (q: IncomingMessage, r: ServerResponse) => { r.writeHead(signedIn(q) ? 200 : 401, { "content-type": "application/json" }); r.end("{}"); },
   // 入力欄の無いログインのページ（設定のセレクタの書き誤り）
   "/login-noform": (_q: IncomingMessage, r: ServerResponse) => html(r, "<p>メンテナンス中</p>"),
   // ログインが切れたら、URL を変えずにログインのフォームを出す
@@ -343,6 +351,20 @@ test("撮っているあいだにセッションが切れ、ページの JS が�
   const { manifest } = await run({ include: ["/late-logout"], roles: [role("admin")] });
   assert.deepEqual(outcome(manifest).map(([, , , r]) => r), ["ok"]);
   assert.equal(sessionPosts(), 2);
+});
+
+test("撮っているあいだに URL を変えずにログインのフォームへ差し替わったページは、その画像を使わずにログインし直して撮り直す", async () => {
+  expireOnce.add("/spa-shell");
+  const { manifest } = await run({ include: ["/spa-shell"], roles: [role("admin")] });
+  assert.deepEqual(outcome(manifest).map(([, , , r]) => r), ["ok"]);
+  assert.equal(sessionPosts(), 2, "差し替わりに気づいてログインし直す");
+});
+
+test("成功の要素がログインのページにもある設定は、送信の前から成功と判定せず、ログインを送らずに login_failed にする", async () => {
+  const { manifest, events } = await run({ include: ["/dashboard"], roles: [role("admin", { success: "form" })] });
+  assert.deepEqual(outcome(manifest).map(([, , , r]) => r), ["login_failed"]);
+  assert.ok(events.some((e) => e.event === "login_failed" && e.fields?.kind === "login_success_on_login_page"), JSON.stringify(events));
+  assert.equal(sessionPosts(), 0);
 });
 
 test("成功の要素を画面幅ごとに書いた設定では、その画面幅のセレクタでログインを確かめる", async () => {

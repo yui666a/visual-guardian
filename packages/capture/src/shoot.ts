@@ -256,6 +256,12 @@ async function captureOnce(page: Page, site: ShootSite, viewport: Viewport, url:
   });
   // screenshot の style は撮り終えると外れるので、当て直して測る
   const after = await measure(page, removeCss, limits.measureMs);
+  // 撮り終えた時点でも成功の要素があるか。開いた直後はナビを手元の利用者情報で先に描き、撮っているあいだに API の 401 で URL を
+  // 変えずにログインのフォームへ差し替える SPA がある。初回の撮影でその画像が基準画像になると、その後は毎日「異常なし」になるため。
+  // パスワードの欄の有無で判定しないのは、ログインしていてもパスワード変更の画面にはその欄があるため
+  if (limits.loginCheck && (await page.locator(limits.loginCheck.success).count()) === 0) {
+    return Result.succeed({ kind: "skipped", reason: "logged_out", httpStatus: status, finalUrl: page.url() });
+  }
   return Result.succeed({ kind: "captured", png, clip: { w: clipW, h: clipH }, after, httpStatus: status });
 }
 
@@ -937,7 +943,8 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
           }
         }
       } finally {
-        for (const c of opened.values()) await c.context.close().catch(() => {});
+        // 上限を付けるのは、#388 と同じ条件で返らないと、締め切りとの競争の外で task の timeout まで止まるため。返らなくても最後の browser.close で片付く
+        for (const c of opened.values()) await withTimeout(c.context.close(), PAGE_CLOSE_LIMIT_MS, "コンテキストを閉じる処理").catch(() => {});
       }
     }
     finished = performance.now();

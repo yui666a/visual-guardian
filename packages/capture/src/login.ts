@@ -6,7 +6,7 @@ import type { Credentials } from "./secrets.ts";
 export type Role = SiteConfig["roles"][number];
 
 /** 決まった種類だけを返す。Playwright の例外の文には、Call log に入力した値が載るため（spec §6） */
-export type LoginFailure = "login_page_failed" | "login_page_moved" | "login_form_missing" | "login_form_rejected" | "login_timeout" | "login_not_confirmed";
+export type LoginFailure = "login_page_failed" | "login_page_moved" | "login_form_missing" | "login_form_rejected" | "login_success_on_login_page" | "login_timeout" | "login_not_confirmed";
 
 /** その画面幅で、ログインしている画面にだけある要素のセレクタ（spec §4.1。スキーマで画面幅ごとの指定が揃っている） */
 export const successSelector = (role: Role, viewport: Viewport): string => {
@@ -67,6 +67,8 @@ export async function logIn(
     // 欄が無いこと（セレクタの書き誤りなど）を、入力の時間切れ（サーバーが遅い）と分けて残す
     const attached = (selector: string) => page.locator(selector).first().waitFor({ state: "attached", timeout: timeouts.stepMs }).then(() => true, () => false);
     if (!(await attached(role.login.username)) || !(await attached(role.login.password))) return onLoginPage() ? "login_form_missing" : "login_page_moved";
+    // 成功の要素がログインのページにもある設定（共通のヘッダーなど）では、送信の前から成功と判定してしまう。設定の誤りとしてログインの失敗にする
+    if ((await page.locator(successSelector(role, viewport)).count()) > 0) return "login_success_on_login_page";
     if (!onLoginPage()) return "login_page_moved";
     const postUrl = new URL(role.login.postUrl ?? role.login.url, baseUrl);
     // 入力する要素を先に取り、確かめた要素にだけ入力する。セレクタはフレームをまたげる（>> internal:control=enter-frame）ので、
