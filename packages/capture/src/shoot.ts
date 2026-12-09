@@ -15,7 +15,8 @@ import {
 } from "@vg/shared/manifest";
 import { rulePath } from "./allow-post.ts";
 import type { Sink } from "./sink.ts";
-import { collectUrls, V1_COLLECT, type Fetcher } from "./urls.ts";
+import { collectUrls, V1_COLLECT, withBasicAuth, type Fetcher } from "./urls.ts";
+import type { Credentials, SecretSource } from "./secrets.ts";
 
 export const tryDecode = (png: Buffer) => {
   try {
@@ -524,6 +525,8 @@ export type CaptureJobArgs = Readonly<{
   /** 出力先への 1 回の書き込み（Sink.put）にかかりうる最長の時間。締め切りのこれだけ前からは画像を書かない（GCS が詰まっても余白にはみ出さないため）。 */
   writeLimitMs: number;
   log: JobLog;
+  /** ログインと Basic 認証のシークレットを読む口。読む設定が無ければ使わない */
+  secrets?: SecretSource;
   fetcher?: Fetcher;
   launchBrowser?: () => Promise<Browser>;
   limits?: Partial<ShootLimits>;
@@ -533,7 +536,7 @@ export type CaptureJobArgs = Readonly<{
 
 /** 撮らずに終える理由。manifest を書かないので、そのシャードは「撮影ジョブの失敗」になる。 */
 export type CaptureRefusal = Readonly<{
-  kind: "invalid_config" | "run_mismatch" | "site_mismatch" | "digest_mismatch" | "fixed_time_mismatch" | "unknown_env" | "unsupported";
+  kind: "invalid_config" | "run_mismatch" | "site_mismatch" | "digest_mismatch" | "fixed_time_mismatch" | "unknown_env" | "unsupported" | "basic_auth_failed";
   message: string;
 }>;
 
@@ -551,7 +554,6 @@ function checkInput(a: CaptureJobArgs, input: CaptureInput): CaptureRefusal | un
   if (!env) return refuse("unknown_env", `サイトに ${input.env} の環境がありません`);
   // 黙って撮ると、全ページが 401 やログイン画面で写り、基準画像を汚すため（P5・P6 で作る）
   if (input.site.roles.length > 0) return refuse("unsupported", "ログインのあるサイトはまだ撮れません");
-  if (env.basicAuthSecret !== undefined) return refuse("unsupported", "Basic 認証のある環境はまだ撮れません");
   // 版の確認をせずに撮ると、撮影中に STG の版が入れ替わっても気づけない（計画 2.1-4 は種類を問わず確かめるとしている）
   if (env.versionHeader !== undefined || env.apiOrigins.some((o) => typeof o !== "string" && o.versionHeader !== undefined)) {
     return refuse("unsupported", "versionHeader のある環境はまだ撮れません");
@@ -661,6 +663,17 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
   const { environments, ...rest } = input.site;
   const env = environments[input.env]!;
   const site: ShootSite = { ...rest, baseUrl: env.baseUrl, apiOrigins: env.apiOrigins, expectedErrors: env.expectedErrors };
+  // 読めなければ撮らずに撮影ジョブの失敗にする。全ページが 401 で写った結果を作らず、失敗のアラートで気づくため（spec §6）
+  let credentials: Credentials | undefined;
+  if (env.basicAuthSecret !== undefined) {
+    const name = env.basicAuthSecret;
+    const read = a.secrets ? await a.secrets.read(name, [new URL(env.baseUrl).origin]) : Result.fail({ kind: "unreadable" as const, name });
+    if (Result.isFailure(read)) {
+      a.log("basic_auth_failed", { severity: "ERROR", secret: name, kind: read.error.kind });
+      return Result.fail({ kind: "basic_auth_failed", message: `Basic 認証のシークレット ${name} を使えません（${read.error.kind}）` });
+    }
+    credentials = read.value;
+  }
   const sink = a.openSink(captureOutDir(a.siteId, a.runId, a.execution, input.env));
   const head = { runId: input.runId, shardId: shardId(a.siteId, input.env), imageDigest: input.imageDigest };
   const writeManifest = async (m: Manifest) => {
@@ -669,7 +682,8 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
     await sink.put("manifest.json", encoded.value, "application/json");
   };
 
-  const collected = await collectUrls(site, new Set(input.baselineUrls), a.fetcher, V1_COLLECT);
+  const fetcher = a.fetcher ?? fetch;
+  const collected = await collectUrls(site, new Set(input.baselineUrls), credentials ? withBasicAuth(fetcher, new URL(site.baseUrl).origin, credentials) : fetcher, V1_COLLECT);
   if (Result.isFailure(collected)) {
     const f = collected.error;
     a.log("sitemap_failed", { kind: f.kind, url: listUrl(f.url), ...(f.kind === "http_status" ? { status: f.status } : {}) });
@@ -696,7 +710,7 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
   const browser = await (a.launchBrowser ?? launch)();
   try {
     const contexts = new Map<Viewport, { context: BrowserContext; log: NetLog }>();
-    for (const v of site.viewports) contexts.set(v, await newContext(browser, site, v, { onRequest: requests.add }));
+    for (const v of site.viewports) contexts.set(v, await newContext(browser, site, v, { onRequest: requests.add, ...(credentials ? { httpCredentials: credentials } : {}) }));
     started = performance.now();
     for (const [i, url] of urls.selected.entries()) {
       if (i > 0) await sleep(1000);

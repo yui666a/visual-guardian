@@ -3,6 +3,7 @@ import { FIXED_TIME } from "@vg/shared/capture-input";
 import { VIEWPORTS, type EnvironmentConfig, type SiteConfig, type Viewport } from "@vg/shared/config";
 import { listUrl } from "@vg/shared/manifest";
 import { cookieNamesFromHeader, matchAllowPost } from "./allow-post.ts";
+import type { Credentials } from "./secrets.ts";
 import { USER_AGENT_TAG } from "./urls.ts";
 
 // apiOrigins・expectedErrors を省略できるのは、PoC が環境の設定を渡さないため（PoC は「注意あり」を作らない）
@@ -94,9 +95,10 @@ export async function newContext(
   browser: Browser,
   site: ShootSite,
   viewport: Viewport,
-  opts: { onRequest?: (entry: RequestLogEntry) => void } = {},
+  opts: { onRequest?: (entry: RequestLogEntry) => void; httpCredentials?: Credentials } = {},
 ): Promise<{ context: BrowserContext; log: NetLog; gate: Gate }> {
   const v = VIEWPORTS[viewport];
+  const baseOrigin = new URL(site.baseUrl).origin;
   const context = await browser.newContext({
     viewport: { width: v.width, height: v.height },
     isMobile: v.mobile,
@@ -107,9 +109,11 @@ export async function newContext(
     reducedMotion: "reduce",
     serviceWorkers: "block",
     userAgent: `${UA_BASE[viewport]} ${USER_AGENT_TAG}`,
+    // origin を付けて、ほかのドメインには送らない（spec §6）。send: "always" が効くのは route.fetch（許した POST）だけで、
+    // 401 を受けてから送り直して同じ書き込みを 2 回届けないため。ブラウザの要求は 401 を受けてから送る
+    ...(opts.httpCredentials ? { httpCredentials: { ...opts.httpCredentials, origin: baseOrigin, send: "always" as const } } : {}),
   });
   const log: NetLog = { blocked: [], aborted: new WeakSet(), leftOrigin: new WeakSet() };
-  const baseOrigin = new URL(site.baseUrl).origin;
   let loginTarget: URL | null = null;
   const gate: Gate = {
     openLogin(url) {

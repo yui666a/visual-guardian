@@ -4,6 +4,7 @@ import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Firestore, Timestamp } from "@google-cloud/firestore";
 import { Storage } from "@google-cloud/storage";
+import { SecretManagerServiceClient } from "@google-cloud/secret-manager";
 import { ExecutionsClient } from "@google-cloud/workflows";
 import { Result } from "@praha/byethrow";
 import { GoogleAuth } from "google-auth-library";
@@ -27,6 +28,7 @@ import {
 } from "./notify.ts";
 import { ID, runCaptureJob, taskDeadline, type JobLog } from "./shoot.ts";
 import { GCS_PUT_LIMIT_MS, GCS_REQUEST_TIMEOUT_MS, gcsSink, localSink, readGcsConfig, type Sink } from "./sink.ts";
+import { fileSource, secretManagerSource, type SecretSource } from "./secrets.ts";
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 /** 2 行目からを捨てるのは、Playwright の例外の文の Call log に、入力した値と送ったヘッダーが載るため（spec §6） */
@@ -618,18 +620,22 @@ async function capture([runId, execId, generation]: string[]): Promise<void> {
     const dir = process.env.VG_CAPTURE_DIR;
     let config: Buffer;
     let openSink: (outDir: string) => Sink;
+    let secrets: SecretSource;
     if (dir) {
       config = await readFile(join(dir, captureConfigPath(siteId, runId)));
       openSink = (outDir) => localSink(join(dir, outDir));
+      secrets = fileSource(join(dir, "secrets"));
     } else {
       // 1 回の要求と再試行の合計に上限を付ける。put の全体の上限は gcsSink が壁時計で当てる
       const storage = new Storage({ timeout: GCS_REQUEST_TIMEOUT_MS, retryOptions: { maxRetries: 3, totalTimeout: GCS_PUT_LIMIT_MS / 1000 } });
-      const bucket = storage.bucket(`${await storage.storageTransport.authClient.getProjectId()}-capture`);
+      const project = await storage.storageTransport.authClient.getProjectId();
+      const bucket = storage.bucket(`${project}-capture`);
       config = await readGcsConfig(bucket, captureConfigPath(siteId, runId), generation);
       openSink = (outDir) => gcsSink(bucket, outDir);
+      secrets = secretManagerSource(new SecretManagerServiceClient(), project);
     }
     captureLog("capture_started", { runId, execId, siteId, execution });
-    const done = await runCaptureJob({ runId, siteId, execution, imageDigest: process.env.VG_IMAGE_DIGEST, config, openSink, deadline, log: captureLog, writeLimitMs: dir ? 0 : GCS_PUT_LIMIT_MS });
+    const done = await runCaptureJob({ runId, siteId, execution, imageDigest: process.env.VG_IMAGE_DIGEST, config, openSink, secrets, deadline, log: captureLog, writeLimitMs: dir ? 0 : GCS_PUT_LIMIT_MS });
     if (Result.isFailure(done)) {
       console.log(JSON.stringify({ severity: "ERROR", message: done.error.message, event: "capture_refused", reason: done.error.kind }));
       process.exitCode = 1;
