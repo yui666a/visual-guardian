@@ -14,6 +14,8 @@ import {
   type Blobs, type ResultView, type RunPage, type WebData,
 } from "../src/data.ts";
 import { IAP_ISSUER, IAP_JWT_HEADER } from "../src/iap.ts";
+import type { ExecutionState, Launcher } from "../src/launch.ts";
+import { prepareOutcomeDocSchema } from "@vg/shared/store";
 import { approvalDoc, biz, counts, PAGE_KEY, resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1 } from "./fixtures.ts";
 
 const app = fileURLToPath(new URL("../src/app.ts", import.meta.url));
@@ -99,6 +101,7 @@ const ID = rid();
 
 type Docs = Readonly<{
   runs: Readonly<Record<string, Readonly<{ run: Record<string, unknown>; summary?: Record<string, unknown>; shards: Record<string, Record<string, unknown>>; results: Record<string, Record<string, unknown>> }>>>;
+  outcomes?: Readonly<Record<string, Record<string, unknown>>>;
 }>;
 
 function fakeData(docs: Docs, opts: Readonly<{ failSite?: string; sites?: readonly typeof site[] | null }> = {}): WebData & { reads: string[] } {
@@ -131,6 +134,11 @@ function fakeData(docs: Docs, opts: Readonly<{ failSite?: string; sites?: readon
     // 差し戻しにするのは、確認待ちに残る判断の行で、画面の数え方を変えずに履歴を出すため
     approvals: async (runId) => (reads.push(`approvals ${runId}`), [{ ...approvalViewSchema.parse(approvalDoc({ resultId: ID, at: T1, decision: "reject" })), auditId: "a1" }]),
     sites: async () => (opts.sites === null ? undefined : (opts.sites ?? [site])),
+    prepareOutcome: async (execId) => {
+      reads.push(`prepareOutcome ${execId}`);
+      const o = docs.outcomes?.[execId];
+      return o === undefined ? undefined : prepareOutcomeDocSchema.parse(o);
+    },
   };
 }
 
@@ -173,8 +181,10 @@ const baseDocs: Docs = {
 const shapeOnlyDecide: Decide = async (_by, input) =>
   decisionInputSchema.safeParse(input).success ? Result.succeed({ auditId: "new", baseline: { kind: "none" } }) : Result.fail({ kind: "invalid_input", reason: "malformed" });
 const noBatch: DecideBatch = async () => { throw new Error("decideBatch は呼ばれない想定"); };
-/** 判断を送らないテストの createApp に渡す口 */
-const noDecisions = { decide: shapeOnlyDecide, decideBatch: noBatch, scheme: "http" } as const satisfies Pick<AppDeps, "decide" | "decideBatch" | "scheme">;
+const noLaunch: Launcher = async () => { throw new Error("launch は呼ばれない想定"); };
+const noExecution: ExecutionState = async () => { throw new Error("executionState は呼ばれない想定"); };
+/** 判断もチェックの起動もしないテストの createApp に渡す口 */
+const noDecisions = { decide: shapeOnlyDecide, decideBatch: noBatch, launch: noLaunch, executionState: noExecution, scheme: "http" } as const satisfies Pick<AppDeps, "decide" | "decideBatch" | "launch" | "executionState" | "scheme">;
 
 type Logged = Readonly<{ event: string; fields: Readonly<Record<string, unknown>> }>;
 
@@ -669,5 +679,125 @@ describe("一括承認（JSON）", () => {
     for (const body of ["{", JSON.stringify({}), JSON.stringify({ items: {} }), JSON.stringify({ items: [] }), JSON.stringify({ items: Array.from({ length: 101 }, () => ({})) })]) {
       assert.equal((await h.post(`/runs/${RUN}/decisions/batch`, body, json)).status, 400, body.slice(0, 20));
     }
+  });
+});
+
+// ---- チェックの起動（計画 2.3、spec §5.8） ----
+
+describe("チェックの起動", () => {
+  const KEY = "ui-0123abcd-0000-4000-8000-0123456789ab";
+  const recordingLaunch = (out: string | Error = "exec-1") => {
+    const calls: unknown[] = [];
+    const launch: Launcher = async (input) => {
+      calls.push(input);
+      if (out instanceof Error) throw out;
+      return out;
+    };
+    return { calls, launch };
+  };
+
+  test("更新前を撮るは、IAP のメールを triggeredBy にして起動し、起動した run の画面へ 303 で移す", async () => {
+    const l = recordingLaunch();
+    const res = await harness(baseDocs, { launch: l.launch }).post("/sites/corp/update", form({ kind: "update-before", env: "prod", key: KEY }));
+    assert.equal(res.status, 303);
+    assert.equal(res.headers.get("location"), "/runs/ui-corp-update-before-0123abcd-0000-4000-8000-0123456789ab?exec=exec-1");
+    assert.deepEqual(l.calls, [{ kind: "update-before", siteId: "corp", env: "prod", idempotencyKey: KEY, triggeredBy: "dev@example.com" }]);
+  });
+
+  test("更新後を撮って比べるは、選んだ「前」を beforeRunId にして起動する", async () => {
+    const l = recordingLaunch();
+    const res = await harness(baseDocs, { launch: l.launch }).post("/sites/corp/update", form({ kind: "update-after", env: "prod", key: KEY, beforeRunId: BEFORE }));
+    assert.equal(res.headers.get("location"), "/runs/ui-corp-update-after-0123abcd-0000-4000-8000-0123456789ab?exec=exec-1");
+    assert.deepEqual(l.calls, [{ kind: "update-after", siteId: "corp", env: "prod", idempotencyKey: KEY, triggeredBy: "dev@example.com", beforeRunId: BEFORE }]);
+  });
+
+  test("形の違う入力・設定に無いサイトや環境・メールでない利用者は、起動せずに 400", async () => {
+    const l = recordingLaunch();
+    const h = harness(baseDocs, { launch: l.launch });
+    const bad: readonly (readonly [string, Record<string, string>])[] = [
+      ["corp", { kind: "update-before", env: "prod", key: "ui-x" }],
+      ["corp", { kind: "update-before", env: "dev", key: KEY }],
+      ["corp", { kind: "update-before", env: "prod", key: KEY, beforeRunId: BEFORE }],
+      ["corp", { kind: "update-after", env: "prod", key: KEY }],
+      ["corp", { kind: "update-after", env: "prod", key: KEY, beforeRunId: "a/b" }],
+      ["corp", { kind: "release-before", env: "prod", key: KEY }],
+      ["corp", { kind: "daily", env: "prod", key: KEY }],
+      ["corp", { kind: "update-before", env: "stg", key: KEY }],
+      ["nope", { kind: "update-before", env: "prod", key: KEY }],
+    ];
+    for (const [siteId, fields] of bad) assert.equal((await h.post(`/sites/${siteId}/update`, form(fields))).status, 400, `${siteId} ${JSON.stringify(fields)}`);
+    const odd = harness(baseDocs, { launch: l.launch, verify: async () => Result.succeed({ sub: "s", email: "no-at-sign" }) });
+    assert.equal((await odd.post("/sites/corp/update", form({ kind: "update-before", env: "prod", key: KEY }))).status, 400);
+    assert.deepEqual(l.calls, []);
+  });
+
+  test("サイト設定を読めなければ 503、起動に失敗すれば 502 と launch_failed", async () => {
+    const l = recordingLaunch(new Error("PERMISSION_DENIED"));
+    assert.equal((await harness(baseDocs, { launch: l.launch }, { sites: null }).post("/sites/corp/update", form({ kind: "update-before", env: "prod", key: KEY }))).status, 503);
+    const h = harness(baseDocs, { launch: l.launch });
+    assert.equal((await h.post("/sites/corp/update", form({ kind: "update-before", env: "prod", key: KEY }))).status, 502);
+    assert.deepEqual(h.logs.find((x) => x.event === "launch_failed")?.fields, { severity: "ERROR", siteId: "corp", kind: "update-before", message: "PERMISSION_DENIED" });
+  });
+
+  test("別の origin からの起動は 403 で、起動しない", async () => {
+    const l = recordingLaunch();
+    const res = await harness(baseDocs, { launch: l.launch }).post("/sites/corp/update", form({ kind: "update-before", env: "prod", key: KEY }), { origin: "http://evil.example" });
+    assert.equal(res.status, 403);
+    assert.deepEqual(l.calls, []);
+  });
+});
+
+describe("起動した直後（run がまだ無い）の画面", () => {
+  const PENDING = "ui-corp-update-before-0123abcd-0000-4000-8000-0123456789ab";
+  const outcome = (o: Record<string, unknown>) => ({ runId: PENDING, createdAt: T1, ...o });
+  const withOutcome = (o?: Record<string, unknown>): Docs => ({ ...baseDocs, ...(o === undefined ? {} : { outcomes: { "exec-1": outcome(o) } }) });
+  const stateOf = (s: Awaited<ReturnType<ExecutionState>> | Error): ExecutionState => async () => {
+    if (s instanceof Error) throw s;
+    return s;
+  };
+
+  test("exec が無いか形が違えば、今までどおり 404", async () => {
+    const h = harness(withOutcome({ outcome: "created" }));
+    assert.equal((await h.get(`/runs/${PENDING}`)).status, 404);
+    assert.equal((await h.get(`/runs/${PENDING}?exec=a%2Fb`)).status, 404);
+  });
+
+  test("prepare が拒否していれば、拒否の文言と次にすることを出す", async () => {
+    const res = await harness(withOutcome({ outcome: "rejected", rejectReason: "deploying" })).get(`/runs/${PENDING}?exec=exec-1`);
+    assert.equal(res.status, 200);
+    const out = await res.text();
+    assert.match(out, /本システムのデプロイ中です/);
+    assert.match(out, /次にすること：しばらくおいて押し直してください/);
+  });
+
+  test("prepare の結果の runId がパスと違えば 404", async () => {
+    const res = await harness({ ...baseDocs, outcomes: { "exec-1": { runId: "ui-other", outcome: "rejected", rejectReason: "deploying", createdAt: T1 } } }).get(`/runs/${PENDING}?exec=exec-1`);
+    assert.equal(res.status, 404);
+  });
+
+  test("prepare が run を作っていれば、読み直して run の画面へ移し、まだ読めなければ「準備しています」", async () => {
+    const h = harness(withOutcome({ outcome: "created" }));
+    const first = await h.get(`/runs/${PENDING}?exec=exec-1`);
+    assert.match(await first.text(), /準備しています/);
+    const run = h.data.run;
+    let calls = 0;
+    Object.assign(h.data, { run: async (id: string) => (id === PENDING && calls++ === 0 ? undefined : run(id === PENDING ? RUN : id)) });
+    const moved = await h.get(`/runs/${PENDING}?exec=exec-1`);
+    assert.equal(moved.status, 303);
+    assert.equal(moved.headers.get("location"), `/runs/${PENDING}`);
+  });
+
+  test("prepare の結果が無いまま実行が終わって（成功・失敗・取り消し・見つからない）いれば「始められませんでした」、動いているか状態を読めなければ「準備しています」", async () => {
+    const ended = [{ kind: "state", state: "SUCCEEDED" }, { kind: "state", state: "FAILED" }, { kind: "state", state: "CANCELLED" }, { kind: "not_found" }] as const;
+    for (const s of ended) {
+      const out = await (await harness(withOutcome(), { executionState: stateOf(s) }).get(`/runs/${PENDING}?exec=exec-1`)).text();
+      assert.match(out, /始められませんでした/, JSON.stringify(s));
+    }
+    for (const s of [{ kind: "state", state: "ACTIVE" }, { kind: "state", state: "QUEUED" }] as const) {
+      assert.match(await (await harness(withOutcome(), { executionState: stateOf(s) }).get(`/runs/${PENDING}?exec=exec-1`)).text(), /準備しています/);
+    }
+    const h = harness(withOutcome(), { executionState: stateOf(new Error("down")) });
+    assert.match(await (await h.get(`/runs/${PENDING}?exec=exec-1`)).text(), /準備しています/);
+    assert.ok(h.warned.includes("execution_state_failed"));
   });
 });

@@ -4,7 +4,7 @@ import { envSchema, siteSchema, viewportSchema, type SiteConfig } from "@vg/shar
 import {
   CONFIG_ACTIVE_PATH, configGenerationPath, shardId, UNCONFIRMED_REASONS, type ApprovalScope, type Decision, type ResultStatus,
 } from "@vg/shared/models";
-import { countable, runDocSchema, shardDocSchema } from "@vg/shared/store";
+import { countable, prepareOutcomeDocSchema, runDocSchema, shardDocSchema, type PrepareOutcomeDoc } from "@vg/shared/store";
 import { z } from "zod";
 
 // ---- 画面が読む欄のスキーマ ----
@@ -143,6 +143,8 @@ export type WebData = Readonly<{
   approvals(runId: string): Promise<readonly ApprovalRow[]>;
   /** 読めなければ undefined（画面はサイト id で続ける） */
   sites(): Promise<readonly SiteConfig[] | undefined>;
+  /** prepare の結果（`prepareOutcomes/{execId}`）。無ければ undefined */
+  prepareOutcome(execId: string): Promise<PrepareOutcomeDoc | undefined>;
 }>;
 
 export type Warn = (event: string, fields: Readonly<Record<string, unknown>>) => void;
@@ -213,6 +215,10 @@ export function firestoreData(db: Firestore, sites: () => Promise<readonly SiteC
       });
     },
     sites,
+    async prepareOutcome(execId) {
+      const snap = await db.collection("prepareOutcomes").doc(execId).get();
+      return snap.exists ? prepareOutcomeDocSchema.parse(snap.data()) : undefined;
+    },
   };
 }
 

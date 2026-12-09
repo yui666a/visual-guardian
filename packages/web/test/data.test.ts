@@ -295,3 +295,10 @@ emulatorTest("取り込みが書く missing の結果（一覧の Total が無�
   assert.equal((await d.result(RUN, missingId))?.status, "missing");
   assert.deepEqual((await d.approvals(RUN)).map((a) => [a.auditId, a.scope, a.resultId]), [["r1", "run", undefined]]);
 });
+
+emulatorTest("prepareOutcome は prepare の結果を読み、無ければ undefined、形が崩れていれば例外", async (db) => {
+  await seed(db, { "prepareOutcomes/exec-1": { runId: "ui-x", outcome: "rejected", rejectReason: "deploying", createdAt: T1 }, "prepareOutcomes/exec-2": { runId: "ui-x", outcome: "maybe", createdAt: T1 } });
+  assert.deepEqual(await data(db).prepareOutcome("exec-1"), { runId: "ui-x", outcome: "rejected", rejectReason: "deploying", createdAt: T1 });
+  assert.equal(await data(db).prepareOutcome("nothing"), undefined);
+  await assert.rejects(data(db).prepareOutcome("exec-2"));
+});

@@ -86,6 +86,9 @@ importers:
       '@google-cloud/storage':
         specifier: 9.0.0
         version: 9.0.0
+      '@google-cloud/workflows':
+        specifier: 6.2.0
+        version: 6.2.0
       '@hono/node-server':
         specifier: 2.1.11
         version: 2.1.11(hono@4.13.23)

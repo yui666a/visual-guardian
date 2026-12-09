@@ -100,7 +100,7 @@ export function shardReasonText(shard: ShardView | undefined, ingested: boolean)
 
 const DECISION_TEXT = { approve: "承認", reject: "差し戻し", waive: "確認不要" } as const;
 const SCOPE_HEADING = { visual: "見た目の判断", health: "注意ありの判断", unconfirmed: "確認できなかったページの判断" } as const;
-const ENV_TEXT = { prod: "本番", stg: "STG" } as const satisfies Record<Env, string>;
+export const ENV_TEXT = { prod: "本番", stg: "STG" } as const satisfies Record<Env, string>;
 const VIEWPORT_TEXT = { desktop: "PC", mobile: "スマホ", tablet: "タブレット" } as const satisfies Record<Viewport, string>;
 const RESOURCE_TEXT: ReadonlyMap<string, string> = new Map([
   ["document", "ページ"], ["stylesheet", "CSS"], ["image", "画像"], ["media", "動画・音声"], ["font", "フォント"], ["script", "スクリプト"],
@@ -156,7 +156,7 @@ const STATUS_TEXT = {
 // ---- 表示の部品 ----
 
 const jst = new Intl.DateTimeFormat("ja-JP", { timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
-const when = (t: Timestamp | undefined): string => (t === undefined ? "—" : jst.format(t.toDate()));
+export const when = (t: Timestamp | undefined): string => (t === undefined ? "—" : jst.format(t.toDate()));
 
 /** 区切りが空・`.`・`..` のパスは出さない（ブラウザがパスを正規化して、別のバケットの URL にしないため） */
 export const fileUrl = (bucket: BucketName, path: string): string | undefined => {
@@ -173,14 +173,14 @@ const isHttpUrl = (url: string): boolean => {
 const pageUrl = (r: ResultView): Html =>
   r.status !== "missing" && isHttpUrl(r.url) ? html`<a class="url" href="${r.url}" target="_blank" rel="noopener noreferrer">${r.url}</a>` : html`<span class="url">${r.url}</span>`;
 
-const siteName = (sites: readonly SiteConfig[] | undefined, id: string): string => sites?.find((s) => s.id === id)?.name ?? id;
+export const siteName = (sites: readonly SiteConfig[] | undefined, id: string): string => sites?.find((s) => s.id === id)?.name ?? id;
 const roleLabel = (sites: readonly SiteConfig[] | undefined, r: Pick<ResultView, "siteId" | "role">): string =>
   r.role === "anon" ? "ログインなし" : (sites?.find((s) => s.id === r.siteId)?.roles.find((x) => x.id === r.role)?.label ?? r.role);
 
-const runPath = (runId: string): string => `/runs/${encodeURIComponent(runId)}`;
+export const runPath = (runId: string): string => `/runs/${encodeURIComponent(runId)}`;
 const resultPath = (runId: string, resultId: string): string => `${runPath(runId)}/results/${encodeURIComponent(resultId)}`;
 
-function layout(title: string, body: Html, opts: Readonly<{ script?: boolean }> = {}): Html {
+export function layout(title: string, body: Html, opts: Readonly<{ script?: boolean }> = {}): Html {
   return html`<!doctype html>
 <html lang="ja">
 <head>

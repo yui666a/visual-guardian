@@ -128,6 +128,8 @@ async function withWeb(db: Firestore, fn: (base: string, browser: Browser) => Pr
     now: () => T1.toMillis(),
     warn: () => {},
     decide: (by, input) => decide(approvals, by, input),
+    launch: async () => { throw new Error("e2e はチェックを起動しない"); },
+    executionState: async () => { throw new Error("e2e はチェックを起動しない"); },
     decideBatch: (by, inputs) => decideBatch(approvals, by, inputs),
     scheme: "http",
   });
