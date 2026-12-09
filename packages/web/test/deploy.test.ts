@@ -7,7 +7,7 @@ import type { Decider } from "@vg/shared/approvals";
 import type { Notifier } from "@vg/shared/mattermost";
 import { emulatorTest } from "../../shared/test/emulator.ts";
 import {
-  invalidatedBefores, parseDeploymentForm, readReleaseDocs, recordDeployment, releaseView, returnSha, defaultSha,
+  invalidatedBefores, parseDeploymentForm, readReleaseDocs, recordDeployment, releasePort, releaseView, returnSha, defaultSha,
   type DeployDeps, type DeploymentInput, type RecordOutcome,
 } from "../src/deploy.ts";
 import { counts, LATER } from "./fixtures.ts";
@@ -120,6 +120,14 @@ describe("parseDeploymentForm", () => {
   });
 });
 
+describe("releasePort", () => {
+  test("本文が読めなければ、Firestore に触れずに入力の誤りを返す", async () => {
+    const port = releasePort(world({} as Firestore).deps);
+    assert.equal(await port.record(BY, SITE, "業務システム", { sha: "abc", key: key() }), "invalid_sha");
+    assert.equal(await port.record(BY, SITE, "業務システム", { sha: C, key: "x" }), "malformed");
+  });
+});
+
 describe("returnSha", () => {
   test("通常のフォームは正規化した SHA を返し、導入時のフォームと読めない SHA は付けない", () => {
     assert.equal(returnSha({ sha: C.toUpperCase(), expectedDeploymentId: "biz_x" }), C);
@@ -132,7 +140,7 @@ describe("returnSha", () => {
 
 emulatorTest("記録が無いサイトは判定せず、最新の記録も無い", async (db) => {
   await seedAfter(db, "after-c");
-  assert.deepEqual(await releaseView(db, SITE, C, new Date()), { latest: undefined, invalidSha: false, sha: C, status: undefined, progress: [] });
+  assert.deepEqual(await releaseView(db, SITE, C, new Date()), { latest: undefined, invalidSha: false, sha: C, status: undefined, progress: [], startedAt: new Map() });
   // guard の文書があって欄が無いときも、記録なしとして扱う
   await db.doc(`deploymentGuards/${SITE}`).set({});
   assert.equal((await releaseView(db, SITE, C, new Date())).latest, undefined);
@@ -270,9 +278,10 @@ emulatorTest("進み具合は、対象の SHA の「後」（拒否を除く）�
   await approve(db, "after-old", { scope: "run", decision: "waive", comment: "C で修正済み" });
   const v = await releaseView(db, SITE, C, new Date());
   assert.deepEqual(v.progress, [
-    { runId: "after-new", state: "notified", decided: 0, total: 0, waived: false },
-    { runId: "after-old", state: "notified", decided: 1, total: 2, waived: true },
+    { runId: "after-new", state: "notified", startedAt: ts(t - 2 * HOUR), decided: 0, total: 0, waived: false },
+    { runId: "after-old", state: "notified", startedAt: ts(t - 4 * HOUR), decided: 1, total: 2, waived: true },
   ]);
+  assert.equal(v.startedAt.get("after-rej")?.toMillis(), t);
   assert.equal(v.latest?.id, "biz_r1");
   assert.equal(v.status?.deploymentId, "biz_r1");
 });
@@ -344,11 +353,13 @@ emulatorTest("判定が未完了で理由があれば迂回として記録し、
   assert.equal(line?.fields["bypassReason"], "障害の修正");
 });
 
-emulatorTest("判定が完了しているときに書いた理由は記録せず、投稿もしない", async (db) => {
+emulatorTest("判定が完了しているときに書いた理由は記録も投稿もせず、二度押しを含めて recorded_reason_dropped を返す", async (db) => {
   const w = world(db);
   const first = await initial(w);
   await seedAfter(db, "after-c");
-  assert.equal(await record(w, form({ expectedDeploymentId: first, bypassReason: "念のため" })), "recorded");
+  const body = form({ expectedDeploymentId: first, bypassReason: "念のため" });
+  assert.equal(await record(w, body), "recorded_reason_dropped");
+  assert.equal(await record(w, body), "recorded_reason_dropped", "二度押しの 2 本目も同じ");
   const doc = await db.doc(`deployments/${await guardOf(db)}`).get();
   assert.deepEqual([doc.get("bypassReason"), doc.get("notifyPending")], [undefined, false]);
   assert.equal(w.posts.some((p) => p.to === "channel"), false);

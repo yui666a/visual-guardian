@@ -8,16 +8,19 @@ import {
   artifactsExistsApi, BATCH_MAX, baselineFilesApi, decide, decideBatch, latestDecisions,
   type ApprovalDeps, type BatchItem, type BatchReport, type Decider, type DecisionError, type DecisionOutcome,
 } from "@vg/shared/approvals";
-import { VIEWPORTS } from "@vg/shared/config";
+import { idSchema, VIEWPORTS } from "@vg/shared/config";
+import { notifierFromEnv } from "@vg/shared/mattermost";
 import { baselineObjectPath, type ApprovalScope } from "@vg/shared/models";
 import { GoogleAuth } from "google-auth-library";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
-  cachedSites, expiresAtOf, firestoreData, gcsBlobs, isCountableResult, loadActiveSites,
+  cachedSites, expiresAtOf, firestoreData, gcsBlobs, isCountableResult, loadActiveBundle, loadActiveSites,
   type Blobs, type ResultView, type RunPage, type SummaryView, type WebData, type Warn,
 } from "./data.ts";
+import { releasePort, returnSha, type ReleasePort } from "./deploy.ts";
 import { AUDIENCE_PATTERN, IAP_JWT_HEADER, keyStoreFromEnv, verifyIap, type IapError, type IapUser } from "./iap.ts";
+import { releasePage } from "./release-page.ts";
 import { APP_CSS, APP_JS } from "./static.ts";
 import {
   isDone, keptText, NOTICE_TEXT, notFoundPage, pendingFor, resultPage, runPage, siteStatus, topPage,
@@ -35,6 +38,8 @@ export type AppDeps = Readonly<{
   warn: Warn;
   decide: Decide;
   decideBatch: DecideBatch;
+  /** 本番デプロイの判定と「本番に出した」の記録 */
+  release: ReleasePort;
   /** 状態を変える要求の Origin と比べる自分の origin の scheme。本番は https だけ（環境変数にしないのは、設定の誤りで http を許す道を作らないため） */
   scheme: "https" | "http";
 }>;
@@ -350,6 +355,42 @@ export function createApp(deps: AppDeps): Hono<Env> {
     );
   });
 
+  /** 本番デプロイの判定は業務システム（kind: app）だけ。sites が undefined なら設定を読めていない */
+  const releaseSite = async (siteId: string) => {
+    if (!idSchema.safeParse(siteId).success) return { kind: "not_found" } as const;
+    const sites = await data.sites();
+    if (sites === undefined) return { kind: "unknown", name: siteId } as const;
+    const site = sites.find((s) => s.id === siteId);
+    return site?.kind === "app" ? ({ kind: "app", name: site.name } as const) : ({ kind: "not_found" } as const);
+  };
+
+  app.get("/sites/:siteId/release", async (c) => {
+    const siteId = c.req.param("siteId");
+    const site = await releaseSite(siteId);
+    if (site.kind === "not_found") return page(c, notFoundPage(), 404);
+    const view = await deps.release.view(siteId, c.req.query("sha"));
+    const rawSha = c.req.query("sha");
+    return page(c, releasePage({ siteId, siteName: site.name, view, key: `ui-${randomUUID()}`, ...(rawSha === undefined ? {} : { rawSha }), done: c.req.query("done") }));
+  });
+
+  // 応答を 303 にするのは、再読み込みで送り直さないため（判断の POST と同じ）
+  app.post("/sites/:siteId/deployments", async (c) => {
+    const siteId = c.req.param("siteId");
+    const site = await releaseSite(siteId);
+    if (site.kind === "not_found") return page(c, notFoundPage(), 404);
+    // 存在しないサイトに deploymentGuards を作らないよう、設定を読めないときは記録しない
+    if (site.kind === "unknown") return plain(c, 503, "サイト設定を読めないため記録できません。しばらくしてから開き直してください");
+    const body = await c.req.parseBody().catch(() => undefined);
+    const done = body === undefined
+      ? "malformed"
+      : await deps.release.record(c.get("user"), siteId, site.name, body).catch((e: unknown) => {
+          deps.warn("deployment_failed", { severity: "ERROR", siteId, message: messageOf(e) });
+          return "unknown" as const;
+        });
+    const sha = body === undefined || done === "invalid_sha" || done === "malformed" ? undefined : returnSha(body);
+    return c.redirect(`/sites/${encodeURIComponent(siteId)}/release?${sha === undefined ? "" : `sha=${sha}&`}done=${done}`, 303);
+  });
+
   app.notFound((c) => page(c, notFoundPage(), 404));
   app.onError((e, c) => {
     deps.warn("web_error", { severity: "ERROR", path: c.req.path, message: e.message });
@@ -359,6 +400,25 @@ export function createApp(deps: AppDeps): Hono<Env> {
 }
 
 // ---- 入口 ----
+
+const USERS_TTL_MS = 60_000;
+/** 成功した対応表だけを 60 秒覚える。1 回の記録の DM が何通も対応表に落ちても、同じ設定を重ねて読まないため（失敗は覚えずに投げる） */
+export function cachedUsers(load: () => Promise<Readonly<Record<string, string>>>, now: () => number = Date.now): () => Promise<Readonly<Record<string, string>>> {
+  let cached: Readonly<{ at: number; users: Promise<Readonly<Record<string, string>>> }> | undefined;
+  return () => {
+    if (cached !== undefined && now() - cached.at < USERS_TTL_MS) return cached.users;
+    const users = load();
+    const entry = { at: now(), users };
+    cached = entry;
+    users.catch(() => {
+      if (cached === entry) cached = undefined;
+    });
+    return users;
+  };
+}
+
+/** 記録の後の投稿と DM を打ち切るまでの時間。Cloud Run の要求の時間の上限（既定 300 秒）に、記録までの読み書きと合わせて収める */
+const POST_COMMIT_TIMEOUT_MS = 120_000;
 
 /** Cloud Run は JSON 1 行の severity を重大度として読む */
 const jsonLog: Warn = (event, fields) => {
@@ -387,7 +447,8 @@ async function main(): Promise<void> {
   const project = await new GoogleAuth().getProjectId().catch((e: unknown) => fail(`GCP のプロジェクトを決められません: ${e instanceof Error ? e.message : String(e)}`));
   const db = new Firestore({ projectId: project });
   const storage = new Storage({ projectId: project });
-  const sites = cachedSites(() => loadActiveSites(storage.bucket(`${project}-config`)), jsonLog);
+  const configBucket = storage.bucket(`${project}-config`);
+  const sites = cachedSites(() => loadActiveSites(configBucket), jsonLog);
   const artifacts = storage.bucket(`${project}-artifacts`);
   const approvals: ApprovalDeps = {
     db,
@@ -405,6 +466,14 @@ async function main(): Promise<void> {
     warn: jsonLog,
     decide: (by, input) => decide(approvals, by, input),
     decideBatch: (by, inputs) => decideBatch(approvals, by, inputs),
+    release: releasePort({
+      db,
+      now: () => new Date(),
+      newAuditId: randomUUID,
+      notifier: notifierFromEnv(process.env, { log: jsonLog, loadUsers: cachedUsers(() => loadActiveBundle(configBucket).then((b) => b.mattermostUsers)) }),
+      log: jsonLog,
+      postCommitTimeoutMs: POST_COMMIT_TIMEOUT_MS,
+    }),
     scheme: "https",
   });
   const server = serve({ fetch: app.fetch, port: port.data }, (info) => console.log(`listening on ${info.port}`));

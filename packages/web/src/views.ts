@@ -5,11 +5,12 @@ import {
 } from "@vg/shared/models";
 import { COMMENT_MAX_CODE_POINTS, decisionTargetKey, latestDecisions, touchesBaseline, WAIVABLE_RUN_KINDS, WAIVABLE_RUN_STATES, type BaselineKeptReason } from "@vg/shared/approvals";
 import { isCandidateSelector } from "@vg/shared/manifest";
+import { resultState } from "@vg/shared/release";
 import { countable } from "@vg/shared/store";
 import { html } from "hono/html";
 import { expiresAtOf, type ApprovalRow, type BucketName, type ResultRow, type ResultView, type RunPage, type RunRow, type ShardView } from "./data.ts";
 
-type Html = ReturnType<typeof html>;
+export type Html = ReturnType<typeof html>;
 
 // ---- 文言 ----
 
@@ -169,7 +170,7 @@ const STATUS_TEXT = {
 // ---- 表示の部品 ----
 
 const jst = new Intl.DateTimeFormat("ja-JP", { timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
-const when = (t: Timestamp | undefined): string => (t === undefined ? "—" : jst.format(t.toDate()));
+export const when = (t: Timestamp | undefined): string => (t === undefined ? "—" : jst.format(t.toDate()));
 
 /** 区切りが空・`.`・`..` のパスは出さない（ブラウザがパスを正規化して、別のバケットの URL にしないため） */
 export const fileUrl = (bucket: BucketName, path: string): string | undefined => {
@@ -186,14 +187,15 @@ const isHttpUrl = (url: string): boolean => {
 const pageUrl = (r: ResultView): Html =>
   r.status !== "missing" && isHttpUrl(r.url) ? html`<a class="url" href="${r.url}" target="_blank" rel="noopener noreferrer">${r.url}</a>` : html`<span class="url">${r.url}</span>`;
 
-const siteName = (sites: readonly SiteConfig[] | undefined, id: string): string => sites?.find((s) => s.id === id)?.name ?? id;
+export const siteName = (sites: readonly SiteConfig[] | undefined, id: string): string => sites?.find((s) => s.id === id)?.name ?? id;
 const roleLabel = (sites: readonly SiteConfig[] | undefined, r: Pick<ResultView, "siteId" | "role">): string =>
   r.role === "anon" ? "ログインなし" : (sites?.find((s) => s.id === r.siteId)?.roles.find((x) => x.id === r.role)?.label ?? r.role);
 
-const runPath = (runId: string): string => `/runs/${encodeURIComponent(runId)}`;
+export const releasePath = (siteId: string): string => `/sites/${encodeURIComponent(siteId)}/release`;
+export const runPath = (runId: string): string => `/runs/${encodeURIComponent(runId)}`;
 const resultPath = (runId: string, resultId: string): string => `${runPath(runId)}/results/${encodeURIComponent(resultId)}`;
 
-function layout(title: string, body: Html, opts: Readonly<{ script?: boolean }> = {}): Html {
+export function layout(title: string, body: Html, opts: Readonly<{ script?: boolean }> = {}): Html {
   return html`<!doctype html>
 <html lang="ja">
 <head>
@@ -240,14 +242,8 @@ export const isDone = (r: RunRow): boolean => r.run.state === "finalized" || r.r
 export type LatestDecisions = ReadonlyMap<string, ApprovalRow>;
 const latestFor = (latest: LatestDecisions, scope: ApprovalScope, resultId: string): ApprovalRow | undefined => latest.get(decisionTargetKey({ scope, resultId }));
 
-/**
- * 片付いたとするのは、見た目は最新の判断が承認、注意ありは承認か確認不要のときだけ。差し戻しを確認待ちに残すのは、
- * 通知の持ち越し（最新の見た目の判断が承認でないもの）と本番デプロイの判定（差し戻しは残っている）と同じ数え方にするため
- */
-const settled = (latest: LatestDecisions, scope: "visual" | "health", resultId: string): boolean => {
-  const d = latestFor(latest, scope, resultId)?.decision;
-  return scope === "visual" ? d === "approve" : d === "approve" || d === "waive";
-};
+// 本番デプロイの判定と同じ関数で数えるのは、画面の確認待ちと判定の未完了が食い違わないようにするため
+const settled = (latest: LatestDecisions, scope: "visual" | "health", resultId: string): boolean => resultState(latest, scope, resultId) === "settled";
 
 /** 確認待ちは、needsDecision の visual と health のうち、そのサイトの結果で、入っている scope のどれかが片付いていないものの数（重複を除く） */
 export const pendingFor = (siteId: string, needs: Readonly<{ visual: readonly string[]; health: readonly string[] }>, latest: LatestDecisions): number =>
@@ -292,6 +288,13 @@ function statusLine(s: SiteStatus): Html {
   }
 }
 
+/** 本番デプロイの判定は業務システム（kind: app）だけ。設定を読めなければ、どのサイトが対象か分からないので出さない */
+function releaseSitesBlock(sites: readonly SiteConfig[] | undefined): Html | string {
+  const apps = (sites ?? []).filter((s) => s.kind === "app");
+  return apps.length === 0 ? "" : html`<h2>本番デプロイの判定</h2>
+<ul class="sites">${apps.map((s) => html`<li><a href="${releasePath(s.id)}">${s.name}</a></li>`)}</ul>`;
+}
+
 /** status が undefined のサイトは、毎日の見守りの run を読めなかった */
 export function topPage(input: Readonly<{ sites: readonly SiteConfig[] | undefined; statuses: readonly Readonly<{ siteId: string; status: SiteStatus | undefined }>[]; recent: readonly RunRow[] }>): Html {
   return layout("トップ", html`<h1>サイトごとの最新の状態</h1>
@@ -299,6 +302,7 @@ ${input.sites === undefined ? html`<p class="warn">サイト設定を読めま�
 <ul class="sites">
 ${input.statuses.map((s) => html`<li><strong>${siteName(input.sites, s.siteId)}</strong>：${s.status === undefined ? html`<span class="warn">状態を読めませんでした</span>` : statusLine(s.status)}</li>`)}
 </ul>
+${releaseSitesBlock(input.sites)}
 <h2>最近のチェック</h2>
 <table>
 <thead><tr><th>開始</th><th>種類</th><th>サイト</th><th>環境</th><th>状態</th><th>起動した人</th></tr></thead>
@@ -457,7 +461,8 @@ export function runPage(input: Readonly<{
   const runDecisionBlock = runDecisions.length === 0 && !runWaivable(run)
     ? ""
     : html`<section><h2 id="h-run">実行全体の確認不要</h2>${runDecisions.length === 0 ? "" : html`<ul class="decisions">${runDecisions.map((a) => decisionLine(a, undefined))}</ul>`}
-${runWaivable(run) ? decisionForm(page.id, { scope: "run" }, latest.get(decisionTargetKey({ scope: "run" }))?.auditId, ["waive"], "h-run") : ""}</section>`;
+${runWaivable(run) ? html`${run.kind === "release-after" ? html`<p class="note">例：C（直した版）のチェックで直ったことを確かめたので、C で修正済み</p>
+` : ""}${decisionForm(page.id, { scope: "run" }, latest.get(decisionTargetKey({ scope: "run" }))?.auditId, ["waive"], "h-run")}` : ""}</section>`;
   const needsVisual = new Set(summary?.needsDecision.visual ?? []);
   const pickable: Pickable = (row) => {
     const expiresAt = expiresAtOf(summary, row.result.siteId);

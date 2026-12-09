@@ -223,12 +223,15 @@ const generationNameSchema = z.string().regex(/^[A-Za-z0-9_-]+$/);
 // capture の vg-ops と同じ形で検証する（片方だけが受け付ける世代を作らないため）
 const bundleSchema = z.object({ sites: z.array(siteSchema), mattermostUsers: z.record(z.string(), z.string()) });
 
-export async function loadActiveSites(bucket: ConfigBucket): Promise<readonly SiteConfig[]> {
+/** 今の世代の設定（サイトと、Mattermost の対応表） */
+export async function loadActiveBundle(bucket: ConfigBucket): Promise<z.output<typeof bundleSchema>> {
   const [active] = await bucket.file(CONFIG_ACTIVE_PATH).download();
   const name = generationNameSchema.parse(active.toString("utf8").trim());
   const [bytes] = await bucket.file(configGenerationPath(name)).download();
-  return bundleSchema.parse(JSON.parse(bytes.toString("utf8"))).sites;
+  return bundleSchema.parse(JSON.parse(bytes.toString("utf8")));
 }
+
+export const loadActiveSites = async (bucket: ConfigBucket): Promise<readonly SiteConfig[]> => (await loadActiveBundle(bucket)).sites;
 
 const SITES_TTL_MS = 60_000;
 

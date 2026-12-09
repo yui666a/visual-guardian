@@ -4,7 +4,7 @@ import { describe, test } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import type { Firestore } from "@google-cloud/firestore";
 import { emulatorTest } from "../../shared/test/emulator.ts";
-import { cachedSites, firestoreData, gcsBlobs, loadActiveSites, streamBlobs, type ConfigBucket, type StorageLike, type Warn } from "../src/data.ts";
+import { cachedSites, firestoreData, gcsBlobs, loadActiveBundle, loadActiveSites, streamBlobs, type ConfigBucket, type StorageLike, type Warn } from "../src/data.ts";
 import { approvalDoc, LATER, resultDoc, rid, runDoc, shardDoc, site, siteInput, summaryDoc, T0, T1 } from "./fixtures.ts";
 
 const warnings = () => {
@@ -61,6 +61,11 @@ describe("loadActiveSites", () => {
     const b = bucket({ "sites/active": "g-1\n", "sites/g-1.json": JSON.stringify({ sites: [siteInput], mattermostUsers: {} }) });
     assert.deepEqual(await loadActiveSites(b), [site]);
     assert.deepEqual(b.read, ["sites/active", "sites/g-1.json"]);
+  });
+
+  test("loadActiveBundle は、同じ世代のサイト設定と Mattermost の対応表を返す", async () => {
+    const b = bucket({ "sites/active": "g-1", "sites/g-1.json": JSON.stringify({ sites: [siteInput], mattermostUsers: { "dev@example.com": "u1" } }) });
+    assert.deepEqual(await loadActiveBundle(b), { sites: [site], mattermostUsers: { "dev@example.com": "u1" } });
   });
 
   test("世代の名前が英数字・_・- でなければ、その名前でパスを組み立てずに失敗する", async () => {

@@ -110,7 +110,7 @@ export async function defaultSha(db: Firestore, siteId: string): Promise<string 
 
 // ---- 判定の画面に出すもの ----
 
-export type ProgressRow = Readonly<{ runId: string; state: RunState; decided: number; total: number; waived: boolean }>;
+export type ProgressRow = Readonly<{ runId: string; state: RunState; startedAt: Timestamp; decided: number; total: number; waived: boolean }>;
 export type ReleaseView = Readonly<{
   latest: LatestRecord | undefined;
   /** 渡された SHA を正規化できなかった（判定しない） */
@@ -121,6 +121,8 @@ export type ReleaseView = Readonly<{
   status: ReleaseStatus | undefined;
   /** 対象の SHA の「後」（拒否を除く）の新しい順 */
   progress: readonly ProgressRow[];
+  /** 判定で読んだ run の開始時刻（未完了の行に、どのチェックかを時刻で出すため） */
+  startedAt: ReadonlyMap<string, Timestamp>;
 }>;
 
 /** rawSha は画面の ?sha= の値。空か無ければ既定の SHA を使い、正規化できなければ判定しない */
@@ -129,7 +131,7 @@ export async function releaseView(db: Firestore, siteId: string, rawSha: string 
   const invalidSha = rawSha !== undefined && rawSha !== "" && given === undefined;
   const target = invalidSha ? undefined : (given ?? (await defaultSha(db, siteId)));
   const read = await readReleaseDocs(db, siteId, target);
-  if (read.latest === undefined || target === undefined) return { latest: read.latest, invalidSha, sha: target, status: undefined, progress: [] };
+  if (read.latest === undefined || target === undefined) return { latest: read.latest, invalidSha, sha: target, status: undefined, progress: [], startedAt: new Map() };
   const status = releaseStatus(siteId, target, read.docs, now);
   const progress = [...read.docs.runs]
     .filter(([, r]) => r.releaseId === target && r.state !== "rejected")
@@ -140,12 +142,14 @@ export async function releaseView(db: Firestore, siteId: string, rawSha: string 
       return {
         runId,
         state: r.state,
+        startedAt: r.startedAt as Timestamp,
         decided: visual.filter((id) => resultState(latest, "visual", id) === "settled").length,
         total: visual.length,
         waived: latest.get(decisionTargetKey({ scope: "run" }))?.decision === "waive",
       };
     });
-  return { latest: read.latest, invalidSha, sha: target, status, progress };
+  const startedAt = new Map([...read.docs.runs].map(([id, r]) => [id, r.startedAt as Timestamp]));
+  return { latest: read.latest, invalidSha, sha: target, status, progress, startedAt };
 }
 
 // ---- 「本番に出した」の入力（レーン仕様 3.1） ----
@@ -187,10 +191,14 @@ export type DeployDeps = Readonly<{
   /** コミットの後の処理（監査ログ・投稿・DM）を打ち切るまでの時間 */
   postCommitTimeoutMs: number;
 }>;
-export type RecordOutcome = "recorded" | "recorded_initial" | "reason_required" | "stale" | "initial_exists" | "key_conflict";
+/** recorded_reason_dropped は、画面を描いた後に判定が完了に変わり、書いた迂回の理由を記録も投稿もしなかったとき */
+export type RecordOutcome = "recorded" | "recorded_reason_dropped" | "recorded_initial" | "reason_required" | "stale" | "initial_exists" | "key_conflict";
 
-const sameRecord = (doc: DeploymentDoc, siteId: string, sha: string): RecordOutcome =>
-  doc.siteId === siteId && doc.sha === sha ? (doc.initial === true ? "recorded_initial" : "recorded") : "key_conflict";
+/** 二度押しの 2 本目にも、1 本目と同じく理由を記録しなかったことを返す（後の応答の画面が出るため） */
+const sameRecord = (doc: DeploymentDoc, siteId: string, input: DeploymentInput): RecordOutcome =>
+  doc.siteId !== siteId || doc.sha !== input.sha
+    ? "key_conflict"
+    : doc.initial === true ? "recorded_initial" : doc.bypassReason === undefined && input.reason !== undefined ? "recorded_reason_dropped" : "recorded";
 
 /** 記録の処理（コミットまで）の例外は投げたまま返す。コミットの後の失敗は記録を取り消さずにログだけを出す */
 export async function recordDeployment(deps: DeployDeps, by: Decider, siteId: string, siteName: string, input: DeploymentInput): Promise<RecordOutcome> {
@@ -199,10 +207,10 @@ export async function recordDeployment(deps: DeployDeps, by: Decider, siteId: st
   const id = deploymentId(siteId, input.key);
   const ref = db.collection("deployments").doc(id);
   const first = await ref.get();
-  if (first.exists) return sameRecord(deploymentDocSchema.parse(first.data()), siteId, input.sha);
+  if (first.exists) return sameRecord(deploymentDocSchema.parse(first.data()), siteId, input);
 
   const read = await readReleaseDocs(db, siteId, input.sha, input.key);
-  if (read.existing !== undefined) return sameRecord(read.existing, siteId, input.sha);
+  if (read.existing !== undefined) return sameRecord(read.existing, siteId, input);
   const guardId = read.latest?.id;
   if (guardId !== input.expected) return input.expected === undefined ? "initial_exists" : "stale";
   const initial = guardId === undefined;
@@ -212,7 +220,7 @@ export async function recordDeployment(deps: DeployDeps, by: Decider, siteId: st
   const guardRef = db.collection("deploymentGuards").doc(siteId);
   const written = await db.runTransaction(async (tx: Transaction) => {
     const again = await tx.get(ref);
-    if (again.exists) return { kind: "done" as const, outcome: sameRecord(deploymentDocSchema.parse(again.data()), siteId, input.sha) };
+    if (again.exists) return { kind: "done" as const, outcome: sameRecord(deploymentDocSchema.parse(again.data()), siteId, input) };
     const g = await tx.get(guardRef);
     const now = g.exists ? guardSchema.parse(g.data()).latestDeploymentId : undefined;
     if (now !== guardId) return { kind: "done" as const, outcome: initial ? ("initial_exists" as const) : ("stale" as const) };
@@ -238,7 +246,7 @@ export async function recordDeployment(deps: DeployDeps, by: Decider, siteId: st
   const timedOut = await Promise.race([after.then(() => false), sleep(deps.postCommitTimeoutMs, true, { signal: timer.signal })]);
   timer.abort();
   if (timedOut) safeLog(deps.log, "post_commit_timeout", { severity: "WARNING", deploymentId: id });
-  return initial ? "recorded_initial" : "recorded";
+  return initial ? "recorded_initial" : !bypass && input.reason !== undefined ? "recorded_reason_dropped" : "recorded";
 }
 
 /** log そのものの例外で、コミット済みの記録を失敗に見せない */
@@ -364,3 +372,19 @@ export function invalidatedBefores(
     return [{ runId, triggeredBy: b.triggeredBy }];
   });
 }
+
+// ---- 画面の口 ----
+
+export type ReleasePort = Readonly<{
+  view(siteId: string, rawSha: string | undefined): Promise<ReleaseView>;
+  /** 本文の検証から記録まで。記録の処理の例外は投げたまま返す（呼ぶ側が unknown にする） */
+  record(by: Decider, siteId: string, siteName: string, body: Readonly<Record<string, unknown>>): Promise<RecordOutcome | FormError>;
+}>;
+
+export const releasePort = (deps: DeployDeps): ReleasePort => ({
+  view: (siteId, rawSha) => releaseView(deps.db, siteId, rawSha, deps.now()),
+  record: async (by, siteId, siteName, body) => {
+    const parsed = parseDeploymentForm(body, siteId);
+    return Result.isFailure(parsed) ? parsed.error : recordDeployment(deps, by, siteId, siteName, parsed.value);
+  },
+});
