@@ -598,3 +598,70 @@ scripts/deploy.sh --unlock
 3. `scripts/deploy.sh`（自分の `update-before` の一覧で止まるので、一覧が自分の更新前だけであることを確かめて `--force`）
 4. 本番の「更新後を撮って比べる」
 5. 全体のずれを確かめて一括承認します
+
+## 5. 閾値を比べ直す（`vg rediff`）
+
+試験運用で閾値（`pixelThreshold`・`shiftTolerancePx`・`dilatePx`・`minRegionPx`）を決めるときに、運用チームが手元で使います。保存済みの画像を撮り直さずに別の閾値で比べ直し、判定が変わるページを端末に出します。Firestore にも GCS にも書き込みません。設計は計画 9 章にあります。
+
+### 準備（端末ごとに 1 回）
+
+1 章のコマンドのうち `node`・`pnpm`・`gcloud` を用意し、リポジトリを手元に取ります。
+
+1. リポジトリのルートで `pnpm install --frozen-lockfile`
+2. `gcloud auth application-default login`（rediff が使う認証）と `gcloud auth login`（画像を手元に取る `gcloud storage cp` が使う認証）
+
+rediff は、ADC や手元のシェルの環境変数 `GOOGLE_CLOUD_QUOTA_PROJECT` に入っているクォータプロジェクトではなく、`--project` のプロジェクトをクォータプロジェクトにして読みます（ADC のファイルもシェルの環境変数も書き換えません）。そのため、運用チームのグループに Service Usage Consumer（`roles/serviceusage.serviceUsageConsumer`）が要ります。データの読み取りに使うのは、運用チームのグループの `roles/datastore.viewer` と `roles/storage.objectViewer` です。
+
+### 使い方
+
+```sh
+pnpm vg rediff --project vg-example-123456 --run <runId> --site <siteId> --min-region-px 600 --shift-tolerance 2
+```
+
+- `<runId>` は、結果画面の URL の `/runs/<runId>` です。集計の終わった run（見出しの 3 つ目が `finalized` か `notified`）を使います。途中の run や失敗した run は、結果が一部しか無いので件数が欠けます。
+- `--site` を省くと、run の全サイトを比べ直します。1 ページずつ画像を読んで比べるので、`keepAllImages` のサイトを全部比べ直すと時間がかかります。調整するサイトに絞ってください。1 ページにつき画像を 2 枚、GCS から手元に読みます。100 件比べ直すごとに標準エラーに進み具合を出し、結果は最後にまとめて標準出力に出します。何も書き込まないので、途中で止めてやり直してかまいません。
+- 付けなかった閾値は、その run を取り込んだときの設定の値を使います。今の `config/sites` は読みません。閾値を何も付けなければ、取り込みと同じ判定になります（判定が変わるページは 0 件）。
+- 閾値の範囲はサイト設定のスキーマと同じです。外れていれば、画像を読む前に終了コード 2 で止まります。
+- `--shift-tolerance` は、差のある画素ごとに周りの (2N+1)² 画素を調べるので、大きくするほど時間が急に延びます。1 ずつ上げて試してください。
+
+### 出力の読み方
+
+```
+run daily-20261201-1（daily・prod・notified）
+サイト s1: pixelThreshold=0.1 shiftTolerancePx=2（設定 1） dilatePx=8 minRegionPx=600（設定 400）
+  changed → unchanged  https://s1.example.com/a  anon desktop  /runs/daily-20261201-1/results/s1_prod_anon_desktop_<pageKey>
+  unchanged → changed  https://s1.example.com/b  anon mobile  /runs/daily-20261201-1/results/s1_prod_anon_mobile_<pageKey>
+      領域 3 件: 120x40+0+880, 30x20+200+1500, 25x25+10+10
+      比較元 gs://vg-example-123456-baselines/s1/prod/anon/mobile/<pageKey>/v1.png
+      今回   gs://vg-example-123456-artifacts/public/runs/daily-20261201-1/<実行 ID>/s1/prod/anon/mobile/<pageKey>/shot.png
+  比べ直した 120 件: changed → unchanged 5 件、unchanged → changed 1 件、変わらない 114 件
+  比べ直せなかった 80 件: 撮影画像を残していない unchanged 78 件、artifacts の画像が無い 2 件
+```
+
+- 上書きした閾値には、`（設定 …）` で取り込んだときの値を添えます。
+- `changed → unchanged` は、その閾値なら変化として出なくなるページです。誤報だったものが消え、本物の変化が消えていないかを確かめます。
+- `unchanged → changed` は、その閾値なら変化として出るページです。`領域 N 件` の N は領域の総数で、そのうち大きい順に 3 つまでを `幅x高さ+x+y`（画像の左上が原点）で出します。
+- 行末のパスを結果画面のオリジン（`https://<画面のホスト>`）の後ろに付けると、そのページの結果を開けます。判定が変わったページだけを 1 行ずつ出し、変わらないページは件数だけを出します。
+- `unchanged → changed` のページは、取り込みでは「異常なし」だったので、結果画面には今回の画像しか出ません。`比較元` と `今回` の画像を `gcloud storage cp <gs:// の場所> <ページごとのフォルダ>/` で手元に取り（ファイル名が `shot.png`・`v1.png` などで重なるので、ページごとにフォルダを分けます）、領域の座標の場所を見比べて、本物の変化か誤報かを確かめます。
+- 比べ直したのは、取り込みで比べた「変化あり」と「異常なし」だけです。「新しいページ」「見つからなくなったページ」「確認できなかった」「撮影済み」は対象外です。
+
+比べ直せなかったページは、止めずに理由ごとに数えます。
+
+| 理由 | 意味 |
+|---|---|
+| 撮影画像を残していない unchanged | `keepAllImages` でないサイトの「異常なし」。画像を残していないので比べ直せない |
+| 「前」と比べた unchanged | リリース前チェック・更新前後チェックの「後」の「異常なし」。比べ直しの対象外 |
+| artifacts の画像が無い | 保存期間（public 90 日、confidential 30 日）を過ぎた |
+| 基準画像の古い版が無い | 取り込みの後に承認で基準画像が替わり、古い版が消えた |
+| 上限を超えるかデコードできない画像 | 画像の大きさの上限を超えるか、壊れている |
+| 結果の文書の形が崩れている | 結果の文書に必要な欄が無い |
+
+### 終了コード
+
+| 終了コード | 意味 |
+|---|---|
+| 0 | 比べ直し終えた（判定が変わったかどうかによらない） |
+| 1 | 止まった（run が無い、`--site` が run に無い、run の設定の閾値を読めない、Firestore の読み取りの失敗、GCS の読み取りの失敗（画像が無い 404 を除く））。`止まりました:` の後に理由を出す |
+| 2 | 使い方の誤り（引数の誤り、範囲外の閾値） |
+
+GCS の読み取りが権限で失敗したとき（403）は、保存期間切れと区別するため、数えずに 1 で止まります。Firestore か GCS の権限の拒否（`PERMISSION_DENIED`・403）や、あるはずの run で `run … がありません` が出たときは、`--project` の値、ADC のアカウント（`gcloud auth application-default login` で選んだもの）、運用チームのグループの権限（準備の段落）を確かめます。

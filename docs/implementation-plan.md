@@ -48,7 +48,8 @@ visual-guardian/
 │  │  ├─ src/secrets.ts         # シークレットの読み込みと vg-origin の検証（§6）
 │  │  ├─ src/shoot.ts           # URL 収集、ログイン、安定化、撮影、記録（capture バケットにだけ書く。Firestore には触れない）
 │  │  ├─ src/notify.ts          # Mattermost（fetch + FormData）
-│  │  ├─ src/ops.ts             # 運用チームが手元で使うコマンド（rediff、config）
+│  │  ├─ src/rediff.ts          # 保存済みの画像を別の閾値で比べ直す（vg rediff。運用チームが手元で使う）
+│  │  ├─ src/poc/cli.ts         # pnpm vg の入口（PoC の run・adopt と、運用チームが手元で使う config・rediff）
 │  │  └─ test/fixture/*, test/*.test.ts
 │  └─ web/
 │     ├─ Dockerfile             # node:24-slim
@@ -656,7 +657,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
   | WAF に止められた | 8 章の顧客への質問に回す |
   | ページが長すぎる（`too_tall`・`too_large`） | スマホは `threshold.maxHeightPx` を上げる（画面幅 × 高さが `MAX_PIXELS` までで、スキーマが止める）。PC とタブレットは既定でほぼ画素数の上限に達しているので、`exclude` や `ignore` の `mode: remove` で外す |
 
-- **閾値の調整**: `vg rediff --run <id> --min-region-px 600 --shift-tolerance 2` のように、保存済みの画像を撮り直さずに比べ直します。`keepAllImages` で「異常なし」の画像も残っているので、閾値を厳しくした場合も試せます。誤報と見逃しの件数を比べて値を決め、YAML の PR で反映します。
+- **閾値の調整**: `pnpm vg rediff --project <p> --run <id> --site <siteId> --min-region-px 600 --shift-tolerance 2` のように、保存済みの画像を撮り直さずに比べ直します。`keepAllImages` で「異常なし」の画像も残っているので、閾値を厳しくした場合も試せます。誤報と見逃しの件数を比べて値を決め、YAML の PR で反映します。
 - **終了条件**
   - 直近 7 日間の誤報が、全サイト合わせて 2 件以下
   - 表示が安定しないページが、全体の 2% 未満
@@ -866,11 +867,13 @@ GitHub Actions での実行方法は次のとおりです。
 
 ## 9. 運用チームが手元で使うコマンド
 
-`packages/capture/src/ops.ts` にあります。撮影の起動と本番デプロイの判定・記録は、画面から行います（CLI は作りません）。
+`pnpm vg`（`packages/capture/src/poc/cli.ts`）が入口です。比べ直しの本体は `packages/capture/src/rediff.ts` にあります。撮影の起動と本番デプロイの判定・記録は、画面から行います（CLI は作りません）。
 
 ```
-vg rediff --run <runId> [--min-region-px N] [--shift-tolerance N] [--dilate N] [--pixel-threshold X]
-    保存済みの画像で比べ直す。何も書き込まない。運用チームの権限で動く。
+pnpm vg rediff --project <projectId> --run <runId> [--site <siteId>] [--min-region-px N] [--shift-tolerance N] [--dilate N] [--pixel-threshold X]
+    保存済みの画像で比べ直す。何も書き込まない。運用チームの権限（手元の ADC）で動く。
+    付けなかった閾値は、その run を取り込んだときの設定（configSnapshot）の値を使い、比較と画像の検証は取り込みと同じ関数を使う。
+    上書きしなければ、取り込みと同じ判定になる。使い方は runbook 5 章
 vg config check | vg config build --out sites.json    # ci.yml と scripts/deploy.sh が使う
 ```
 

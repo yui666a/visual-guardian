@@ -31,7 +31,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 テスト用の共通部品（Firestore emulator の接続を作る `packages/shared/test/emulator.ts`）は、ほかのパッケージのテストから相対パスで import してよい。`exports` に出すと、本番のコードからも import できてしまうためである。
 
 - `packages/shared`：撮影ジョブ・取り込み・画面で共通に使うもの
-- `packages/capture`：ブラウザを動かす撮影と、その出力の取り込み（`ingest.ts`。ブラウザは使わず Firestore と GCS を読み書きする）。`src/poc/` は POC のコマンド（`pnpm vg`）だけが使うもの
+- `packages/capture`：ブラウザを動かす撮影と、その出力の取り込み（`ingest.ts`。ブラウザは使わず Firestore と GCS を読み書きする）。`src/poc/` は POC のコマンド（`pnpm vg`）が使うもので、`poc/cli.ts` は v1 で運用チームが手元で使うコマンド（`vg config`・`vg rediff`）の入口も兼ねる
 - `packages/web`：画面
 - ルートの `scripts/`：デプロイ担当が手元で使う道具（`deploy.sh`・`build-base.sh` と、それが呼ぶ `deploy-firestore.ts`）。テストは `scripts/test/` に置く。パッケージではないので、道具は実行時に `@vg/shared` を import しない（型と、テストでの値の照合だけに使う）。パッケージの中の道具（計測など）は `packages/<名前>/scripts/` に置く
 
@@ -55,6 +55,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `capture/src/browser.ts` | ブラウザの起動と、書き込みの通信を止める設定。撮影の引数の型（`ShootSite`） | ブラウザ |
 | `capture/src/shoot.ts` | 1 ページずつ開いて安定するまで撮る | ブラウザ |
 | `capture/src/ingest.ts` | 撮影の出力の取り込み（vg-ingest の 1 つの task。manifest の検証、比較、results と shards の作成、artifacts への写し、通知用の切り出し画像） | Firestore、GCS |
+| `capture/src/rediff.ts` | `vg rediff`。保存済みの画像を、run を取り込んだときの閾値に上書きを重ねて比べ直し、判定が変わるページを数える（何も書き込まない） | Firestore と GCS を読む、標準出力・標準エラー |
 | `capture/src/poc/judge.ts` | ページの結果、見つからなくなったページ、採用で行うことの判定 | 無し |
 | `capture/src/poc/result.ts` | ページの結果と run の結果の型、結果の並び | 無し |
 | `capture/src/poc/run-id.ts` | `runId`（日本時間の `YYYYMMDD-HHmmss`）の型、組み立て、文字列の検査 | 無し |
@@ -64,7 +65,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `capture/src/poc/store.ts` | `data/` の置き場所、基準画像、採用（adopt） | ファイルを読み書きする |
 | `capture/src/poc/report.ts` | 結果の画面（`report.html`）の組み立て | 無し |
 | `capture/src/poc/notify.ts` | 通知の文と終了コード、Mattermost への投稿 | 通信する、標準出力 |
-| `capture/src/poc/cli.ts` | コマンドの入口（`run`・`adopt`・`config check`・`config build`） | ファイルを読み書きする、ブラウザ、通信する、標準出力 |
+| `capture/src/poc/cli.ts` | コマンドの入口（`run`・`adopt`・`config check`・`config build`・`rediff`） | ファイルを読み書きする、ブラウザ、通信する、Firestore と GCS を読む、標準出力・標準エラー |
 | `stub/stub.js` | 最初の構築で Cloud Run の Job と service を作るためのスタブ（イメージだけで使う） | 通信を受ける、標準出力 |
 | `web/src/app.ts` | 画面の入口（IAP の検証の後に、トップ・チェック結果・比較の画面と画像の中継を返す。状態を変える要求の `Origin` の検査と、判断の記録・一括承認の受け口。`--self-check`） | 通信を受ける、Firestore、GCS、標準出力 |
 | `web/src/iap.ts` | IAP の JWT の検証と、公開鍵の取得・キャッシュ | 通信する |
