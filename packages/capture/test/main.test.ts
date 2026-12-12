@@ -31,6 +31,15 @@ test("ingest の位置引数が runId と execId の 2 つでなければ、GCP 
   }
 });
 
+test("ingest は GCP のクライアントを作った後、取り込みの依存を組み立てて環境変数の検証まで進む", () => {
+  const { CLOUD_RUN_TASK_INDEX: _t, CLOUD_RUN_EXECUTION: _e, ...rest } = process.env;
+  const r = run(["ingest", "r", "e"], { ...rest, GOOGLE_CLOUD_PROJECT: "vg-test", GOOGLE_APPLICATION_CREDENTIALS: "/nonexistent" });
+  assert.doesNotMatch(r.stderr, /ReferenceError/);
+  assert.match(r.stdout, /"event":"ingest_bad_input"/);
+  assert.match(r.stdout, /taskIndex/);
+  assert.equal(r.status, 1);
+});
+
 test("取り込みの依存は、capture・artifacts・baselines をそれぞれの用途のバケットから作る", async () => {
   const opened: string[] = [];
   const bucket = (purpose: "capture" | "artifacts" | "baselines") => {

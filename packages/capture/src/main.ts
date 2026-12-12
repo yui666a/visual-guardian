@@ -522,32 +522,6 @@ export const captureLog: JobLog = (event, fields = {}) => {
   process.stdout.write(`${JSON.stringify({ severity, ...(redact(rest) as object), message: event, event })}\n`);
 };
 
-if (import.meta.main) {
-  const [mode, ...rest] = process.argv.slice(2);
-  if (mode === "--self-check") await selfCheck();
-  else if (mode === "capture") await capture(rest);
-  else if (mode === "ingest") process.exitCode = await ingest(rest);
-  else {
-    const parsed = parseModeArgs(mode ?? "", rest);
-    if (Result.isFailure(parsed)) {
-      console.error(mode !== undefined && MODES.has(mode) ? `${parsed.error}\n${USAGE}` : USAGE);
-      process.exitCode = 2;
-    } else {
-      // 組み立ての失敗も mode_failed で出すのは、Workflows の失敗を受けた運用チームが同じ event で理由を探せるようにするため
-      const ctx = await realContext().catch((e: unknown) => {
-        jsonLog("mode_failed", { severity: "ERROR", mode, error: messageOf(e) });
-        return undefined;
-      });
-      if (ctx === undefined) process.exitCode = 1;
-      else {
-        process.exitCode = await runMode(ctx, parsed.value);
-        // 閉じる失敗で終了コードを変えないのは、モードの結果（Firestore に書き終えたこと）を Workflows に誤って失敗と見せないため
-        await ctx.close().catch((e: unknown) => jsonLog("close_failed", { severity: "WARNING", error: messageOf(e) }));
-      }
-    }
-  }
-}
-
 /** 取り込みの依存。用途とバケットの対応をテストで確かめられるよう、バケットを引数で受ける */
 export const ingestDeps = (db: Firestore, bucket: (purpose: "capture" | "artifacts" | "baselines") => GcsBucketLike & ArtifactsGcsBucket): IngestDeps => ({
   db,
@@ -645,5 +619,32 @@ async function capture([runId, execId, generation]: string[]): Promise<void> {
   } catch (e) {
     console.log(JSON.stringify({ severity: "ERROR", message: firstLine(e), event: "capture_failed" }));
     process.exitCode = 1;
+  }
+}
+
+// 末尾に置くのは、途中に置くと、この中で後ろの const を参照して初期化前の ReferenceError になるため
+if (import.meta.main) {
+  const [mode, ...rest] = process.argv.slice(2);
+  if (mode === "--self-check") await selfCheck();
+  else if (mode === "capture") await capture(rest);
+  else if (mode === "ingest") process.exitCode = await ingest(rest);
+  else {
+    const parsed = parseModeArgs(mode ?? "", rest);
+    if (Result.isFailure(parsed)) {
+      console.error(mode !== undefined && MODES.has(mode) ? `${parsed.error}\n${USAGE}` : USAGE);
+      process.exitCode = 2;
+    } else {
+      // 組み立ての失敗も mode_failed で出すのは、Workflows の失敗を受けた運用チームが同じ event で理由を探せるようにするため
+      const ctx = await realContext().catch((e: unknown) => {
+        jsonLog("mode_failed", { severity: "ERROR", mode, error: messageOf(e) });
+        return undefined;
+      });
+      if (ctx === undefined) process.exitCode = 1;
+      else {
+        process.exitCode = await runMode(ctx, parsed.value);
+        // 閉じる失敗で終了コードを変えないのは、モードの結果（Firestore に書き終えたこと）を Workflows に誤って失敗と見せないため
+        await ctx.close().catch((e: unknown) => jsonLog("close_failed", { severity: "WARNING", error: messageOf(e) }));
+      }
+    }
   }
 }
