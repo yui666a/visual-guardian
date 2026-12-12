@@ -32,9 +32,8 @@ test("ingest の位置引数が runId と execId の 2 つでなければ、GCP 
 });
 
 test("ingest は GCP のクライアントを作った後、取り込みの依存を組み立てて環境変数の検証まで進む", () => {
-  // 届かないエミュレーターを指すのは、認証の情報が無くてもクライアントを作れ、ネットワークに出る前に検証で止まるため
-  const env = { ...process.env, GOOGLE_CLOUD_PROJECT: "vg-test", FIRESTORE_EMULATOR_HOST: "127.0.0.1:9", GOOGLE_APPLICATION_CREDENTIALS: "/nonexistent" };
-  const r = run(["ingest", "r", "e"], env);
+  const { CLOUD_RUN_TASK_INDEX: _t, CLOUD_RUN_EXECUTION: _e, ...rest } = process.env;
+  const r = run(["ingest", "r", "e"], { ...rest, GOOGLE_CLOUD_PROJECT: "vg-test", GOOGLE_APPLICATION_CREDENTIALS: "/nonexistent" });
   assert.doesNotMatch(r.stderr, /ReferenceError/);
   assert.match(r.stdout, /"event":"ingest_bad_input"/);
   assert.match(r.stdout, /taskIndex/);

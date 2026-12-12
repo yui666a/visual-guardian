@@ -622,7 +622,7 @@ async function capture([runId, execId, generation]: string[]): Promise<void> {
   }
 }
 
-// 末尾に置くのは、途中に置くと、この中の await の間に後ろの const を参照して初期化前の ReferenceError になるため
+// 末尾に置くのは、途中に置くと、この中で後ろの const を参照して初期化前の ReferenceError になるため
 if (import.meta.main) {
   const [mode, ...rest] = process.argv.slice(2);
   if (mode === "--self-check") await selfCheck();
