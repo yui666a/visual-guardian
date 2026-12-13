@@ -364,3 +364,32 @@ test("アラートの説明が指す runbook の「アラートの表」があ�
   const names = [...[...logAlerts().keys()].map((k) => `vg: ${k}`), /display_name\s*=\s*"(vg: check_daily_alive の途絶)"/.exec(src)![1]];
   for (const name of names) assert.match(section, new RegExp(`^\\| ${escape(name)} \\|`, "m"), name);
 });
+
+test("複製の CI は PR のコードを vg-ci-build で動かし、vg-ci-build はログのバケットにしか書けず、ログを Cloud Logging に書かない", () => {
+  const src = tf("ci.tf");
+  const trigger = block(src, 'resource "google_cloudbuild_trigger" "ci"');
+  assert.match(trigger, /service_account\s*=\s*google_service_account\.ci\[0\]\.id/);
+  assert.match(trigger, /logging\s*=\s*"GCS_ONLY"/);
+  assert.match(trigger, /logs_bucket\s*=\s*"gs:\/\/\$\{google_storage_bucket\.ci_logs\[0\]\.name\}"/);
+  assert.match(trigger, /pnpm vg config build/);
+  const grants = [...allTf().matchAll(/google_service_account\.ci(\[0\])?\.(member|email)/g)];
+  assert.equal(grants.length, 1, "vg-ci-build への付与はログのバケットの 1 か所だけ");
+  const logGrant = block(src, 'resource "google_storage_bucket_iam_member" "ci_logs"');
+  assert.match(logGrant, /bucket\s*=\s*google_storage_bucket\.ci_logs\[0\]\.name/);
+  assert.match(logGrant, /toset\(\["roles\/storage\.objectAdmin", "roles\/storage\.legacyBucketReader"\]\)/);
+  assert.match(trigger, /comment_control\s*=\s*"COMMENTS_ENABLED_FOR_EXTERNAL_CONTRIBUTORS_ONLY"/, "書けない人の PR は /gcbrun まで動かさない");
+  assert.doesNotMatch(trigger, /^\s*include_build_logs\s*=/m, "GitHub にログを送ると vg-ci-build に logging.viewer が要る");
+  const legacy = block(src, 'resource "google_project_iam_member_remove" "cloudbuild_legacy"');
+  assert.match(legacy, /role\s*=\s*"roles\/cloudbuild\.builds\.builder"/);
+  assert.match(legacy, /@cloudbuild\.gserviceaccount\.com/);
+});
+
+test("ci が null の環境では、Cloud Build の CI のリソースを 1 つも作らない", () => {
+  const src = tf("ci.tf");
+  const resources = [...src.matchAll(/^resource "([^"]+)" "([^"]+)" \{$/gm)].map((m) => `resource "${m[1]}" "${m[2]}"`);
+  assert.ok(resources.length >= 7);
+  for (const header of resources) {
+    assert.match(block(src, header), /^\s*(count\s*=\s*local\.ci_count|for_each\s*=\s*var\.ci == null \? toset\(\[\]\))/m, header);
+  }
+  assert.match(src, /ci_count\s*=\s*var\.ci == null \? 0 : 1/);
+});
