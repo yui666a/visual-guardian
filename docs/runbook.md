@@ -146,16 +146,17 @@ gcloud projects get-iam-policy vg-example-123456 \
   --flatten='bindings[].members' --format='table(bindings.role,bindings.members,bindings.condition.title)'
 ```
 
-Terraform が付けたもの（`infra/iam.tf`。`vg-cap-*` のシークレットの付与は条件付き）と Google のサービスエージェントだけであることを確かめます。
+Terraform が付けたもの（`infra/iam.tf`。`vg-cap-*` のシークレットの付与は条件付き）と Google のサービスエージェントだけであることを確かめます。ただし、Cloud Build のサービスエージェント（`service-<プロジェクト番号>@gcp-sa-cloudbuild`）に `roles/secretmanager.admin` が無いことも確かめます。6 章「Cloud Build の CI」の 1 で一時的に付けるもので、残るとプロジェクトの全てのシークレットを読めるためです。
 
-フォルダや組織から継承した権限と、プロジェクトの中の個々のリソース（SA、バケット、Job、シークレット）への付与は、Policy Analyzer で確かめます。`--expand-resources` を付けてプロジェクトを問うと、プロジェクトとその下のリソースで権限を持つ主体が全て結果に入ります（https://docs.cloud.google.com/asset-inventory/docs/reference/rest/v1/savedQueries の `expandResources`）。範囲は組織なので、祖先のポリシーも入ります。祖先のポリシーは、`vg-tf-admin` の権限では読めません。組織の `roles/cloudasset.viewer` と `roles/iam.roleViewer`（カスタムロールの中身を読むため）を持ち、Cloud Asset API を有効にしたプロジェクトで `serviceusage.serviceUsageConsumer` を持つ組織管理者に、次のコマンドを自分の権限で実行してもらい、結果を受け取ります（1 回に問える権限は 10 個までで、確かめる理由ごとに組を分けて 4 回にします）。ロールの名前ではなく権限で問うのは、同じ結果に届くロール（カスタムロールを含む）を一覧で取りこぼさないためです。
+フォルダや組織から継承した権限と、プロジェクトの中の個々のリソース（SA、バケット、Job、シークレット）への付与は、Policy Analyzer で確かめます。`--expand-resources` を付けてプロジェクトを問うと、プロジェクトとその下のリソースで権限を持つ主体が全て結果に入ります（https://docs.cloud.google.com/asset-inventory/docs/reference/rest/v1/savedQueries の `expandResources`）。範囲は組織なので、祖先のポリシーも入ります。祖先のポリシーは、`vg-tf-admin` の権限では読めません。組織の `roles/cloudasset.viewer` と `roles/iam.roleViewer`（カスタムロールの中身を読むため）を持ち、Cloud Asset API を有効にしたプロジェクトで `serviceusage.serviceUsageConsumer` を持つ組織管理者に、次のコマンドを自分の権限で実行してもらい、結果を受け取ります（1 回に問える権限は 10 個までで、確かめる理由ごとに組を分けて 5 回にします）。ロールの名前ではなく権限で問うのは、同じ結果に届くロール（カスタムロールを含む）を一覧で取りこぼさないためです。
 
 ```sh
 for P in \
   'resourcemanager.projects.setIamPolicy,iam.serviceAccounts.getAccessToken,iam.serviceAccounts.setIamPolicy,iam.serviceAccounts.actAs,iam.serviceAccountKeys.create,iam.roles.update' \
   'run.jobs.runWithOverrides,run.jobs.update,workflows.workflows.update,secretmanager.versions.access,datastore.entities.update,storage.objects.create,logging.logEntries.create,logging.sinks.update,logging.views.access,iap.webServiceVersions.accessViaIAP' \
   'iap.web.setIamPolicy,iap.webTypes.setIamPolicy,iap.webServices.setIamPolicy,iap.webServiceVersions.setIamPolicy,logging.views.setIamPolicy,storage.managedFolders.setIamPolicy,run.services.setIamPolicy,run.services.update,logging.sinks.delete' \
-  'iap.web.updateSettings,iap.webTypes.updateSettings,iap.webServices.updateSettings,iap.webServiceVersions.updateSettings,iap.projects.updateSettings'; do
+  'iap.web.updateSettings,iap.webTypes.updateSettings,iap.webServices.updateSettings,iap.webServiceVersions.updateSettings,iap.projects.updateSettings' \
+  'cloudbuild.repositories.accessReadWriteToken,cloudbuild.repositories.accessReadToken,cloudbuild.connections.create,cloudbuild.connections.update,cloudbuild.connections.setIamPolicy'; do
   gcloud asset analyze-iam-policy --organization=<組織 ID> --billing-project=<Cloud Asset API を有効にしたプロジェクト> \
     --full-resource-name=//cloudresourcemanager.googleapis.com/projects/vg-example-123456 \
     --permissions="$P" --expand-groups --expand-resources
@@ -167,7 +168,7 @@ done
 - 組織管理者
 - `vg-tf-admin`（owner）
 - デプロイ担当（`deployers`。`vg-tf-admin` の `serviceAccountTokenCreator` で `iam.serviceAccounts.getAccessToken` に届く）
-- `infra/iam.tf` が付けたサービスアカウント（`vg-ops`・`vg-web`・`vg-launcher` の `datastore.user`、`vg-launcher` の `run.jobsExecutorWithOverrides`、`vg-cap-*` の条件付きの `secretmanager.secretAccessor`、`mattermost-bot-token` の `vg-ops`・`vg-web` の `secretmanager.secretAccessor`、`vg-ops` などのバケットの付与）
+- `infra/iam.tf` が付けたサービスアカウント（`vg-ops`・`vg-web`・`vg-launcher` の `datastore.user`、`vg-launcher` の `run.jobsExecutorWithOverrides`、`vg-cap-*` の条件付きの `secretmanager.secretAccessor`、`mattermost-bot-token` の `vg-ops`・`vg-web` の `secretmanager.secretAccessor`、`vg-ops` などのバケットの付与）と、`infra/ci.tf` が付けたもの（Cloud Build の CI を作ったときの、`vg-ci-build` の CI のログのバケットの付与）
 - Google のサービスエージェント
 
 ただし、2 つ目の組の最後の 4 つの権限に届く主体は、上の一覧ではなく、権限ごとに次のものだけであることを確かめます。上の一覧には、運用チームのように、ほかの権限に届いてはならない主体を入れていないためです。
@@ -179,11 +180,12 @@ done
 | `logging.views.access` | `vg-tf-admin`（owner）、サービスエージェント、組織管理者の付与の分 | 全てのログビューを読める（監査ログを含む） |
 | `iap.webServiceVersions.accessViaIAP` | 組織管理者の付与の分だけ（owner は含まない。`vg-tf-admin` が出たら付与を確かめる） | プロジェクト・フォルダ・組織の段で画面に入れる |
 
-3 つ目と 4 つ目の組に届く主体は、`vg-tf-admin`（owner）、サービスエージェント、組織管理者として認められた主体だけであることを確かめます。ロールの名前（`roles/iap.admin`・`roles/iam.securityAdmin` など）では判断せず、この組の権限に届くほかの主体が出たら、組織管理者に確かめます。
+3〜5 つ目の組に届く主体は、`vg-tf-admin`（owner）、サービスエージェント、組織管理者として認められた主体だけであることを確かめます。ロールの名前（`roles/iap.admin`・`roles/iam.securityAdmin` など）では判断せず、この組の権限に届くほかの主体が出たら、組織管理者に確かめます。
 - 3 つ目の組: IAP・ログビュー・managed folder のポリシーを書き換える権限。この 3 つは分析の対象外で、Terraform が次の apply で戻すまでのあいだ、書き換えた付与が効くためです。`run.services.setIamPolicy`・`run.services.update` は `vg-web` を IAP の外に開けられる（invoker の付与、`iap_enabled` の切り替え）ため、`logging.sinks.delete` は監査ログの sink を消せる（次の apply まで行が `vg-audit` に入らない）ためです
 - 4 つ目の組: IAP の設定を変える権限。OAuth のクライアント、外部 ID、Workforce Identity Federation に替えると、組織外のアカウントを画面に通せるためです。IAP の設定は Terraform で決めていないので、変えられた設定は apply でも戻りません（今の値は「Policy Analyzer で見えないもの」で見ます）。組織・フォルダの段の設定を変える権限（`iap.organizations.updateSettings`・`iap.folders.updateSettings`）はこの問いに出ないので、フォルダの `setIamPolicy` と同じく組織管理者の信頼の範囲として扱います
+- 5 つ目の組: Cloud Build の GitHub との接続（6 章「Cloud Build の CI」）の token を取る・差し替える権限と、接続を作る権限。複製（App の入れ方によっては組織の全てのリポジトリ）の中身を読み、Checks と commit status を書ける token に届き、PR の CI の結果を偽れるためです。接続を作れると、Cloud Build のサービスエージェントが読めるシークレットを token に指定して、外部のホストに向けた接続を作れます。CI を作っていない環境では、権限を持つ主体が出ても届く接続がありません
 
-運用チームは、2 つ目の組の最後の 4 つと 3 つ目・4 つ目の組のどの権限にも出ません（`logging.viewer` は `logging.views.access` を含まず、`vg-audit` のビューと IAP への付与は分析の対象外で、運用チームのロールは `setIamPolicy`・`updateSettings`・`run.services.update`・`logging.sinks.delete` を含まないため）。出たら、付与を確かめます。
+運用チームは、2 つ目の組の最後の 4 つと 3〜5 つ目の組のどの権限にも出ません（`logging.viewer` は `logging.views.access` を含まず、`vg-audit` のビューと IAP への付与は分析の対象外で、運用チームのロールは `setIamPolicy`・`updateSettings`・`run.services.update`・`logging.sinks.delete` と Cloud Build の権限を含まないため）。出たら、付与を確かめます。
 
 これ以外の主体がいると、上書き付きの起動で環境変数を差し込んで Secret を読めるか、`vg-run` や撮影ジョブの定義を書き換えられるか、Firestore や設定・tfstate のバケットに書けるか、自分に権限を付け直せます（計画 4.1）。見つけたら、組織管理者に外してもらいます。
 
@@ -214,12 +216,19 @@ for b in $(gcloud storage buckets list --project=vg-example-123456 --format='val
 done
 gcloud logging views list --bucket=vg-audit --location=asia-northeast1 --project=vg-example-123456 --page-size=100 $I
 gcloud projects get-iam-policy vg-example-123456 --format='json(auditConfigs)' $I
+gcloud builds connections list --quiet --region=asia-northeast1 --project=vg-example-123456 --format='value(name.basename())' $I |
+  while read -r c; do echo "== connection $c"; gcloud builds connections get-iam-policy "$c" --region=asia-northeast1 --project=vg-example-123456 $I; done
+(export CLOUDSDK_API_ENDPOINT_OVERRIDES_SECRETMANAGER=https://secretmanager.asia-northeast1.rep.googleapis.com/
+gcloud secrets list --location=asia-northeast1 --project=vg-example-123456 --format='value(name.basename())' $I |
+  while read -r s; do echo "== regional secret $s"; gcloud secrets get-iam-policy "$s" --location=asia-northeast1 --project=vg-example-123456 $I; done)
 ```
 
 - IAP: 2 つの応答とも `etag` があり、`bindings` と `error` が無いこと（curl がエラーで止まったら、確認できていません）。プロジェクトの全てのウェブサービスと、リージョンの全ての Cloud Run の段の付与は、下の `vg-web` に継承されるためです。この段は、プロジェクトの IAM のポリシーとは別物です（https://docs.cloud.google.com/iap/docs/managing-access ）
 - IAP の設定（`== settings` の 4 つ。上の段の設定は下の段に継承されるため、プロジェクトの段から読みます。組織・フォルダの段は、4 つ目の組と同じく組織管理者の信頼の範囲として読みません）: `accessSettings` に、組織外の利用者を通す設定（OAuth のクライアントの `oauthSettings`、外部 ID の `gcipSettings`、Workforce Identity Federation の `workforceIdentitySettings`・`identitySources`）が無いこと（Google 管理の OAuth クライアントのまま、組織のアカウントだけを通すため。https://docs.cloud.google.com/iap/docs/reference/rest/v1/IapSettings ）。あわせて、`corsSettings.allowHttpOptions` が true でないこと（true だと、認証を通らない OPTIONS のリクエストが `vg-web` に届くため）。curl がエラーで止まったら、確認できていません（プロジェクトの段は公式の例に合わせてプロジェクト ID で読みます。https://docs.cloud.google.com/iap/docs/customizing ）
-- managed folder: capture のバケットに `<サイト>/in/` と `<サイト>/out/` だけがあり、ほかのバケットには無いこと（どのバケットも UBLA なので、managed folder の付与が効き、Terraform も Policy Analyzer も見ないため）。ほかのフォルダがあれば、`gcloud storage managed-folders get-iam-policy gs://<バケット>/<フォルダ> $I` で付与を見て、組織管理者に確かめます（上のフォルダのポリシーは、名前の接頭辞が一致するオブジェクトに効くため）
+- managed folder: capture のバケットに `<サイト>/in/` と `<サイト>/out/` だけがあり、ほかのバケットには無いこと。CI のログのバケットには、PR のコードが作ったフォルダがありえます（`vg-ci-build` の `objectAdmin` で作れ、ポリシーは付けられないため）。そこでは付与が空であることだけを確かめます（どのバケットも UBLA なので、managed folder の付与が効き、Terraform も Policy Analyzer も見ないため）。ほかのフォルダがあれば、`gcloud storage managed-folders get-iam-policy gs://<バケット>/<フォルダ> $I` で付与を見て、組織管理者に確かめます（上のフォルダのポリシーは、名前の接頭辞が一致するオブジェクトに効くため）
 - ログビュー: `_AllLogs` だけであること
+- Cloud Build の接続（6 章「Cloud Build の CI」を作ったときだけ出ます。作っていない環境では、Cloud Build API が無効というエラーになるのが正常です。`--quiet` は、API を有効にするかの問いに答えず止めるためで、有効にすると旧来の SA に `cloudbuild.builds.builder` が付き、`ci` が無いと Terraform が外しません）: どの接続のポリシーにも `bindings` が無いこと（リポジトリは IAM のポリシーを持たず、接続の付与が効きます）。接続とリポジトリは Policy Analyzer の分析の対象外で、接続のポリシーは Terraform が決めていないので、付けられた付与は apply でも外れず、5 つ目の組の token に届くためです（https://docs.cloud.google.com/asset-inventory/docs/supported-asset-types ）
+- リージョンのシークレット: Cloud Build の接続の token のシークレット（6 章「Cloud Build の CI」）だけで、付与が Cloud Build のサービスエージェントの `roles/secretmanager.secretAccessor` だけであること。Secret Manager の文書は Policy Analyzer と統合されていないとしており（https://docs.cloud.google.com/secret-manager/regional-secrets/analyze-resources-rs ）、結果に出ない付与が 5 つ目の組の token に届くためです。CI を作っていない環境では、何も出ないのが正常です
 - 監査の設定: `iam.googleapis.com` と `secretmanager.googleapis.com` の `DATA_READ` だけで、`exemptedMembers` が無いこと。監査の設定はプロジェクト・祖先・`allServices` の和集合で決まり、Terraform が決めるのはこの 2 つのサービスだけなので、`allServices` に除外を足されても apply で戻らないためです。このコマンドで見えるのはプロジェクトの設定だけです。組織とフォルダの設定の除外は、組織管理者の信頼の範囲として扱います
 - SA の鍵と SA ごとの付与: 4 章「デプロイ担当を替える」の 3 のコマンドを流します（「デプロイ担当を替える」の 4 から流しているときは、3 で流したので飛ばします）
 
@@ -673,7 +682,7 @@ gcloud logging read 'protoPayload.serviceName="secretmanager.googleapis.com"' --
 ### デプロイ担当を替える
 
 1. 2 名とも、手元の `infra/terraform.tfvars` の `deployers` を新しい顔ぶれに替えます。片方だけ替えると、もう 1 人のデプロイで外した人の権限が付け直されます。新しい担当の tfvars は、例から写さず、今の担当の `infra/terraform.tfvars` を丸ごと写してから `deployers` を替えます（「毎日の見守りと完了確認を動かす・止める」の最後の段落）。運用する組織の複製のアクセス権から外した人を外し、新しい担当に付けて、新しい担当は 6 章「運用する組織の複製」の「自分の clone を作る」で clone を作ります（外した人は、顧客の設定と社員のメールを含む複製を読み書きできるままになり、Free プランでは main へ直接 push もできるため）。外した人の個人のアドレスが `alert_emails` にあれば、「通知の先を替える」で替えます。`create_project = false` の環境では、`gcloud billing projects describe` でプロジェクトの請求先が `billing_account` と同じかも確かめます（付け替えられると、予算は一度も鳴りません）。
-2. `scripts/deploy.sh --infra-only` で反映します。
+2. `scripts/deploy.sh --infra-only` で反映します。Cloud Build の CI を作っていれば、外した人が読めた token の扱いを 6 章「Cloud Build の CI」の「やめるとき」の段落で判断します。
 3. 外した人が `vg-tf-admin` を借りられないことと、どの SA にも利用者が作った鍵と知らない主体への付与（`serviceAccountTokenCreator`・`serviceAccountUser`）が無いことを確かめます（owner を借りていたあいだは、全ての SA の鍵を作り、借りる権限を付けられたため）。
 
    ```sh
@@ -809,7 +818,7 @@ rm -rf vg-upstream.git
 
 - 読み書きできるのは運用チームとデプロイ担当だけにする（メンバーが替わったら見直す。4 章「通知の先を替える」）。業務システムを追加するときは、そのシステムの開発者に Read だけを付ける（計画 6 章の手順 1 の一覧と STG の通信確認の承認を、複製の PR のコメントで受けるため）。導入が終わったら外す
 - Pull Request のマージは「merge commit」だけを許し、squash と rebase を無効にする（下の取り込みのため）
-- Actions を有効にし、最初の CI（`.github/workflows/ci.yml`）が通ることを確かめる。サイト設定のスキーマは CI の `pnpm check:config` で確かめます
+- PR のサイト設定を確かめる CI を用意する。Actions を使えるなら、Actions を有効にし、最初の CI（`.github/workflows/ci.yml`）が通ることを確かめます。サイト設定のスキーマは CI の `pnpm check:config` で確かめます。Actions を使えない（組織のプランや支払いの設定で private のリポジトリのワークフローが動かない）なら、下の「Cloud Build の CI」で作ります
 - 組織のプランで使えるなら、main の保護（PR と CI の通過を必須にする）。使えないプランでは、レビュー済みの main だけをデプロイする運用で守ります（spec 4.1）
 
 #### 自分の clone を作る
@@ -833,6 +842,53 @@ gh を使う端末では、あわせて `gh repo set-default <複製のオーナ
 - 複製だけに置くファイルは、全て `config/` の下に置きます（下の持ち出しの確認が `config/` を見るため）
 
 `scripts/deploy.sh` は、`config/` に追跡していない YAML があれば止まります（`-f` の付け忘れや古い clone に残った設定が、レビューを経ずにデプロイされないため）。
+
+#### Cloud Build の CI
+
+複製の PR ごとに、Cloud Build が `scripts/deploy.sh` と同じ `pnpm vg config build` を流し、結果を GitHub の PR の Checks に出します（`infra/ci.tf`）。型検査と単体テストは流しません（複製が変えるのは `config/` だけで、コードは upstream の CI を通っているため）。ビルドは `vg-ci-build` で動き、届くのは CI のログのバケットだけです（spec 7 章）。費用は無料枠（既定のプールの e2-standard-2 で、ビルドの時間が月 2,500 分。請求先アカウントの全体で分け合う）に収まる量です（https://cloud.google.com/build/pricing ）。
+
+デプロイ担当が、次の順で作ります。2 の承認は、複製の組織が持つ共有の owner のアカウントで行います。承認したアカウントの token が Secret Manager に入って接続が使い続けるので、個人のアカウントだと、その人が外れたときに作り直しになるためです。token が届くのは、アカウントが届くリポジトリのうち App を入れたものに、App が持つ権限（中身の読み取りと Checks・commit status の書き込み。組織の設定の GitHub Apps の Google Cloud Build で確かめます）の範囲です（https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-with-a-github-app-on-behalf-of-a-user ）。組織の App が全てのリポジトリに入っていると、owner のアカウントの token は組織の全てのリポジトリの中身を読めます。この token は `vg-tf-admin` を借りるデプロイ担当が読めるので、デプロイ担当がもともと組織の全てのリポジトリを読める立場であることが前提です。そうでなければ、複製だけに入れる CI 専用のアカウントで承認します。
+
+1. Cloud Build API を有効にし、GitHub との接続を作ります。接続を作るとき、Cloud Build のサービスエージェントが承認の token のシークレットを作り、その IAM を設定するので、プロジェクトの `roles/secretmanager.admin` を一時的に付けます（名前で絞る条件付きの付与では、作成の前の権限の確認で通りません）。3 で外します。
+
+   ```sh
+   I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+   N=$(gcloud projects describe vg-example-123456 $I --format='value(projectNumber)')
+   A=serviceAccount:service-$N@gcp-sa-cloudbuild.iam.gserviceaccount.com
+   gcloud services enable cloudbuild.googleapis.com --project=vg-example-123456 $I
+   gcloud projects add-iam-policy-binding vg-example-123456 --member=$A --role=roles/secretmanager.admin --condition=None $I
+   gcloud builds connections create github vg-github --region=asia-northeast1 --project=vg-example-123456 $I
+   ```
+
+2. 出力の URL を開き、Cloud Build の GitHub App を承認して、複製の組織に入れます。組織に App がまだ入っていなければ、入れる先は「Only select repositories」で複製だけにします（token が届くリポジトリを複製に限るため）。すでに全てのリポジトリに入っていれば、そのままにします（組織のほかの Cloud Build の連携が使っているため。上の前提で受け入れます）。承認とインストールには複製の admin の権限が要り、owner のアカウントはそれを持っています（https://docs.cloud.google.com/build/docs/automating-builds/github/connect-repo-github ）。
+3. 接続ができたことを確かめます。`COMPLETE` が出れば済みです。1 と別の端末やシェルで進めるときは、1 の `I=`・`N=`・`A=` の 3 行を流し直してから実行します。
+
+   ```sh
+   gcloud builds connections describe vg-github --region=asia-northeast1 --project=vg-example-123456 $I --format='value(installationState.stage)'
+   ```
+
+   `COMPLETE` でなければ、`--format='value(installationState.message,installationState.actionUri)'` で残りの操作とその URL を出し、済ませてから確かめ直します。`COMPLETE` になったら、1 で付けた権限を外します。`COMPLETE` にならずに作るのをやめるときも、外します。サービスエージェントには token のシークレットだけの `secretAccessor` が残り、ビルドはそれで動きます。
+
+   ```sh
+   gcloud projects remove-iam-policy-binding vg-example-123456 --member=$A --role=roles/secretmanager.admin --condition=None $I
+   ```
+
+4. 2 名とも、手元の `infra/terraform.tfvars` に次を書きます（片方だけだと、もう 1 人のデプロイで CI が消えます）。
+
+   ```hcl
+   ci = { connection = "vg-github", remote_uri = "https://github.com/<複製のオーナー>/<複製の名前>.git" }
+   ```
+
+5. `scripts/deploy.sh --infra-only` で作ります。plan に、旧来の Cloud Build の SA（`<プロジェクト番号>@cloudbuild.gserviceaccount.com`）の `roles/cloudbuild.builds.builder` を外す `google_project_iam_member_remove` が出ます。API を有効にしたときに付くロールで、プロジェクト全体のログとオブジェクトに書けるため外します。
+6. 複製に PR を出し、Checks に `vg-ci` が出て通ることを確かめます。
+
+複製に書けない人（Read だけの業務システムの開発者など）が出した PR は、複製に書けるメンバーが PR に `/gcbrun` とコメントするまで流れません（PR のコードがビルドの中で動くため）。`config/` の外を変える PR にはコメントしません。コメントの直前に、読んだ差分が PR の最新のコミットのものであることを確かめます。
+
+Checks に出るのは結果だけです。ログは、Checks の詳細に出るビルドの ID で `gcloud storage cat gs://vg-example-123456-ci-logs/log-<ビルドの ID>.txt` で読みます（30 日で消えます。運用チームはプロジェクトの `storage.objectViewer` で読めます）。PR のコードはこのバケットを書き換えられるので、ログは失敗の理由を読むためだけに使い、調査の証拠にはしません。
+
+やめるときは、1 の `I=`・`N=`・`A=` の 3 行を流してから、次の順で進めます。2 名とも tfvars の `ci` を消して `scripts/deploy.sh --infra-only` を流した後、`gcloud builds connections delete vg-github --region=asia-northeast1 --project=vg-example-123456 $I` で接続を消します。続けて、接続を作ったときに Secret Manager にできた token のシークレット（接続と同じリージョンのシークレットで、名前に接続の名前を含みます。リージョンのシークレットはリージョンのエンドポイントでしか扱えないので、`export CLOUDSDK_API_ENDPOINT_OVERRIDES_SECRETMANAGER=https://secretmanager.asia-northeast1.rep.googleapis.com/` を先に流してから、`gcloud secrets list --location=asia-northeast1 --project=vg-example-123456 $I` で出し、`gcloud secrets delete <名前> --location=asia-northeast1 --project=vg-example-123456 $I` で消します）を消し、2 で App を複製だけに入れたなら、複製の組織の設定から App を外します。全てのリポジトリに入っていたなら、外しません（組織のほかの Cloud Build の連携が使っているため）。
+
+共有のアカウントの承認なので、デプロイ担当が替わっても作り直しは要りません。ただし、外れた人は在任中に token を読めました。4 章「監査ログを見る」のシークレットの読み取りの記録で、token のシークレットを Cloud Build のサービスエージェント以外の主体（`vg-tf-admin` など）が読んでいて、それが外れた人のものでないと借用の記録の時刻から言えなければ、token を替えます。在任の始まりが記録の保持期間（400 日）より前なら、記録にかかわらず替えます。替えるときは、共有のアカウントの GitHub の設定（Applications の Authorized GitHub Apps）で Google Cloud Build の承認を取り消します。取り消すと、そのアカウントで承認したほかの Cloud Build の接続も token を失うので、それらも承認し直します。続けて 1 の `add-iam-policy-binding` を流し（新しい token をシークレットに書くため）、3 のコマンドで残りの操作とその URL を出して承認し直し、`COMPLETE` になったら 3 の `remove-iam-policy-binding` で外します。出なければ、上のやめる手順で消してから、1〜6 で作り直します。
 
 #### upstream を取り込む
 

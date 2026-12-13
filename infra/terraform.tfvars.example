@@ -27,3 +27,6 @@ deployers   = ["user:deployer-a@example.com", "user:deployer-b@example.com"]
 
 # 予算。請求先アカウントの通貨が USD でなければ、その通貨で $50 相当を書く（通貨が違うと予算の作成が拒まれる）
 # budget = { currency = "JPY", units = 7500 }
+
+# 複製の PR のサイト設定を Cloud Build で確かめるときに書く（docs/runbook.md 6 章「Cloud Build の CI」）。デプロイ担当 2 名とも手元の terraform.tfvars に書く
+# ci = { connection = "vg-github", remote_uri = "https://github.com/example-org/vg.git" }

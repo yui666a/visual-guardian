@@ -153,3 +153,16 @@ variable "budget" {
     error_message = "budget は { currency = \"USD\" などの 3 文字, units = 1 以上の整数 } にしてください。"
   }
 }
+
+variable "ci" {
+  description = "運用する組織の複製の PR で、サイト設定を Cloud Build で確かめる。connection は gcloud builds connections create github で作った接続の名前、remote_uri は複製の clone の URL（https://github.com/<オーナー>/<名前>.git）。null なら作らない（docs/runbook.md 6 章）"
+  type = object({
+    connection = string
+    remote_uri = string
+  })
+  default = null
+  validation {
+    condition     = var.ci == null || (length(var.ci.connection) > 0 && can(regex("^https://github\\.com/[^/]+/[^/]+\\.git$", var.ci.remote_uri)))
+    error_message = "ci は { connection = \"<接続の名前>\", remote_uri = \"https://github.com/<オーナー>/<名前>.git\" } にしてください。"
+  }
+}
