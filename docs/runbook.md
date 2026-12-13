@@ -845,11 +845,14 @@ gh を使う端末では、あわせて `gh repo set-default <複製のオーナ
 
 デプロイ担当が、次の順で作ります。2 の承認はデプロイ担当の GitHub のアカウントで行い、App を組織に入れるのは複製の組織の owner です。承認したアカウントの token が Secret Manager に入り、`vg-tf-admin` を借りる人が使えるためです（デプロイ担当なら、届く範囲が広がりません）。
 
-1. Cloud Build API を有効にし、GitHub との接続を作ります。
+1. Cloud Build API を有効にし、GitHub との接続を作ります。接続を作るとき、Cloud Build のサービスエージェントが承認の token のシークレットを作り、その IAM を設定するので、プロジェクトの `roles/secretmanager.admin` を一時的に付けます（名前で絞る条件付きの付与では、作成の前の権限の確認で通りません）。3 で外します。
 
    ```sh
    I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+   N=$(gcloud projects describe vg-example-123456 $I --format='value(projectNumber)')
+   A=serviceAccount:service-$N@gcp-sa-cloudbuild.iam.gserviceaccount.com
    gcloud services enable cloudbuild.googleapis.com --project=vg-example-123456 $I
+   gcloud projects add-iam-policy-binding vg-example-123456 --member=$A --role=roles/secretmanager.admin --condition=None $I
    gcloud builds connections create github vg-github --region=asia-northeast1 --project=vg-example-123456 $I
    ```
 
@@ -860,7 +863,11 @@ gh を使う端末では、あわせて `gh repo set-default <複製のオーナ
    gcloud builds connections describe vg-github --region=asia-northeast1 --project=vg-example-123456 $I --format='value(installationState.stage)'
    ```
 
-   `COMPLETE` でなければ、`--format='value(installationState.message,installationState.actionUri)'` で残りの操作とその URL を出し、済ませてから確かめ直します。
+   `COMPLETE` でなければ、`--format='value(installationState.message,installationState.actionUri)'` で残りの操作とその URL を出し、済ませてから確かめ直します。`COMPLETE` になったら、1 で付けた権限を外します。サービスエージェントには token のシークレットだけの `secretAccessor` が残り、ビルドはそれで動きます。
+
+   ```sh
+   gcloud projects remove-iam-policy-binding vg-example-123456 --member=$A --role=roles/secretmanager.admin --condition=None $I
+   ```
 
 4. 2 名とも、手元の `infra/terraform.tfvars` に次を書きます（片方だけだと、もう 1 人のデプロイで CI が消えます）。
 
@@ -875,7 +882,7 @@ gh を使う端末では、あわせて `gh repo set-default <複製のオーナ
 
 Checks に出るのは結果だけです。ログは、Checks の詳細に出るビルドの ID で `gcloud storage cat gs://vg-example-123456-ci-logs/log-<ビルドの ID>.txt` で読みます（30 日で消えます。運用チームはプロジェクトの `storage.objectViewer` で読めます）。PR のコードはこのバケットを書き換えられるので、ログは失敗の理由を読むためだけに使い、調査の証拠にはしません。
 
-やめるときは、2 名とも tfvars の `ci` を消して `scripts/deploy.sh --infra-only` を流した後、`gcloud builds connections delete vg-github --region=asia-northeast1 --project=vg-example-123456 $I` で接続を消します。続けて、接続を作ったときに Secret Manager にできた token のシークレット（名前に接続の名前を含みます。`gcloud secrets list --filter='name~vg-github' --project=vg-example-123456 $I` で出し、`gcloud secrets delete <名前> --project=vg-example-123456 $I` で消します）を消し、承認したアカウントの GitHub の設定（Applications の Authorized GitHub Apps）で Google Cloud Build の承認を取り消し、複製の組織の設定から Cloud Build の GitHub App を外します。接続を承認したデプロイ担当が替わるときは、この手順でやめてから、新しい担当が作り直します（外した人の token が残るため）。
+やめるときは、2 名とも tfvars の `ci` を消して `scripts/deploy.sh --infra-only` を流した後、`gcloud builds connections delete vg-github --region=asia-northeast1 --project=vg-example-123456 $I` で接続を消します。続けて、接続を作ったときに Secret Manager にできた token のシークレット（接続と同じリージョンのシークレットで、名前に接続の名前を含みます。リージョンのシークレットはリージョンのエンドポイントでしか扱えないので、`CLOUDSDK_API_ENDPOINT_OVERRIDES_SECRETMANAGER=https://secretmanager.asia-northeast1.rep.googleapis.com/` を付けて `gcloud secrets list --location=asia-northeast1 --project=vg-example-123456 $I` で出し、`gcloud secrets delete <名前> --location=asia-northeast1 --project=vg-example-123456 $I` で消します）を消し、承認したアカウントの GitHub の設定（Applications の Authorized GitHub Apps）で Google Cloud Build の承認を取り消し、複製の組織の設定から Cloud Build の GitHub App を外します。接続を承認したデプロイ担当が替わるときは、この手順でやめてから、新しい担当が作り直します（外した人の token が残るため）。
 
 #### upstream を取り込む
 
