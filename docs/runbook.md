@@ -20,7 +20,7 @@
   - `infra/terraform.tfvars`: `infra/terraform.tfvars.example` を写して値を入れます。`users_group`（画面を使う利用者のグループ）は必須で、2 名とも同じ値を書きます。書いていないと `scripts/deploy.sh` の plan が通りません（手で流す段 A・C では入力を求められます。下の `billing_account` は入力を求められず、validation のエラーで止まります）。グループの作り方は 2 章の前提のとおりです。`alert_emails`（アラートと予算の通知の宛先。1〜5 件）と `billing_account`（予算を作る請求先アカウント。`create_project = false` でも要ります）も必須で、2 名とも同じ値を書きます。例では `alert_emails` をコメントにしてあり、`billing_account` も例の値をコメントにしてあるので、写したら外して実際の値を書きます（例の値のままだと、宛先に届かないか、予算の作成が失敗します）。宛先は個人のアドレスか、通知の受け取り専用のグループにし、`ops_group` のアドレスは使いません（グループで受けるには外部の送信元からの投稿を受け付ける設定が要り、IAM の権限を持つ運用チームのグループに外部からメールが届くようになるため）。請求先アカウントの通貨（Cloud Console の請求先アカウントの概要で見られます。段 A の後に `vg-tf-admin` に costsManager が付いてからは `gcloud billing accounts describe <id> --format='value(currencyCode)' --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` でも読めます。最初の構築で `budget` を使うのは段 C からなので、段 C の前に確かめれば間に合います）が USD でなければ、`budget` にその通貨で $50 相当を書きます（通貨が違うと予算の作成が拒まれます）。Cloud NAT を入れた環境では、費用の上限が $50 を超えるので `budget` を上げます（spec 8 章）
 - 複製で追跡するファイル（`git add -f`。このリポジトリには置きません。6 章「運用する組織の複製」）
   - `config/sites/*.yaml`: サイト設定（`example.yaml` は書式の見本で、撮影しません）
-  - `config/mattermost-users.yaml`: メールから Mattermost の利用者 ID への対応表。空でも `users: {}` と書いたファイルを置きます（`vg config build` はファイルが無いと失敗します）。メールは小文字で書きます
+  - `config/mattermost-users.yaml`: メールから Mattermost の利用者 ID への対応表。空でも `users: {}` と書いたファイルを置きます（`vg config build` はファイルが無いと失敗します）。メールは小文字で書きます。要るかと埋め方は 3 章「本人あての DM の宛先」のとおりです
 
 サイト設定と対応表は複製で追跡するので、2 名の手元で揃います。2 名の `infra/terraform.tfvars` をどう揃えるかは、issue #1 で決めます。それまでは、`terraform plan` を見て、知らない追加・変更・削除があれば止めてください。
 
@@ -322,6 +322,43 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
      --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
    ```
 
+### 本人あての DM の宛先（`config/mattermost-users.yaml`）
+
+リリース前チェックと更新前後チェックの結果は、押した本人に DM で届きます。ボットは IAP のメール（画面を開いた Google のアカウント）で Mattermost の利用者を引き（`GET /api/v4/users/email/<メール>`）、403（サーバーの設定でメールを見せない）か 404（そのメールの利用者がいない）が返ったときだけ、この対応表を読みます。引けなければ、通知チャンネルに宛先を書いて送り、`dm_unresolved` のアラートが出ます（4 章「アラートの表」）。
+
+対応表が要るかは、デプロイ担当が、自分のメールをボットのトークンで引いて決めます。トークンを読むと、監査ログに残ります（運用チームはトークンを読めないので、デプロイ担当が読みます）。作業を途中でやめるときも、最後に `unset T` します。
+
+```sh
+I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+S=https://<Mattermost のサーバー>
+T=$(gcloud secrets versions access latest --secret=mattermost-bot-token --project=vg-example-123456 $I)
+printf 'Authorization: Bearer %s\n' "$T" | curl -sS -o /dev/null -w '%{http_code}\n' -H @- "$S/api/v4/users/email/<自分のメール>"
+# 対応表が要らなければ、ここで unset T
+```
+
+- `403`: サーバーがボットにメールを見せない設定です。画面でボタンを押す人（`users_group` と `ops_group` のメンバー）を全員、対応表に書きます
+- `200`: メールで引けるので、対応表は空（`users: {}`）でかまいません。ただし、IAP のメール（Google のアカウント）と Mattermost に登録したメールが違う人は、その人の分だけ 404 になります。そういう人は対応表に書きます
+- `404`: そのメールの利用者が見つかりません。下のコマンドで自分のユーザー名を引いて ID が出れば、Mattermost のメールが IAP のメールと違うので、対応表に書きます。出なければ、Mattermost にアカウントがありません
+
+対応表のキーは IAP のメールを小文字で、値は Mattermost の利用者 ID（26 文字の英小文字と数字）です。ユーザー名（Mattermost の `@` の後ろ）から ID を出すには、同じシェルで次を流します。ID が出ない行は、ユーザー名の誤りか、ボットからその人が見えないか、`T` が空か無効です。
+
+```sh
+for u in <ユーザー名> <ユーザー名>; do
+  printf '%s ' "$u"
+  printf 'Authorization: Bearer %s\n' "$T" | curl -sS -H @- "$S/api/v4/users/username/$u" | grep -o '"id":"[a-z0-9]*"' | cut -d'"' -f4 | grep . || echo '（出ない）'
+done
+unset T
+```
+
+ID は出力の 2 列目を貼り付け、手で打ちません。写し違いが別の人の ID になると、結果の DM（サイトの名前と URL を含む）がその人に届き、アラートも出ないためです。PR には上の出力（ユーザー名と ID の組）を貼り、レビューする人が対応表と突き合わせます。
+
+```yaml
+users:
+  taro.yamada@example.com: abcdefghijklmnopqrstuvwxyz
+```
+
+複製で `config/mattermost-users.yaml` を直し、`git add -f` で PR を出してマージした後、デプロイ担当が `scripts/deploy.sh --config-only` で反映します。人が増えたとき・抜けたとき・Mattermost のアカウントを作り直したとき（ID が替わる）も同じ手順で直します。反映した後は、その人がボタンを押したときに DM が届き、`dm_unresolved` が出ないことを確かめます。対応表を空のままにしたときも、最初に各人が押したときに同じことを確かめます。
+
 ## 4. デプロイ担当の手順（計画 10.2）
 
 ### どれを使うか
@@ -524,7 +561,7 @@ gcloud scheduler jobs describe $J --location=asia-northeast1 --project=vg-exampl
 | vg: lock_check_failed | ロックの持ち主の Workflows の実行の状態を確かめられなかった。check-daily では後始末をしなかった run（`runId` 付き）、prepare では拒否した要求、finalize では撮らなかったシャード（`shard` 付き）。手動の unlock はこの event を出さず、`unlock_skipped` を出す | `reason` を、下の「unlock の結果を読む」の `unknown` と同じく読む。prepare・finalize のものは、時間をおいて撮り直す（`ops-` のキー）か、続くなら Workflows API の障害を疑う |
 | vg: daily_overdue | 今日の毎日の見守りが揃っていない | その日の `vg-run` の実行と、下の「`vg-run` の失敗を見る」。実行が「デプロイ中です」で拒まれていれば、外れ損ねたデプロイのロックなので、デプロイ担当に「ロックを外す」を頼み、外れた後に、計画 9 章の撮り直し（`kind: daily`、`ops-` のキー）で撮り直します |
 | vg: mattermost_post_failed | Mattermost への投稿に失敗した（`vg-ops`。P6 からは迂回の記録を投稿する `vg-web` も）。`post` が `summary`（集計）のものは、1 時間後から完了確認が 3 回まで送り直す（`vg-check-daily` を止めている間は、手で起動した完了確認だけが送り直す）。`stopped`・`rejected` などは送り直さない（止まった run は `run_failed` でも届き、拒否は画面に出る） | Mattermost の状態と `VG_MATTERMOST_*`（3 章）。`error` に理由。`error` が「集計の文書を読めません」で始まるときは Mattermost ではなく、`runSummaries/<runId>` と `runs/<runId>/shards` の形か、`runs/<runId>/results` の問い合わせを疑う（この失敗も送り直しの回数に数えられ、3 回で諦める） |
-| vg: dm_unresolved | 本人あての DM を送れず、通知チャンネルに宛先を書いて送った（`vg-ops`。Mattermost のクライアントは `vg-web` と共有なので、P6 で `vg-web` が DM を送るようになれば `vg-web` からも出る） | `reason` が `not_found` なら `config/mattermost-users.yaml` にその人が無い。`lookup_error` なら Mattermost の状態と、設定の世代（`sites/active`）を読めるか。`dm_failed` なら Mattermost の状態と、対応表の ID が古くないか。メールに本文に書けない文字があると、宛先は「表示できない宛先」と出る（値はログにも出さない） |
+| vg: dm_unresolved | 本人あての DM を送れず、通知チャンネルに宛先を書いて送った（`vg-ops`。Mattermost のクライアントは `vg-web` と共有なので、P6 で `vg-web` が DM を送るようになれば `vg-web` からも出る） | `reason` が `not_found` なら `config/mattermost-users.yaml` にその人が無い（3 章「本人あての DM の宛先」）。`lookup_error` なら Mattermost の状態と、ボットのトークンの版（無効だと 401 になる）と、設定の世代（`sites/active`）を読めるか。`dm_failed` なら Mattermost の状態と、対応表の ID が古くないか。メールに本文に書けない文字があると、宛先は「表示できない宛先」と出る（値はログにも出さない） |
 | vg: sitemap_failed_repeated | 同じサイトのサイトマップの取得の失敗が、毎日の見守りで 3 日続いた（`siteId`） | サイトマップの URL（`pages.sitemap`。リダイレクトは追わない）と WAF。完了確認は 1 日 2 回（5:00・17:00）動くので、直るまで 1 日 2 通届きます |
 | vg: login_failed_repeated | 同じサイト・ロールで、全ページが「ログインの失敗」の毎日の見守りが 3 日続いた（`siteId`、`roleId`） | 撮影用アカウントのパスワード（期限切れなど。「サイトのシークレット（ロールのログインと Basic 認証）」）と、シークレットの `vg-origin`。直るまで 1 日 2 通届きます |
 | vg: baseline_unreadable | 基準画像の文書（`baselines/<baselineKey>`）が読み取りのスキーマに合わず、撮るページの一覧から飛ばした（`baselineKey`）。そのページは後ろに回り、`maxPages` を超えるサイトでは撮られなくなりうる（見つからなくなったページにもならない） | Firestore のコンソールで `baselines/<baselineKey>` の形を見る。複数の文書に出ていれば、コードの版のずれ（読み取りのスキーマの変更）を疑う。1 件だけなら issue にする（文書 ID にはサイト id が入るので、issue には書かない） |
