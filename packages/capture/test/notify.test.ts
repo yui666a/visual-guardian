@@ -335,8 +335,23 @@ test("比べずに撮るだけの種類（release-before・update-before）は�
   const r = run({ kind: "update-before", env: "stg", configSnapshot: { corp: site("会社HP") } });
   assert.equal(
     msg({ runId: "ui-x", run: r, summary: summary({ corp: counts({ captured: 30, unconfirmed: 2, new: 4, attention: 1, changed: 1, carried: 1 }) }), shards: { corp_stg: ok }, audience: "person" }),
-    "更新前後チェック（更新前）：撮り終えました\n確認できなかったページ 2 件\nrun: ui-x",
+    "更新前後チェック（更新前）：撮り終えました\n「後」と組にできます\n確認できなかったページ 2 件\nrun: ui-x",
   );
+  const rel = run({ kind: "release-before", env: "stg", configSnapshot: { corp: site("会社HP") } });
+  assert.equal(msg({ runId: "ui-x", run: rel, summary: summary({ corp: counts({ captured: 30 }) }), shards: { corp_stg: ok }, audience: "person" }), "リリース前チェック（デプロイ前）：撮り終えました\nrun: ui-x");
+});
+
+test("update-before の組にできるかには、集計済みになった時刻から 24 時間の有効期限（JST）を添える", () => {
+  const r = run({ kind: "update-before", env: "stg", configSnapshot: { corp: site("会社HP") } });
+  const out = msg({ runId: "ui-x", run: r, summary: summary({ corp: counts({ captured: 3 }) }), shards: { corp_stg: ok }, audience: "person", completedAt: new Date("2026-12-07T03:30:00Z") });
+  assert.match(out ?? "", /\n「後」と組にできます（2026-12-08 12:30 まで）\n/);
+});
+
+test("update-before の撮影に失敗したシャードがあれば、「この撮影は使えません。更新せずに撮り直してください」を出す", () => {
+  const r = run({ kind: "update-before", env: "stg", configSnapshot: { corp: site("会社HP") } });
+  const out = msg({ runId: "ui-x", run: r, summary: { ...summary({ corp: counts({ captured: 3 }) }), failedShards: ["corp_stg"] }, shards: { corp_stg: { status: "failed" } }, audience: "person" });
+  assert.match(out ?? "", /^更新前後チェック（更新前）：撮り終えました\nこの撮影は使えません。更新せずに撮り直してください\n/);
+  assert.doesNotMatch(out ?? "", /組にできます/);
 });
 
 test("サイト名の @・`・改行は、メンションや書式が効かない文字に置き換える", () => {
@@ -382,6 +397,13 @@ test("拒否の文は、計画 3.1 の表の画面の文言を使う", () => {
     ],
   );
   assert.equal(rejectedMessage({ runId: "ui-x", kind: "daily", reason: "running" }), "毎日の見守りを始められませんでした：別のチェックが実行中です\nrun: ui-x");
+});
+
+test("組にできる「前」が無い拒否には、満たさなかった条件を添える", () => {
+  assert.equal(
+    rejectedMessage({ runId: "ui-x", kind: "update-after", reason: "no_valid_before", failedCondition: "expired" }),
+    "更新前後チェック（更新後）を始められませんでした：組にできる「前」がありません（満たさなかった条件: 期限切れ）\nrun: ui-x",
+  );
 });
 
 test("デプロイ中の拒否には、デプロイ担当（@ は置き換える）と始まった時刻（JST）を足す", () => {

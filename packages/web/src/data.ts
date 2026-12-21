@@ -1,10 +1,10 @@
 import { PassThrough, pipeline, type Readable } from "node:stream";
 import { Timestamp, type DocumentSnapshot, type Firestore, type Query } from "@google-cloud/firestore";
-import { envSchema, siteSchema, viewportSchema, type SiteConfig } from "@vg/shared/config";
+import { envSchema, siteSchema, viewportSchema, type Env, type SiteConfig } from "@vg/shared/config";
 import {
   CONFIG_ACTIVE_PATH, configGenerationPath, shardId, UNCONFIRMED_REASONS, type ApprovalScope, type Decision, type ResultStatus,
 } from "@vg/shared/models";
-import { countable, runDocSchema, shardDocSchema } from "@vg/shared/store";
+import { countable, failedShardsOnlySchema, prepareOutcomeDocSchema, runDocSchema, shardDocSchema, type PrepareOutcomeDoc } from "@vg/shared/store";
 import { z } from "zod";
 
 // ---- 画面が読む欄のスキーマ ----
@@ -24,9 +24,6 @@ const timestamp = z.instanceof(Timestamp);
 const count = z.number().int().nonnegative();
 
 export const runViewSchema = runDocSchema.extend({
-  releaseId: z.string().optional(),
-  beforeRunId: z.string().optional(),
-  afterDeployment: z.string().optional(),
   // 画面は知らない値も文言の無い値として出すので、列挙で絞らない
   failedCondition: z.string().optional(),
 });
@@ -143,7 +140,19 @@ export type WebData = Readonly<{
   approvals(runId: string): Promise<readonly ApprovalRow[]>;
   /** 読めなければ undefined（画面はサイト id で続ける） */
   sites(): Promise<readonly SiteConfig[] | undefined>;
+  /** prepare の結果（`prepareOutcomes/{execId}`）。無ければ undefined */
+  prepareOutcome(execId: string): Promise<PrepareOutcomeDoc | undefined>;
+  /** そのサイト・環境の「前」の run の新しい順。形の崩れた run は外して警告を出す */
+  befores(kind: "update-before" | "release-before", siteId: string, env: Env, limit: number): Promise<readonly RunRow[]>;
+  /** 組の条件を確かめるための「前」の run と集計。形が崩れていれば malformed（組の条件で before_failed・failed_shards にする） */
+  beforeDocs(runId: string): Promise<BeforeDocsView>;
+  /** その「前」を比較元にした run の種類と状態 */
+  afterRunsOf(beforeRunId: string): Promise<readonly Readonly<{ kind: string; state: string }>[]>;
 }>;
+
+/** 集計は組の条件に使う failedShards だけを厳しく読み、件数の表示（perSite）は読めなければ省く（prepare と同じ欄で組にできるかを決めるため） */
+export type BeforeSummaryView = Readonly<{ failedShards: readonly string[]; perSite?: SummaryView["perSite"] }>;
+export type BeforeDocsView = Readonly<{ run: RunView | "malformed" | undefined; summary: BeforeSummaryView | "malformed" | undefined }>;
 
 export type Warn = (event: string, fields: Readonly<Record<string, unknown>>) => void;
 
@@ -213,6 +222,23 @@ export function firestoreData(db: Firestore, sites: () => Promise<readonly SiteC
       });
     },
     sites,
+    befores: (kind, siteId, env, limit) =>
+      runRows(runs.where("kind", "==", kind).where("siteIds", "array-contains", siteId).where("env", "==", env).orderBy("startedAt", "desc").limit(limit), warn),
+    async beforeDocs(runId) {
+      const [runSnap, summarySnap] = await Promise.all([runs.doc(runId).get(), db.collection("runSummaries").doc(runId).get()]);
+      const lenient = <T>(schema: z.ZodType<T>, snap: DocumentSnapshot): T | "malformed" | undefined => (snap.exists ? (parseOrWarn(schema, snap, warn) ?? "malformed") : undefined);
+      const summary = lenient(failedShardsOnlySchema, summarySnap);
+      const perSite = summarySnap.exists ? z.object({ perSite: z.record(z.string(), countsSchema) }).safeParse(summarySnap.data()).data?.perSite : undefined;
+      return { run: lenient(runViewSchema, runSnap), summary: summary === undefined || summary === "malformed" ? summary : { ...summary, ...(perSite === undefined ? {} : { perSite }) } };
+    },
+    async afterRunsOf(beforeRunId) {
+      const snap = await runs.where("beforeRunId", "==", beforeRunId).select("kind", "state").get();
+      return snap.docs.map((d) => ({ kind: String(d.get("kind")), state: String(d.get("state")) }));
+    },
+    async prepareOutcome(execId) {
+      const snap = await db.collection("prepareOutcomes").doc(execId).get();
+      return snap.exists ? prepareOutcomeDocSchema.parse(snap.data()) : undefined;
+    },
   };
 }
 
