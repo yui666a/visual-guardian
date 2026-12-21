@@ -106,6 +106,9 @@ describe("判定の画面", () => {
   test("判定の SHA が最新の記録と同じなら、出し直しのときだけ押すよう添える", async () => {
     assert.match(await render(view({ sha: P })), /この版は最新のデプロイ記録と同じです/);
     assert.doesNotMatch(await render(view()), /この版は最新のデプロイ記録と同じです/);
+    const retry = String(await releasePage({ siteId: "biz", siteName: "業務", view: view({ sha: P }), key: KEY, retry: true }));
+    assert.match(retry, /記録できたか分からなかった操作の続きです。押し直しても、記録済みなら 1 件にまとまります/);
+    assert.doesNotMatch(retry, /押すと記録がもう 1 件できます/);
   });
 
   test("記録と SHA を選ぶフォームは app.js の書きかけの保存と二度押しの防止（data-decide）の対象で、画面は app.js を読み込む", async () => {

@@ -80,11 +80,13 @@ const initialForm = (siteId: string, key: string): Html => html`<section class="
 </section>`;
 
 /** 通常の記録。判定が未完了なら迂回の理由を必須にする（サーバーも判定し直して確かめる） */
-function deployForm(siteId: string, key: string, sha: string, latest: Readonly<{ id: string; sha: string }>, done: boolean): Html {
+function deployForm(siteId: string, key: string, sha: string, latest: Readonly<{ id: string; sha: string }>, done: boolean, retry: boolean): Html {
   return html`<section>
 <h2>本番に出した</h2>
 <p>本番にこの版（<code>${sha}</code>）を出したら、すぐに押してください。押した時刻が次の判定の区切りになります。</p>
-${sha === latest.sha ? html`<p class="note">この版は最新のデプロイ記録と同じです。同じ版を本番に出し直したときだけ押してください（押すと記録がもう 1 件できます）</p>` : ""}
+${retry
+  ? html`<p class="note">記録できたか分からなかった操作の続きです。押し直しても、記録済みなら 1 件にまとまります</p>`
+  : sha === latest.sha ? html`<p class="note">この版は最新のデプロイ記録と同じです。同じ版を本番に出し直したときだけ押してください（押すと記録がもう 1 件できます）</p>` : ""}
 <form method="post" action="${deploymentsPath(siteId)}" class="decide" data-decide autocomplete="off">
 <input type="hidden" name="key" value="${key}">
 <input type="hidden" name="sha" value="${sha}">
@@ -99,7 +101,8 @@ ${done
 }
 
 /** rawSha は画面の ?sha= の値（読めない値のとき、入れた値を欄に戻すため） */
-export function releasePage(input: Readonly<{ siteId: string; siteName: string; view: ReleaseView; key: string; rawSha?: string; done?: string }>): Html {
+/** retry は、記録できたか分からなかった直後で、送ったキーを引き継いでいるとき */
+export function releasePage(input: Readonly<{ siteId: string; siteName: string; view: ReleaseView; key: string; rawSha?: string; done?: string; retry?: boolean }>): Html {
   const { siteId, view, key } = input;
   const head = html`<h1>${TITLE}</h1>
 <p>サイト：${input.siteName}</p>
@@ -125,7 +128,7 @@ ${latest.bypassReason === undefined ? "" : html`<dt>迂回の理由</dt><dd>${la
       ? html`<p class="box" data-judgment="ok"><strong>リリースして大丈夫です</strong></p>`
       : html`<section class="box warn" data-judgment="incomplete"><h2>未完了のもの</h2><ul>${blockers.map((b) => blockerLine(b, view.startedAt))}</ul></section>`;
     const progress = html`<section><h2>この版のチェックの進み具合</h2>${view.progress.length === 0 ? html`<p>この版のリリース前チェックはまだありません</p>` : html`<ul>${view.progress.map(progressLine)}</ul>`}</section>`;
-    return html`${judgment}${progress}${deployForm(siteId, key, view.sha, { id: view.latest?.id ?? "", sha: view.latest?.doc.sha ?? "" }, blockers.length === 0)}`;
+    return html`${judgment}${progress}${deployForm(siteId, key, view.sha, { id: view.latest?.id ?? "", sha: view.latest?.doc.sha ?? "" }, blockers.length === 0, input.retry === true)}`;
   })();
   return layout(TITLE, html`${head}${latestBlock}${shaForm}${body}`, { script: true });
 }

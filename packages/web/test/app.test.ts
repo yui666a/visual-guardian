@@ -759,6 +759,7 @@ describe("本番デプロイの判定と記録", () => {
     const h = harness(baseDocs, { release: { ...noRelease, view: async () => latestView } }, { sites: [site, biz] });
     const kept = await (await h.get(`/sites/biz/release?sha=${C}&key=ui-00000000-0000-0000-0000-000000000000&done=unknown`)).text();
     assert.match(kept, /name="key" value="ui-00000000-0000-0000-0000-000000000000"/);
+    assert.match(kept, /記録できたか分からなかった操作の続きです/);
     const fresh = await (await h.get(`/sites/biz/release?sha=${C}&key=ui-x&done=unknown`)).text();
     assert.doesNotMatch(fresh, /value="ui-x"/);
     assert.match(fresh, /name="key" value="ui-[0-9a-f-]{36}"/);

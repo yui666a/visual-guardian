@@ -408,6 +408,10 @@ describe("resultPage", () => {
   });
 });
 
+test("app.js は done と一緒に、引き継いだ冪等キー（key）も URL から外す", () => {
+  assert.match(APP_JS, /here\.searchParams\.delete\("done"\);\n  here\.searchParams\.delete\("key"\);/);
+});
+
 test("app.js は DOM に HTML として解釈させる書き方を使わない", () => {
   for (const api of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "DOMParser", "createContextualFragment", "setHTMLUnsafe", "setHTML", "parseHTMLUnsafe", "srcdoc"]) {
     assert.ok(!APP_JS.includes(api), api);

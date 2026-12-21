@@ -75,11 +75,13 @@ for (const c of document.querySelectorAll("input[data-pick], input[data-select-a
 }
 for (const el of document.querySelectorAll("[data-js]")) el.hidden = false;
 
-// 結果の文を出した後に done を外すのは、再読み込みや URL の共有で同じ文を出し続けないため
+// 結果の文を出した後に done を外すのは、再読み込みや URL の共有で同じ文を出し続けないため。
+// 記録できたか分からないときに引き継いだ冪等キー（key）も外し、後日その URL から開いた画面に古いキーを持たせない
 const here = new URL(location.href);
 const done = here.searchParams.get("done");
 if (done !== null) {
   here.searchParams.delete("done");
+  here.searchParams.delete("key");
   history.replaceState(history.state, "", here.pathname + here.search + here.hash);
 }
 

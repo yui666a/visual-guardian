@@ -374,7 +374,7 @@ export function createApp(deps: AppDeps): Hono<Env> {
     // 新しいキーで押し直すと、1 本目がコミット済みなら記録が重なり、区切りが後ろへずれて間の「後」が判定から外れるため
     const kept = c.req.query("done") === "unknown" ? c.req.query("key") : undefined;
     const key = kept !== undefined && DEPLOY_KEY.test(kept) ? kept : `ui-${randomUUID()}`;
-    return page(c, releasePage({ siteId, siteName: site.name, view, key, ...(rawSha === undefined ? {} : { rawSha }), done: c.req.query("done") }));
+    return page(c, releasePage({ siteId, siteName: site.name, view, key, retry: key === kept, ...(rawSha === undefined ? {} : { rawSha }), done: c.req.query("done") }));
   });
 
   // 応答を 303 にするのは、再読み込みで送り直さないため（判断の POST と同じ）
