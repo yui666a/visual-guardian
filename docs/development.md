@@ -149,3 +149,5 @@ gh skill install iwasa-kosui/kamae-ts kamae-review --pin <版> --agent claude-co
   コードの設計は `kamae-review` のチェック項目で確かめる。
 - その場で直さないと決めた指摘は、low や nits も含めて全て issue にする。
   issue が無いと、着手するかを判断する機会すら生まれないためである。
+  ただし、攻撃の手順か、動いている環境の弱点を含む指摘は、重大度によらず issue にせず、`SECURITY.md` の「メンテナーの扱い」に従う。
+  このリポジトリは公開なので、issue にすると直る前に攻撃の手がかりを公開するためである。
