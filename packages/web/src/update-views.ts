@@ -2,7 +2,7 @@ import { Timestamp } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { configHash, type Env, type SiteConfig } from "@vg/shared/config";
 import type { FailedCondition, RejectReason } from "@vg/shared/models";
-import { BEFORE_VALID_MS, beforeCondition, FAILED_CONDITION_TEXT, retakeOffer, type BeforeDocs, type SiteConfigNow } from "@vg/shared/release";
+import { BEFORE_VALID_MS, beforeCondition, FAILED_CONDITION_TEXT, retakeOffer, UPDATE_BEFORE_PAIRABLE_TEXT, UPDATE_BEFORE_UNUSABLE_TEXT, type BeforeDocs, type SiteConfigNow } from "@vg/shared/release";
 import { html } from "hono/html";
 import type { BeforeDocsView, ResultRow, RunPage, RunView } from "./data.ts";
 import { ENV_TEXT, layout, REJECT_TEXT, runPath, STATE_TEXT, updateAfterExpiredNext, updateRedoNext, when } from "./views.ts";
@@ -98,7 +98,7 @@ ${listed.map((r) => {
 </table>`;
 
   const afterForm = pairable.length === 0
-    ? html`<p class="warn">組にできる「前」がありません。${capturing ? "撮影中の「前」は、終わるのを待ってから開き直してください。" : ""}更新の前なら「更新前を撮る」から撮ってください。</p>`
+    ? html`<p class="warn">組にできる「前」がありません。${capturing ? (requestedFailed === "not_finished" ? "" : "撮影中の「前」は、終わるのを待ってから開き直してください。") : updateRedoNext(env)}</p>`
     : html`<form method="post" action="${action}">
 ${hidden("kind", "update-after")}${hidden("env", env)}${hidden("key", input.keys.after)}
 <fieldset><legend>組にする「前」</legend>
@@ -154,12 +154,15 @@ function updateBeforeBlock(input: RunExtrasInput, siteId: string): Html | "" {
   const failed: FailedCondition | "unreadable" | undefined =
     input.sites === undefined ? "unreadable" : site === undefined ? "config_mismatch" : updatePairing(site, run.env, { run, summary }, input.now);
   const unconfirmed = summary !== undefined && Object.hasOwn(summary.perSite, siteId) ? summary.perSite[siteId]?.unconfirmed : undefined;
+  const unconfirmedLine = html`<p>確認できなかったページ：${unconfirmed ?? "—"} 件</p>`;
   const facts = html`<p>確認できなかったページ：${unconfirmed ?? "—"} 件／有効期限：${expiryOf(run)}</p>`;
   if (failed === "unreadable") return html`<section class="box warn"><p>サイト設定を読めないため、「後」と組にできるかを確かめられませんでした。開き直してください。</p>${facts}</section>`;
   if (failed !== undefined) {
-    return html`<section class="box warn"><p><strong>この撮影は使えません。更新せずに撮り直してください。</strong></p><p>満たさなかった条件：${FAILED_CONDITION_TEXT[failed]}</p>${facts}</section>`;
+    // 撮影の失敗のほかは集計の後に変わる条件（期限・設定）で、既に更新した人がいるので、撮り直しを言い切らない
+    const lead = failed === "failed_shards" || failed === "before_failed" ? `${UPDATE_BEFORE_UNUSABLE_TEXT}。` : updateRedoNext(run.env);
+    return html`<section class="box warn"><p><strong>${lead}</strong></p><p>満たさなかった条件：${FAILED_CONDITION_TEXT[failed]}</p>${unconfirmedLine}</section>`;
   }
-  return html`<section class="box"><p><strong>「後」と組にできます。</strong></p>${facts}<p><a href="${updatePath(siteId, run.env, `&before=${encodeURIComponent(input.page.id)}`)}">更新後を撮って比べる</a></p></section>`;
+  return html`<section class="box"><p><strong>${UPDATE_BEFORE_PAIRABLE_TEXT}。</strong></p>${facts}<p><a href="${updatePath(siteId, run.env, `&before=${encodeURIComponent(input.page.id)}`)}">更新後を撮って比べる</a></p></section>`;
 }
 
 /** 更新前後チェックの「後」の「同じ『前』で撮り直す」。release-after は、記録（latest）を読むリリース前チェックの画面が出す */

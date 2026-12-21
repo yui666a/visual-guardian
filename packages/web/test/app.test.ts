@@ -828,8 +828,8 @@ describe("起動した直後（run がまだ無い）の画面", () => {
     assert.equal(moved.headers.get("location"), `/runs/${PENDING}`);
   });
 
-  test("prepare の結果が無いまま実行が終わって（成功・失敗・取り消し・見つからない）いれば「始められませんでした」、動いているか状態を読めなければ「準備しています」", async () => {
-    const ended = [{ kind: "state", state: "SUCCEEDED" }, { kind: "state", state: "FAILED" }, { kind: "state", state: "CANCELLED" }, { kind: "not_found" }] as const;
+  test("prepare の結果が無いまま実行が終わって（成功・失敗・取り消し）いれば「始められませんでした」、動いているか状態を読めなければ「準備しています」", async () => {
+    const ended = [{ kind: "state", state: "SUCCEEDED" }, { kind: "state", state: "FAILED" }, { kind: "state", state: "CANCELLED" }] as const;
     for (const s of ended) {
       const out = await (await harness(withOutcome(), { executionState: stateOf(s) }).get(`/runs/${PENDING}?exec=exec-1`)).text();
       assert.match(out, /始められませんでした/, JSON.stringify(s));
@@ -840,6 +840,31 @@ describe("起動した直後（run がまだ無い）の画面", () => {
     const h = harness(withOutcome(), { executionState: stateOf(new Error("down")) });
     assert.match(await (await h.get(`/runs/${PENDING}?exec=exec-1`)).text(), /準備しています/);
     assert.ok(h.warned.includes("execution_state_failed"));
+  });
+
+  test("実行が見つからなければ 404", async () => {
+    const res = await harness(withOutcome(), { executionState: stateOf({ kind: "not_found" }) }).get(`/runs/${PENDING}?exec=exec-1`);
+    assert.equal(res.status, 404);
+  });
+
+  test("run が既にあっても、この実行の prepare の結果がまだ無く実行が動いていれば「準備しています」", async () => {
+    const docs: Docs = { runs: { [PENDING]: baseDocs.runs[RUN] ?? assert.fail() } };
+    const out = await (await harness(docs, { executionState: stateOf({ kind: "state", state: "ACTIVE" }) }).get(`/runs/${PENDING}?exec=exec-1`)).text();
+    assert.match(out, /準備しています/);
+    assert.doesNotMatch(out, /<h1>毎日の見守り<\/h1>/);
+  });
+
+  test("実行の状態を読むあいだに prepare が拒否を書いて終わっていれば、「始められませんでした」ではなく拒否を出す", async () => {
+    const outcomes: Record<string, Record<string, unknown>> = {};
+    const h = harness({ ...baseDocs, outcomes }, {
+      executionState: async () => {
+        outcomes["exec-1"] = outcome({ outcome: "rejected", rejectReason: "deploying" });
+        return { kind: "state", state: "SUCCEEDED" };
+      },
+    });
+    const out = await (await h.get(`/runs/${PENDING}?exec=exec-1`)).text();
+    assert.match(out, /本システムのデプロイ中です/);
+    assert.doesNotMatch(out, /始められませんでした/);
   });
 });
 
@@ -877,10 +902,10 @@ describe("更新前後チェックの画面", () => {
     assert.match(out, /組にできません（「前」が撮影できなかった・受け付けられなかった）/);
   });
 
-  test("組にできる「前」が無ければフォームを出さず、「更新前を撮る」から撮るよう案内する", async () => {
+  test("組にできる「前」が無ければフォームを出さず、更新の前と更新済みのそれぞれの次にすることを案内する", async () => {
     const { out } = await open({ runs: { b1: before(30), b2: before(1, {}, { failedShards: ["corp_prod"] }), b3: before(1, { configHashes: { corp: "old" } }) } });
     assert.deepEqual(radios(out), []);
-    assert.match(out, /組にできる「前」がありません。更新の前なら「更新前を撮る」から撮ってください/);
+    assert.match(out, /組にできる「前」がありません。更新の前なら「更新前を撮る」から撮り直してください。更新済みなら、今から「前」を撮っても比べられません。次の毎日の見守りで確認されます<\/p>/);
     assert.match(out, /組にできません（期限切れ）/);
     assert.match(out, /組にできません（撮影できなかった部分がある）/);
     assert.match(out, /組にできません（設定の違い）/);
@@ -938,10 +963,14 @@ describe("更新前後チェックの画面", () => {
     assert.deepEqual(radios(out), ["b1"]);
   });
 
-  test("撮影中の「前」しか無ければ、撮り直しより先に終わるのを待つよう案内する", async () => {
+  test("撮影中の「前」しか無ければ、撮り直しを案内せず終わるのを待つよう案内し、?before で撮影中の「前」を指定したときは待つ案内を重ねない", async () => {
     const { out } = await open({ runs: { b1: before(1, { state: "active" }) } });
-    assert.match(out, /組にできる「前」がありません。撮影中の「前」は、終わるのを待ってから開き直してください。更新の前なら/);
-    assert.match((await open({ runs: { b1: before(1, { state: "active" }) } }, "&before=b1")).out, /満たさなかった条件：「前」がまだ撮影中）。撮影が終わるのを待ってから開き直してください<\/p>/);
+    assert.match(out, /組にできる「前」がありません。撮影中の「前」は、終わるのを待ってから開き直してください。<\/p>/);
+    assert.doesNotMatch(out, /撮り直してください/);
+    const requested = (await open({ runs: { b1: before(1, { state: "active" }) } }, "&before=b1")).out;
+    assert.match(requested, /満たさなかった条件：「前」がまだ撮影中）。撮影が終わるのを待ってから開き直してください<\/p>/);
+    assert.match(requested, /組にできる「前」がありません。<\/p>/);
+    assert.equal(requested.match(/待って/g)?.length, 1);
   });
 
   test("一覧の外の ?before の「前」だけが組にできるときも、フォームを出してそれを既定にし、表には出さない", async () => {
@@ -1008,6 +1037,16 @@ describe("チェック結果の画面の更新前後チェックの表示", () =
     assert.doesNotMatch(failed, /更新後を撮って比べる<\/a>/);
     assert.match(await view({ runs: { [BEFORE]: beforeRun({ configHashes: { corp: "old" } }) } }, BEFORE), /満たさなかった条件：設定の違い/);
     assert.match(await view({ runs: { [BEFORE]: beforeRun() } }, BEFORE, { sites: null }), /サイト設定を読めないため、「後」と組にできるかを確かめられませんでした。開き直してください。/);
+  });
+
+  test("撮った後に外れる条件（期限切れ・設定の違い）の「前」には、撮り直しを言い切らず更新の前と更新済みの次にすることを先に出し、有効期限は出さない", async () => {
+    const expired = await view({ runs: { [BEFORE]: beforeRun({ startedAt: Timestamp.fromMillis(T1.toMillis() - 30 * HOUR), completedAt: Timestamp.fromMillis(T1.toMillis() - 29 * HOUR) }) } }, BEFORE);
+    const changed = await view({ runs: { [BEFORE]: beforeRun({ configHashes: { corp: "old" } }) } }, BEFORE);
+    for (const [out, condition] of [[expired, "期限切れ"], [changed, "設定の違い"]] as const) {
+      assert.match(out, new RegExp(`<p><strong>更新の前なら「更新前を撮る」から撮り直してください。更新済みなら、今から「前」を撮っても比べられません。次の毎日の見守りで確認されます</strong></p><p>満たさなかった条件：${condition}</p><p>確認できなかったページ：2 件</p>`), condition);
+      assert.doesNotMatch(out, /この撮影は使えません/, condition);
+      assert.doesNotMatch(out, /有効期限/, condition);
+    }
   });
 
   test("確認できなかったページのある「後」には「同じ『前』で撮り直す」を出し、理由が全て「前」で撮れなかったなら出さない", async () => {

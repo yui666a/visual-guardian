@@ -4,7 +4,7 @@ import { envSchema, siteSchema, viewportSchema, type Env, type SiteConfig } from
 import {
   CONFIG_ACTIVE_PATH, configGenerationPath, shardId, UNCONFIRMED_REASONS, type ApprovalScope, type Decision, type ResultStatus,
 } from "@vg/shared/models";
-import { countable, prepareOutcomeDocSchema, runDocSchema, shardDocSchema, type PrepareOutcomeDoc } from "@vg/shared/store";
+import { countable, failedShardsOnlySchema, prepareOutcomeDocSchema, runDocSchema, shardDocSchema, type PrepareOutcomeDoc } from "@vg/shared/store";
 import { z } from "zod";
 
 // ---- 画面が読む欄のスキーマ ----
@@ -47,7 +47,6 @@ export const summaryViewSchema = z.object({
   failedShards: z.array(z.string()),
 });
 export type SummaryView = z.output<typeof summaryViewSchema>;
-const beforeSummarySchema = z.object({ failedShards: z.array(z.string()) });
 
 /** サイトの画像の期限。hasOwn で引くのは、サイト id が constructor などのときに Object.prototype の値を期限として読まないため */
 export const expiresAtOf = (summary: SummaryView | undefined, siteId: string): Timestamp | undefined =>
@@ -228,7 +227,7 @@ export function firestoreData(db: Firestore, sites: () => Promise<readonly SiteC
     async beforeDocs(runId) {
       const [runSnap, summarySnap] = await Promise.all([runs.doc(runId).get(), db.collection("runSummaries").doc(runId).get()]);
       const lenient = <T>(schema: z.ZodType<T>, snap: DocumentSnapshot): T | "malformed" | undefined => (snap.exists ? (parseOrWarn(schema, snap, warn) ?? "malformed") : undefined);
-      const summary = lenient(beforeSummarySchema, summarySnap);
+      const summary = lenient(failedShardsOnlySchema, summarySnap);
       const perSite = summarySnap.exists ? z.object({ perSite: z.record(z.string(), countsSchema) }).safeParse(summarySnap.data()).data?.perSite : undefined;
       return { run: lenient(runViewSchema, runSnap), summary: summary === undefined || summary === "malformed" ? summary : { ...summary, ...(perSite === undefined ? {} : { perSite }) } };
     },

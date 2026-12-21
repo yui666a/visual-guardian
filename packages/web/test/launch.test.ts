@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { runIdOf, workflowsLauncher, type CreateExecutionClient } from "../src/launch.ts";
+import { BEFORE_RUN_ID_PATTERN } from "@vg/shared/store";
+import { EMAIL_PATTERN } from "../src/iap.ts";
+import { KEY_PATTERN, runIdOf, workflowsLauncher, type CreateExecutionClient } from "../src/launch.ts";
 
 const KEY = "ui-0123abcd-0000-4000-8000-0123456789ab";
 
@@ -59,5 +61,17 @@ test("起動の入力のキーは、4 つの種類それぞれで vg-run.yaml �
     const keys = Object.keys(input).sort();
     assert.deepEqual(keys, keysOf("allowedKeys", kind), kind);
     assert.deepEqual(keys, keysOf("requiredKeys", kind), kind);
+  }
+});
+
+test("画面が確かめるキー・「前」の runId の形は vg-run.yaml の uiKeyPattern・runIdPattern と同じで、IAP の利用者のメールは uiTriggeredPattern に通る", () => {
+  const yaml = readFileSync(join(import.meta.dirname, "../../../infra/workflows/vg-run.yaml"), "utf8");
+  const patternOf = (name: string): string => yaml.match(new RegExp(`- ${name}: ["']([^"']+)["']`))?.[1] ?? assert.fail(name);
+  assert.equal(patternOf("uiKeyPattern"), KEY_PATTERN.source);
+  assert.equal(patternOf("runIdPattern"), BEFORE_RUN_ID_PATTERN.source);
+  const triggered = new RegExp(patternOf("uiTriggeredPattern"));
+  for (const email of ["dev@example.com", "first.last+tag@sub.example.co.jp"]) {
+    assert.ok(EMAIL_PATTERN.test(email), email);
+    assert.ok(triggered.test(email), email);
   }
 });

@@ -10,7 +10,7 @@ import {
 } from "@vg/shared/approvals";
 import { VIEWPORTS } from "@vg/shared/config";
 import { baselineObjectPath, type ApprovalScope } from "@vg/shared/models";
-import { BEFORE_RUN_ID_PATTERN, GCP_REGION, RUN_WORKFLOW, workflowsApi } from "@vg/shared/store";
+import { BEFORE_RUN_ID_PATTERN, GCP_REGION, isEndedState, RUN_WORKFLOW, workflowsApi } from "@vg/shared/store";
 import { ExecutionsClient } from "@google-cloud/workflows";
 import { GoogleAuth } from "google-auth-library";
 import { Hono, type Context } from "hono";
@@ -19,8 +19,8 @@ import {
   cachedSites, expiresAtOf, firestoreData, gcsBlobs, isCountableResult, loadActiveSites,
   type BeforeDocsView, type Blobs, type ResultView, type RunPage, type SummaryView, type WebData, type Warn,
 } from "./data.ts";
-import { AUDIENCE_PATTERN, IAP_JWT_HEADER, keyStoreFromEnv, verifyIap, type IapError, type IapUser } from "./iap.ts";
-import { runIdOf, workflowsLauncher, type ExecutionState, type Launcher, type LaunchInput } from "./launch.ts";
+import { AUDIENCE_PATTERN, EMAIL_PATTERN, IAP_JWT_HEADER, keyStoreFromEnv, verifyIap, type IapError, type IapUser } from "./iap.ts";
+import { KEY_PATTERN, runIdOf, workflowsLauncher, type ExecutionState, type Launcher, type LaunchInput } from "./launch.ts";
 import { APP_CSS, APP_JS } from "./static.ts";
 import { pendingPage, runExtras, updatePage, updatePairing, type BeforeEntry, type Pending } from "./update-views.ts";
 import {
@@ -172,11 +172,7 @@ async function updateAfterBefore(data: WebData, warn: Warn, p: RunPage): Promise
   });
 }
 
-// SUCCEEDED を含めるのは、vg-run は prepare の例外の後も後始末の経路で値を返して成功で終わるため
-const ENDED: ReadonlySet<string> = new Set(["SUCCEEDED", "FAILED", "CANCELLED"]);
-const KEY_PATTERN = /^ui-[0-9a-f-]{36}$/;
 const BEFORES_LISTED = 10;
-const EMAIL_PATTERN = /^[^@\s]+@[^@\s]+$/;
 const envOf = (v: unknown): "prod" | "stg" | undefined => (v === "prod" || v === "stg" ? v : undefined);
 
 /** 更新前後チェックの起動の本文。形が違えば undefined（vg-run の入力検証で実行を FAILED にせず、画面で 400 にする） */
@@ -244,15 +240,25 @@ export function createApp(deps: AppDeps): Hono<Env> {
    * prepareOutcomes が無いまま実行が終わっていれば、prepare が例外で終わった（押した人には拒否の投稿も届かない）
    */
   const pendingOf = async (runId: string, execId: string): Promise<Pending | "run" | undefined> => {
-    const outcome = await data.prepareOutcome(execId);
-    if (outcome !== undefined && outcome.runId !== runId) return undefined;
-    if (outcome?.outcome === "rejected") return { kind: "rejected", reason: outcome.rejectReason };
-    if (outcome !== undefined) return (await data.run(runId)) === undefined ? { kind: "preparing" } : "run";
+    const fromOutcome = async (): Promise<Pending | "run" | undefined | "none"> => {
+      const outcome = await data.prepareOutcome(execId);
+      if (outcome === undefined) return "none";
+      if (outcome.runId !== runId) return undefined;
+      if (outcome.outcome === "rejected") return { kind: "rejected", reason: outcome.rejectReason };
+      return (await data.run(runId)) === undefined ? { kind: "preparing" } : "run";
+    };
+    const first = await fromOutcome();
+    if (first !== "none") return first;
     const state = await deps.executionState(execId).catch((e: unknown) => {
       deps.warn("execution_state_failed", { severity: "WARNING", execId, message: messageOf(e) });
       return undefined;
     });
-    return state?.kind === "not_found" || (state?.kind === "state" && ENDED.has(state.state)) ? { kind: "not_started" } : { kind: "preparing" };
+    // 無い実行 ID は、手で付けた exec なので 404 にする（prepare の例外でも実行は残り、後始末の経路で成功で終わる）
+    if (state?.kind === "not_found") return undefined;
+    if (state?.kind !== "state" || !isEndedState(state.state)) return { kind: "preparing" };
+    // 終わった実行は、状態を読むまでのあいだに prepare の結果を書いていることがあるので読み直す
+    const second = await fromOutcome();
+    return second === "none" ? { kind: "not_started" } : second;
   };
 
   app.use("*", async (c, next) => {
@@ -332,17 +338,14 @@ export function createApp(deps: AppDeps): Hono<Env> {
     const exec = c.req.query("exec");
     const execId = exec !== undefined && ID_PATTERN.test(exec) ? exec : undefined;
     const p = await data.run(runId);
-    // run があっても拒否を先に見るのは、同じキーで環境だけを変えて送った要求（key_conflict）で、既にある別の run の画面を出さないため
-    if (p !== undefined && execId !== undefined) {
-      const outcome = await data.prepareOutcome(execId);
-      if (outcome?.runId === runId && outcome.outcome === "rejected") return page(c, pendingPage({ kind: "rejected", reason: outcome.rejectReason }));
-    }
-    if (p === undefined) {
-      if (execId === undefined) return page(c, notFoundPage(), 404);
+    // run があっても exec の結果を先に見るのは、同じキーで環境だけを変えて送った要求（key_conflict）で、既にある別の run の画面を出さないため
+    if (execId !== undefined) {
       const pending = await pendingOf(runId, execId);
-      if (pending === "run") return c.redirect(`/runs/${runId}`, 303);
-      return pending === undefined ? page(c, notFoundPage(), 404) : page(c, pendingPage(pending));
+      if (pending === undefined) return page(c, notFoundPage(), 404);
+      if (pending !== "run") return page(c, pendingPage(pending));
+      if (p === undefined) return c.redirect(`/runs/${runId}`, 303);
     }
+    if (p === undefined) return page(c, notFoundPage(), 404);
     const [results, approvals, sites, versions, before] = await Promise.all([
       isDone(p) ? data.results(p) : [], data.approvals(runId), data.sites(), rejectVersions(data, deps.warn, p), updateAfterBefore(data, deps.warn, p),
     ]);

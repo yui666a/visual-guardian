@@ -16,6 +16,9 @@ export type LaunchInput = Readonly<
 export type Launcher = (input: LaunchInput) => Promise<string>;
 export type ExecutionState = (execId: string) => Promise<WorkflowExecutionState>;
 
+/** 画面が作る冪等キーの形（vg-run.yaml の uiKeyPattern と同じ） */
+export const KEY_PATTERN = /^ui-[0-9a-f-]{36}$/;
+
 /** vg-run.yaml の runIdUi と同じ組み立て（画面は prepare の前に run の URL を知る必要がある） */
 export const runIdOf = (siteId: string, kind: LaunchKind, idempotencyKey: string): string => `ui-${siteId}-${kind}-${idempotencyKey.slice("ui-".length)}`;
 
