@@ -19,7 +19,7 @@ export const captureInputSchema = z.strictObject({
   fixedTime: z.string().min(1),
   site: siteSchema,
   baselineUrls: z.array(z.string()).refine((urls) => urls.every((u, i) => i === 0 || urls[i - 1] < u), "重複の無い辞書順"),
-  // 「後」が版を確かめる値（計画 2.1-2）。release-after だけが持つ
+  // update-after が持たないのは、WP の更新前後チェックは版を確かめないため（§5.1）
   releaseId: z.string().regex(RELEASE_SHA).optional(),
   stgVersionBefore: z.string().regex(RELEASE_SHA).optional(),
 }).refine((c) => (c.kind === "release-after") === (c.releaseId !== undefined) && (c.kind === "release-after") === (c.stgVersionBefore !== undefined), {

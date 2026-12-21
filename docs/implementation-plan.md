@@ -350,7 +350,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
   - 前回の同じ種類の実行で同じ resultId が `changed` で、承認されていなかったとします。この場合、今回の撮影画像を前回の `images.shot` と、`diff.ts` で比べます。
   - 変化が無ければ、前回の `firstSeenAt` を引き継ぎ、`carriedFrom` に前回の runId を入れます。変化があれば、新しい変化として扱います。
   - 通知に画像を付けるのは、`carriedFrom` が空の結果だけです。
-- **本番デプロイの後の見守り**: 毎日の見守りの prepare は、対象のサイトごとに `deploymentGuards/{siteId}` が指す最新の記録を読み、導入時の記録でなく、その `recordedAt` 以後に始まった、そのサイトを含む集計済み（`finalized`・`notified`）の毎日の見守りがまだ無ければ、そのサイトの SHA を `afterDeployment` に入れます（クエリは `kind`・`siteIds` array-contains・`startedAt` の降順で 10 件。新しい 10 回が全て集計済みでなければ入れない）。表示のための欄なので、読めないサイトは `after_deployment_unreadable` の警告を出して飛ばします。前回の見守りの prepare が記録を読んでから run を作るまでの数秒に記録されたデプロイは、どちらの見守りにも表示されません（既知の制約。判定には使わない）。
+- **本番デプロイの後の見守り**: 毎日の見守りの prepare は、対象のサイトごとに `deploymentGuards/{siteId}` が指す最新の記録を読み、導入時の記録でなく、その `recordedAt` 以後に始まった、そのサイトを含む集計済み（`finalized`・`notified`）の毎日の見守りがまだ無ければ、そのサイトの SHA を `afterDeployment` に入れます（クエリは `kind`・`siteIds` array-contains・`startedAt` の降順で 10 件。新しい 10 回に集計済みが 1 回も無ければ入れない）。表示のための欄なので、読めないサイトは `after_deployment_unreadable` の警告を出して飛ばします。前回の見守りの prepare が記録を読んでから run を作るまでの数秒に記録されたデプロイは、どちらの見守りにも表示されません（既知の制約。判定には使わない）。
 - **複合インデックス**（`infra/data.tf`）
   - `runs`: `kind` + `siteIds` array-contains + `startedAt` desc（判定で、集計が終わっていない `release-after` を探す。持ち越しで前回の実行を探す。本番デプロイの後の見守りで、記録の後の毎日の見守りを探す）
   - `runs`: `kind` + `siteIds` array-contains + `completedAt` desc（判定で、区切りの時刻より後に集計が終わった `release-after` を探す）

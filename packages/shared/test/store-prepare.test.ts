@@ -354,6 +354,13 @@ emulatorTest("afterDeployment は、記録より前に始まった見守り・�
   assert.deepEqual((await readRun(db)).afterDeployment, { s1: "a".repeat(40) });
 });
 
+emulatorTest("afterDeployment は、記録の後に見守りが 1 回も無くても、導入時の記録なら入れない", async (db) => {
+  await db.doc("deployments/s1_1").set({ sha: "a".repeat(40), recordedAt: Timestamp.fromDate(new Date("2026-01-01T10:00:00Z")), siteId: "s1", initial: true });
+  await db.doc("deploymentGuards/s1").set({ latestDeploymentId: "s1_1" });
+  await prepareRun(testDeps(db), daily(), bundle, DIGEST);
+  assert.equal((await readRun(db)).afterDeployment, undefined);
+});
+
 emulatorTest("afterDeployment は、記録と同じ時刻に始まった集計済みの見守りを、記録の後の見守りとして数える", async (db) => {
   await db.doc("deployments/s1_1").set({ sha: "a".repeat(40), recordedAt: Timestamp.fromDate(new Date("2026-01-01T10:00:00Z")), siteId: "s1" });
   await db.doc("deploymentGuards/s1").set({ latestDeploymentId: "s1_1" });
@@ -372,7 +379,7 @@ emulatorTest("毎日の見守りの afterDeployment は、読めないサイト�
   assert.deepEqual(deps.warnings, ["after_deployment_unreadable"]);
 });
 
-emulatorTest("毎日の見守りの afterDeployment は、記録の後の新しい 10 回が全て集計済みでなければ入れない", async (db) => {
+emulatorTest("毎日の見守りの afterDeployment は、記録の後の新しい 10 回に集計済みが 1 回も無ければ入れない", async (db) => {
   await db.doc("deployments/s1_1").set({ sha: "a".repeat(40), recordedAt: Timestamp.fromDate(new Date("2025-12-01T00:00:00Z")), siteId: "s1" });
   await db.doc("deploymentGuards/s1").set({ latestDeploymentId: "s1_1" });
   for (let i = 0; i < 10; i++) await seedRun(db, `daily-202512${String(10 + i)}-1`, { state: "failed", startedAt: Timestamp.fromDate(new Date(`2025-12-${10 + i}T18:00:00Z`)) });
@@ -550,6 +557,13 @@ emulatorTest("release-after は、形の崩れた guard・guard が指す記録�
   }
   assert.equal((await db.collection("runs").where("kind", "==", "release-after").get()).size, 0);
   assert.equal((await db.collection("prepareOutcomes").get()).size, 0);
+});
+
+emulatorTest("release-after は、ほかの条件で組にできない「前」なら、形の崩れた guard でも例外にせず満たさなかった条件で拒否する", async (db) => {
+  await seedReleaseBefore(db, "rb1", { imageDigest: "sha256:other" });
+  await db.doc("deploymentGuards/biz").set({ latestDeploymentId: 1 });
+  assert.equal((await prepareRun(testDeps(db), releaseAfter("ui-biz-release-after-1", "rb1"), bundle, DIGEST)).rejectReason, "no_valid_before");
+  assert.equal((await readRun(db, "ui-biz-release-after-1")).failedCondition, "digest_mismatch");
 });
 
 emulatorTest("update-after は deploymentGuards を読まない（形の崩れた guard でも組になる）", async (db) => {
