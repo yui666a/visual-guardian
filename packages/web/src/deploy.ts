@@ -12,6 +12,7 @@ import {
 } from "@vg/shared/release";
 import { deploymentGuardDocSchema } from "@vg/shared/store";
 import { approvalViewSchema, summaryViewSchema } from "./data.ts";
+import { KEY_PATTERN } from "./launch.ts";
 
 export type Log = (event: string, fields: Readonly<Record<string, unknown>>) => void;
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
@@ -160,14 +161,12 @@ export async function releaseView(db: Firestore, siteId: string, rawSha: string 
 
 export type DeploymentInput = Readonly<{ sha: string; key: string; expected: string | undefined; reason: string | undefined }>;
 export type FormError = "invalid_sha" | "malformed" | "reason_too_long";
-/** 「本番に出した」の冪等キー（画面を描いたときに作る ui-<uuid>） */
-export const DEPLOY_KEY = /^ui-[0-9a-f-]{36}$/;
 const UUID = /^[0-9a-f-]{36}$/;
 
 /** フォームの本文から読むのは sha・expectedDeploymentId・key・bypassReason だけ（時刻や判定の結果はフォームから受け取らない） */
 export function parseDeploymentForm(body: Readonly<Record<string, unknown>>, siteId: string): Result.Result<DeploymentInput, FormError> {
   const { key, expectedDeploymentId: expected, sha, bypassReason } = body;
-  if (typeof key !== "string" || !DEPLOY_KEY.test(key)) return Result.fail("malformed");
+  if (typeof key !== "string" || !KEY_PATTERN.test(key)) return Result.fail("malformed");
   const expectedId = expected === undefined || expected === "" ? undefined : expected;
   if (expectedId !== undefined && (typeof expectedId !== "string" || !expectedId.startsWith(`${siteId}_`) || !UUID.test(expectedId.slice(siteId.length + 1)))) return Result.fail("malformed");
   if (bypassReason !== undefined && typeof bypassReason !== "string") return Result.fail("malformed");

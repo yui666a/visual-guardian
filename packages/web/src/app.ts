@@ -20,7 +20,7 @@ import {
   cachedSites, expiresAtOf, firestoreData, gcsBlobs, isCountableResult, loadActiveBundle, loadActiveSites,
   type BeforeDocsView, type Blobs, type ResultView, type RunPage, type SummaryView, type WebData, type Warn,
 } from "./data.ts";
-import { DEPLOY_KEY, releasePort, returnSha, type ReleasePort } from "./deploy.ts";
+import { releasePort, returnSha, type ReleasePort } from "./deploy.ts";
 import { AUDIENCE_PATTERN, EMAIL_PATTERN, IAP_JWT_HEADER, keyStoreFromEnv, verifyIap, type IapError, type IapUser } from "./iap.ts";
 import { KEY_PATTERN, runIdOf, workflowsLauncher, type ExecutionState, type Launcher, type LaunchInput } from "./launch.ts";
 import { releasePage } from "./release-page.ts";
@@ -487,7 +487,7 @@ export function createApp(deps: AppDeps): Hono<Env> {
     // 記録できたか分からない（unknown）ときは同じキーを引き継ぎ、押し直しを二度押しとして 1 件にまとめる。
     // 新しいキーで押し直すと、1 本目がコミット済みなら記録が重なり、区切りが後ろへずれて間の「後」が判定から外れるため
     const kept = c.req.query("done") === "unknown" ? c.req.query("key") : undefined;
-    const key = kept !== undefined && DEPLOY_KEY.test(kept) ? kept : `ui-${randomUUID()}`;
+    const key = kept !== undefined && KEY_PATTERN.test(kept) ? kept : `ui-${randomUUID()}`;
     return page(c, releasePage({ siteId, siteName: site.name, view, key, retry: key === kept, ...(rawSha === undefined ? {} : { rawSha }), done: c.req.query("done") }));
   });
 
@@ -506,7 +506,7 @@ export function createApp(deps: AppDeps): Hono<Env> {
           return "unknown" as const;
         });
     const sha = body === undefined || done === "invalid_sha" || done === "malformed" ? undefined : returnSha(body);
-    const key = done === "unknown" && body !== undefined && typeof body["key"] === "string" && DEPLOY_KEY.test(body["key"]) ? body["key"] : undefined;
+    const key = done === "unknown" && body !== undefined && typeof body["key"] === "string" && KEY_PATTERN.test(body["key"]) ? body["key"] : undefined;
     return c.redirect(`/sites/${encodeURIComponent(siteId)}/release?${sha === undefined ? "" : `sha=${sha}&`}${key === undefined ? "" : `key=${key}&`}done=${done}`, 303);
   });
 

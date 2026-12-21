@@ -67,10 +67,13 @@ function blockerLine(b: Blocker, startedAt: ReadonlyMap<string, Timestamp>): Htm
 const progressLine = (p: ProgressRow): Html =>
   html`<li><a href="${runPath(p.runId)}">${when(p.startedAt)} に始めたチェック</a>：${RUN_STATE_TEXT[p.state]}${p.state === "finalized" || p.state === "notified" ? html`／見た目の判断 ${p.decided} / ${p.total} 件` : ""}${p.waived ? html`／<span class="badge">実行全体の確認不要あり</span>` : ""}</li>`;
 
+const RETRY_NOTE = "記録できたか分からなかった操作の続きです。押し直しても、記録済みなら 1 件にまとまります";
+
 /** 導入時の記録（記録が 0 件のサイト）。SHA は判定の対象ではなく今の本番の版なので入力欄にする */
-const initialForm = (siteId: string, key: string): Html => html`<section class="box warn">
+const initialForm = (siteId: string, key: string, retry: boolean): Html => html`<section class="box warn">
 <p><strong>${BLOCKER_TEXT.no_deployment.text}</strong></p>
 <p>次にすること：${BLOCKER_TEXT.no_deployment.next}（今の本番の commit SHA を入れて記録します。記録の時刻から後のチェックが判定の対象になります）</p>
+${retry ? html`<p class="note">${RETRY_NOTE}</p>` : ""}
 <form method="post" action="${deploymentsPath(siteId)}" class="decide" data-decide autocomplete="off">
 <input type="hidden" name="key" value="${key}">
 <input type="hidden" name="expectedDeploymentId" value="">
@@ -85,7 +88,7 @@ function deployForm(siteId: string, key: string, sha: string, latest: Readonly<{
 <h2>本番に出した</h2>
 <p>本番にこの版（<code>${sha}</code>）を出したら、すぐに押してください。押した時刻が次の判定の区切りになります。</p>
 ${retry
-  ? html`<p class="note">記録できたか分からなかった操作の続きです。押し直しても、記録済みなら 1 件にまとまります</p>`
+  ? html`<p class="note">${RETRY_NOTE}</p>`
   : sha === latest.sha ? html`<p class="note">この版は最新のデプロイ記録と同じです。同じ版を本番に出し直したときだけ押してください（押すと記録がもう 1 件できます）</p>` : ""}
 <form method="post" action="${deploymentsPath(siteId)}" class="decide" data-decide autocomplete="off">
 <input type="hidden" name="key" value="${key}">
@@ -107,7 +110,7 @@ export function releasePage(input: Readonly<{ siteId: string; siteName: string; 
   const head = html`<h1>${TITLE}</h1>
 <p>サイト：${input.siteName}</p>
 ${noticeBlock(input.done)}`;
-  if (view.latest === undefined) return layout(TITLE, html`${head}${initialForm(siteId, key)}`, { script: true });
+  if (view.latest === undefined) return layout(TITLE, html`${head}${initialForm(siteId, key, input.retry === true)}`, { script: true });
   const latest = view.latest.doc;
   const latestBlock = html`<section><h2>最新のデプロイ記録</h2>
 <dl class="meta">
