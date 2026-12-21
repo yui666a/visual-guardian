@@ -100,6 +100,8 @@ test("結果画面の URL は vg-ops の Job にだけ渡し、独自ドメイ�
     /for_each = each\.key == "vg-ops" \? \[1\] : \[\]\s*content \{\s*name\s*=\s*"VG_WEB_URL"\s*value\s*=\s*var\.web_domain == null \? google_cloud_run_v2_service\.web\.uri : "https:\/\/\$\{var\.web_domain\}"\s*\}/,
   );
   assert.equal([...run.matchAll(/VG_WEB_URL/g)].length, 1);
+  // マッピングの作成（import 忘れ）が失敗したら、VG_WEB_URL を切り替えない
+  assert.match(block(run, 'resource "google_cloud_run_v2_job" "jobs"'), /^\s*depends_on\s*=\s*\[[^\]]*\bgoogle_cloud_run_domain_mapping\.web\b[^\]]*\]$/m);
 });
 
 test("vg-web の template に scaling のブロックを書かない（0 は API が返さず、plan に毎回出るため）", () => {
