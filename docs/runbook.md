@@ -244,7 +244,7 @@ gcloud projects get-iam-policy vg-example-123456 --format='json(auditConfigs)' $
 gcloud builds connections list --quiet --region=asia-northeast1 --project=vg-example-123456 --format='value(name.basename())' $I |
   while read -r c; do echo "== connection $c"; gcloud builds connections get-iam-policy "$c" --region=asia-northeast1 --project=vg-example-123456 $I; done
 if L=$(gcloud secrets list --project=vg-example-123456 --format='value(name.basename())' $I); then
-  printf '%s\n' "$L" | while read -r s; do echo "== secret $s"; gcloud secrets get-iam-policy "$s" --project=vg-example-123456 $I || echo "!! $s を読めません"; done
+  printf '%s\n' "$L" | while read -r s; do [ -z "$s" ] || { echo "== secret $s"; gcloud secrets get-iam-policy "$s" --project=vg-example-123456 $I || echo "!! $s を読めません"; }; done
 else echo '!! シークレットの一覧を取れません'; fi
 (export CLOUDSDK_API_ENDPOINT_OVERRIDES_SECRETMANAGER=https://secretmanager.asia-northeast1.rep.googleapis.com/
 if L=$(gcloud secrets list --location=asia-northeast1 --project=vg-example-123456 --format='value(name.basename())' $I); then
@@ -814,11 +814,12 @@ gcloud logging read 'protoPayload.serviceName="secretmanager.googleapis.com"' --
 確かめる（取り込む前に）:
 
 ```sh
+T0=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' https://vg.example.com/
 curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' -X POST https://vg.example.com/
 ```
 
-GET は、`302` で `https://accounts.google.com/` へ送られることを確かめます（IAP がこのドメインの要求を止めてログインに送っています）。POST は、`2xx` でないことを確かめたうえで、vg-web のログにその時刻の `iap_rejected` が出ていないことを見ます（`gcloud logging read 'resource.labels.service_name="vg-web" AND jsonPayload.event="iap_rejected"' --project=vg-example-123456 --freshness=10m $I`）。vg-web 自身も JWT の無い要求に `401` を返す（そのとき `iap_rejected` を出す）ので、応答のコードだけでは、IAP が止めたのか vg-web まで届いたのかを見分けられないためです。GET が `302` で `accounts.google.com` へ送られない、`2xx` が返る、`iap_rejected` が出る、本文が「IAP の公開鍵を取得できません」の `503` が返る（vg-web が返すもので、`iap_rejected` を出しません）、のどれかなら、IAP を通らずに vg-web に届いているか確かめられていないので、取り込まずに組織管理者に知らせ、下の「外す」の 1・4・5 でマッピングを消します（取り込んでいないので、2・3 は要りません）。続けて、ブラウザでこの URL を開いて一覧が出ることと、承認などの操作が通ることを確かめます（状態を変える POST は `Origin` を `https://<Host>` と比べるので、独自ドメインでも通ります）。ここまで済んでから取り込みます。通知のリンクを、開けると確かめたドメインに切り替えるためです。
+GET は、`302` で `https://accounts.google.com/` へ送られることを確かめます（IAP がこのドメインの要求を止めてログインに送っています）。POST は、`2xx` でないことを確かめたうえで、2 分ほど待ってから（ログの書き込みには遅れがあり、直後に読むと届いた要求を見逃すため）、vg-web のログに `T0` 以降の `iap_rejected` が出ていないことを見ます（`gcloud logging read "resource.labels.service_name=\"vg-web\" AND jsonPayload.event=\"iap_rejected\" AND timestamp>=\"$T0\"" --project=vg-example-123456 $I`）。vg-web 自身も JWT の無い要求に `401` を返す（そのとき `iap_rejected` を出す）ので、応答のコードだけでは、IAP が止めたのか vg-web まで届いたのかを見分けられないためです。GET が `302` で `accounts.google.com` へ送られない、`2xx` が返る、`iap_rejected` が出る、本文が「IAP の公開鍵を取得できません」の `503` が返る（vg-web が返すもので、`iap_rejected` を出しません）、のどれかなら、IAP を通らずに vg-web に届いているか確かめられていないので、取り込まずに組織管理者に知らせ、下の「外す」の 1・4・5 でマッピングを消します（取り込んでいないので、2・3 は要りません）。続けて、ブラウザでこの URL を開いて一覧が出ることと、承認などの操作が通ることを確かめます（状態を変える POST は `Origin` を `https://<Host>` と比べるので、独自ドメインでも通ります）。ここまで済んでから取り込みます。通知のリンクを、開けると確かめたドメインに切り替えるためです。
 
 取り込む（2 名とも）:
 
