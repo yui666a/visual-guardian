@@ -479,6 +479,23 @@ test("読み込みの後にページの JS が別の origin へ移そうとす�
   assert.ok(entries.some((e) => e.decision === "blocked" && e.reason === "navigation" && e.url.endsWith("/jumped")));
 });
 
+test("起動引数の --disable-features は、Playwright が既定で無効にする機能の全てと RenderDocument だけを無効にする", async () => {
+  // --enable-automation が無いと Browser.getBrowserCommandLine は起動引数を返さない
+  const b = await chromium.launch({ args: [...LAUNCH_ARGS, "--enable-automation"] });
+  try {
+    const cdp = await b.newBrowserCDPSession();
+    const { arguments: args } = await cdp.send("Browser.getBrowserCommandLine");
+    const features = (arg: string) => new Set(arg.slice("--disable-features=".length).split(","));
+    const ours = LAUNCH_ARGS.find((a) => a.startsWith("--disable-features="));
+    assert.ok(ours);
+    const defaults = args.filter((a) => a.startsWith("--disable-features=") && a !== ours);
+    assert.equal(defaults.length, 1, "Playwright の既定の --disable-features が 1 つ別に渡っている");
+    assert.deepEqual(features(ours), new Set([...features(defaults[0]), "RenderDocument"]));
+  } finally {
+    await b.close();
+  }
+});
+
 test("Local Network Access: 公開のアドレスから読んだ文書と、ログインの送信先が返した文書から、ループバックの別のサーバーへの fetch と iframe（IP の直書きとホスト名）が届かない", async () => {
   const innerHits: string[] = [];
   const inner = createServer((q, r) => { innerHits.push(q.url ?? ""); r.writeHead(200, { "access-control-allow-origin": "*" }); r.end("inner"); });

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import type { Browser } from "playwright";
-import { launch, newContext } from "../src/browser.ts";
+import { launch, newContext, type RequestLogEntry } from "../src/browser.ts";
 import type { Viewport } from "@vg/shared/config";
 import { decodePng, type Image } from "@vg/shared/diff";
 import { shootAll, shootPage, type Shot } from "../src/shoot.ts";
@@ -210,6 +210,55 @@ test("別の origin へ移ったページは撮らずに off_origin", async () =
   const s = await shoot("/redirect-away");
   assert.equal(reasonOf(s), "off_origin");
   assert.ok(!("image" in s));
+});
+
+const within = <T>(work: Promise<T>, ms: number, what: string): Promise<T> =>
+  Promise.race([work, new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`${what}が ${ms}ms で終わらない`)), ms).unref())]);
+
+/** 遷移の確定で evaluate が落ちた直後に閉じる。時機をつくれなかった（evaluate が移った先の文書で動き始めた）ときは false を返す。 */
+async function closeWhileNavigating(path: string, afterClose: (entries: RequestLogEntry[]) => Promise<void> = async () => {}): Promise<boolean> {
+  const entries: RequestLogEntry[] = [];
+  const { context } = await newContext(browser, site(), "desktop", { onRequest: (e) => entries.push(e) });
+  try {
+    const page = await context.newPage();
+    await page.goto(new URL(path, fx.baseUrl).href, { waitUntil: "load" });
+    const raced = await within(page.evaluate(() => new Promise(() => {})).then(() => true, () => true), 1_000, "遷移の待ち").catch(() => false);
+    if (!raced) return false;
+    await within(page.close(), 5_000, "ページを閉じる処理");
+    await afterClose(entries);
+    return true;
+  } finally {
+    await context.close();
+  }
+}
+
+// 負荷で goto から evaluate までに遷移が済んだ回を数えずにやり直すのは、競合の時機をつくれなかっただけで落とさないため
+async function raceFiveTimes(path: string, afterClose?: (entries: RequestLogEntry[]) => Promise<void>): Promise<void> {
+  let count = 0;
+  for (let i = 0; i < 20 && count < 5; i++) if (await closeWhileNavigating(path, afterClose)) count++;
+  assert.equal(count, 5, "競合の時機を 5 回つくれた");
+}
+
+test("ページの JS が about:blank へ移るのと同時に閉じても、ページが閉じる", async () => {
+  await raceFiveTimes("/to-blank.html");
+});
+
+test("ページの JS が同じ origin のリダイレクトへ移るのと同時に閉じたページは、閉じた後に通信を出さず、通信の記録にも残さない", async () => {
+  await raceFiveTimes("/to-redirect.html", async (entries) => {
+    await new Promise((r) => setTimeout(r, 200));
+    const from = fx.hits.length;
+    const logged = entries.length;
+    await new Promise((r) => setTimeout(r, 500));
+    assert.deepEqual(fx.hits.slice(from).filter((h) => h.path === "/ping"), []);
+    assert.deepEqual(entries.slice(logged), []);
+  });
+});
+
+test("load の直後に about:blank へ移るページを撮ると、閉じる処理の上限（10 秒）に 1 度も当たらずに error を返す", async () => {
+  const t0 = Date.now();
+  const s = await shoot("/to-blank.html");
+  assert.equal(reasonOf(s), "error", "文書が入れ替わって撮る途中の処理が落ちる");
+  assert.ok(Date.now() - t0 < 8_000, `${Date.now() - t0}ms`);
 });
 
 test("4xx は再試行せず http_error、5xx は 2 回まで再試行する", async () => {

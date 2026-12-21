@@ -300,11 +300,12 @@ STG の利用者の操作やバッチ処理で、「前」と「後」のあい�
   - `route` で宛先の名前や IP アドレスの直書きを見て止めないのは、リダイレクトの後の要求が `route` を通らず、名前を解決した後のアドレスも `route` では見られないため
   - 撮影ジョブは VPC を通さずにインターネットへ出る前提である。撮るサイトが内部のアドレスにある構成では、そのサイトの文書から内部への要求は LNA で止まらない
   - LNA と `--block-new-web-contents` が効くことはテストで固定し、Playwright の版を上げるときに確かめ直す。メタデータサーバーに届かないことは GCP の上で確かめる（計画 P5）
+- 撮影ブラウザは、起動引数 `--disable-features` で RenderDocument を止める。止めないと、ページの JS が始めた遷移の確定と重なった close を Chromium が捨て、閉じられないページの JS が動き続けて、次のページの通信の記録に混ざるため（https://github.com/microsoft/playwright/issues/42068 ）。Playwright が既定で渡す `--disable-features` の一覧を上書きしないよう、その一覧を書き写して足し、版を上げたときのずれはテストで固定する
 - 解析タグと広告（Google Analytics、GTM、主要な広告配信ドメイン、`/gtag/js` や `/collect` などの URL パターン）は、リクエスト自体を止める。お客様のアクセス解析を汚さず、広告による差分も消える。第一者ドメインに置いた計測は止めきれない場合があるので、サイトの追加時に通信を一覧で確認し、必要ならサイト設定の `block`（`hosts` と `paths`）に追加する。`block` で止めたリクエストは、解析タグ・広告と同じく「注意あり」の対象にしない
 - 同時に開くのは 1 サイトあたり 1 ページにし、ページ間に 1 秒の待ちを入れる。ログインの無いサイトは、その 1 ページを全ての画面幅で同時に開く（同時アクセスは画面幅の数まで）
 - User-Agent に `visual-guardian` を含め、相手側の WAF やログで識別できるようにする
 - 止めたリクエストは、件数と URL を実行記録に残す。解析タグ・広告と `block` 以外のリクエストを止めたページは「注意あり」にする（5.4）。止めた通信のせいで表示が壊れたまま「異常なし」と扱われるのを防ぐため
-- FedCM は、初期化スクリプトで `IdentityCredential` と `IdentityProvider` を消し、`navigator.credentials.get` を常に拒否して止める。FedCM の要求はブラウザのプロセスが IdP に送り、`route` を通るかを公式ドキュメントで確かめられないため。`navigator.credentials.get` を `identity` の有無で分けずに常に拒否するのは、ページの JS が渡す `options` の中身を、判定と送信で同じ値に固定できないため。撮影には `navigator.credentials.get` は要らない。`navigator.credentials` は安全な文脈（https と localhost）にしか無いので、無い文脈では何もしない。Chromium の起動引数（`--disable-features`）で止めないのは、Playwright が自分で付ける `--disable-features` の一覧を上書きしうるため
+- FedCM は、初期化スクリプトで `IdentityCredential` と `IdentityProvider` を消し、`navigator.credentials.get` を常に拒否して止める。FedCM の要求はブラウザのプロセスが IdP に送り、`route` を通るかを公式ドキュメントで確かめられないため。`navigator.credentials.get` を `identity` の有無で分けずに常に拒否するのは、ページの JS が渡す `options` の中身を、判定と送信で同じ値に固定できないため。撮影には `navigator.credentials.get` は要らない。`navigator.credentials` は安全な文脈（https と localhost）にしか無いので、無い文脈では何もしない。Chromium の起動引数（`--disable-features`）に足さないのは、初期化スクリプトで足り、機能を止めて FedCM の要求が止まることを確かめていないため
 - ブラウザの中で生成そのものを止める API（`Worker`・`SharedWorker`・`WebTransport`・`WebSocketStream`・`fetchLater`、FedCM）と、送ったことにして捨てる `sendBeacon` は、止めた記録にも「注意あり」にも数えない。機能の有無を確かめるだけのページまで「注意あり」にしないためである。これらの API がないと表示が壊れるページは、「注意あり」にならずに壊れたまま撮られうる。止めた API は要求を出さないので、通信の一覧にも結果にも現れない。ページの JS が捕まえなかった例外（Playwright の `pageerror`）は記録しておらず、サイトが自分でコンソールに出したときだけ、結果画面のコンソールエラーに残る。これは既知の制約で、気づく手段は #131 で決める
 
 ### 5.4 判定
