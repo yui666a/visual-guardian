@@ -3,7 +3,7 @@ import { COMMENT_MAX_CODE_POINTS } from "@vg/shared/approvals";
 import type { RunState } from "@vg/shared/models";
 import type { Blocker } from "@vg/shared/release";
 import { html } from "hono/html";
-import type { ProgressRow, ReleaseView } from "./deploy.ts";
+import type { FormError, ProgressRow, RecordOutcome, ReleaseView } from "./deploy.ts";
 import { layout, releasePath, runPath, when, type Html } from "./views.ts";
 
 /** 計画 3.1「判定の未完了の理由と画面の文言」 */
@@ -33,11 +33,10 @@ export const DEPLOY_NOTICE_TEXT = {
   invalid_sha: "commit SHA は 40 桁の 16 進で入力してください",
   malformed: "送った内容を読めませんでした。画面を開き直してください",
   unknown: "記録できたか確かめられませんでした。画面を開き直して、最新のデプロイ記録を確かめてください",
-} as const;
-export type DeployNoticeCode = keyof typeof DEPLOY_NOTICE_TEXT;
+} as const satisfies Record<RecordOutcome | FormError | "unknown", string>;
 // クエリから来た値で引くので、Map で引く（Object.prototype の名前を文にしないため）
 const DEPLOY_NOTICES: ReadonlyMap<string, string> = new Map(Object.entries(DEPLOY_NOTICE_TEXT));
-const SUCCESS: ReadonlySet<string> = new Set(["recorded", "recorded_reason_dropped", "recorded_initial"]);
+const SUCCESS: ReadonlySet<string> = new Set(["recorded", "recorded_reason_dropped", "recorded_initial"] satisfies RecordOutcome[]);
 
 const RUN_STATE_TEXT = {
   active: "撮影中",
@@ -71,6 +70,7 @@ const RETRY_NOTE = "記録できたか分からなかった操作の続きです
 
 /** 導入時の記録（記録が 0 件のサイト）。SHA は判定の対象ではなく今の本番の版なので入力欄にする */
 const initialForm = (siteId: string, key: string, retry: boolean): Html => html`<section class="box warn">
+<h2>本番に出した（導入時の記録）</h2>
 <p><strong>${BLOCKER_TEXT.no_deployment.text}</strong></p>
 <p>次にすること：${BLOCKER_TEXT.no_deployment.next}（今の本番の commit SHA を入れて記録します。記録の時刻から後のチェックが判定の対象になります）</p>
 ${retry ? html`<p class="note">${RETRY_NOTE}</p>` : ""}
@@ -117,7 +117,7 @@ ${noticeBlock(input.done)}`;
 <dt>commit SHA</dt><dd><code>${latest.sha}</code>${latest.initial === true ? "（導入時の記録）" : ""}</dd>
 <dt>記録した時刻</dt><dd>${when(latest.recordedAt)}</dd>
 <dt>記録した人</dt><dd>${latest.recordedBy.email}</dd>
-${latest.bypassReason === undefined ? "" : html`<dt>迂回の理由</dt><dd>${latest.bypassReason}</dd>`}
+${latest.bypassReason === undefined ? "" : html`<dt>迂回の理由</dt><dd class="comment">${latest.bypassReason}</dd>`}
 </dl></section>`;
   const shaForm = html`<form method="get" action="${releasePath(siteId)}" class="decide" data-decide>
 <label>判定する commit SHA<br><input type="text" name="sha" value="${view.invalidSha ? (input.rawSha ?? "") : (view.sha ?? "")}" size="44"></label>

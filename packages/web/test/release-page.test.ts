@@ -41,13 +41,13 @@ describe("判定の画面", () => {
     assert.doesNotMatch(s, /リリースして大丈夫です|name="bypassReason"/);
   });
 
-  test("最新の記録の SHA・時刻・記録した人を出し、迂回なら理由、導入時ならそのことを出す", async () => {
+  test("最新の記録の SHA・時刻・記録した人を出し、迂回なら理由（改行を残す）、導入時ならそのことを出す", async () => {
     const plain = await render(view());
     assert.match(plain, new RegExp(`<code>${P}</code>`));
     assert.match(plain, /2026\/12\/09 10:00/);
     assert.match(plain, /ops@example\.com/);
     assert.doesNotMatch(plain, /迂回の理由<\/dt>|導入時の記録）/);
-    assert.match(await render(view({ latest: latest({ bypassReason: "障害<の修正>" }) })), /<dt>迂回の理由<\/dt><dd>障害&lt;の修正&gt;<\/dd>/);
+    assert.match(await render(view({ latest: latest({ bypassReason: "障害<の修正>\n2 行目" }) })), /<dt>迂回の理由<\/dt><dd class="comment">障害&lt;の修正&gt;\n2 行目<\/dd>/);
     assert.match(await render(view({ latest: latest({ initial: true }) })), /（導入時の記録）/);
   });
 

@@ -11,7 +11,7 @@ const messageOf = (e: unknown): string => (e instanceof Error ? e.message : Stri
 /** 入力された commit SHA を、記録と判定で比べる形（40 桁の小文字の 16 進）にする。合わなければ undefined */
 export const normalizeSha = (raw: string): string | undefined => releaseVersion(raw.toLowerCase());
 
-/** 迂回の投稿の本文。理由は利用者の入力なので、メンションと書式を効かせない */
+/** 迂回の投稿の本文。理由は利用者の入力なので、メンション・コードの書式・改行を効かせない（リンクや太字を止めないのは、メンションと違ってほかの人に通知が飛ばないため） */
 export const bypassMessage = (siteName: string, sha: string, reason: string): string =>
   `判定を見ずに本番に出しました：${plainText(siteName)} ${sha}（理由: ${plainText(reason)}）`;
 
