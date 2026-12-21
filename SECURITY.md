@@ -19,12 +19,12 @@
 1. このリポジトリの Security Advisory の下書きに書きます（外部からの報告は、届いた advisory をそのまま使います）
 2. その advisory の一時的な private fork で直し、PR を 1 本にまとめます
    - private fork では CI が動かず、ブランチの保護も効きません。マージの前に、手元で `pnpm typecheck`・`pnpm test` と、`infra/` を変えたなら `terraform fmt -check`・`validate` を流します
-   - コミットメッセージ、PR、コードのコメント、テスト名には修正の内容だけを書き、攻撃の手順と、動いている環境を特定できる情報（サイト・顧客の名前や URL）を書きません。マージすると公開の履歴に入るためです
+   - ブランチ名、コミットメッセージ、PR のタイトルと本文、コードのコメント、テスト名には修正の内容だけを書き、攻撃の手順と、動いている環境を特定できる情報（サイト・顧客の名前や URL、プロジェクト ID、サービスアカウント・バケットの名前など）を書きません。マージすると公開の履歴に入るためです
 3. 運用する組織の private な複製に入れてデプロイします。デプロイ担当を advisory の共同作業者に足し、private fork を複製の remote に登録せず、`git fetch <private fork の URL> <ブランチ>` で取って cherry-pick した PR を、複製でレビューしてマージします。差分を読む確認は、`docs/runbook.md` 6 章「upstream を取り込む」と同じく行います
-4. advisory のページで修正の PR を `main` にマージしてから、advisory を公開します。公開すると一時的な private fork が消えるので、マージを先にします。次に複製へ upstream を取り込むときは、同じ変更が重なります。競合したら upstream の側を採ります
+4. advisory のページで修正の PR を `main` にマージしてから、advisory を公開します。公開すると一時的な private fork が消えるので、マージを先にします。それまでのあいだ、複製の main には upstream に無い修正が入っています。次に複製へ upstream を取り込むときは同じ変更が重なるので、競合したら、複製に入れた修正（複製のレビューで足した手直しを含む）が upstream の修正に全て含まれることを確かめてから、upstream の側を採ります。含まれないものは、手直しを upstream に出すか、複製に残します
 
 `main` へのマージを複製へのデプロイの後にするのは、このリポジトリが公開で、デプロイが済むまでのあいだ、動いている環境への攻撃の手順を公開することになるためです。
 
 ## In English
 
-Please do not report security vulnerabilities through public issues, pull requests, or discussions. Use "Report a vulnerability" on this repository's "Security" (or "Security and quality") tab, which uses GitHub private vulnerability reporting. Only you and the repository maintainers can see the report. If the button is not available, open an issue asking for a contact, without any details. Include the impact, steps to reproduce, and the commit you tested. We cover the latest commit on `main`. We cannot promise a response time, and we will agree on the disclosure timing with you.
+Please do not report security vulnerabilities through public issues, pull requests, or discussions. Use "Report a vulnerability" on this repository's "Security" (or "Security and quality") tab, which uses GitHub private vulnerability reporting. Only you and the repository administrators can see the report. If the button is not available, open an issue asking for a contact, without any details. Include the impact, steps to reproduce, and the commit you tested. We cover the latest commit on `main`. We cannot promise a response time, and we will agree on the disclosure timing with you.
