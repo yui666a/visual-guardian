@@ -101,3 +101,19 @@ test("config.json は、未知のキー・欠けたキー・JSON でない中身
     assert.equal(parsed.error.kind, "invalid_capture_input");
   }
 });
+
+test("config.json の releaseId と stgVersionBefore は、release-after だけが 40 桁の SHA で両方持ち、ほかの種類は持てない", () => {
+  const v = { releaseId: "a".repeat(40), stgVersionBefore: "b".repeat(40) };
+  const ok = parseCaptureInput(captureInputBytes({ ...input(), kind: "release-after", env: "stg", ...v }));
+  assert.ok(Result.isSuccess(ok));
+  assert.deepEqual([ok.value.releaseId, ok.value.stgVersionBefore], [v.releaseId, v.stgVersionBefore]);
+  const bad = [
+    { ...input(), kind: "release-after" },
+    { ...input(), kind: "release-after", releaseId: v.releaseId },
+    { ...input(), kind: "release-after", stgVersionBefore: v.stgVersionBefore },
+    { ...input(), kind: "release-after", ...v, releaseId: "a".repeat(7) },
+    { ...input(), kind: "update-after", ...v },
+    { ...input(), kind: "release-before", stgVersionBefore: v.stgVersionBefore },
+  ];
+  for (const c of bad) assert.ok(Result.isFailure(parseCaptureInput(Buffer.from(JSON.stringify(c)))), JSON.stringify(c).slice(0, 80));
+});

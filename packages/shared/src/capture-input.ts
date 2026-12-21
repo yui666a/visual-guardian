@@ -1,6 +1,7 @@
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import { canonicalJson, envSchema, siteSchema } from "./config.ts";
+import { RELEASE_SHA } from "./manifest.ts";
 import type { RunKind } from "./models.ts";
 
 export const FIXED_TIME = "2026-01-01T12:00:00+09:00";
@@ -18,6 +19,11 @@ export const captureInputSchema = z.strictObject({
   fixedTime: z.string().min(1),
   site: siteSchema,
   baselineUrls: z.array(z.string()).refine((urls) => urls.every((u, i) => i === 0 || urls[i - 1] < u), "重複の無い辞書順"),
+  // update-after が持たないのは、WP の更新前後チェックは版を確かめないため（§5.1）
+  releaseId: z.string().regex(RELEASE_SHA).optional(),
+  stgVersionBefore: z.string().regex(RELEASE_SHA).optional(),
+}).refine((c) => (c.kind === "release-after") === (c.releaseId !== undefined) && (c.kind === "release-after") === (c.stgVersionBefore !== undefined), {
+  message: "releaseId と stgVersionBefore は release-after だけが持ち、release-after では必須",
 });
 export type CaptureInput = z.output<typeof captureInputSchema>;
 

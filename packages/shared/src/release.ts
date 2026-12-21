@@ -1,7 +1,7 @@
 import { Result } from "@praha/byethrow";
 import { decisionTargetKey, latestDecisions, type DecisionRow } from "./approvals.ts";
 import type { Env } from "./config.ts";
-import type { Decision, Deployment, DeploymentGuard, FailedCondition, Run, RunSummary, Timestamp } from "./models.ts";
+import type { Decision, Deployment, DeploymentGuard, FailedCondition, Run, RunSummary, Timestamp, UnconfirmedReason } from "./models.ts";
 
 // ---- 組の条件（計画 2.3、spec §5.1） ----
 
@@ -50,6 +50,61 @@ export function pairCondition(after: AfterTarget, before: BeforeDocs, latest: La
   return Result.succeed();
 }
 
+/** 満たさなかった組の条件の文言（計画 3.1） */
+export const FAILED_CONDITION_TEXT = {
+  site_env_mismatch: "サイト・環境が違う",
+  kind_mismatch: "種類が対にならない",
+  not_found: "指定した「前」が無い",
+  before_failed: "「前」が撮影できなかった・受け付けられなかった",
+  not_finished: "「前」がまだ撮影中",
+  failed_shards: "撮影できなかった部分がある",
+  expired: "期限切れ",
+  config_mismatch: "設定の違い",
+  digest_mismatch: "イメージの違い",
+  same_version: "「前」を撮ったときに STG に今回の版が既に入っていた",
+  deployed_since_before: "撮った後に本番に別の版が出た「前」",
+} as const satisfies Record<FailedCondition, string>;
+
+/** 更新前後チェックの「前」が組にできるかの文（§5.1。画面と本人あての投稿で同じ文を出す） */
+export const UPDATE_BEFORE_PAIRABLE_TEXT = "「後」と組にできます";
+export const UPDATE_BEFORE_UNUSABLE_TEXT = "この撮影は使えません。更新せずに撮り直してください";
+
+// ---- 同じ「前」で撮り直す（計画 2.3） ----
+
+export type RetakeAfter = Pick<Run, "kind" | "state" | "siteIds" | "env" | "imageDigest">;
+export type RetakeSummary = Pick<RunSummary, "failedShards"> & Readonly<{ needsDecision: Pick<RunSummary["needsDecision"], "unconfirmed"> }>;
+export type SiteConfigNow = Readonly<{ kind: "ok"; configHash: string } | { kind: "unreadable" } | { kind: "missing" }>;
+export type RetakeOffer = Readonly<{ kind: "none" } | { kind: "offer" } | { kind: "unreadable" } | { kind: "blocked"; condition: FailedCondition }>;
+
+/**
+ * 「同じ『前』で撮り直す」を出すか。reasons は読めた結果の理由だけで、無い ID を no_before とみなさないのは、読めなかった結果でボタンを消さないため。
+ * 「後」を組にしたときの判定を使い回さないのは、その後に設定が変わり、期限が切れ、本番に別の版が出うるため。
+ * before の malformed は、文書はあるが読めない「前」（開き直しても直らないので、unreadable にしない）
+ */
+export function retakeOffer(
+  after: RetakeAfter,
+  config: SiteConfigNow,
+  summary: RetakeSummary | undefined,
+  reasons: ReadonlyMap<string, UnconfirmedReason | undefined>,
+  before: BeforeDocs | "unreadable" | "malformed",
+  latest: LatestDeployment,
+  now: Date,
+): RetakeOffer {
+  const [siteId, ...others] = after.siteIds;
+  if ((after.kind !== "update-after" && after.kind !== "release-after") || (after.state !== "finalized" && after.state !== "notified")) return { kind: "none" };
+  // 集計の無い集計済みの run は形の崩れで、撮り直して直るかを判断できないので出さない
+  if (siteId === undefined || others.length > 0 || summary === undefined) return { kind: "none" };
+  const { failedShards } = summary;
+  const { unconfirmed } = summary.needsDecision;
+  if (failedShards.length === 0 && unconfirmed.every((id) => reasons.get(id) === "no_before")) return { kind: "none" };
+  // 一時的な読み取りの失敗を先に返さないのは、開き直しても直らないもの（設定に無いサイト、読めない「前」）に開き直しを案内しないため
+  if (config.kind === "missing") return { kind: "blocked", condition: "config_mismatch" };
+  if (before === "malformed") return { kind: "blocked", condition: "before_failed" };
+  if (config.kind === "unreadable" || before === "unreadable") return { kind: "unreadable" };
+  const r = beforeCondition({ kind: after.kind, siteId, env: after.env, configHash: config.configHash, imageDigest: after.imageDigest }, before, latest, now);
+  return Result.isFailure(r) ? { kind: "blocked", condition: r.error } : { kind: "offer" };
+}
+
 // ---- 結果の状態（計画 2.5・3.1「結果の状態」） ----
 
 // decision を省略できるのは、結果画面が読めない判断も最新の行として残すため（除くと 1 つ前の承認が最新になる）
@@ -66,7 +121,7 @@ export function resultState(latest: ReadonlyMap<string, DecisionRowOf>, scope: "
 
 // ---- 本番デプロイの判定（計画 2.5・P6、spec §5.6） ----
 
-// releaseId を省略できない欄にするのは、releaseId を読まないスキーマ（runDocSchema）の出力を渡して全ての判定が no_check になるのを型で止めるため
+// releaseId を省略できない欄にするのは、releaseId を省略できる欄で読むスキーマ（runDocSchema）の出力をそのまま渡して、読み漏れで全ての判定が no_check になるのを型で止めるため
 export type ReleaseRun = Pick<Run, "kind" | "siteIds" | "state" | "startedAt" | "completedAt"> & Readonly<{ releaseId: string | undefined }>;
 export type ReleaseSummary = Pick<RunSummary, "perSite" | "needsDecision" | "imagesExpireAt" | "failedShards">;
 export type ReleaseApproval = DecisionRowOf & Readonly<{ runId: string }>;

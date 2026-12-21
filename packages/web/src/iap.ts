@@ -12,7 +12,7 @@ const SKEW_SEC = 30;
 const MAX_LIFETIME_SEC = 600 + 2 * SKEW_SEC;
 const EMAIL_PREFIX = "accounts.google.com:";
 /** 計画 2.1-1 の画面からの triggeredBy の形 */
-const EMAIL_PATTERN = /^[^@\s]+@[^@\s]+$/;
+export const EMAIL_PATTERN = /^[^@\s]+@[^@\s]+$/;
 
 const KEYS_TTL_MS = 60 * 60 * 1000;
 const KEYS_STALE_LIMIT_MS = 24 * 60 * 60 * 1000;
