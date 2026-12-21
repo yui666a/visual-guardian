@@ -46,16 +46,18 @@ registry=$registry_host/$project/vg
 # 借りる前に読むのは、ロックの持ち主を vg-tf-admin ではなく本人にするため
 holder=$(gcloud config get account 2>/dev/null)
 [[ -n $holder ]] || die "gcloud auth login を済ませてください"
-# Terraform には、この本人の token を渡して vg-tf-admin を借りる（下の tf）。gcloud が account と別の主体の token を返す設定があると、
-# ロックの持ち主と借りた主体が食い違うので止める。設定のプロパティは env -u で外れないので、環境変数とは別に読む
-for name in CLOUDSDK_AUTH_ACCESS_TOKEN_FILE CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE; do
-  [[ -z ${!name:-} ]] || die "環境変数 $name があります。gcloud が gcloud auth login のアカウントと別の token を使うので、unset してから実行してください"
-done
-for property in auth/impersonate_service_account auth/access_token_file auth/credential_file_override; do
-  value=$(env -u CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT -u CLOUDSDK_AUTH_ACCESS_TOKEN_FILE -u CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE gcloud config get "$property" 2>/dev/null) ||
-    die "gcloud の設定 $property を読めません"
-  [[ -z $value ]] || die "gcloud の設定に $property があります。gcloud が gcloud auth login のアカウントと別の token を使うので、gcloud config unset $property してから実行してください"
-done
+# gcloud が account と別の主体の token を返す設定があると、Terraform が借りる元（下の tf）とロックの持ち主が食い違うので止める。
+# 設定のプロパティは env -u で外れないので、環境変数とは別に読む。--unlock で止めないのは、Terraform を呼ばず、ロックが残ったときの復旧の手段のため
+if [[ $mode != unlock ]]; then
+  for name in CLOUDSDK_AUTH_ACCESS_TOKEN_FILE CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE; do
+    [[ -z ${!name:-} ]] || die "環境変数 $name があります。gcloud が gcloud auth login のアカウントと別の token を使うので、unset してから実行してください"
+  done
+  for property in auth/impersonate_service_account auth/access_token_file auth/credential_file_override; do
+    value=$(env -u CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT gcloud config get "$property" 2>/dev/null) ||
+      die "gcloud の設定 $property を読めません"
+    [[ -z $value ]] || die "gcloud の設定に $property があります。gcloud が gcloud auth login のアカウントと別の token を使うので、gcloud config unset $property してから実行してください"
+  done
+fi
 
 # コマンドごとにフラグを付けると、付け忘れた 1 つが本人の権限や gcloud の既定のプロジェクトで動くので、環境変数で全てに渡す
 export CLOUDSDK_CORE_PROJECT=$project

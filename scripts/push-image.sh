@@ -3,7 +3,7 @@
 #   scripts/push-image.sh <参照>   push する。docker login は呼ぶ側が済ませておく
 #   scripts/push-image.sh --check  push に要るコマンドが揃っているかだけを確かめる（ロックやビルドの前に流す）
 # OrbStack の Docker では docker push を使わない。大きなレイヤーが digest invalid で拒まれ、再試行しても通らないため。
-# 代わりに docker save した tar を、ホストの crane で送る（crane は docker の設定の認証情報を読む）
+# crane に認証を渡し直さないのは、crane が docker の設定（呼ぶ側の docker login の結果）を読むため
 set -euo pipefail
 
 die() {

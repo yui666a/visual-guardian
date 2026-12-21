@@ -510,6 +510,10 @@ test("gcloud が gcloud auth login のアカウントと別の token を使う�
       assert.deepEqual(fsCalls(r), [], `${mode} ${name}`);
     }
   }
+  // --unlock は Terraform を呼ばず、ロックが残ったときの復旧の手段なので止めない
+  const unlock = deploy(["--unlock"], { STUB_GCLOUD_AUTH_IMPERSONATE_SERVICE_ACCOUNT: "x@example.iam.gserviceaccount.com" }, "yes\n");
+  assert.equal(unlock.status, 0, unlock.stderr);
+  assert.ok(fsCalls(unlock).includes("show"));
   // シェルに残った借用の環境変数は、本人の token を取るときに外すので止めない
   const leftover = deploy([], { CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT: "x@example.iam.gserviceaccount.com", STUB_GENERATIONS: TOKEN });
   assert.equal(leftover.status, 0, leftover.stderr);
@@ -560,6 +564,12 @@ test("OrbStack で crane が無ければ、deploy.sh はロックを取る前に
   assert.ok(!has(b, "docker build"));
   // OrbStack でなければ crane は要らない
   assert.equal(run("push-image.sh", ["--check"], { withoutCrane: true }).status, 0);
+  // push しない --config-only・--infra-only は crane を確かめない（PATH を絞ると jq が無いので、ここでは --check を呼ばないことを見る）
+  for (const mode of [["--config-only"], ["--infra-only"]]) {
+    const r = deploy(mode, { STUB_DOCKER_OS: "OrbStack", STUB_ACTIVE: "old", STUB_GENERATIONS: TOKEN });
+    assert.equal(r.status, 0, `${mode} ${r.stderr}`);
+    assert.ok(!has(r, "docker info"), `${mode}`);
+  }
 });
 
 test("build-base.sh は、ベースイメージをビルドして push し、Dockerfile の ARG BASE_DIGEST に書く行を出して docker logout する", () => {

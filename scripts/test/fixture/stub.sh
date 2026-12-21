@@ -27,7 +27,7 @@ if [[ $cmd == gcloud && ${CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT:-} != "$sa" 
       ;;
   esac
 fi
-if [[ ($cmd == gcloud && "$*" != "config get "*) || $cmd == node ]] && [[ ${CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT:-} != "$sa" ]]; then
+if [[ $cmd == gcloud || $cmd == node ]] && [[ ${CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT:-} != "$sa" ]]; then
   echo "ERROR: vg-tf-admin を借りていません" >&2
   exit 1
 fi
@@ -35,9 +35,13 @@ if [[ $cmd == terraform && ${GOOGLE_IMPERSONATE_SERVICE_ACCOUNT:-} != "$sa" ]]; 
   echo "ERROR: vg-tf-admin を借りていません" >&2
   exit 1
 fi
-# Terraform が借りる元は、借りる前の本人の token だけにする（借りた後の token だと backend の借用が 403 になる）
 if [[ $cmd == terraform && ${GOOGLE_OAUTH_ACCESS_TOKEN:-} != user-token ]]; then
   echo "ERROR: 本人の token が渡されていません" >&2
+  exit 1
+fi
+# 本人の token は terraform にだけ渡す（export すると、ほかのコマンドに古い token が残る）
+if [[ $cmd != terraform && ${GOOGLE_OAUTH_ACCESS_TOKEN:-} == user-token ]]; then
+  echo "ERROR: 本人の token が terraform の外に漏れています" >&2
   exit 1
 fi
 
@@ -68,7 +72,11 @@ case $cmd in
     [[ $1 == save && $2 == -o ]] && : >"$3"
     exit 0
     ;;
-  crane) exit "${STUB_CRANE_RC:-0}" ;;
+  crane)
+    # 実物と同じく、docker save が書いた tar を読めなければ失敗する
+    [[ $1 == push && -f $2 && -n ${3:-} ]] || exit 1
+    exit "${STUB_CRANE_RC:-0}"
+    ;;
   terraform)
     [[ "$*" == *" apply "* ]] && exit "${STUB_APPLY_RC:-0}"
     exit 0
