@@ -88,7 +88,21 @@ function leavingTopLevel(request: PwRequest, origin: string): { page: Page | nul
 // 名前を挙げて外さないのは、VG_ の環境変数に Mattermost の webhook やトークン（投稿の認証情報）が増えても、ブラウザのプロセスに渡さないため
 export const browserEnv = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv => Object.fromEntries(Object.entries(env).filter(([name]) => !name.startsWith("VG_")));
 
-export const LAUNCH_ARGS: readonly string[] = ["--block-new-web-contents"];
+// Playwright 1.64.1 が既定で渡す --disable-features の一覧（版ずれは guard.test.ts で落ちる）
+const PLAYWRIGHT_DISABLED_FEATURES = [
+  "AvoidUnnecessaryBeforeUnloadCheckSync", "DestroyProfileOnBrowserClose", "DialMediaRouteProvider", "GlobalMediaControls", "HttpsUpgrades",
+  "LensOverlay", "MediaRouter", "PaintHolding", "ThirdPartyStoragePartitioning", "BlockOriginHeaderModificationOnRedirect",
+  "AvoidCorsURLLoaderRestartOnRedirect", "Translate", "AutoDeElevate", "OptimizationHints", "NetworkTimeServiceQuerying", "AimEnabled",
+  "msForceBrowserSignIn", "msEdgeUpdateLaunchServicesPreferredVersion",
+];
+
+// RenderDocument を止めるのは、ページの JS が始めた遷移の確定と重なった Target.closeTarget を Chromium が成功と返して捨て、page.close が
+// 返らず、閉じられないページの JS が動き続けるため（https://github.com/microsoft/playwright/issues/42068 、#392・#388）。
+// RenderDocument だけを渡さずに既定の一覧を書き写すのは、--disable-features が後の 1 つだけ効く場合に、Playwright の既定の無効化を外さないため
+// （Playwright の公開 API には既定の一覧に足す手段が無い）。同じ理由で、この後ろに --disable-features を足さない。
+// Chromium 側の修正（issue 536385539）を含む版を同梱する Playwright に上げたら、無効化なしでも shoot.test.ts の「移るのと同時に閉じ」る
+// 2 件が通ることを確かめ、guard.test.ts の期待値も直してから外す
+export const LAUNCH_ARGS: readonly string[] = ["--block-new-web-contents", `--disable-features=${[...PLAYWRIGHT_DISABLED_FEATURES, "RenderDocument"].join(",")}`];
 
 export function launch(): Promise<Browser> {
   // 撮るサイトの JS は信頼しない入力なので、レンダラーを OS のサンドボックスに閉じ込める（Playwright の既定は false）。
