@@ -215,8 +215,7 @@ resource "google_cloud_scheduler_job" "schedules" {
   schedule = each.value.schedule
   # 指定しないと UTC で動く
   time_zone = "Asia/Tokyo"
-  # vg-check-daily をここで動かせるようにしないのは、計画 4.2-2 で停止を外すのを P4 と決めているため
-  paused = each.key == "vg-daily" ? var.daily_paused : true
+  paused    = each.key == "vg-daily" ? var.daily_paused : var.check_daily_paused
 
   http_target {
     http_method = "POST"

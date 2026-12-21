@@ -8,13 +8,16 @@ import { fileURLToPath } from "node:url";
 import { Timestamp } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { decisionInputSchema, type BatchReport, type DecisionError } from "@vg/shared/approvals";
-import { cachedUsers, createApp, type AppDeps, type Decide, type DecideBatch, type Verify } from "../src/app.ts";
+import { cachedUsers, createApp, jsonLog, type AppDeps, type Decide, type DecideBatch, type Verify } from "../src/app.ts";
 import type { ReleasePort, ReleaseView } from "../src/deploy.ts";
 import {
   approvalViewSchema, resultViewSchema, runViewSchema, shardViewSchema, summaryViewSchema,
   type Blobs, type ResultView, type RunPage, type WebData,
 } from "../src/data.ts";
 import { IAP_ISSUER, IAP_JWT_HEADER } from "../src/iap.ts";
+import type { ExecutionState, Launcher } from "../src/launch.ts";
+import { configHash } from "@vg/shared/config";
+import { prepareOutcomeDocSchema } from "@vg/shared/store";
 import { approvalDoc, biz, counts, PAGE_KEY, resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1 } from "./fixtures.ts";
 
 const app = fileURLToPath(new URL("../src/app.ts", import.meta.url));
@@ -100,6 +103,7 @@ const ID = rid();
 
 type Docs = Readonly<{
   runs: Readonly<Record<string, Readonly<{ run: Record<string, unknown>; summary?: Record<string, unknown>; shards: Record<string, Record<string, unknown>>; results: Record<string, Record<string, unknown>> }>>>;
+  outcomes?: Readonly<Record<string, Record<string, unknown>>>;
 }>;
 
 function fakeData(docs: Docs, opts: Readonly<{ failSite?: string; sites?: readonly typeof site[] | null }> = {}): WebData & { reads: string[] } {
@@ -132,6 +136,34 @@ function fakeData(docs: Docs, opts: Readonly<{ failSite?: string; sites?: readon
     // 差し戻しにするのは、確認待ちに残る判断の行で、画面の数え方を変えずに履歴を出すため
     approvals: async (runId) => (reads.push(`approvals ${runId}`), [{ ...approvalViewSchema.parse(approvalDoc({ resultId: ID, at: T1, decision: "reject" })), auditId: "a1" }]),
     sites: async () => (opts.sites === null ? undefined : (opts.sites ?? [site])),
+    befores: async (kind, siteId, env, limit) => {
+      reads.push(`befores ${kind} ${siteId} ${env} ${limit}`);
+      // 本物と同じく、形の崩れた run は外す
+      return Object.entries(docs.runs).flatMap(([id, d]) => {
+        const r = runViewSchema.safeParse(d.run);
+        return r.success && r.data.kind === kind && r.data.siteIds.includes(siteId) && r.data.env === env ? [{ id, run: r.data }] : [];
+      }).sort((a, b) => b.run.startedAt.toMillis() - a.run.startedAt.toMillis()).slice(0, limit);
+    },
+    beforeDocs: async (id) => {
+      reads.push(`beforeDocs ${id}`);
+      const d = docs.runs[id];
+      if (d === undefined) return { run: undefined, summary: undefined };
+      const run = runViewSchema.safeParse(d.run);
+      // 本物と同じく、組の条件に使う failedShards だけを厳しく読む
+      const fs = d.summary?.["failedShards"];
+      const perSite = summaryViewSchema.safeParse(d.summary).data?.perSite;
+      const summary = d.summary === undefined ? undefined : Array.isArray(fs) ? { failedShards: fs.map(String), ...(perSite === undefined ? {} : { perSite }) } : "malformed";
+      return { run: run.success ? run.data : "malformed", summary };
+    },
+    afterRunsOf: async (beforeRunId) => {
+      reads.push(`afterRunsOf ${beforeRunId}`);
+      return Object.values(docs.runs).flatMap((d) => (d.run["beforeRunId"] === beforeRunId ? [{ kind: String(d.run["kind"]), state: String(d.run["state"]) }] : []));
+    },
+    prepareOutcome: async (execId) => {
+      reads.push(`prepareOutcome ${execId}`);
+      const o = docs.outcomes?.[execId];
+      return o === undefined ? undefined : prepareOutcomeDocSchema.parse(o);
+    },
   };
 }
 
@@ -178,8 +210,12 @@ const noRelease: ReleasePort = {
   view: async () => { throw new Error("release.view は呼ばれない想定"); },
   record: async () => { throw new Error("release.record は呼ばれない想定"); },
 };
-/** 判断を送らないテストの createApp に渡す口 */
-const noDecisions = { decide: shapeOnlyDecide, decideBatch: noBatch, release: noRelease, scheme: "http" } as const satisfies Pick<AppDeps, "decide" | "decideBatch" | "release" | "scheme">;
+const noLaunch: Launcher = async () => { throw new Error("launch は呼ばれない想定"); };
+const noExecution: ExecutionState = async () => { throw new Error("executionState は呼ばれない想定"); };
+/** 判断もチェックの起動もしないテストの createApp に渡す口 */
+const noDecisions = {
+  decide: shapeOnlyDecide, decideBatch: noBatch, release: noRelease, launch: noLaunch, executionState: noExecution, scheme: "http",
+} as const satisfies Pick<AppDeps, "decide" | "decideBatch" | "release" | "launch" | "executionState" | "scheme">;
 
 type Logged = Readonly<{ event: string; fields: Readonly<Record<string, unknown>> }>;
 
@@ -794,4 +830,441 @@ describe("cachedUsers", () => {
     await get();
     assert.equal(loads, 3);
   });
+});
+
+// ---- チェックの起動（計画 2.3、spec §5.8） ----
+
+describe("チェックの起動", () => {
+  const KEY = "ui-0123abcd-0000-4000-8000-0123456789ab";
+  const recordingLaunch = (out: string | Error = "exec-1") => {
+    const calls: unknown[] = [];
+    const launch: Launcher = async (input) => {
+      calls.push(input);
+      if (out instanceof Error) throw out;
+      return out;
+    };
+    return { calls, launch };
+  };
+
+  test("更新前を撮るは、IAP のメールを triggeredBy にして起動し、起動した run の画面へ 303 で移す", async () => {
+    const l = recordingLaunch();
+    const res = await harness(baseDocs, { launch: l.launch }).post("/sites/corp/update", form({ kind: "update-before", env: "prod", key: KEY }));
+    assert.equal(res.status, 303);
+    assert.equal(res.headers.get("location"), "/runs/ui-corp-update-before-0123abcd-0000-4000-8000-0123456789ab?exec=exec-1");
+    assert.deepEqual(l.calls, [{ kind: "update-before", siteId: "corp", env: "prod", idempotencyKey: KEY, triggeredBy: "dev@example.com" }]);
+  });
+
+  test("更新後を撮って比べるは、選んだ「前」を beforeRunId にして起動する", async () => {
+    const l = recordingLaunch();
+    const res = await harness(baseDocs, { launch: l.launch }).post("/sites/corp/update", form({ kind: "update-after", env: "prod", key: KEY, beforeRunId: BEFORE }));
+    assert.equal(res.headers.get("location"), "/runs/ui-corp-update-after-0123abcd-0000-4000-8000-0123456789ab?exec=exec-1");
+    assert.deepEqual(l.calls, [{ kind: "update-after", siteId: "corp", env: "prod", idempotencyKey: KEY, triggeredBy: "dev@example.com", beforeRunId: BEFORE }]);
+  });
+
+  test("形の違う入力・設定に無いサイトや環境・メールでない利用者は、起動せずに 400", async () => {
+    const l = recordingLaunch();
+    const h = harness(baseDocs, { launch: l.launch });
+    const bad: readonly (readonly [string, Record<string, string>])[] = [
+      ["corp", { kind: "update-before", env: "prod", key: "ui-x" }],
+      ["corp", { kind: "update-before", env: "dev", key: KEY }],
+      ["corp", { kind: "update-before", env: "prod", key: KEY, beforeRunId: BEFORE }],
+      ["corp", { kind: "update-after", env: "prod", key: KEY }],
+      ["corp", { kind: "update-after", env: "prod", key: KEY, beforeRunId: "a/b" }],
+      ["corp", { kind: "update-after", env: "prod", key: KEY, beforeRunId: "x".repeat(101) }],
+      ["corp", { kind: "release-before", env: "prod", key: KEY }],
+      ["corp", { kind: "daily", env: "prod", key: KEY }],
+      ["corp", { kind: "update-before", env: "stg", key: KEY }],
+      ["nope", { kind: "update-before", env: "prod", key: KEY }],
+    ];
+    for (const [siteId, fields] of bad) assert.equal((await h.post(`/sites/${siteId}/update`, form(fields))).status, 400, `${siteId} ${JSON.stringify(fields)}`);
+    const odd = harness(baseDocs, { launch: l.launch, verify: async () => Result.succeed({ sub: "s", email: "no-at-sign" }) });
+    assert.equal((await odd.post("/sites/corp/update", form({ kind: "update-before", env: "prod", key: KEY }))).status, 400);
+    assert.deepEqual(l.calls, []);
+  });
+
+  test("サイト設定を読めなければ 503、起動に失敗すれば 502 と launch_failed", async () => {
+    const l = recordingLaunch(new Error("PERMISSION_DENIED"));
+    assert.equal((await harness(baseDocs, { launch: l.launch }, { sites: null }).post("/sites/corp/update", form({ kind: "update-before", env: "prod", key: KEY }))).status, 503);
+    const h = harness(baseDocs, { launch: l.launch });
+    assert.equal((await h.post("/sites/corp/update", form({ kind: "update-before", env: "prod", key: KEY }))).status, 502);
+    assert.deepEqual(h.logs.find((x) => x.event === "launch_failed")?.fields, { severity: "ERROR", siteId: "corp", kind: "update-before", message: "PERMISSION_DENIED" });
+  });
+
+  test("別の origin からの起動は 403 で、起動しない", async () => {
+    const l = recordingLaunch();
+    const res = await harness(baseDocs, { launch: l.launch }).post("/sites/corp/update", form({ kind: "update-before", env: "prod", key: KEY }), { origin: "http://evil.example" });
+    assert.equal(res.status, 403);
+    assert.deepEqual(l.calls, []);
+  });
+});
+
+describe("exec を付けて開いた run の画面", () => {
+  const PENDING = "ui-corp-update-before-0123abcd-0000-4000-8000-0123456789ab";
+  const outcome = (o: Record<string, unknown>) => ({ runId: PENDING, createdAt: T1, ...o });
+  const withOutcome = (o?: Record<string, unknown>): Docs => ({ ...baseDocs, ...(o === undefined ? {} : { outcomes: { "exec-1": outcome(o) } }) });
+  const stateOf = (s: Awaited<ReturnType<ExecutionState>> | Error): ExecutionState => async () => {
+    if (s instanceof Error) throw s;
+    return s;
+  };
+
+  test("exec が無いか形が違えば、今までどおり 404", async () => {
+    const h = harness(withOutcome({ outcome: "created" }));
+    assert.equal((await h.get(`/runs/${PENDING}`)).status, 404);
+    assert.equal((await h.get(`/runs/${PENDING}?exec=a%2Fb`)).status, 404);
+  });
+
+  test("prepare が拒否していれば、拒否の文言と次にすることを出す", async () => {
+    const res = await harness(withOutcome({ outcome: "rejected", rejectReason: "deploying" })).get(`/runs/${PENDING}?exec=exec-1`);
+    assert.equal(res.status, 200);
+    const out = await res.text();
+    assert.match(out, /本システムのデプロイ中です/);
+    assert.match(out, /次にすること：しばらくおいて押し直してください/);
+  });
+
+  test("run が既にあっても、この実行の prepare が拒否していれば（同じキーで環境の違う要求）拒否を出し、拒否の理由が無ければ理由なしの文", async () => {
+    const docs: Docs = { runs: { [PENDING]: baseDocs.runs[RUN] ?? assert.fail() }, outcomes: { "exec-1": outcome({ outcome: "rejected", rejectReason: "key_conflict" }), "exec-2": outcome({ outcome: "rejected" }), "exec-3": outcome({ outcome: "existing" }) } };
+    const h = harness(docs);
+    assert.match(await (await h.get(`/runs/${PENDING}?exec=exec-1`)).text(), /同じ操作が別の内容で既に受け付けられています/);
+    assert.match(await (await h.get(`/runs/${PENDING}?exec=exec-2`)).text(), /<p>受け付けられませんでした。<\/p>/);
+    assert.match(await (await h.get(`/runs/${PENDING}?exec=exec-3`)).text(), /<h1>毎日の見守り<\/h1>/);
+  });
+
+  test("prepare が既にある run を返していれば（existing）、run の画面へ移す", async () => {
+    const h = harness({ ...baseDocs, outcomes: { "exec-1": outcome({ outcome: "existing" }) } });
+    const run = h.data.run;
+    let calls = 0;
+    Object.assign(h.data, { run: async (id: string) => (id === PENDING && calls++ === 0 ? undefined : run(id === PENDING ? RUN : id)) });
+    assert.equal((await h.get(`/runs/${PENDING}?exec=exec-1`)).headers.get("location"), `/runs/${PENDING}`);
+  });
+
+  test("prepare の結果の runId がパスと違えば 404", async () => {
+    const res = await harness({ ...baseDocs, outcomes: { "exec-1": { runId: "ui-other", outcome: "rejected", rejectReason: "deploying", createdAt: T1 } } }).get(`/runs/${PENDING}?exec=exec-1`);
+    assert.equal(res.status, 404);
+  });
+
+  test("prepare が run を作っていれば、読み直して run の画面へ移し、まだ読めなければ「準備しています」", async () => {
+    const h = harness(withOutcome({ outcome: "created" }));
+    const first = await h.get(`/runs/${PENDING}?exec=exec-1`);
+    assert.match(await first.text(), /準備しています/);
+    const run = h.data.run;
+    let calls = 0;
+    Object.assign(h.data, { run: async (id: string) => (id === PENDING && calls++ === 0 ? undefined : run(id === PENDING ? RUN : id)) });
+    const moved = await h.get(`/runs/${PENDING}?exec=exec-1`);
+    assert.equal(moved.status, 303);
+    assert.equal(moved.headers.get("location"), `/runs/${PENDING}`);
+  });
+
+  test("prepare の結果が無いまま実行が終わって（成功・失敗・取り消し）いれば「始められませんでした」、動いているか状態を読めなければ「準備しています」", async () => {
+    const ended = [{ kind: "state", state: "SUCCEEDED" }, { kind: "state", state: "FAILED" }, { kind: "state", state: "CANCELLED" }] as const;
+    for (const s of ended) {
+      const out = await (await harness(withOutcome(), { executionState: stateOf(s) }).get(`/runs/${PENDING}?exec=exec-1`)).text();
+      assert.match(out, /始められませんでした/, JSON.stringify(s));
+    }
+    for (const s of [{ kind: "state", state: "ACTIVE" }, { kind: "state", state: "QUEUED" }] as const) {
+      assert.match(await (await harness(withOutcome(), { executionState: stateOf(s) }).get(`/runs/${PENDING}?exec=exec-1`)).text(), /準備しています/);
+    }
+    const h = harness(withOutcome(), { executionState: stateOf(new Error("down")) });
+    assert.match(await (await h.get(`/runs/${PENDING}?exec=exec-1`)).text(), /準備しています/);
+    assert.ok(h.warned.includes("execution_state_failed"));
+  });
+
+  test("実行が見つからないか、prepare の結果の runId がパスと違えば、run が既にあっても 404", async () => {
+    const res = await harness(withOutcome(), { executionState: stateOf({ kind: "not_found" }) }).get(`/runs/${PENDING}?exec=exec-1`);
+    assert.equal(res.status, 404);
+    const existing = { [PENDING]: baseDocs.runs[RUN] ?? assert.fail() };
+    assert.equal((await harness({ runs: existing }, { executionState: stateOf({ kind: "not_found" }) }).get(`/runs/${PENDING}?exec=exec-1`)).status, 404);
+    const other = { runs: existing, outcomes: { "exec-1": { runId: "ui-other", outcome: "created", createdAt: T1 } } };
+    assert.equal((await harness(other).get(`/runs/${PENDING}?exec=exec-1`)).status, 404);
+  });
+
+  test("run が既にあっても、この実行の prepare の結果がまだ無く実行が動いていれば「準備しています」", async () => {
+    const docs: Docs = { runs: { [PENDING]: baseDocs.runs[RUN] ?? assert.fail() } };
+    const out = await (await harness(docs, { executionState: stateOf({ kind: "state", state: "ACTIVE" }) }).get(`/runs/${PENDING}?exec=exec-1`)).text();
+    assert.match(out, /準備しています/);
+    assert.doesNotMatch(out, /<h1>毎日の見守り<\/h1>/);
+  });
+
+  test("実行の状態を読むあいだに prepare が拒否を書いて終わっていれば、「始められませんでした」ではなく拒否を出す", async () => {
+    const outcomes: Record<string, Record<string, unknown>> = {};
+    const h = harness({ ...baseDocs, outcomes }, {
+      executionState: async () => {
+        outcomes["exec-1"] = outcome({ outcome: "rejected", rejectReason: "deploying" });
+        return { kind: "state", state: "SUCCEEDED" };
+      },
+    });
+    const out = await (await h.get(`/runs/${PENDING}?exec=exec-1`)).text();
+    assert.match(out, /本システムのデプロイ中です/);
+    assert.doesNotMatch(out, /始められませんでした/);
+  });
+
+  test("実行の状態を読むあいだに prepare が run を作って終わっていれば、run の画面を出す", async () => {
+    const outcomes: Record<string, Record<string, unknown>> = {};
+    const h = harness({ runs: { [PENDING]: baseDocs.runs[RUN] ?? assert.fail() }, outcomes }, {
+      executionState: async () => {
+        outcomes["exec-1"] = outcome({ outcome: "created" });
+        return { kind: "state", state: "SUCCEEDED" };
+      },
+    });
+    assert.match(await (await h.get(`/runs/${PENDING}?exec=exec-1`)).text(), /<h1>毎日の見守り<\/h1>/);
+  });
+});
+
+// ---- 更新前後チェックの画面（spec §5.1・§5.8、計画 2.3） ----
+
+describe("更新前後チェックの画面", () => {
+  const HASH = configHash(site);
+  const HOUR = 60 * 60 * 1000;
+  const at = (hoursBeforeT1: number) => Timestamp.fromMillis(T1.toMillis() - hoursBeforeT1 * HOUR);
+  /** T1 の hours 時間前に撮り始め、その 10 分後に集計済みになった corp・本番の「前」 */
+  const before = (hours: number, over: Record<string, unknown> = {}, summary: Record<string, unknown> = {}) => ({
+    run: runDoc({ kind: "update-before", configHashes: { corp: HASH }, startedAt: at(hours), completedAt: Timestamp.fromMillis(at(hours).toMillis() + 10 * 60 * 1000), triggeredBy: "dev@example.com", ...over }),
+    summary: summaryDoc(summary),
+    shards: { corp_prod: shardDoc() },
+    results: {},
+  });
+  const after = (beforeRunId: string, over: Record<string, unknown> = {}) => ({ run: runDoc({ kind: "update-after", beforeRunId, ...over }), shards: {}, results: {} });
+  const checked = (out: string) => [...out.matchAll(/value="([^"]+)" required checked/g)].map((m) => m[1]);
+  const radios = (out: string) => [...out.matchAll(/name="beforeRunId" value="([^"]+)"/g)].map((m) => m[1]);
+  const open = async (docs: Docs, query = "", dataOpts: Parameters<typeof fakeData>[1] = {}) => {
+    const res = await harness(docs, {}, dataOpts).get(`/sites/corp/update?env=prod${query}`);
+    return { res, out: await res.text() };
+  };
+
+  test("「前を撮る」と「後を撮って比べる」は、描くたびに別の ui- キーを持ち、既定は組にできる最新の「前」", async () => {
+    const docs: Docs = { runs: { b1: before(5), b2: before(2), b3: before(1, { state: "failed" }) } };
+    const { res, out } = await open(docs);
+    assert.equal(res.status, 200);
+    const keys = [...out.matchAll(/name="key" value="(ui-[0-9a-f-]{36})"/g)].map((m) => m[1]);
+    assert.equal(keys.length, 2);
+    assert.notEqual(keys[0], keys[1]);
+    assert.notEqual((await open(docs)).out.match(/name="key" value="(ui-[^"]+)"/)?.[1], keys[0]);
+    assert.deepEqual(radios(out), ["b2", "b1"]);
+    assert.deepEqual(checked(out), ["b2"]);
+    assert.match(out, /組にできません（「前」が撮影できなかった・受け付けられなかった）/);
+  });
+
+  test("組にできる「前」が無ければフォームを出さず、更新の前と更新済みのそれぞれの次にすることを案内する", async () => {
+    const { out } = await open({ runs: { b1: before(30), b2: before(1, {}, { failedShards: ["corp_prod"] }), b3: before(1, { configHashes: { corp: "old" } }) } });
+    assert.deepEqual(radios(out), []);
+    assert.match(out, /組にできる「前」がありません。更新の前なら「更新前を撮る」から撮り直してください。更新済みなら、今から「前」を撮っても比べられません。次の毎日の見守りで確認されます<\/p>/);
+    assert.match(out, /組にできません（期限切れ）/);
+    assert.match(out, /組にできません（撮影できなかった部分がある）/);
+    assert.match(out, /組にできません（設定の違い）/);
+  });
+
+  test("拒否で終わっていない別の update-after に使った「前」には警告を出し、拒否の「後」と別の種類の run は数えない", async () => {
+    const docs: Docs = {
+      runs: {
+        b1: before(3), b2: before(2), b3: before(1),
+        a1: after("b1"), a2: after("b2", { state: "rejected", rejectReason: "running" }), a3: after("b3", { kind: "release-after" }),
+      },
+    };
+    const { out } = await open(docs);
+    const notices = [...out.matchAll(/value="(b\d)" required(?: checked)?(?: aria-describedby="notice-\1")?>[^<]*<\/label>(<br><span class="warn" id="notice-\1">([^<]+)<\/span>)?/g)].map((m) => [m[1], m[3]]);
+    assert.deepEqual(notices, [["b3", undefined], ["b2", undefined], ["b1", "この「前」は既に別の更新の比較に使われています。間の更新で起きた変化を見逃すおそれがあります"]]);
+  });
+
+  test("撮り直し（?retake=1）では、指定した「前」にだけ撮り直しの文を出し、ほかの選択肢には通常の警告を出す", async () => {
+    const docs: Docs = { runs: { b1: before(3), b2: before(2), a1: after("b1"), a2: after("b2") } };
+    const { out } = await open(docs, "&before=b1&retake=1");
+    assert.deepEqual(checked(out), ["b1"]);
+    assert.match(out, /value="b1" required checked aria-describedby="notice-b1">[^<]*<\/label><br><span class="warn" id="notice-b1">撮り直しなら問題ありません。別の更新の後なら「更新前を撮る」から<\/span>/);
+    assert.match(out, /value="b2" required aria-describedby="notice-b2">[^<]*<\/label><br><span class="warn" id="notice-b2">この「前」は既に別の更新の比較に使われています/);
+  });
+
+  test("?before の「前」が組にできれば既定にし、組にできない・形が違えば既定を空にして満たさなかった条件を出す", async () => {
+    const docs: Docs = { runs: { b1: before(3), b2: before(2), old: before(30) } };
+    assert.deepEqual(checked((await open(docs, "&before=b1")).out), ["b1"]);
+    const expired = (await open(docs, "&before=old")).out;
+    assert.deepEqual(checked(expired), []);
+    assert.deepEqual(radios(expired), ["b2", "b1"]);
+    assert.match(expired, /指定した「前」は組にできません（満たさなかった条件：期限切れ）。更新の前なら「更新前を撮る」から撮り直してください。更新済みなら、今から「前」を撮っても比べられません。次の毎日の見守りで確認されます/);
+    for (const q of ["&before=a%2Fb", "&before=gone"]) {
+      const out = (await open(docs, q)).out;
+      assert.match(out, /指定した「前」は組にできません（満たさなかった条件：指定した「前」が無い）/, q);
+      assert.deepEqual(checked(out), [], q);
+      assert.doesNotMatch(out, /<td>gone<\/td>/, q);
+    }
+  });
+
+  test("一覧の 10 件の外の「前」を ?before で指定すると、ID で読んで先頭の既定にする", async () => {
+    const runs: Record<string, ReturnType<typeof before>> = {};
+    for (let i = 0; i < 11; i++) runs[`b${i}`] = before(1 + i);
+    const { out } = await open({ runs }, "&before=b10");
+    assert.equal(radios(out)[0], "b10");
+    assert.equal(radios(out).length, 11);
+    assert.deepEqual(checked(out), ["b10"]);
+  });
+
+  test("形の崩れた「前」は 500 にせず、読めない行と、撮影できなかった「前」として出す", async () => {
+    const docs: Docs = { runs: { b1: before(2), bad: { run: { kind: "update-before", siteIds: ["corp"], env: "prod" }, shards: {}, results: {} } } };
+    const { res, out } = await open(docs, "&before=bad");
+    assert.equal(res.status, 200);
+    assert.match(out, /指定した「前」は組にできません（満たさなかった条件：「前」が撮影できなかった・受け付けられなかった）/);
+    assert.deepEqual(radios(out), ["b1"]);
+  });
+
+  test("撮った「前」が 1 件も無ければ、撮り直しではなく「更新前を撮る」から撮るよう案内する", async () => {
+    const { out } = await open({ runs: {} });
+    assert.match(out, /組にできる「前」がありません。更新の前なら「更新前を撮る」から撮ってください。<\/p>/);
+  });
+
+  test("一覧の外の撮影中の「前」を ?before で指定したときも、撮り直しを案内しない", async () => {
+    const runs: Record<string, ReturnType<typeof before>> = {};
+    for (let i = 0; i < 10; i++) runs[`x${i}`] = before(1 + i, { state: "failed" });
+    runs["cap"] = before(20, { state: "active" });
+    const { out } = await open({ runs }, "&before=cap");
+    assert.match(out, /満たさなかった条件：「前」がまだ撮影中）/);
+    assert.doesNotMatch(out, /撮り直してください/);
+  });
+
+  test("撮影中の「前」しか無ければ、撮り直しを案内せず終わるのを待つよう案内し、?before で撮影中の「前」を指定したときは待つ案内を重ねない", async () => {
+    const { out } = await open({ runs: { b1: before(1, { state: "active" }) } });
+    assert.match(out, /組にできる「前」がありません。撮影中の「前」は、終わるのを待ってから開き直してください。<\/p>/);
+    assert.doesNotMatch(out, /撮り直してください/);
+    const requested = (await open({ runs: { b1: before(1, { state: "active" }) } }, "&before=b1")).out;
+    assert.match(requested, /満たさなかった条件：「前」がまだ撮影中）。撮影が終わるのを待ってから開き直してください<\/p>/);
+    assert.match(requested, /組にできる「前」がありません。<\/p>/);
+    assert.equal(requested.match(/待って/g)?.length, 1);
+  });
+
+  test("一覧の外の ?before の「前」だけが組にできるときも、フォームを出してそれを既定にし、表には出さない", async () => {
+    const runs: Record<string, ReturnType<typeof before>> = {};
+    for (let i = 0; i < 10; i++) runs[`x${i}`] = before(1 + i, { state: "failed" });
+    runs["ok"] = before(20);
+    const { out } = await open({ runs }, "&before=ok");
+    assert.deepEqual(radios(out), ["ok"]);
+    assert.deepEqual(checked(out), ["ok"]);
+    assert.doesNotMatch(out, /href="\/runs\/ok"/);
+  });
+
+  test("組にできない「前」の行には有効期限を出さない", async () => {
+    const { out } = await open({ runs: { b1: before(1, {}, { failedShards: ["corp_prod"] }) } });
+    assert.match(out, /組にできません（撮影できなかった部分がある）<\/td><td>—<\/td>/);
+  });
+
+  test("サイト・環境が設定に無ければ 404、設定を読めなければ 503", async () => {
+    const h = harness();
+    for (const path of ["/sites/nope/update?env=prod", "/sites/corp/update", "/sites/corp/update?env=stg", "/sites/corp/update?env=dev"]) assert.equal((await h.get(path)).status, 404, path);
+    assert.equal((await harness(baseDocs, {}, { sites: null }).get("/sites/corp/update?env=prod")).status, 503);
+  });
+
+  test("トップに、サイトと環境ごとの更新前後チェックへのリンクを出す", async () => {
+    const out = await (await harness(baseDocs, {}, { sites: [site, biz] }).get("/")).text();
+    assert.match(out, /<a href="\/sites\/corp\/update\?env=prod">会社 HP（本番）<\/a>/);
+    assert.match(out, /<a href="\/sites\/biz\/update\?env=prod">業務システム（本番）<\/a>/);
+  });
+});
+
+describe("チェック結果の画面の更新前後チェックの表示", () => {
+  const HASH = configHash(site);
+  const HOUR = 60 * 60 * 1000;
+  const beforeRun = (over: Record<string, unknown> = {}, summary: Record<string, unknown> = {}) => ({
+    run: runDoc({ kind: "update-before", configHashes: { corp: HASH }, startedAt: Timestamp.fromMillis(T1.toMillis() - 2 * HOUR), completedAt: Timestamp.fromMillis(T1.toMillis() - HOUR), ...over }),
+    summary: summaryDoc({ perSite: { corp: counts({ captured: 10, unconfirmed: 2 }) }, ...summary }),
+    shards: { corp_prod: shardDoc() },
+    results: {},
+  });
+  const U = rid("corp", "1111111111111111");
+  const afterRun = (summary: Record<string, unknown>, reason = "timeout", beforeRunId = BEFORE) => ({
+    run: runDoc({ kind: "update-after", beforeRunId }),
+    summary: summaryDoc(summary),
+    shards: { corp_prod: shardDoc() },
+    results: { [U]: resultDoc({ status: "unconfirmed", unconfirmedReason: reason }) },
+  });
+  const view = async (docs: Docs, runId: string, dataOpts: Parameters<typeof fakeData>[1] = {}) => (await harness(docs, {}, dataOpts).get(`/runs/${runId}`)).text();
+
+  test("撮影中の「前」には、終わるまで更新しないよう出す", async () => {
+    assert.match(await view({ runs: { [BEFORE]: beforeRun({ state: "active", completedAt: undefined }) } }, BEFORE), /撮影中です。終わるまで更新しないでください/);
+  });
+
+  test("集計済みの「前」には、組にできるか・確認できなかったページ・有効期限と、「更新後を撮って比べる」へのリンクを出す", async () => {
+    const out = await view({ runs: { [BEFORE]: beforeRun() } }, BEFORE);
+    assert.match(out, /「後」と組にできます。/);
+    assert.match(out, /確認できなかったページ：2 件／有効期限：2026\/12\/02 02:40/);
+    assert.match(out, new RegExp(`<a href="/sites/corp/update\\?env=prod&amp;before=${BEFORE}">更新後を撮って比べる</a>`));
+  });
+
+  test("組にできない「前」には、使えないことと条件を出し、設定を読めなければ確かめられなかったと出す", async () => {
+    const failed = await view({ runs: { [BEFORE]: beforeRun({}, { failedShards: ["corp_prod"] }) } }, BEFORE);
+    assert.match(failed, /この撮影は使えません。更新せずに撮り直してください。/);
+    assert.match(failed, /満たさなかった条件：撮影できなかった部分がある/);
+    assert.doesNotMatch(failed, /更新後を撮って比べる<\/a>/);
+    assert.match(await view({ runs: { [BEFORE]: beforeRun({ configHashes: { corp: "old" } }) } }, BEFORE), /満たさなかった条件：設定の違い/);
+    assert.match(await view({ runs: { [BEFORE]: beforeRun() } }, BEFORE, { sites: null }), /サイト設定を読めないため、「後」と組にできるかを確かめられませんでした。開き直してください。/);
+  });
+
+  test("撮った後に外れる条件（期限切れ・設定の違い）の「前」には、撮り直しを言い切らず更新の前と更新済みの次にすることを先に出し、有効期限は出さない", async () => {
+    const expired = await view({ runs: { [BEFORE]: beforeRun({ startedAt: Timestamp.fromMillis(T1.toMillis() - 30 * HOUR), completedAt: Timestamp.fromMillis(T1.toMillis() - 29 * HOUR) }) } }, BEFORE);
+    const changed = await view({ runs: { [BEFORE]: beforeRun({ configHashes: { corp: "old" } }) } }, BEFORE);
+    for (const [out, condition] of [[expired, "期限切れ"], [changed, "設定の違い"]] as const) {
+      assert.match(out, new RegExp(`<p><strong>更新の前なら「更新前を撮る」から撮り直してください。更新済みなら、今から「前」を撮っても比べられません。次の毎日の見守りで確認されます</strong></p><p>満たさなかった条件：${condition}</p><p>確認できなかったページ：2 件</p>`), condition);
+      assert.doesNotMatch(out, /この撮影は使えません/, condition);
+      assert.doesNotMatch(out, /有効期限/, condition);
+    }
+  });
+
+  test("確認できなかったページのある「後」には「同じ『前』で撮り直す」を出し、理由が全て「前」で撮れなかったなら出さない", async () => {
+    const docs = (reason: string): Docs => ({ runs: { [BEFORE]: beforeRun(), [AFTER]: afterRun({ needsDecision: { visual: [], health: [], unconfirmed: [U] } }, reason) } });
+    assert.match(await view(docs("timeout"), AFTER), new RegExp(`<a href="/sites/corp/update\\?env=prod&amp;before=${BEFORE}&amp;retake=1">同じ「前」で撮り直す</a>`));
+    assert.doesNotMatch(await view(docs("no_before"), AFTER), /同じ「前」で撮り直す/);
+  });
+
+  test("失敗したシャードだけの「後」にも撮り直しを出し、release-after には出さない（記録を読むリリース前チェックの画面が出す）", async () => {
+    const shardFailed = { failedShards: ["corp_prod"] };
+    assert.match(await view({ runs: { [BEFORE]: beforeRun(), [AFTER]: afterRun(shardFailed) } }, AFTER), /同じ「前」で撮り直す<\/a>/);
+    const rel = { ...afterRun(shardFailed), run: runDoc({ kind: "release-after", beforeRunId: BEFORE, releaseId: "a".repeat(40) }) };
+    assert.doesNotMatch(await view({ runs: { [BEFORE]: beforeRun({ kind: "release-before" }), [AFTER]: rel } }, AFTER), /撮り直/);
+  });
+
+  test("撮り直しは、設定を読めなければ設定のせいと出し、サイトが設定に無い・「前」の設定が違う・集計が崩れていれば、条件と次にすることを出す", async () => {
+    const shardFailed = { failedShards: ["corp_prod"] };
+    const docs: Docs = { runs: { [BEFORE]: beforeRun(), [AFTER]: afterRun(shardFailed) } };
+    assert.match(await view(docs, AFTER, { sites: null }), /サイト設定を読めないため、撮り直せるかを確かめられませんでした。開き直してください。/);
+    const missing = await view(docs, AFTER, { sites: [biz] });
+    assert.match(missing, /満たさなかった条件：設定の違い/);
+    assert.match(missing, /次にすること：WP は更新済みなので/);
+    assert.match(await view({ runs: { [BEFORE]: beforeRun({ configHashes: { corp: "old" } }), [AFTER]: afterRun(shardFailed) } }, AFTER), /満たさなかった条件：設定の違い/);
+    const brokenSummary = { ...beforeRun(), summary: { failedShards: "x" } };
+    assert.match(await view({ runs: { [BEFORE]: brokenSummary, [AFTER]: afterRun(shardFailed) } }, AFTER), /満たさなかった条件：撮影できなかった部分がある/);
+  });
+
+  test("「後」の beforeRunId が ID の形でなければ「前」を読まず、無い「前」として次にすることを出さない", async () => {
+    const h = harness({ runs: { [AFTER]: afterRun({ failedShards: ["corp_prod"] }, "timeout", "a/b") } });
+    const out = await (await h.get(`/runs/${AFTER}`)).text();
+    assert.match(out, /同じ「前」では撮り直せません（満たさなかった条件：指定した「前」が無い）。/);
+    assert.doesNotMatch(out, /次にすること：WP/);
+    assert.deepEqual(h.data.reads.filter((r) => r.startsWith("beforeDocs")), []);
+  });
+
+  test("撮影中の「前」では、本文の「撮影中です。」を重ねて出さない", async () => {
+    const out = await view({ runs: { [BEFORE]: beforeRun({ state: "active", completedAt: undefined }) } }, BEFORE);
+    assert.equal(out.match(/撮影中です。/g)?.length, 1);
+  });
+
+  test("「前」が期限切れ・形が崩れている・読めないときは、ボタンを出さずにそれぞれの案内を出す", async () => {
+    const shardFailed = { failedShards: ["corp_prod"] };
+    const expired = await view({ runs: { [BEFORE]: beforeRun({ completedAt: Timestamp.fromMillis(T1.toMillis() - 25 * HOUR) }), [AFTER]: afterRun(shardFailed) } }, AFTER);
+    assert.match(expired, /同じ「前」では撮り直せません（満たさなかった条件：期限切れ）。/);
+    assert.match(expired, /次にすること：WP は更新済みなので、今から「前」を撮っても比べられません/);
+    const malformed = await view({ runs: { [BEFORE]: { run: { kind: "update-before" }, shards: {}, results: {} }, [AFTER]: afterRun(shardFailed) } }, AFTER);
+    assert.match(malformed, /満たさなかった条件：「前」が撮影できなかった・受け付けられなかった/);
+    assert.match(malformed, /次にすること：WP は更新済みなので/);
+    const h = harness({ runs: { [AFTER]: afterRun(shardFailed) } });
+    Object.assign(h.data, { beforeDocs: async () => { throw new Error("down"); } });
+    assert.match(await (await h.get(`/runs/${AFTER}`)).text(), /「前」の状態を確かめられませんでした。開き直してください。/);
+    assert.ok(h.warned.includes("web_before_unreadable"));
+  });
+});
+
+test("jsonLog は、fields の event で引数の event を上書きさせない", () => {
+  const lines: string[] = [];
+  const orig = process.stdout.write;
+  process.stdout.write = ((chunk: string) => { lines.push(chunk); return true; }) as typeof process.stdout.write;
+  try {
+    jsonLog("real", { event: "forged", severity: "ERROR" });
+  } finally {
+    process.stdout.write = orig;
+  }
+  assert.deepEqual(JSON.parse(lines[0]!), { severity: "ERROR", event: "real" });
 });

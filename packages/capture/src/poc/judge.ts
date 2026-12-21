@@ -59,6 +59,7 @@ export function judgeShot(shot: Shot, baselinePng: Buffer | undefined, opt: Diff
         case "http_error":
         case "off_origin":
         case "error":
+        case "logged_out":
           return { page: { ...page, kind: "unconfirmed", reason: shot.reason, files: {} }, images: [] };
         default:
           return assertNever(shot);

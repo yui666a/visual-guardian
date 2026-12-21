@@ -1,11 +1,11 @@
 import type { Timestamp } from "@google-cloud/firestore";
 import type { Env, SiteConfig, Viewport } from "@vg/shared/config";
 import {
-  RUN_KIND_NAMES, shardId, type ApprovalScope, type Decision, type FailedCondition, type FailReason, type RejectReason, type RunState, type ShardError, type UnconfirmedReason,
+  RUN_KIND_NAMES, shardId, type ApprovalScope, type Decision, type FailedCondition, type FailReason, type RejectReason, type RunKind, type RunState, type ShardError, type UnconfirmedReason,
 } from "@vg/shared/models";
 import { COMMENT_MAX_CODE_POINTS, decisionTargetKey, latestDecisions, touchesBaseline, WAIVABLE_RUN_KINDS, WAIVABLE_RUN_STATES, type BaselineKeptReason } from "@vg/shared/approvals";
 import { isCandidateSelector } from "@vg/shared/manifest";
-import { resultState } from "@vg/shared/release";
+import { FAILED_CONDITION_TEXT, resultState } from "@vg/shared/release";
 import { countable } from "@vg/shared/store";
 import { html } from "hono/html";
 import { expiresAtOf, type ApprovalRow, type BucketName, type ResultRow, type ResultView, type RunPage, type RunRow, type ShardView } from "./data.ts";
@@ -14,7 +14,7 @@ export type Html = ReturnType<typeof html>;
 
 // ---- 文言 ----
 
-const STATE_TEXT = {
+export const STATE_TEXT = {
   active: "撮影中",
   finalized: "集計済み",
   notified: "集計済み",
@@ -34,20 +34,6 @@ export const REJECT_TEXT = {
   key_conflict: { text: "同じ操作が別の内容で既に受け付けられています", next: "画面を開き直してから押してください" },
   unknown_target: { text: "このサイト・環境ではこのチェックを使えません", next: "サイト・環境を選び直してください（WP は更新前後チェックを使います）" },
 } as const satisfies Record<RejectReason, { text: string; next: string }>;
-
-export const FAILED_CONDITION_TEXT = {
-  site_env_mismatch: "サイト・環境が違う",
-  kind_mismatch: "種類が対にならない",
-  not_found: "指定した「前」が無い",
-  before_failed: "「前」が撮影できなかった・受け付けられなかった",
-  not_finished: "「前」がまだ撮影中",
-  failed_shards: "撮影できなかった部分がある",
-  expired: "期限切れ",
-  config_mismatch: "設定の違い",
-  digest_mismatch: "イメージの違い",
-  same_version: "「前」を撮ったときに STG に今回の版が既に入っていた",
-  deployed_since_before: "撮った後に本番に別の版が出た「前」",
-} as const satisfies Record<FailedCondition, string>;
 
 const FAILED_CONDITION_NEXT: Partial<Record<FailedCondition, string>> = {
   same_version: "入力の誤りなら、同じ「前」で正しい SHA を入れて押し直してください。入力が正しければ、STG を前の版に戻して「デプロイ前を撮る」から行ってください",
@@ -114,7 +100,7 @@ export function shardReasonText(shard: ShardView | undefined, ingested: boolean)
 
 const DECISION_TEXT = { approve: "承認", reject: "差し戻し", waive: "確認不要" } as const;
 const SCOPE_HEADING = { visual: "見た目の判断", health: "注意ありの判断", unconfirmed: "確認できなかったページの判断" } as const;
-const ENV_TEXT = { prod: "本番", stg: "STG" } as const satisfies Record<Env, string>;
+export const ENV_TEXT = { prod: "本番", stg: "STG" } as const satisfies Record<Env, string>;
 const VIEWPORT_TEXT = { desktop: "PC", mobile: "スマホ", tablet: "タブレット" } as const satisfies Record<Viewport, string>;
 const RESOURCE_TEXT: ReadonlyMap<string, string> = new Map([
   ["document", "ページ"], ["stylesheet", "CSS"], ["image", "画像"], ["media", "動画・音声"], ["font", "フォント"], ["script", "スクリプト"],
@@ -302,6 +288,10 @@ ${input.sites === undefined ? html`<p class="warn">サイト設定を読めま�
 <ul class="sites">
 ${input.statuses.map((s) => html`<li><strong>${siteName(input.sites, s.siteId)}</strong>：${s.status === undefined ? html`<span class="warn">状態を読めませんでした</span>` : statusLine(s.status)}</li>`)}
 </ul>
+${input.sites === undefined ? "" : html`<h2>更新前後チェック</h2>
+<ul class="sites">
+${input.sites.flatMap((s) => (["prod", "stg"] as const).flatMap((env) => (s.environments[env] === undefined ? [] : [html`<li><a href="/sites/${encodeURIComponent(s.id)}/update?env=${env}">${s.name}（${ENV_TEXT[env]}）</a></li>`])))}
+</ul>`}
 ${releaseSitesBlock(input.sites)}
 <h2>最近のチェック</h2>
 <table>
@@ -402,8 +392,31 @@ function approveEffectText(run: RunRow["run"], status: ResultView["status"] | "b
   return status === "missing" ? "承認しても基準の画像は外しません" : "承認すると、条件を満たせばこの画像を基準の画像にします（戻せません）";
 }
 
+/**
+ * 満たさなかった組の条件ごとの次にすること（計画 3.1 の拒否の表）。「前」を撮り直す案内を「後」の種類で分けるのは、
+ * 更新前後チェックは更新済みで「前」を撮り直せず、リリース前チェックは STG に今回の版が入っていてそのまま撮ると same_version になるため
+ */
+function conditionNext(kind: RunKind, env: Env, cond: string): string | undefined {
+  if (cond === "not_finished") return "「前」の撮影が終わるのを待ってから、同じ「前」を選んで押し直してください";
+  if (cond === "not_found" || cond === "site_env_mismatch" || cond === "kind_mismatch") return "組にする「前」を選び直してください";
+  if (kind === "update-after") {
+    if (cond === "expired") return updateAfterExpiredNext(env);
+    if (cond === "failed_shards" || cond === "before_failed" || cond === "config_mismatch") return updateRedoNext(env);
+  }
+  if (kind === "release-after" && (cond === "expired" || cond === "failed_shards" || cond === "before_failed" || cond === "config_mismatch" || cond === "digest_mismatch")) {
+    return "STG を前の版に戻して「デプロイ前を撮る」から行ってください";
+  }
+  return CONDITION_NEXTS.get(cond) ?? (kind === "update-after" ? updateRedoNext(env) : undefined);
+}
+
+/** 条件が分からない update-after の拒否にも「前」を撮り直す一般の案内を出さないのは、更新済みなら「前」を撮り直せないため */
+export const updateRedoNext = (env: Env): string => `更新の前なら「更新前を撮る」から撮り直してください。更新済みなら、${updatedNext(env)}`;
+
+/** 更新済みのときの次にすること（「更新済みなら、」に続ける。updateAfterExpiredNext から「更新済みなので」を除いた形） */
+const updatedNext = (env: Env): string => (env === "prod" ? "今から「前」を撮っても比べられません。次の毎日の見守りで確認されます" : "「前」を撮り直せません");
+
 /** 更新前後チェックの「後」で「前」が期限切れのときは、WP は更新済みで「前」を撮り直せない（§5.1） */
-const updateAfterExpiredNext = (env: Env): string =>
+export const updateAfterExpiredNext = (env: Env): string =>
   env === "prod" ? "WP は更新済みなので、今から「前」を撮っても比べられません。次の毎日の見守りで確認されます" : "更新済みなので「前」を撮り直せません";
 
 /** 取り込みは 40 桁の SHA でない値を unreadable として記録する。記録が無い（取り込みの前に拒否された）ときも同じ言い方にする（通知と同じ） */
@@ -417,7 +430,7 @@ function rejectBlock(run: RunRow["run"], versions: RejectVersions): Html {
   const t = REJECT_TEXT[reason];
   const cond = run.failedCondition;
   const condText = cond === undefined ? undefined : (CONDITION_TEXTS.get(cond) ?? cond);
-  const condNext = cond === "expired" && run.kind === "update-after" ? updateAfterExpiredNext(run.env) : cond === undefined ? undefined : CONDITION_NEXTS.get(cond);
+  const condNext = cond === undefined ? (reason === "no_valid_before" && run.kind === "update-after" ? updateRedoNext(run.env) : undefined) : conditionNext(run.kind, run.env, cond);
   // 「後」が拒否されたときだけ、撮ってある「前」をそのまま使える（「前」自身が拒否されたときは使える「前」が無い）
   const next = reason === "running" && run.kind.endsWith("-after") ? `${t.next}（「前」はそのまま使えます）` : t.next;
   return html`<section class="box warn"><p><strong>${t.text}</strong></p>
@@ -449,6 +462,8 @@ export function runPage(input: Readonly<{
   versions?: RejectVersions;
   now: number;
   done?: string;
+  /** 種類ごとの表示（更新前後チェックの「前」の完了、「同じ『前』で撮り直す」） */
+  extra?: Html | "";
 }>): Html {
   const { page, sites } = input;
   const run = page.run;
@@ -489,12 +504,14 @@ ${noticeBlock(input.done)}
 <dt>起動した人</dt><dd>${run.triggeredBy}</dd>
 <dt>状態</dt><dd>${STATE_TEXT[run.state]}</dd>
 </dl>
-${run.afterDeployment === undefined ? "" : html`<p class="box">リリース（${run.afterDeployment}）の後の最初のチェック</p>`}`;
+${run.siteIds.flatMap((id) => (run.afterDeployment !== undefined && Object.hasOwn(run.afterDeployment, id) ? [html`<p class="box">${siteName(sites, id)}：リリース（${run.afterDeployment[id]}）の後の最初のチェック</p>`] : []))}
+${input.extra ?? ""}`;
 
   const body = (() => {
     switch (run.state) {
       case "active":
-        return html`<p>撮影中です。</p>`;
+        // update-before は種類ごとの表示（extra）が「終わるまで更新しない」を添えて撮影中を出すので、重ねて出さない
+        return run.kind === "update-before" && input.extra ? "" : html`<p>撮影中です。</p>`;
       case "rejected":
         return rejectBlock(run, input.versions ?? {});
       case "failed":

@@ -272,15 +272,15 @@ test("validate_input は、ほかの subworkflow が req から読む全ての�
 test("入力の検証は、kind ごとの env、キーの接頭辞と triggeredBy の組、all の予約、unlock の排他、acceptShrink の条件を確かめる", () => {
   const conditions = bodies("validate_input").flatMap(({ body }) => asList(body.switch).map((c) => String(asObj(c).condition)));
   for (const want of [
-    '${kind == "daily" and env != "prod"}',
-    '${(kind == "release-before" or kind == "release-after") and env != "stg"}',
+    '${kind == "daily" and envName != "prod"}',
+    '${(kind == "release-before" or kind == "release-after") and envName != "stg"}',
     '${kind != "daily" and text.match_regex(key, uiKeyPattern)}',
     '${text.match_regex(key, opsKeyPattern) and text.match_regex(triggeredBy, opsTriggeredPattern)}',
     '${text.match_regex(key, uiKeyPattern) and text.match_regex(triggeredBy, uiTriggeredPattern)}',
     '${not(text.match_regex(siteId, sitePattern)) or siteId == "all"}',
     '${not(text.match_regex(s, sitePattern)) or s == "all"}',
-    '${map.get(input, "runId") != null and siteIds == null and env == null}',
-    '${map.get(input, "runId") == null and siteIds != null and env != null}',
+    '${map.get(input, "runId") != null and siteIds == null and envName == null}',
+    '${map.get(input, "runId") == null and siteIds != null and envName != null}',
     '${map.get(input, "acceptShrink") == true and siteId == null}',
   ]) {
     assert.ok(conditions.includes(want), want);
@@ -518,12 +518,14 @@ test("unlock は、runId と assumeNotFoundEnded の組ごとに決まった arg
   ]);
 });
 
-test("Terraform は vg-daily だけを daily_paused（既定は止める、null を受け付けない）で動かし、vg-check-daily は止めたままにする", () => {
+test("Terraform は vg-daily を daily_paused、vg-check-daily を check_daily_paused で動かし、どちらも既定は止めて null を受け付けない", () => {
   const main = readFileSync(join(import.meta.dirname, "../../infra/main.tf"), "utf8");
-  assert.match(main, /^\s*paused = each\.key == "vg-daily" \? var\.daily_paused : true$/m);
+  assert.match(main, /^\s*paused\s*=\s*each\.key == "vg-daily" \? var\.daily_paused : var\.check_daily_paused$/m);
   const variables = readFileSync(join(import.meta.dirname, "../../infra/variables.tf"), "utf8");
-  const block = variables.slice(variables.indexOf('variable "daily_paused"'));
-  assert.match(block.slice(0, block.indexOf("\n}")), /nullable\s*=\s*false[\s\S]*default\s*=\s*true/);
+  for (const name of ["daily_paused", "check_daily_paused"]) {
+    const block = variables.slice(variables.indexOf(`variable "${name}"`));
+    assert.match(block.slice(0, block.indexOf("\n}")), /nullable\s*=\s*false[\s\S]*default\s*=\s*true/, name);
+  }
 });
 
 test("撮影ジョブ・取り込みの実行名は、jobs.run の応答の Execution 名（metadata.name）の最後の要素にする", () => {
@@ -538,4 +540,9 @@ test("vg-ops が成功で終わらなければ ops_failed として例外にす�
 test("ERROR のログに出すのは、workflow_error と、後始末・取り消しの失敗（cleanup_failed・ingest_cancel_failed・stop_failed）だけ", () => {
   const errors = calls("sys.log").map(({ body }) => asObj(body.args)).filter((a) => a.severity === "ERROR");
   assert.deepEqual([...new Set(errors.map((a) => asObj(a.json).event))].sort(), ["cleanup_failed", "ingest_cancel_failed", "stop_failed", "workflow_error"]);
+});
+
+test("Workflows が予約している env を変数名に使わない", () => {
+  // 予約語は公式に一覧が無いので、デプロイの構文検査で拒まれた名前をここで止める
+  assert.doesNotMatch(source, /^\s+(- env:|(as|result|value): env\s*$)/m);
 });

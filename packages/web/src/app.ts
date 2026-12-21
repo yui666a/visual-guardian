@@ -11,17 +11,21 @@ import {
 import { idSchema, VIEWPORTS } from "@vg/shared/config";
 import { notifierFromEnv } from "@vg/shared/mattermost";
 import { baselineObjectPath, type ApprovalScope } from "@vg/shared/models";
+import { BEFORE_RUN_ID_PATTERN, GCP_REGION, isEndedState, RUN_WORKFLOW, workflowsApi } from "@vg/shared/store";
+import { ExecutionsClient } from "@google-cloud/workflows";
 import { GoogleAuth } from "google-auth-library";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
   cachedSites, expiresAtOf, firestoreData, gcsBlobs, isCountableResult, loadActiveBundle, loadActiveSites,
-  type Blobs, type ResultView, type RunPage, type SummaryView, type WebData, type Warn,
+  type BeforeDocsView, type Blobs, type ResultView, type RunPage, type SummaryView, type WebData, type Warn,
 } from "./data.ts";
 import { DEPLOY_KEY, releasePort, returnSha, type ReleasePort } from "./deploy.ts";
-import { AUDIENCE_PATTERN, IAP_JWT_HEADER, keyStoreFromEnv, verifyIap, type IapError, type IapUser } from "./iap.ts";
+import { AUDIENCE_PATTERN, EMAIL_PATTERN, IAP_JWT_HEADER, keyStoreFromEnv, verifyIap, type IapError, type IapUser } from "./iap.ts";
+import { KEY_PATTERN, runIdOf, workflowsLauncher, type ExecutionState, type Launcher, type LaunchInput } from "./launch.ts";
 import { releasePage } from "./release-page.ts";
 import { APP_CSS, APP_JS } from "./static.ts";
+import { pendingPage, runExtras, updatePage, updatePairing, type BeforeEntry, type Pending } from "./update-views.ts";
 import {
   isDone, keptText, NOTICE_TEXT, notFoundPage, pendingFor, resultPage, runPage, siteStatus, topPage,
   type ImageRef, type LatestDecisions, type NoticeCode, type RejectVersions, type SiteStatus,
@@ -40,6 +44,10 @@ export type AppDeps = Readonly<{
   decideBatch: DecideBatch;
   /** 本番デプロイの判定と「本番に出した」の記録 */
   release: ReleasePort;
+  /** vg-run の実行を作る（更新前後チェック・リリース前チェックの起動） */
+  launch: Launcher;
+  /** vg-run の実行の状態（起動した直後の画面が、prepare が例外で終わったかを見る） */
+  executionState: ExecutionState;
   /** 状態を変える要求の Origin と比べる自分の origin の scheme。本番は https だけ（環境変数にしないのは、設定の誤りで http を許す道を作らないため） */
   scheme: "https" | "http";
 }>;
@@ -158,6 +166,31 @@ async function rejectVersions(data: WebData, warn: Warn, p: RunPage): Promise<Re
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
+/** 「同じ『前』で撮り直す」を決めるための、集計済みの update-after の「前」。読み取りの失敗は unreadable（ボタンを出さずに開き直しを案内する） */
+async function updateAfterBefore(data: WebData, warn: Warn, p: RunPage): Promise<BeforeDocsView | "unreadable" | undefined> {
+  if (p.run.kind !== "update-after" || !isDone(p)) return undefined;
+  const id = p.run.beforeRunId;
+  if (id === undefined || !BEFORE_RUN_ID_PATTERN.test(id)) return undefined;
+  return data.beforeDocs(id).catch((e: unknown) => {
+    warn("web_before_unreadable", { severity: "WARNING", beforeRunId: id, message: messageOf(e) });
+    return "unreadable" as const;
+  });
+}
+
+const BEFORES_LISTED = 10;
+const envOf = (v: unknown): "prod" | "stg" | undefined => (v === "prod" || v === "stg" ? v : undefined);
+
+/** 更新前後チェックの起動の本文。形が違えば undefined（vg-run の入力検証で実行を FAILED にせず、画面で 400 にする） */
+function updateLaunchInput(siteId: string, body: Readonly<Record<string, unknown>>, email: string): LaunchInput | undefined {
+  const { kind, env, key, beforeRunId } = body;
+  const e = envOf(env);
+  if (e === undefined || typeof key !== "string" || !KEY_PATTERN.test(key) || !EMAIL_PATTERN.test(email)) return undefined;
+  const base = { siteId, env: e, idempotencyKey: key, triggeredBy: email };
+  if (kind === "update-before") return beforeRunId === undefined ? { ...base, kind } : undefined;
+  if (kind === "update-after") return typeof beforeRunId === "string" && BEFORE_RUN_ID_PATTERN.test(beforeRunId) ? { ...base, kind, beforeRunId } : undefined;
+  return undefined;
+}
+
 function noticeOf(e: DecisionError): NoticeCode {
   switch (e.kind) {
     case "stale": return e.reason === "latest_changed" ? "stale_latest" : "stale_baseline";
@@ -206,6 +239,32 @@ function webStream(stream: Readable): ReadableStream<Uint8Array> {
 export function createApp(deps: AppDeps): Hono<Env> {
   const { data, blobs } = deps;
   const app = new Hono<Env>();
+
+  /**
+   * exec を付けて開いたときの、この実行の prepare の結果による表示。run と prepareOutcomes は同じトランザクションで作られるので、created・existing なら run を読み直す。
+   * prepareOutcomes が無いまま実行が終わっていれば、prepare が例外で終わった（押した人には拒否の投稿も届かない）
+   */
+  const pendingOf = async (runId: string, execId: string): Promise<Pending | "run" | undefined> => {
+    const fromOutcome = async (): Promise<Pending | "run" | undefined | "none"> => {
+      const outcome = await data.prepareOutcome(execId);
+      if (outcome === undefined) return "none";
+      if (outcome.runId !== runId) return undefined;
+      if (outcome.outcome === "rejected") return { kind: "rejected", reason: outcome.rejectReason };
+      return (await data.run(runId)) === undefined ? { kind: "preparing" } : "run";
+    };
+    const first = await fromOutcome();
+    if (first !== "none") return first;
+    const state = await deps.executionState(execId).catch((e: unknown) => {
+      deps.warn("execution_state_failed", { severity: "WARNING", execId, message: messageOf(e) });
+      return undefined;
+    });
+    // 無い実行 ID は、手で付けた exec なので 404 にする（prepare の例外でも実行は残り、後始末の経路で成功で終わる）
+    if (state?.kind === "not_found") return undefined;
+    if (state?.kind !== "state" || !isEndedState(state.state)) return { kind: "preparing" };
+    // 終わった実行は、状態を読むまでのあいだに prepare の結果を書いていることがあるので読み直す
+    const second = await fromOutcome();
+    return second === "none" ? { kind: "not_started" } : second;
+  };
 
   app.use("*", async (c, next) => {
     const verified = await deps.verify(c.req.header(IAP_JWT_HEADER));
@@ -281,10 +340,22 @@ export function createApp(deps: AppDeps): Hono<Env> {
   app.get("/runs/:runId", async (c) => {
     const runId = c.req.param("runId");
     if (!ID_PATTERN.test(runId)) return page(c, notFoundPage(), 404);
+    const exec = c.req.query("exec");
+    const execId = exec !== undefined && ID_PATTERN.test(exec) ? exec : undefined;
     const p = await data.run(runId);
+    // run があっても exec の結果を先に見るのは、同じキーで環境だけを変えて送った要求（key_conflict）で、既にある別の run の画面を出さないため
+    if (execId !== undefined) {
+      const pending = await pendingOf(runId, execId);
+      if (pending === undefined) return page(c, notFoundPage(), 404);
+      if (pending !== "run") return page(c, pendingPage(pending));
+      if (p === undefined) return c.redirect(`/runs/${runId}`, 303);
+    }
     if (p === undefined) return page(c, notFoundPage(), 404);
-    const [results, approvals, sites, versions] = await Promise.all([isDone(p) ? data.results(p) : [], data.approvals(runId), data.sites(), rejectVersions(data, deps.warn, p)]);
-    return page(c, runPage({ page: p, results, approvals, sites, versions, now: deps.now(), done: c.req.query("done") }));
+    const [results, approvals, sites, versions, before] = await Promise.all([
+      isDone(p) ? data.results(p) : [], data.approvals(runId), data.sites(), rejectVersions(data, deps.warn, p), updateAfterBefore(data, deps.warn, p),
+    ]);
+    const extra = runExtras({ page: p, results, sites, before, now: deps.now() });
+    return page(c, runPage({ page: p, results, approvals, sites, versions, now: deps.now(), done: c.req.query("done"), extra }));
   });
 
   app.get("/runs/:runId/results/:resultId", async (c) => {
@@ -300,6 +371,49 @@ export function createApp(deps: AppDeps): Hono<Env> {
       ...(r.images.diff === undefined ? {} : { diff: { bucket: "artifacts" as const, path: r.images.diff } }),
     };
     return page(c, resultPage({ page: p, id, result: r, images, beforeExpired: before === "expired", approvals, sites, now: deps.now(), done: c.req.query("done") }));
+  });
+
+  app.get("/sites/:siteId/update", async (c) => {
+    const siteId = c.req.param("siteId");
+    const env = envOf(c.req.query("env"));
+    const sites = await data.sites();
+    if (sites === undefined) return plain(c, 503, "サイト設定を読めませんでした。しばらくしてから開き直してください");
+    const site = sites.find((s) => s.id === siteId);
+    if (site === undefined || env === undefined || site.environments[env] === undefined) return page(c, notFoundPage(), 404);
+    const param = c.req.query("before");
+    const requested = param !== undefined && BEFORE_RUN_ID_PATTERN.test(param) ? param : undefined;
+    const now = deps.now();
+    const listed = (await data.befores("update-before", siteId, env, BEFORES_LISTED)).map((r) => r.id);
+    // 一覧の外の「前」を先頭に足すのは、「同じ『前』で撮り直す」から古い「前」を指定したときに、別の「前」を既定にしないため
+    const ids = requested !== undefined && !listed.includes(requested) ? [requested, ...listed] : listed;
+    const befores = await Promise.all(ids.map(async (id): Promise<BeforeEntry> => {
+      const docs = await data.beforeDocs(id);
+      const pairable = updatePairing(site, env, docs, now) === undefined;
+      const others = pairable ? (await data.afterRunsOf(id)).filter((r) => r.kind === "update-after" && r.state !== "rejected") : [];
+      return { id, listed: listed.includes(id), docs, usedByOtherAfter: others.length > 0 };
+    }));
+    return page(c, updatePage({
+      site, env, befores, requested, requestedInvalid: param !== undefined && requested === undefined, retake: c.req.query("retake") === "1",
+      keys: { before: `ui-${randomUUID()}`, after: `ui-${randomUUID()}` }, now,
+    }));
+  });
+
+  // 応答を 303 にするのは、再読み込みで送り直さないため。送り直しても同じキーなので run は 1 つ（計画 2.3）
+  app.post("/sites/:siteId/update", async (c) => {
+    const siteId = c.req.param("siteId");
+    const body = await c.req.parseBody().catch(() => undefined);
+    const input = body === undefined ? undefined : updateLaunchInput(siteId, body, c.get("user").email);
+    if (input === undefined) return plain(c, 400, "送った内容を読めませんでした。画面を開き直してください");
+    const sites = await data.sites();
+    if (sites === undefined) return plain(c, 503, "サイト設定を読めませんでした。しばらくしてから押し直してください");
+    if (sites.find((s) => s.id === siteId)?.environments[input.env] === undefined) return plain(c, 400, "このサイト・環境ではこのチェックを使えません");
+    try {
+      const execId = await deps.launch(input);
+      return c.redirect(`/runs/${runIdOf(siteId, input.kind, input.idempotencyKey)}?exec=${encodeURIComponent(execId)}`, 303);
+    } catch (e) {
+      deps.warn("launch_failed", { severity: "ERROR", siteId, kind: input.kind, message: messageOf(e) });
+      return plain(c, 502, "チェックを始められませんでした。しばらくしてから押し直してください");
+    }
   });
 
   // 欄をここで検証しないのは、decide の strict スキーマと同じ検証を 2 か所に持たないため。応答を 303 にするのは、再読み込みで送り直さないため
@@ -425,10 +539,10 @@ export function cachedUsers(load: () => Promise<Readonly<Record<string, string>>
 /** 記録の後の投稿と DM を打ち切るまでの時間。Cloud Run の要求の時間の上限（既定 300 秒）に、記録までの読み書きと合わせて収める */
 const POST_COMMIT_TIMEOUT_MS = 120_000;
 
-/** Cloud Run は JSON 1 行の severity を重大度として読む */
-const jsonLog: Warn = (event, fields) => {
+/** Cloud Run は JSON 1 行の severity を重大度として読む。event を後に置くのは、fields の欄で監査ログの sink が絞る event を偽らせないため */
+export const jsonLog: Warn = (event, fields) => {
   const { severity = "INFO", ...rest } = fields;
-  process.stdout.write(`${JSON.stringify({ severity, event, ...rest })}\n`);
+  process.stdout.write(`${JSON.stringify({ severity, ...rest, event })}\n`);
 };
 
 const fail = (message: string): never => {
@@ -463,6 +577,7 @@ async function main(): Promise<void> {
     baselines: baselineFilesApi(artifacts, storage.bucket(`${project}-baselines`)),
     log: jsonLog,
   };
+  const executions = new ExecutionsClient();
   const app = createApp({
     data: firestoreData(db, sites, jsonLog),
     blobs: gcsBlobs(storage, project),
@@ -479,6 +594,8 @@ async function main(): Promise<void> {
       log: jsonLog,
       postCommitTimeoutMs: POST_COMMIT_TIMEOUT_MS,
     }),
+    launch: workflowsLauncher({ project, location: GCP_REGION, workflow: RUN_WORKFLOW }, executions),
+    executionState: workflowsApi({ project, location: GCP_REGION, workflow: RUN_WORKFLOW }, executions).executionState,
     scheme: "https",
   });
   const server = serve({ fetch: app.fetch, port: port.data }, (info) => console.log(`listening on ${info.port}`));

@@ -74,9 +74,11 @@ describe("runPage", () => {
     }
   });
 
-  test("afterDeployment があれば「リリース（SHA）の後の最初のチェック」を出す", async () => {
+  test("afterDeployment のあるサイトごとに「<サイト名>：リリース（SHA）の後の最初のチェック」を出す", async () => {
     const sha = "a".repeat(40);
-    assert.match(await render(runPage({ now: T1.toMillis(), page: page({ run: { afterDeployment: sha } }), results: [], approvals: [], sites: [site] })), new RegExp(`リリース（${sha}）の後の最初のチェック`));
+    const out = await render(runPage({ now: T1.toMillis(), page: page({ run: { siteIds: ["corp", "biz"], afterDeployment: { biz: sha } } }), results: [], approvals: [], sites: [site, biz] }));
+    assert.match(out, new RegExp(`業務システム：リリース（${sha}）の後の最初のチェック`));
+    assert.doesNotMatch(out, /会社 HP：リリース/);
   });
 
   test("拒否された run には理由の文言と次の操作、no_valid_before には満たさなかった条件と条件ごとの案内を出す", async () => {
@@ -101,6 +103,27 @@ describe("runPage", () => {
       results: [], approvals: [], sites: [site], versions: { before: "c".repeat(40) },
     }));
     assert.match(noBefore, new RegExp(`「前」の版：<code>${"c".repeat(40)}</code>／入力した SHA：<code>${"c".repeat(40)}</code>`));
+  });
+
+  test("組にできる「前」が無い拒否の次にすることは、「後」の種類と満たさなかった条件で分ける（計画 3.1）", async () => {
+    const next = async (kind: string, env: string, failedCondition: string) => {
+      const out = await render(runPage({ now: T1.toMillis(), page: page({ run: { kind, env, shards: [`corp_${env}`], state: "rejected", rejectReason: "no_valid_before", failedCondition }, summary: null }), results: [], approvals: [], sites: [site] }));
+      return /次にすること：([^<]+)</.exec(out)?.[1];
+    };
+    for (const c of ["failed_shards", "before_failed", "config_mismatch"]) {
+      assert.equal(await next("update-after", "prod", c), "更新の前なら「更新前を撮る」から撮り直してください。更新済みなら、今から「前」を撮っても比べられません。次の毎日の見守りで確認されます", c);
+      assert.equal(await next("update-after", "stg", c), "更新の前なら「更新前を撮る」から撮り直してください。更新済みなら、「前」を撮り直せません", c);
+    }
+    for (const c of ["expired", "failed_shards", "before_failed", "config_mismatch", "digest_mismatch"]) {
+      assert.equal(await next("release-after", "stg", c), "STG を前の版に戻して「デプロイ前を撮る」から行ってください", c);
+    }
+    assert.equal(await next("update-after", "prod", "brand_new"), "更新の前なら「更新前を撮る」から撮り直してください。更新済みなら、今から「前」を撮っても比べられません。次の毎日の見守りで確認されます");
+    const noCondition = await render(runPage({ now: T1.toMillis(), page: page({ run: { kind: "update-after", env: "stg", shards: ["corp_stg"], state: "rejected", rejectReason: "no_valid_before" }, summary: null }), results: [], approvals: [], sites: [site] }));
+    assert.match(noCondition, /次にすること：更新の前なら「更新前を撮る」から撮り直してください。更新済みなら、「前」を撮り直せません/);
+    for (const kind of ["update-after", "release-after"]) {
+      assert.equal(await next(kind, "stg", "not_finished"), "「前」の撮影が終わるのを待ってから、同じ「前」を選んで押し直してください", kind);
+      for (const c of ["not_found", "site_env_mismatch", "kind_mismatch"]) assert.equal(await next(kind, "stg", c), "組にする「前」を選び直してください", `${kind} ${c}`);
+    }
   });
 
   test("更新前後チェックの「後」で「前」が期限切れなら、「前」を撮り直せないことを環境ごとに案内する", async () => {

@@ -4,6 +4,7 @@ import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Firestore, Timestamp } from "@google-cloud/firestore";
 import { Storage } from "@google-cloud/storage";
+import { SecretManagerServiceClient } from "@google-cloud/secret-manager";
 import { ExecutionsClient } from "@google-cloud/workflows";
 import { Result } from "@praha/byethrow";
 import { GoogleAuth } from "google-auth-library";
@@ -17,7 +18,7 @@ import { IMAGE_MAX_BYTES } from "@vg/shared/manifest";
 import { runKindSchema } from "@vg/shared/capture-input";
 import { captureConfigPath, CONFIG_ACTIVE_PATH, configGenerationPath, DEPLOY_LOCK_PATH, shardId, type RejectReason, type RunKind, type RunState } from "@vg/shared/models";
 import {
-  captureBucketApi, cleanupActiveRuns, cleanupRun, cloudRunJobsApi, finalizeRun, googleAuthRequest, markNotified, missingDailySites, prepareRun, repeatedFailures,
+  GCP_REGION, RUN_WORKFLOW, captureBucketApi, cleanupActiveRuns, cleanupRun, cloudRunJobsApi, finalizeRun, googleAuthRequest, markNotified, missingDailySites, prepareRun, repeatedFailures,
   resendNotifications, runDocSchema, unlockSites, workflowsApi, type CaptureBucket, type CleanupOutcome, type Deps, type GcsBucketLike, type PrepareRequest, type RunDoc,
 } from "@vg/shared/store";
 import { launch } from "./browser.ts";
@@ -28,13 +29,16 @@ import {
 } from "./notify.ts";
 import { ID, runCaptureJob, taskDeadline, type JobLog } from "./shoot.ts";
 import { GCS_PUT_LIMIT_MS, GCS_REQUEST_TIMEOUT_MS, gcsSink, localSink, readGcsConfig, type Sink } from "./sink.ts";
+import { fileSource, secretManagerSource, type SecretSource } from "./secrets.ts";
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+/** 2 行目からを捨てるのは、Playwright の例外の文の Call log に、入力した値と送ったヘッダーが載るため（spec §6） */
+export const firstLine = (e: unknown): string => messageOf(e).split("\n")[0] ?? "";
 
 // ---- 引数（infra/workflows/vg-run.yaml が渡す形。書式は Workflows の入力検証が見るので、ここでは繰り返さない） ----
 
 export type ModeArgs = Readonly<
-  | { mode: "prepare"; req: PrepareRequest; releaseId?: string; beforeRunId?: string }
+  | { mode: "prepare"; req: PrepareRequest }
   | { mode: "finalize"; runId: string; execId: string }
   | { mode: "check-daily"; execId: string }
   | { mode: "unlock"; execId: string; target: Readonly<{ kind: "run"; runId: string } | { kind: "sites"; siteIds: readonly string[]; env: z.output<typeof envSchema> }>; assumeNotFoundEnded: boolean }
@@ -90,9 +94,13 @@ export function parseModeArgs(mode: string, args: readonly string[]): Result.Res
       const before = blankToUndefined(beforeRunId);
       return Result.succeed({
         mode,
-        req: { kind: k.data, runId, env: e.data, execId, triggeredBy, ...(site === undefined ? {} : { siteId: site }), ...(acceptShrink === "true" ? { acceptShrink: true } : {}) },
-        ...(release === undefined ? {} : { releaseId: release }),
-        ...(before === undefined ? {} : { beforeRunId: before }),
+        req: {
+          kind: k.data, runId, env: e.data, execId, triggeredBy,
+          ...(site === undefined ? {} : { siteId: site }),
+          ...(acceptShrink === "true" ? { acceptShrink: true } : {}),
+          ...(release === undefined ? {} : { releaseId: release }),
+          ...(before === undefined ? {} : { beforeRunId: before }),
+        },
       });
     }
     case "finalize": {
@@ -196,8 +204,10 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
         ? await db.collection("runs").doc(runId).collection("shards").doc(only).get().then((d) => shardViewSchema.safeParse(d.data()).data?.observedVersion, () => undefined)
         : undefined;
     const lock = reason === "deploying" ? await db.doc(DEPLOY_LOCK_PATH).get().then((d) => deployLockViewSchema.safeParse(d.data()), () => undefined) : undefined;
+    const failedCondition = reason === "no_valid_before" ? (run ?? (await readRun(runId).catch(() => undefined)))?.failedCondition : undefined;
     const message = rejectedMessage({
       runId, kind, reason,
+      ...(failedCondition === undefined ? {} : { failedCondition }),
       ...(observedVersion === undefined ? {} : { observedVersion }),
       ...(lock?.success === true ? { deployLock: { holder: lock.data.holder, acquiredAt: lock.data.acquiredAt.toDate() } } : {}),
     });
@@ -264,12 +274,16 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
     const read = await (async () => {
       const summary = summaryViewSchema.parse((await db.collection("runSummaries").doc(runId).get()).data());
       // 持ち越しと通知の画像は ingest が毎日の見守りにしか作らないので、ほかの種類では読み取りの失敗で完了の投稿を遅らせないよう読まない
-      return { summary, shards: await readShards(runId, run.shards), changes: run.kind === "daily" ? await readChanges(runId) : [] };
+      // 読み直しの失敗で例外にしないのは、有効期限が出ないだけで、完了の投稿そのものを遅らせないため
+      const completedAt = run.completedAt ?? (run.kind === "update-before" ? await readRun(runId).then((r) => r?.completedAt, () => undefined) : undefined);
+      return { summary, completedAt, shards: await readShards(runId, run.shards), changes: run.kind === "daily" ? await readChanges(runId) : [] };
     })().catch((e: unknown) => {
       throw new Error(`集計の文書を読めません: ${messageOf(e)}`);
     });
     const counted = { run: viewOf(run), shards: read.shards, audience, changes: read.changes };
-    const message = summaryMessage({ runId, ...counted, summary: read.summary, startedAt: run.startedAt.toDate(), webOrigin: ctx.webOrigin });
+    const message = summaryMessage({
+      runId, ...counted, summary: read.summary, startedAt: run.startedAt.toDate(), ...(read.completedAt === undefined ? {} : { completedAt: read.completedAt.toDate() }), webOrigin: ctx.webOrigin,
+    });
     if (message === undefined) return;
     if (ctx.webOrigin === undefined) log("web_url_unset", { severity: "WARNING", runId });
     await (audience === "channel" ? notifier.postChannel(message, await readNotifyImages(notifyImages(counted))) : notifier.postTo(run.triggeredBy, message));
@@ -453,13 +467,21 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
 
 // ---- 本物の依存 ----
 
-const REGION = "asia-northeast1";
-const WORKFLOW = "vg-run";
 
-/** Cloud Run は JSON 1 行の severity を重大度として読む */
+// 入力値・Cookie・Authorization（spec §6）。値を持つ文字列（例外の文）はキーでは見分けられないので、出所で捨てる
+const SECRET_KEYS: ReadonlySet<string> = new Set(["password", "passwd", "username", "cookie", "set-cookie", "authorization", "proxy-authorization", "credentials", "httpcredentials"]);
+
+/** 素のオブジェクトと配列をたどって、SECRET_KEYS のキー（大文字小文字を区別しない）の値を伏せる。Date などは JSON にする形を変えないよう、たどらない */
+function redact(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(redact);
+  if (v === null || typeof v !== "object" || ![Object.prototype, null].includes(Object.getPrototypeOf(v))) return v;
+  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, SECRET_KEYS.has(k.toLowerCase()) ? "[redacted]" : redact(x)]));
+}
+
+/** Cloud Run は JSON 1 行の severity を重大度として読む。event を後に置くのは、fields の欄で監査ログの sink が絞る event を偽らせないため */
 export const jsonLog: Log = (event, fields) => {
   const { severity = "INFO", ...rest } = fields;
-  process.stdout.write(`${JSON.stringify({ severity, event, ...rest })}\n`);
+  process.stdout.write(`${JSON.stringify({ severity, ...(redact(rest) as object), event })}\n`);
 };
 
 // 世代の名前を検証するのは、sites/active の中身でパスを組み立てるため（deploy.sh が作る名前は UUID）
@@ -491,11 +513,11 @@ async function gcpClients() {
 
 async function realContext(): Promise<ModeContext & Readonly<{ close: () => Promise<void> }>> {
   const { auth, project, db, bucket } = await gcpClients();
-  const where = { project, location: REGION };
+  const where = { project, location: GCP_REGION };
   const loadBundle = onceOnSuccess(() => loadActiveBundle(bucket("config")));
   return {
     db,
-    workflows: workflowsApi({ ...where, workflow: WORKFLOW }, new ExecutionsClient()),
+    workflows: workflowsApi({ ...where, workflow: RUN_WORKFLOW }, new ExecutionsClient()),
     jobs: cloudRunJobsApi(where, googleAuthRequest(await auth.getClient())),
     capture: captureBucketApi(bucket("capture")),
     now: () => new Date(),
@@ -520,33 +542,10 @@ const USAGE = `使い方: node packages/capture/src/main.ts <${[...MODES].join("
        node packages/capture/src/main.ts --self-check   Chromium を sandbox 付きで起動して 1 枚撮る`;
 
 // Cloud Logging が JSON の 1 行を構造化ログとして読む（severity と message）
-const captureLog: JobLog = (event, fields = {}) => console.log(JSON.stringify({ severity: "INFO", message: event, event, ...fields }));
-
-if (import.meta.main) {
-  const [mode, ...rest] = process.argv.slice(2);
-  if (mode === "--self-check") await selfCheck();
-  else if (mode === "capture") await capture(rest);
-  else if (mode === "ingest") process.exitCode = await ingest(rest);
-  else {
-    const parsed = parseModeArgs(mode ?? "", rest);
-    if (Result.isFailure(parsed)) {
-      console.error(mode !== undefined && MODES.has(mode) ? `${parsed.error}\n${USAGE}` : USAGE);
-      process.exitCode = 2;
-    } else {
-      // 組み立ての失敗も mode_failed で出すのは、Workflows の失敗を受けた運用チームが同じ event で理由を探せるようにするため
-      const ctx = await realContext().catch((e: unknown) => {
-        jsonLog("mode_failed", { severity: "ERROR", mode, error: messageOf(e) });
-        return undefined;
-      });
-      if (ctx === undefined) process.exitCode = 1;
-      else {
-        process.exitCode = await runMode(ctx, parsed.value);
-        // 閉じる失敗で終了コードを変えないのは、モードの結果（Firestore に書き終えたこと）を Workflows に誤って失敗と見せないため
-        await ctx.close().catch((e: unknown) => jsonLog("close_failed", { severity: "WARNING", error: messageOf(e) }));
-      }
-    }
-  }
-}
+export const captureLog: JobLog = (event, fields = {}) => {
+  const { severity = "INFO", ...rest } = fields;
+  process.stdout.write(`${JSON.stringify({ severity, ...(redact(rest) as object), message: event, event })}\n`);
+};
 
 /** 取り込みの依存。用途とバケットの対応をテストで確かめられるよう、バケットを引数で受ける */
 export const ingestDeps = (db: Firestore, bucket: (purpose: "capture" | "artifacts" | "baselines") => GcsBucketLike & ArtifactsGcsBucket): IngestDeps => ({
@@ -620,18 +619,22 @@ async function capture([runId, execId, generation]: string[]): Promise<void> {
     const dir = process.env.VG_CAPTURE_DIR;
     let config: Buffer;
     let openSink: (outDir: string) => Sink;
+    let secrets: SecretSource;
     if (dir) {
       config = await readFile(join(dir, captureConfigPath(siteId, runId)));
       openSink = (outDir) => localSink(join(dir, outDir));
+      secrets = fileSource(join(dir, "secrets"));
     } else {
       // 1 回の要求と再試行の合計に上限を付ける。put の全体の上限は gcsSink が壁時計で当てる
       const storage = new Storage({ timeout: GCS_REQUEST_TIMEOUT_MS, retryOptions: { maxRetries: 3, totalTimeout: GCS_PUT_LIMIT_MS / 1000 } });
-      const bucket = storage.bucket(`${await storage.storageTransport.authClient.getProjectId()}-capture`);
+      const project = await storage.storageTransport.authClient.getProjectId();
+      const bucket = storage.bucket(`${project}-capture`);
       config = await readGcsConfig(bucket, captureConfigPath(siteId, runId), generation);
       openSink = (outDir) => gcsSink(bucket, outDir);
+      secrets = secretManagerSource(new SecretManagerServiceClient(), project);
     }
     captureLog("capture_started", { runId, execId, siteId, execution });
-    const done = await runCaptureJob({ runId, siteId, execution, imageDigest: process.env.VG_IMAGE_DIGEST, config, openSink, deadline, log: captureLog, writeLimitMs: dir ? 0 : GCS_PUT_LIMIT_MS });
+    const done = await runCaptureJob({ runId, siteId, execution, imageDigest: process.env.VG_IMAGE_DIGEST, config, openSink, secrets, deadline, log: captureLog, writeLimitMs: dir ? 0 : GCS_PUT_LIMIT_MS });
     if (Result.isFailure(done)) {
       console.log(JSON.stringify({ severity: "ERROR", message: done.error.message, event: "capture_refused", reason: done.error.kind }));
       process.exitCode = 1;
@@ -639,7 +642,34 @@ async function capture([runId, execId, generation]: string[]): Promise<void> {
     }
     captureLog("capture_done", { status: done.value });
   } catch (e) {
-    console.log(JSON.stringify({ severity: "ERROR", message: e instanceof Error ? e.message : String(e), event: "capture_failed" }));
+    console.log(JSON.stringify({ severity: "ERROR", message: firstLine(e), event: "capture_failed" }));
     process.exitCode = 1;
+  }
+}
+
+// 末尾に置くのは、途中に置くと、この中で後ろの const を参照して初期化前の ReferenceError になるため
+if (import.meta.main) {
+  const [mode, ...rest] = process.argv.slice(2);
+  if (mode === "--self-check") await selfCheck();
+  else if (mode === "capture") await capture(rest);
+  else if (mode === "ingest") process.exitCode = await ingest(rest);
+  else {
+    const parsed = parseModeArgs(mode ?? "", rest);
+    if (Result.isFailure(parsed)) {
+      console.error(mode !== undefined && MODES.has(mode) ? `${parsed.error}\n${USAGE}` : USAGE);
+      process.exitCode = 2;
+    } else {
+      // 組み立ての失敗も mode_failed で出すのは、Workflows の失敗を受けた運用チームが同じ event で理由を探せるようにするため
+      const ctx = await realContext().catch((e: unknown) => {
+        jsonLog("mode_failed", { severity: "ERROR", mode, error: messageOf(e) });
+        return undefined;
+      });
+      if (ctx === undefined) process.exitCode = 1;
+      else {
+        process.exitCode = await runMode(ctx, parsed.value);
+        // 閉じる失敗で終了コードを変えないのは、モードの結果（Firestore に書き終えたこと）を Workflows に誤って失敗と見せないため
+        await ctx.close().catch((e: unknown) => jsonLog("close_failed", { severity: "WARNING", error: messageOf(e) }));
+      }
+    }
   }
 }

@@ -36,7 +36,7 @@ export type MissingPage = PageId & Readonly<{ kind: "missing"; files: Readonly<{
 export type UnconfirmedPage = PageId & PageRecord & Readonly<{ kind: "unconfirmed" }> & (
   | Readonly<{ reason: "unstable"; files: Readonly<{ after: string; diff: string }> }>
   | Readonly<{ reason: "too_tall" | "too_large"; files: Readonly<{ after: string; diff?: undefined }> }>
-  | Readonly<{ reason: "http_error" | "off_origin" | "error"; files: Readonly<{ after?: undefined; diff?: undefined }> }>
+  | Readonly<{ reason: "http_error" | "off_origin" | "error" | "logged_out"; files: Readonly<{ after?: undefined; diff?: undefined }> }>
 );
 export type PageResult = ChangedPage | UnconfirmedPage | NewPage | MissingPage | UnchangedPage;
 

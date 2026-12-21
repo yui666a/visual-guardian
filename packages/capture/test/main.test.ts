@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { Result } from "@praha/byethrow";
 import { browserEnv } from "../src/browser.ts";
 import { Firestore } from "@google-cloud/firestore";
-import { ingestDeps, parseModeArgs } from "../src/main.ts";
+import { captureLog, firstLine, ingestDeps, jsonLog, parseModeArgs } from "../src/main.ts";
 
 const main = fileURLToPath(new URL("../src/main.ts", import.meta.url));
 const run = (args: string[], env: NodeJS.ProcessEnv = process.env) => spawnSync(process.execPath, [main, ...args], { encoding: "utf8", env, timeout: 60_000 });
@@ -29,6 +29,15 @@ test("ingest の位置引数が runId と execId の 2 つでなければ、GCP 
     assert.match(r.stderr, /ingest <runId> <execId>/, args.join(" "));
     assert.equal(r.status, 1, args.join(" "));
   }
+});
+
+test("ingest は GCP のクライアントを作った後、取り込みの依存を組み立てて環境変数の検証まで進む", () => {
+  const { CLOUD_RUN_TASK_INDEX: _t, CLOUD_RUN_EXECUTION: _e, ...rest } = process.env;
+  const r = run(["ingest", "r", "e"], { ...rest, GOOGLE_CLOUD_PROJECT: "vg-test", GOOGLE_APPLICATION_CREDENTIALS: "/nonexistent" });
+  assert.doesNotMatch(r.stderr, /ReferenceError/);
+  assert.match(r.stdout, /"event":"ingest_bad_input"/);
+  assert.match(r.stdout, /taskIndex/);
+  assert.equal(r.status, 1);
 });
 
 test("取り込みの依存は、capture・artifacts・baselines をそれぞれの用途のバケットから作る", async () => {
@@ -70,9 +79,7 @@ test("prepare は 9 個の位置引数を読み、_ を値なしにし、- で�
   const withAll = parsed("prepare", ["release-after", "ui-x", "corp", "stg", "-e2", "-dev@example.com", "a".repeat(40), "-before", "true"]);
   assert.deepEqual(withAll, Result.succeed({
     mode: "prepare",
-    req: { kind: "release-after", runId: "ui-x", env: "stg", execId: "-e2", triggeredBy: "-dev@example.com", siteId: "corp", acceptShrink: true },
-    releaseId: "a".repeat(40),
-    beforeRunId: "-before",
+    req: { kind: "release-after", runId: "ui-x", env: "stg", execId: "-e2", triggeredBy: "-dev@example.com", siteId: "corp", acceptShrink: true, releaseId: "a".repeat(40), beforeRunId: "-before" },
   }));
 });
 
@@ -173,4 +180,57 @@ test("capture は、VG_CAPTURE_DIR のフォルダから config.json を読み�
   const manifest = JSON.parse(await readFile(join(dir, "t/out/runs/daily-20260101-1/vg-cap-t-x1/t_prod/manifest.json"), "utf8"));
   assert.equal(manifest.status, "ok");
   assert.equal(manifest.pages.length, 1);
+});
+
+/** 1 回の呼び出しで stdout に書いた行を JSON で読む */
+function captured(write: () => void): Record<string, unknown> {
+  const lines: string[] = [];
+  const orig = process.stdout.write;
+  process.stdout.write = ((chunk: string) => { lines.push(chunk); return true; }) as typeof process.stdout.write;
+  try {
+    write();
+  } finally {
+    process.stdout.write = orig;
+  }
+  assert.equal(lines.length, 1);
+  return JSON.parse(lines[0]) as Record<string, unknown>;
+}
+
+test("jsonLog と captureLog は、fields の event・message で引数の event を上書きさせない", () => {
+  const a = captured(() => jsonLog("real", { event: "forged", severity: "ERROR" }));
+  assert.equal(a.event, "real");
+  assert.equal(a.severity, "ERROR");
+  const b = captured(() => captureLog("real", { event: "forged", message: "forged" }));
+  assert.equal(b.event, "real");
+  assert.equal(b.message, "real");
+  assert.equal(b.severity, "INFO");
+  assert.equal(captured(() => captureLog("e", { severity: "ERROR" })).severity, "ERROR");
+});
+
+test("jsonLog と captureLog は、入力値・Cookie・Authorization のキーの値を、入れ子と配列の中でも伏せる", () => {
+  const fields = {
+    password: "p1", Username: "u1", nested: { cookie: "sid=1", list: [{ Authorization: "Basic eA==" }, { "set-cookie": "a=1" }] },
+    credentials: { username: "u2", password: "p2" }, url: "https://example.com/", count: 3,
+    passwd: "p3", "Proxy-Authorization": "Basic p4", httpCredentials: { origin: "o", password: "p5" },
+    bare: Object.assign(Object.create(null) as object, { password: "p6" }),
+  };
+  for (const log of [jsonLog, captureLog]) {
+    const line = captured(() => log("e", fields));
+    assert.doesNotMatch(JSON.stringify(line), /p1|u1|sid=1|eA==|a=1|u2|p2|p3|p4|p5|p6/);
+    assert.equal(line.url, "https://example.com/");
+    assert.equal(line.count, 3);
+    assert.deepEqual((line.nested as { list: unknown[] }).list, [{ Authorization: "[redacted]" }, { "set-cookie": "[redacted]" }]);
+  }
+});
+
+test("伏せ字は、素のオブジェクトと配列のほかは中をたどらずにそのまま出す", () => {
+  const at = new Date("2026-01-01T00:00:00Z");
+  const line = captured(() => jsonLog("e", { at }));
+  assert.equal(line.at, "2026-01-01T00:00:00.000Z");
+});
+
+test("撮影ジョブの失敗のログに出す例外の文は 1 行目だけで、Call log の行を捨てる", () => {
+  const e = new Error("locator.fill: Timeout 30000ms exceeded.\nCall log:\n  - fill(\"pw-secret-1\")");
+  assert.equal(firstLine(e), "locator.fill: Timeout 30000ms exceeded.");
+  assert.equal(firstLine("一行"), "一行");
 });
