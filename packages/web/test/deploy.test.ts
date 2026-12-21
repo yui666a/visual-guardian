@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { describe, test } from "node:test";
-import { DocumentReference, Timestamp, type Firestore } from "@google-cloud/firestore";
+import { DocumentReference, Timestamp, type Firestore, type Transaction } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import type { Decider } from "@vg/shared/approvals";
 import type { Notifier } from "@vg/shared/mattermost";
@@ -151,6 +151,11 @@ emulatorTest("guard の ID が記録の ID の形でなければ、deployments �
   await seedRecord(db, "nested/sub/r1", P, ts(Date.now() - HOUR));
   await assert.rejects(releaseView(db, SITE, C, new Date()));
   await assert.rejects(async () => record(world(db), form()));
+});
+
+emulatorTest("guard が別のサイトの記録を指していれば、その記録を区切りに使わずに例外にする", async (db) => {
+  await seedRecord(db, "other_r1", P, ts(Date.now() - HOUR), { siteId: "other" });
+  await assert.rejects(releaseView(db, SITE, C, new Date()), /別のサイトの記録/);
 });
 
 emulatorTest("全て完了すれば「大丈夫」（blockers が空）、承認待ちの「後」があれば未完了の一覧に出る", async (db) => {
@@ -476,6 +481,28 @@ emulatorTest("記録の時刻はコミットのサーバーの時刻で、画面
   const at = ((await recordsOf(db))[0]?.get("recordedAt") as Timestamp).toMillis();
   // emulator とテストの時計のずれを 1 秒まで許す
   assert.ok(at >= before - 1000 && at <= after + 1000, `${new Date(at).toISOString()}`);
+});
+
+emulatorTest("コミットの応答だけが失われて SDK がトランザクションを呼び直しても、自分の記録を二度押しと取り違えずに後処理を送る", async (db) => {
+  const w = world(db);
+  const first = await initial(w);
+  await seedAfter(db, "after-c", { visual: ["r1"] });
+  const retried = new Proxy(db, {
+    get(target, prop) {
+      const v: unknown = Reflect.get(target, prop, target);
+      if (prop !== "runTransaction" || typeof v !== "function") return typeof v === "function" ? v.bind(target) : v;
+      return async (fn: (tx: Transaction) => Promise<unknown>, opts?: { readOnly?: boolean }) => {
+        if (opts?.readOnly === true) return target.runTransaction(fn, opts);
+        await target.runTransaction(fn);
+        return target.runTransaction(fn);
+      };
+    },
+  });
+  const r = world(retried);
+  assert.equal(await record(r, form({ expectedDeploymentId: first, bypassReason: "障害の修正" })), "recorded");
+  assert.equal((await recordsOf(db)).length, 2);
+  assert.ok(r.posts.some((p) => p.to === BY.email));
+  assert.ok(r.posts.some((p) => p.to === "channel"));
 });
 
 emulatorTest("迂回の投稿に失敗しても記録は成功し、notifyPending が残り mattermost_post_failed が出る。本人あての失敗も記録を変えない", async (db) => {

@@ -5,7 +5,7 @@ import { z } from "zod";
 import { COMMENT_MAX_CODE_POINTS, decisionTargetKey, deploymentAuditLine, deploymentDocSchema, latestDecisions, type Decider } from "@vg/shared/approvals";
 import { bypassMessage, normalizeSha } from "@vg/shared/deployments";
 import { plainText, recipientOf, type Notifier } from "@vg/shared/mattermost";
-import { deploymentId, type RunState } from "@vg/shared/models";
+import { deploymentId, type Deployment, type RunState } from "@vg/shared/models";
 import {
   BEFORE_VALID_MS, deployedSinceBefore, releaseStatus, resultState,
   type LatestDeployment, type ReleaseApproval, type ReleaseDocs, type ReleaseRun, type ReleaseStatus, type ReleaseSummary,
@@ -61,11 +61,13 @@ export async function readReleaseDocs(db: Firestore, siteId: string, sha: string
       const latestSnap = await tx.get(db.collection("deployments").doc(latestDeploymentId));
       if (!latestSnap.exists) throw new Error(`deploymentGuards/${siteId} が指す deployments/${latestDeploymentId} がありません`);
       const latest = { id: latestDeploymentId, doc: deploymentDocSchema.parse(latestSnap.data()) };
+      if (latest.doc.siteId !== siteId) throw new Error(`deploymentGuards/${siteId} が別のサイトの記録 deployments/${latestDeploymentId} を指しています`);
       // 判定の関数はミリ秒に切り捨てて比べるので、問い合わせもミリ秒の境目から読む
       const cutoff = Timestamp.fromMillis(latest.doc.recordedAt.toMillis());
       const runs = db.collection("runs");
       const after = runs.where("kind", "==", "release-after");
       const site = after.where("siteIds", "array-contains", siteId);
+      // completedAt の欠けた集計済みの run は、区切りより前に始まっていればどの問い合わせにも当たらない。Firestore は欄の欠けを条件にできず、集計は必ず completedAt を書く（store.ts）ので、手で壊した文書のために全件を読むことはしない
       const queries: Query[] = [
         site.where("completedAt", ">=", cutoff).orderBy("completedAt", "desc"),
         site.where("startedAt", ">=", cutoff).orderBy("startedAt", "desc"),
@@ -222,15 +224,22 @@ export async function recordDeployment(deps: DeployDeps, by: Decider, siteId: st
   if (bypass && input.reason === undefined) return "reason_required";
 
   const guardRef = db.collection("deploymentGuards").doc(siteId);
+  // コミットの応答だけが失われると SDK がコールバックを呼び直す。そのとき見える記録が自分の書いたものなら、二度押しではなく記録できた扱いにして後処理を抜かさない
+  const mine = new Map<string, LatestDeployment>();
   const written = await db.runTransaction(async (tx: Transaction) => {
     const again = await tx.get(ref);
-    if (again.exists) return { kind: "done" as const, outcome: sameRecord(deploymentDocSchema.parse(again.data()), siteId, input) };
+    if (again.exists) {
+      const doc = deploymentDocSchema.parse(again.data());
+      return mine.has(doc.auditId) ? { kind: "written" as const, previous: mine.get(doc.auditId) } : { kind: "done" as const, outcome: sameRecord(doc, siteId, input) };
+    }
     const g = await tx.get(guardRef);
     const now = g.exists ? deploymentGuardDocSchema.parse(g.data()).latestDeploymentId : undefined;
     if (now !== guardId) return { kind: "done" as const, outcome: initial ? ("initial_exists" as const) : ("stale" as const) };
     const previous: LatestDeployment = now === undefined ? undefined : deploymentDocSchema.parse((await tx.get(db.collection("deployments").doc(now))).data());
+    const auditId = deps.newAuditId();
+    mine.set(auditId, previous);
     tx.create(ref, {
-      auditId: deps.newAuditId(),
+      auditId,
       auditPending: true,
       notifyPending: bypass,
       siteId,
@@ -239,7 +248,7 @@ export async function recordDeployment(deps: DeployDeps, by: Decider, siteId: st
       recordedBy: { sub: by.sub, email: by.email },
       ...(bypass ? { bypassReason: input.reason } : {}),
       ...(initial ? { initial: true } : {}),
-    });
+    } satisfies Omit<Deployment, "recordedAt"> & { recordedAt: FieldValue });
     tx.set(guardRef, { latestDeploymentId: id }, { merge: true });
     return { kind: "written" as const, previous };
   });
