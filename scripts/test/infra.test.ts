@@ -435,3 +435,12 @@ test("ci が null の環境では、Cloud Build の CI のリソースを 1 つ�
   }
   assert.match(src, /ci_count\s*=\s*var\.ci == null \? 0 : 1/);
 });
+
+test("Terraform・tfvars の例・push-image.sh が案内する runbook の節がある", () => {
+  const runbook = readFileSync(join(infraDir, "..", "docs", "runbook.md"), "utf8");
+  const headings = new Set([...runbook.replace(/^```[\s\S]*?^```$/gm, "").matchAll(/^#+ (.+)$/gm)].map((m) => m[1]));
+  const sources = [allTf(), tf("terraform.tfvars.example"), readFileSync(join(infraDir, "..", "scripts", "push-image.sh"), "utf8")].join("\n");
+  const names = [...sources.matchAll(/docs\/runbook\.md[^「\n]{0,8}「([^」]+)」/g)].map((m) => m[1]);
+  assert.ok(names.includes("vg-web に独自ドメインを付ける"));
+  for (const name of names) assert.ok(headings.has(name), name);
+});
