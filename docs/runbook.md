@@ -319,7 +319,7 @@ unset T
      --format='value(sourceContents)' | grep -c validate_input
    ```
 
-   0 なら、`scripts/deploy.sh` が `vg-run` を更新し終える前に、途中で止まったか apply が失敗しています。出力の最後に表示された理由を見ます。apply が `vg-run` の定義を拒んだ（Workflows がデプロイの時点で構文を拒んだなど）ときは、流し直しても直らないので、`infra/workflows/vg-run.yaml` を直す PR をマージしてから流し直します。それ以外は「止まったとき」に従って片付けてから流し直します。流し直して deploy.sh が最後まで成功しても 0 のままなら、1 章「手で terraform を流すとき」の `vg_tf plan -var capture_digest=$C -var web_digest=$W`（今のダイジェスト。`C=$(gcloud run jobs describe vg-ops --region=asia-northeast1 --project=vg-example-123456 --format=json --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com | jq -r '[.. | .image? // empty | strings] | first'); C=${C##*@}`、`W` は同じく `gcloud run services describe vg-web` から）に `google_workflows_workflow.vg_run` の変更が出るかを確かめます（出なければ、gcloud で入れたスタブとの差を Terraform が見ていない。「スタブの間の確認」の `gcloud workflows deploy` と同じフラグ（`--location`・`--project`・`--service-account`・`--impersonate-service-account`）で、`--source=infra/workflows/vg-run.yaml` を入れ直します）。
+   0 なら、`scripts/deploy.sh` が `vg-run` を更新し終える前に、途中で止まったか apply が失敗しています。出力の最後に表示された理由を見ます。apply が `vg-run` の定義を拒んだ（Workflows がデプロイの時点で構文を拒んだなど）ときは、流し直しても直らないので、`infra/workflows/vg-run.yaml` を直す PR をマージしてから流し直します。それ以外は「止まったとき」に従って片付けてから流し直します。流し直して deploy.sh が最後まで成功しても 0 のままなら、1 章「手で terraform を流すとき」の `vg_tf plan -var capture_digest=$C -var web_digest=$W`（今のダイジェスト。`C=$(gcloud run jobs describe vg-ops --region=asia-northeast1 --project=vg-example-123456 --format=json --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com | jq -r '[.. | .image? // empty | strings] | first'); C=${C##*@}`、`W=$(gcloud run services describe vg-web --region=asia-northeast1 --project=vg-example-123456 --format=json --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com | jq -r '[.. | .image? // empty | strings] | first'); W=${W##*@}`）に `google_workflows_workflow.vg_run` の変更が出るかを確かめます（出なければ、gcloud で入れたスタブとの差を Terraform が見ていない。「スタブの間の確認」の `gcloud workflows deploy` と同じフラグ（`--location`・`--project`・`--service-account`・`--impersonate-service-account`）で、`--source=infra/workflows/vg-run.yaml` を入れ直します）。
 
 ### 消すとき
 
@@ -801,14 +801,14 @@ gcloud logging read 'protoPayload.serviceName="secretmanager.googleapis.com"' --
    gcloud beta run domain-mappings create --service=vg-web --domain=vg.example.com --region=asia-northeast1 --project=vg-example-123456
    ```
 
-   付与の反映には数分かかることがあります。`create` が権限（403）で失敗したら、1〜数分待って `create` だけを流し直します。成功しても失敗してもやめるときも、最後に必ず `roles/editor` を外します。
+   付与の反映には数分かかることがあります。`create` が権限（403）で失敗したら、1〜数分待って `create` だけを流し直します。成功しても、失敗してやめるときも、最後に必ず `roles/editor` を外します。
 
    ```sh
    gcloud projects remove-iam-policy-binding vg-example-123456 --member="$ME" --role=roles/editor --condition=None $I
    ```
 
 3. 1 で足したなら、所有者が Search Console のデプロイ担当を外し、所有者の一覧が前提で控えたものと同じ顔ぶれに戻ったことを確かめます（一時的な所有者は、そのあいだに別の所有者を足せるため）
-4. 段 D の全てのロールの表を出し、`roles/editor` が残っていないことを確かめます（端末が落ちるなどで残っていたら、2 の `remove-iam-policy-binding` を流します）
+4. 段 D の全てのロールの表を出し、`roles/editor` が残っていないことを確かめます（端末が落ちるなどで残っていたら、2 の `I=`・`ME=` を定義し直してから `remove-iam-policy-binding` を流します）
 5. `I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` を定義し直してから（DNS と証明書を待つあいだに別のシェルになることがあるため）、`gcloud beta run domain-mappings describe --domain=vg.example.com --region=asia-northeast1 --project=vg-example-123456 $I --format='yaml(status.resourceRecords,status.conditions)'` の `resourceRecords` のレコードを DNS に足し、`conditions` が全て `True` になる（証明書の発行。通常 15 分、最大 24 時間）のを待ちます
 
 確かめる（取り込む前に）:
