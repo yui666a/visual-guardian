@@ -486,9 +486,10 @@ export function createApp(deps: AppDeps): Hono<Env> {
     const rawSha = c.req.query("sha");
     // 記録できたか分からない（unknown）ときは同じキーを引き継ぎ、押し直しを二度押しとして 1 件にまとめる。
     // 新しいキーで押し直すと、1 本目がコミット済みなら記録が重なり、区切りが後ろへずれて間の「後」が判定から外れるため
-    // 最新の記録がそのキーの記録なら 1 本目はコミット済みなので引き継がない（導入時のフォームから戻ると既定の SHA の画面になり、押すと key_conflict になるため）
+    // 1 本目がコミット済みで、その記録と画面の SHA が違うとき（導入時のフォームから戻ると既定の SHA の画面になる）は引き継がない。押すと key_conflict になるため
     const unknownKey = c.req.query("done") === "unknown" ? c.req.query("key") : undefined;
-    const kept = unknownKey !== undefined && KEY_PATTERN.test(unknownKey) && view.latest?.id !== deploymentId(siteId, unknownKey) ? unknownKey : undefined;
+    const committedOther = (k: string): boolean => view.latest?.id === deploymentId(siteId, k) && view.latest.doc.sha !== view.sha;
+    const kept = unknownKey !== undefined && KEY_PATTERN.test(unknownKey) && !committedOther(unknownKey) ? unknownKey : undefined;
     const key = kept ?? `ui-${randomUUID()}`;
     return page(c, releasePage({ siteId, siteName: site.name, view, key, retry: key === kept, ...(rawSha === undefined ? {} : { rawSha }), done: c.req.query("done") }));
   });

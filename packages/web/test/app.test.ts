@@ -803,7 +803,7 @@ describe("本番デプロイの判定と記録", () => {
     assert.doesNotMatch(reopened, /value="ui-00000000-0000-0000-0000-000000000000"/);
   });
 
-  test("unknown で戻っても、最新の記録がそのキーの記録（1 本目がコミット済み）ならキーを引き継がず、続きの注記も出さない", async () => {
+  test("unknown で戻っても、最新の記録がそのキーの記録（1 本目がコミット済み）で画面の SHA と違えばキーを引き継がず、続きの注記も出さない。SHA が同じなら引き継ぐ", async () => {
     const committed: ReleaseView = {
       ...emptyView,
       latest: { id: "biz_00000000-0000-0000-0000-000000000000", doc: { auditId: "a", auditPending: false, siteId: "biz", sha: C, recordedAt: T1, recordedBy: { sub: "u", email: "dev@example.com" }, initial: true } },
@@ -815,6 +815,10 @@ describe("本番デプロイの判定と記録", () => {
     assert.doesNotMatch(text, /value="ui-00000000-0000-0000-0000-000000000000"/);
     assert.match(text, /name="key" value="ui-[0-9a-f-]{36}"/);
     assert.doesNotMatch(text, /記録できたか分からなかった操作の続きです/);
+    const sameSha = harness(baseDocs, { release: { ...noRelease, view: async () => ({ ...committed, sha: C }) } }, { sites: [site, biz] });
+    const kept = await (await sameSha.get(`/sites/biz/release?sha=${C}&key=ui-00000000-0000-0000-0000-000000000000&done=unknown`)).text();
+    assert.match(kept, /name="key" value="ui-00000000-0000-0000-0000-000000000000"/);
+    assert.match(kept, /記録できたか分からなかった操作の続きです/);
   });
 
   test("画面自身の origin でない記録の要求は 403 で、記録を呼ばない", async () => {
