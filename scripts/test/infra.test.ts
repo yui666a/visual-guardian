@@ -93,13 +93,53 @@ test("監査ログのバケットを読めるのは、運用チームのグル�
   assert.doesNotMatch(allTf(), /google_logging_log_view_iam_(member|binding)/);
 });
 
-test("結果画面の URL は vg-ops の Job にだけ、vg-web の uri を渡す", () => {
+test("結果画面の URL は vg-ops の Job にだけ渡し、独自ドメインがあれば https://<web_domain>、無ければ vg-web の uri にする", () => {
   const run = tf("run.tf");
   assert.match(
     run,
-    /for_each = each\.key == "vg-ops" \? \[1\] : \[\]\s*content \{\s*name\s*=\s*"VG_WEB_URL"\s*value\s*=\s*google_cloud_run_v2_service\.web\.uri\s*\}/,
+    /for_each = each\.key == "vg-ops" \? \[1\] : \[\]\s*content \{\s*name\s*=\s*"VG_WEB_URL"\s*value\s*=\s*var\.web_domain == null \? google_cloud_run_v2_service\.web\.uri : "https:\/\/\$\{var\.web_domain\}"\s*\}/,
   );
   assert.equal([...run.matchAll(/VG_WEB_URL/g)].length, 1);
+});
+
+test("vg-web の template に scaling のブロックを書かない（0 は API が返さず、plan に毎回出るため）", () => {
+  assert.doesNotMatch(block(tf("run.tf"), 'resource "google_cloud_run_v2_service" "web"'), /^\s*scaling\s*\{/m);
+});
+
+test("独自ドメインのマッピングは web_domain があるときだけ置き、vg-web を名前で指し、Terraform からは消さない", () => {
+  const mapping = block(tf("run.tf"), 'resource "google_cloud_run_domain_mapping" "web"');
+  assert.match(mapping, /^\s*count\s*=\s*var\.web_domain == null \? 0 : 1$/m);
+  assert.match(mapping, /^\s*name\s*=\s*var\.web_domain$/m);
+  assert.match(mapping, /^\s*location\s*=\s*local\.region$/m);
+  assert.match(mapping, /^\s*deletion_policy\s*=\s*"PREVENT"$/m);
+  assert.match(mapping, /metadata \{\s*namespace\s*=\s*var\.project_id\s*\}/);
+  assert.match(mapping, /spec \{\s*route_name\s*=\s*google_cloud_run_v2_service\.web\.name\s*\}/);
+  assert.doesNotMatch(mapping, /force_override/);
+  assert.equal([...allTf().matchAll(/resource "google_cloud_run_domain_mapping"/g)].length, 1);
+});
+
+test("web_domain は省略でき、64 文字までのスキームの無い英小文字のホスト名だけを通す", () => {
+  const variable = block(tf("variables.tf"), 'variable "web_domain"');
+  assert.match(variable, /^\s*default\s*=\s*null$/m);
+  const condition = /^\s*condition\s*=\s*var\.web_domain == null \|\| \(length\(var\.web_domain\) <= 64 && can\(regex\("(.*)", var\.web_domain\)\)\)$/m.exec(variable);
+  assert.ok(condition);
+  const pattern = new RegExp(condition[1].replaceAll("\\\\", "\\"));
+  const accepts = (v: string) => v.length <= 64 && pattern.test(v);
+  for (const ok of ["vg.example.com", "a.b-c.example.co.jp", "vg.xn--zckzah", `${"a".repeat(56)}.example`]) assert.ok(accepts(ok), ok);
+  assert.ok(pattern.test(`${"a".repeat(63)}.com`));
+  assert.ok(!pattern.test(`${"a".repeat(64)}.com`));
+  for (const bad of ["localhost", "-a.example.com", "a-.example.com", `${"a".repeat(57)}.example`, "VG.example.com", "https://vg.example.com", "vg.example.com.", "vg.example.com/", "vg..example.com", "vg.example.123"]) {
+    assert.ok(!accepts(bad), bad);
+  }
+});
+
+test("Compute Engine の既定の SA に自動で付く editor を、API の有効化の後に外し、ほかに editor を付けない", () => {
+  const remove = block(tf("iam.tf"), 'resource "google_project_iam_member_remove" "compute_default_editor"');
+  assert.match(remove, /^\s*role\s*=\s*"roles\/editor"$/m);
+  assert.match(remove, /^\s*member\s*=\s*"serviceAccount:\$\{local\.project_number\}-compute@developer\.gserviceaccount\.com"$/m);
+  assert.match(remove, /^\s*project\s*=\s*var\.project_id$/m);
+  assert.match(remove, /^\s*depends_on\s*=\s*\[google_project_service\.apis\]$/m);
+  assert.equal([...allTf().matchAll(/"roles\/editor"/g)].length, 1);
 });
 
 test("capture の managed folder の前の _member は、destroy せずに state から外すだけにする", () => {

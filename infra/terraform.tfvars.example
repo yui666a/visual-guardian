@@ -30,3 +30,6 @@ deployers   = ["user:deployer-a@example.com", "user:deployer-b@example.com"]
 
 # 複製の PR のサイト設定を Cloud Build で確かめるときに書く（docs/runbook.md 6 章「Cloud Build の CI」）。デプロイ担当 2 名とも手元の terraform.tfvars に書く
 # ci = { connection = "vg-github", remote_uri = "https://github.com/example-org/vg.git" }
+
+# vg-web の独自ドメイン。マッピングを手で作って確かめてから書く（docs/runbook.md 4 章「vg-web に独自ドメインを付ける」）。デプロイ担当 2 名とも手元の terraform.tfvars に書く
+# web_domain = "vg.example.com"

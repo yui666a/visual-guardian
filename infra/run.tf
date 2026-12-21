@@ -57,12 +57,12 @@ resource "google_cloud_run_v2_job" "jobs" {
           }
         }
 
-        # URL を手で組み立てないのは、run.app の URL は 2 系統あり、IAP はどちらでも効くので、API が返す主の URL に任せるため
+        # 独自ドメインが無いときに run.app の URL を手で組み立てないのは、run.app の URL は 2 系統あり、IAP はどちらでも効くので、API が返す主の URL に任せるため
         dynamic "env" {
           for_each = each.key == "vg-ops" ? [1] : []
           content {
             name  = "VG_WEB_URL"
-            value = google_cloud_run_v2_service.web.uri
+            value = var.web_domain == null ? google_cloud_run_v2_service.web.uri : "https://${var.web_domain}"
           }
         }
 
@@ -98,10 +98,6 @@ resource "google_cloud_run_v2_service" "web" {
   template {
     service_account = google_service_account.web.email
 
-    scaling {
-      min_instance_count = 0
-    }
-
     containers {
       image = local.web_image
 
@@ -133,4 +129,22 @@ resource "google_cloud_run_v2_service" "web" {
 
   # sink に依存させないと、承認・デプロイ記録を出す新しい版が sink より先に動き、その行が監査ログのバケットに入らない
   depends_on = [google_secret_manager_secret_iam_member.token_web, google_project_service.apis, google_logging_project_sink.audit]
+}
+
+# Terraform で作らないのは、作れるのがドメインの確認済みの所有者だけで、vg-tf-admin を所有者にすると、借りられる人がそのドメインの
+# 任意のマッピングを作り、ほかのプロジェクトのマッピングも上書きできるため。所有者が手で作ったものを import する（docs/runbook.md 4 章）
+resource "google_cloud_run_domain_mapping" "web" {
+  count    = var.web_domain == null ? 0 : 1
+  location = local.region
+  name     = var.web_domain
+  # Terraform から消さないのは、作り直すと証明書の発行（最大 24 時間）のあいだ独自ドメインで開けず、作り直す権限も Terraform に無いため
+  deletion_policy = "PREVENT"
+
+  metadata {
+    namespace = var.project_id
+  }
+
+  spec {
+    route_name = google_cloud_run_v2_service.web.name
+  }
 }
