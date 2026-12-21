@@ -446,6 +446,8 @@ emulatorTest("本人あての集計（「前」）は results を読まず、問
   const w = world(failChangeQuery(db));
   assert.equal(await runMode(w.ctx, finalize("ui-c")), 0);
   assert.deepEqual(w.posts.map((p) => p.to), ["dev@example.com"]);
+  // finalize の前に読んだ run には completedAt が無いので、読み直した集計済みの時刻から期限を出す
+  assert.match(w.posts[0]?.message ?? "", /\n「後」と組にできます（\d{4}-\d{2}-\d{2} \d{2}:\d{2} まで）\n/);
   assert.equal(await stateOf(db, "ui-c"), "notified");
 });
 

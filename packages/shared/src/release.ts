@@ -65,6 +65,10 @@ export const FAILED_CONDITION_TEXT = {
   deployed_since_before: "撮った後に本番に別の版が出た「前」",
 } as const satisfies Record<FailedCondition, string>;
 
+/** 更新前後チェックの「前」が組にできるかの文（§5.1。画面と本人あての投稿で同じ文を出す） */
+export const UPDATE_BEFORE_PAIRABLE_TEXT = "「後」と組にできます";
+export const UPDATE_BEFORE_UNUSABLE_TEXT = "この撮影は使えません。更新せずに撮り直してください";
+
 // ---- 同じ「前」で撮り直す（計画 2.3） ----
 
 export type RetakeAfter = Pick<Run, "kind" | "state" | "siteIds" | "env" | "imageDigest">;

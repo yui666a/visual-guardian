@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { Env } from "@vg/shared/config";
 import { plainText } from "@vg/shared/mattermost";
 import { RUN_KIND_NAMES, shardId, type FailedCondition, type RejectReason, type RunKind } from "@vg/shared/models";
-import { BEFORE_VALID_MS, FAILED_CONDITION_TEXT } from "@vg/shared/release";
+import { BEFORE_VALID_MS, FAILED_CONDITION_TEXT, UPDATE_BEFORE_PAIRABLE_TEXT, UPDATE_BEFORE_UNUSABLE_TEXT } from "@vg/shared/release";
 
 // クライアントを capture に置かないのは、vg-web も迂回の投稿と記録の後の DM で使うため（計画 2.5）
 export {
@@ -185,9 +185,9 @@ export function summaryMessage(input: Readonly<{
 
   if (BEFORE_KINDS.has(run.kind)) {
     // release-before に出さないのは、組にできるかに最新の本番デプロイの記録（guard）の読み取りが要り、リリース前チェックの投稿として別に作るため。
-    // 期限を添えるのは、送り直しの投稿が期限の後に届いても「組にできる」とだけ読まれないため
-    const expiry = input.completedAt === undefined ? "" : `（有効期限: ${jstMinute(new Date(input.completedAt.getTime() + BEFORE_VALID_MS))}）`;
-    const pairLine = run.kind === "update-before" ? [summary.failedShards.length === 0 ? `「後」と組にできます${expiry}` : "この撮影は使えません。更新せずに撮り直してください"] : [];
+    // 期限を「まで」で添えるのは、送り直しの投稿が期限の後に届いても、今も組にできると読まれないため
+    const expiry = input.completedAt === undefined ? "" : `（${jstMinute(new Date(input.completedAt.getTime() + BEFORE_VALID_MS))} まで）`;
+    const pairLine = run.kind === "update-before" ? [summary.failedShards.length === 0 ? `${UPDATE_BEFORE_PAIRABLE_TEXT}${expiry}` : UPDATE_BEFORE_UNUSABLE_TEXT] : [];
     return [`${heading}：撮り終えました`, ...pairLine, ...countLine("確認できなかったページ", sum.unconfirmed), ...loginLines, ...failureLines, ...infoLines, footer].join("\n");
   }
   const decisionLines = [
