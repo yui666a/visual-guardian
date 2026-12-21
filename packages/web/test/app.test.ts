@@ -772,7 +772,7 @@ describe("チェックの起動", () => {
   });
 });
 
-describe("起動した直後（run がまだ無い）の画面", () => {
+describe("exec を付けて開いた run の画面", () => {
   const PENDING = "ui-corp-update-before-0123abcd-0000-4000-8000-0123456789ab";
   const outcome = (o: Record<string, unknown>) => ({ runId: PENDING, createdAt: T1, ...o });
   const withOutcome = (o?: Record<string, unknown>): Docs => ({ ...baseDocs, ...(o === undefined ? {} : { outcomes: { "exec-1": outcome(o) } }) });
@@ -842,9 +842,13 @@ describe("起動した直後（run がまだ無い）の画面", () => {
     assert.ok(h.warned.includes("execution_state_failed"));
   });
 
-  test("実行が見つからなければ 404", async () => {
+  test("実行が見つからないか、prepare の結果の runId がパスと違えば、run が既にあっても 404", async () => {
     const res = await harness(withOutcome(), { executionState: stateOf({ kind: "not_found" }) }).get(`/runs/${PENDING}?exec=exec-1`);
     assert.equal(res.status, 404);
+    const existing = { [PENDING]: baseDocs.runs[RUN] ?? assert.fail() };
+    assert.equal((await harness({ runs: existing }, { executionState: stateOf({ kind: "not_found" }) }).get(`/runs/${PENDING}?exec=exec-1`)).status, 404);
+    const other = { runs: existing, outcomes: { "exec-1": { runId: "ui-other", outcome: "created", createdAt: T1 } } };
+    assert.equal((await harness(other).get(`/runs/${PENDING}?exec=exec-1`)).status, 404);
   });
 
   test("run が既にあっても、この実行の prepare の結果がまだ無く実行が動いていれば「準備しています」", async () => {
@@ -865,6 +869,17 @@ describe("起動した直後（run がまだ無い）の画面", () => {
     const out = await (await h.get(`/runs/${PENDING}?exec=exec-1`)).text();
     assert.match(out, /本システムのデプロイ中です/);
     assert.doesNotMatch(out, /始められませんでした/);
+  });
+
+  test("実行の状態を読むあいだに prepare が run を作って終わっていれば、run の画面を出す", async () => {
+    const outcomes: Record<string, Record<string, unknown>> = {};
+    const h = harness({ runs: { [PENDING]: baseDocs.runs[RUN] ?? assert.fail() }, outcomes }, {
+      executionState: async () => {
+        outcomes["exec-1"] = outcome({ outcome: "created" });
+        return { kind: "state", state: "SUCCEEDED" };
+      },
+    });
+    assert.match(await (await h.get(`/runs/${PENDING}?exec=exec-1`)).text(), /<h1>毎日の見守り<\/h1>/);
   });
 });
 
@@ -961,6 +976,20 @@ describe("更新前後チェックの画面", () => {
     assert.equal(res.status, 200);
     assert.match(out, /指定した「前」は組にできません（満たさなかった条件：「前」が撮影できなかった・受け付けられなかった）/);
     assert.deepEqual(radios(out), ["b1"]);
+  });
+
+  test("撮った「前」が 1 件も無ければ、撮り直しではなく「更新前を撮る」から撮るよう案内する", async () => {
+    const { out } = await open({ runs: {} });
+    assert.match(out, /組にできる「前」がありません。更新の前なら「更新前を撮る」から撮ってください。<\/p>/);
+  });
+
+  test("一覧の外の撮影中の「前」を ?before で指定したときも、撮り直しを案内しない", async () => {
+    const runs: Record<string, ReturnType<typeof before>> = {};
+    for (let i = 0; i < 10; i++) runs[`x${i}`] = before(1 + i, { state: "failed" });
+    runs["cap"] = before(20, { state: "active" });
+    const { out } = await open({ runs }, "&before=cap");
+    assert.match(out, /満たさなかった条件：「前」がまだ撮影中）/);
+    assert.doesNotMatch(out, /撮り直してください/);
   });
 
   test("撮影中の「前」しか無ければ、撮り直しを案内せず終わるのを待つよう案内し、?before で撮影中の「前」を指定したときは待つ案内を重ねない", async () => {

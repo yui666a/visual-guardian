@@ -379,12 +379,20 @@ emulatorTest("毎日の見守りの afterDeployment は、読めないサイト�
   assert.deepEqual(deps.warnings, ["after_deployment_unreadable"]);
 });
 
-emulatorTest("毎日の見守りの afterDeployment は、記録の後の新しい 10 回に集計済みが 1 回も無ければ入れない", async (db) => {
+emulatorTest("毎日の見守りの afterDeployment は、記録の後の見守りが 10 回以上あり、新しい 10 回のどれも集計済みでなければ入れない", async (db) => {
   await db.doc("deployments/s1_1").set({ sha: "a".repeat(40), recordedAt: Timestamp.fromDate(new Date("2025-12-01T00:00:00Z")), siteId: "s1" });
   await db.doc("deploymentGuards/s1").set({ latestDeploymentId: "s1_1" });
   for (let i = 0; i < 10; i++) await seedRun(db, `daily-202512${String(10 + i)}-1`, { state: "failed", startedAt: Timestamp.fromDate(new Date(`2025-12-${10 + i}T18:00:00Z`)) });
   await prepareRun(testDeps(db), daily(), bundle, DIGEST);
   assert.equal((await readRun(db)).afterDeployment, undefined);
+});
+
+emulatorTest("毎日の見守りの afterDeployment は、記録の後の見守りが 9 回までで、どれも集計済みでなければ入れる", async (db) => {
+  await db.doc("deployments/s1_1").set({ sha: "a".repeat(40), recordedAt: Timestamp.fromDate(new Date("2025-12-01T00:00:00Z")), siteId: "s1" });
+  await db.doc("deploymentGuards/s1").set({ latestDeploymentId: "s1_1" });
+  for (let i = 0; i < 9; i++) await seedRun(db, `daily-202512${String(10 + i)}-1`, { state: "failed", startedAt: Timestamp.fromDate(new Date(`2025-12-${10 + i}T18:00:00Z`)) });
+  await prepareRun(testDeps(db), daily(), bundle, DIGEST);
+  assert.deepEqual((await readRun(db)).afterDeployment, { s1: "a".repeat(40) });
 });
 
 // ---- 「後」の組の条件（計画 2.3） ----

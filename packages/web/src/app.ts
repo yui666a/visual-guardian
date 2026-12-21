@@ -236,7 +236,7 @@ export function createApp(deps: AppDeps): Hono<Env> {
   const app = new Hono<Env>();
 
   /**
-   * 起動した直後で run がまだ無いときの表示。run と prepareOutcomes は同じトランザクションで作られるので、created・existing なら run を読み直す。
+   * exec を付けて開いたときの、この実行の prepare の結果による表示。run と prepareOutcomes は同じトランザクションで作られるので、created・existing なら run を読み直す。
    * prepareOutcomes が無いまま実行が終わっていれば、prepare が例外で終わった（押した人には拒否の投稿も届かない）
    */
   const pendingOf = async (runId: string, execId: string): Promise<Pending | "run" | undefined> => {
