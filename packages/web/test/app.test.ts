@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { Timestamp } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { decisionInputSchema, type BatchReport, type DecisionError } from "@vg/shared/approvals";
-import { createApp, type AppDeps, type Decide, type DecideBatch, type Verify } from "../src/app.ts";
+import { createApp, jsonLog, type AppDeps, type Decide, type DecideBatch, type Verify } from "../src/app.ts";
 import {
   approvalViewSchema, resultViewSchema, runViewSchema, shardViewSchema, summaryViewSchema,
   type Blobs, type ResultView, type RunPage, type WebData,
@@ -1129,4 +1129,16 @@ describe("チェック結果の画面の更新前後チェックの表示", () =
     assert.match(await (await h.get(`/runs/${AFTER}`)).text(), /「前」の状態を確かめられませんでした。開き直してください。/);
     assert.ok(h.warned.includes("web_before_unreadable"));
   });
+});
+
+test("jsonLog は、fields の event で引数の event を上書きさせない", () => {
+  const lines: string[] = [];
+  const orig = process.stdout.write;
+  process.stdout.write = ((chunk: string) => { lines.push(chunk); return true; }) as typeof process.stdout.write;
+  try {
+    jsonLog("real", { event: "forged", severity: "ERROR" });
+  } finally {
+    process.stdout.write = orig;
+  }
+  assert.deepEqual(JSON.parse(lines[0]!), { severity: "ERROR", event: "real" });
 });
