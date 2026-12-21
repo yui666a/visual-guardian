@@ -838,7 +838,7 @@ plan にマッピングの置き換え（`-/+`）・削除・作成が出たら:
 
 1. 1 章「手で terraform を流すとき」で `vg_tf state rm 'google_cloud_run_domain_mapping.web[0]'`
 2. 2 名の tfvars から `web_domain` を消し、`scripts/deploy.sh --infra-only` で `VG_WEB_URL` を `run.app` に戻します
-3. 差の出た属性か、作成が出た経緯（Cloud Run のマッピングの一覧とドメインの所有者の一覧）を調べ、issue にします。攻撃が疑われるときは、公開の issue にせず `SECURITY.md` に従います
+3. 差の出た属性か、作成が出た経緯（Cloud Run のマッピングの一覧とドメインの所有者の一覧）を調べ、issue にします。攻撃が疑われるときは、公開の issue にせず `SECURITY.md` の「メンテナーの扱い」に従います
 
 外す:
 

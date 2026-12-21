@@ -2,7 +2,7 @@
 
 ## 脆弱性を見つけたとき
 
-公開の issue・Pull Request・Discussions には書かず、このリポジトリの Security のタブの「Report a vulnerability」（GitHub の Private vulnerability reporting）から送ってください。報告はメンテナーにだけ届き、直るまで公開しません。
+公開の issue・Pull Request・Discussions には書かず、このリポジトリの「Security」（画面によっては「Security and quality」）のタブにある「Report a vulnerability」（GitHub の Private vulnerability reporting）から送ってください。報告は、報告者とリポジトリの管理者だけが見られる非公開の場に届きます。ボタンが見当たらないときは、詳細を書かずに issue で連絡先を尋ねてください。
 
 書いてほしいこと:
 
@@ -10,19 +10,21 @@
 - 再現の手順と、確かめたコミット
 - 分かれば、直し方の案
 
-対象は `main` の最新のコミットです。返答や修正の期限は約束できませんが、受け取った報告はすべて確かめます。
+対象は `main` の最新のコミットです。返答や修正の期限は約束できません。公開の時期は、報告者と相談して決めます。
 
 ## メンテナーの扱い
 
-攻撃の手順か、動いている環境の弱点を含む指摘は、重大度によらず、直るまで公開の場（issue、Pull Request の本文とコメント、コミットメッセージ）に書きません。レビューで見つけて、その場で直さないものも同じです。
+攻撃の手順か、動いている環境の弱点を含む指摘は、重大度によらず、直るまで公開の場に書きません。公開の場は、issue、PR（タイトル・本文・コメント・レビューのコメント）、Discussions、ブランチ名、コミットメッセージです。レビューで見つけたものも、その場で直せるものも、公開の PR ではなく次の手順で扱います。
 
-1. このリポジトリの Security Advisory の下書きに置きます（外部からの報告は、届いた時点で下書きになります）
-2. その advisory の一時的な private fork で直します
-3. 運用する組織の private な複製に取り込んでデプロイします（`docs/runbook.md` 6 章「運用する組織の複製」）
-4. advisory を公開し、修正を `main` にマージします
+1. このリポジトリの Security Advisory の下書きに書きます（外部からの報告は、届いた advisory をそのまま使います）
+2. その advisory の一時的な private fork で直し、PR を 1 本にまとめます
+   - private fork では CI が動かず、ブランチの保護も効きません。マージの前に、手元で `pnpm typecheck`・`pnpm test` と、`infra/` を変えたなら `terraform fmt -check`・`validate` を流します
+   - コミットメッセージ、PR、コードのコメント、テスト名には修正の内容だけを書き、攻撃の手順と、動いている環境を特定できる情報（サイト・顧客の名前や URL）を書きません。マージすると公開の履歴に入るためです
+3. 運用する組織の private な複製に入れてデプロイします。デプロイ担当を advisory の共同作業者に足し、private fork を複製の remote に登録せず、`git fetch <private fork の URL> <ブランチ>` で取って cherry-pick した PR を、複製でレビューしてマージします。差分を読む確認は、`docs/runbook.md` 6 章「upstream を取り込む」と同じく行います
+4. advisory のページで修正の PR を `main` にマージしてから、advisory を公開します。公開すると一時的な private fork が消えるので、マージを先にします。次に複製へ upstream を取り込むときは、同じ変更が重なります。競合したら upstream の側を採ります
 
-先に `main` へ出さないのは、このリポジトリが公開で、複製へのデプロイが済むまでのあいだ、動いている環境への攻撃の手順を公開することになるためです。
+`main` へのマージを複製へのデプロイの後にするのは、このリポジトリが公開で、デプロイが済むまでのあいだ、動いている環境への攻撃の手順を公開することになるためです。
 
 ## In English
 
-Please do not report security vulnerabilities through public issues, pull requests, or discussions. Use "Report a vulnerability" on this repository's Security tab (GitHub private vulnerability reporting) instead. Include the impact, steps to reproduce, and the commit you tested. We cover the latest commit on `main`. We cannot promise a response time, but we read every report.
+Please do not report security vulnerabilities through public issues, pull requests, or discussions. Use "Report a vulnerability" on this repository's "Security" (or "Security and quality") tab, which uses GitHub private vulnerability reporting. Only you and the repository maintainers can see the report. If the button is not available, open an issue asking for a contact, without any details. Include the impact, steps to reproduce, and the commit you tested. We cover the latest commit on `main`. We cannot promise a response time, and we will agree on the disclosure timing with you.
