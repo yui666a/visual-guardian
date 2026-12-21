@@ -114,6 +114,12 @@ emulatorTest("prepare の拒否（デプロイ中）は、起動した人あて�
   assert.deepEqual(w.posts, [{ to: "ops:dev@example.com", message: "毎日の見守りを始められませんでした：本システムのデプロイ中です（デプロイ担当: deployer＠example.com、2026-12-07 10:02 から）\nrun: daily-20261207-1" }]);
 });
 
+emulatorTest("prepare の組にできる「前」が無い拒否は、起動した人あてに満たさなかった条件を付けて投稿する", async (db) => {
+  const w = world(db);
+  assert.equal(await runMode(w.ctx, prepare({ kind: "update-after", runId: "ui-corp-update-after-x", siteId: "corp", triggeredBy: "dev@example.com", beforeRunId: "nothing" })), 0);
+  assert.deepEqual(w.posts, [{ to: "dev@example.com", message: "更新前後チェック（更新後）を始められませんでした：組にできる「前」がありません（満たさなかった条件: 指定した「前」が無い）\nrun: ui-corp-update-after-x" }]);
+});
+
 emulatorTest("prepare が既にある run を返すとき（existing）は投稿しない", async (db) => {
   await seedRun(db, "daily-20261207-1");
   const w = world(db);
@@ -440,6 +446,8 @@ emulatorTest("本人あての集計（「前」）は results を読まず、問
   const w = world(failChangeQuery(db));
   assert.equal(await runMode(w.ctx, finalize("ui-c")), 0);
   assert.deepEqual(w.posts.map((p) => p.to), ["dev@example.com"]);
+  // finalize の前に読んだ run には completedAt が無いので、読み直した集計済みの時刻から期限を出す
+  assert.match(w.posts[0]?.message ?? "", /\n「後」と組にできます（\d{4}-\d{2}-\d{2} \d{2}:\d{2} まで）\n/);
   assert.equal(await stateOf(db, "ui-c"), "notified");
 });
 

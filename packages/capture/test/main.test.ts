@@ -79,9 +79,7 @@ test("prepare は 9 個の位置引数を読み、_ を値なしにし、- で�
   const withAll = parsed("prepare", ["release-after", "ui-x", "corp", "stg", "-e2", "-dev@example.com", "a".repeat(40), "-before", "true"]);
   assert.deepEqual(withAll, Result.succeed({
     mode: "prepare",
-    req: { kind: "release-after", runId: "ui-x", env: "stg", execId: "-e2", triggeredBy: "-dev@example.com", siteId: "corp", acceptShrink: true },
-    releaseId: "a".repeat(40),
-    beforeRunId: "-before",
+    req: { kind: "release-after", runId: "ui-x", env: "stg", execId: "-e2", triggeredBy: "-dev@example.com", siteId: "corp", acceptShrink: true, releaseId: "a".repeat(40), beforeRunId: "-before" },
   }));
 });
 

@@ -364,6 +364,21 @@ emulatorTest("本番の update-after の new は、基準が無ければ作り�
   assert.deepEqual(ok(await decide(deps, BY, visual("ua", 3))).baseline, { kind: "kept", reason: "advanced" });
 });
 
+emulatorTest("本番の update-after を同じ「前」で 2 回撮って両方を承認すると、2 回目の changed・new は基準を変えずに kept: advanced になる", async (db) => {
+  const { deps, gcs } = world(db);
+  await seedBefore(db);
+  await seedBaseline(db, gcs, 1, 3);
+  const results = [{ n: 1, status: "changed", baselineVersion: 3, beforeMatchesBaseline: true }, { n: 2, status: "new" }] as const;
+  await seed(db, gcs, "ua1", { kind: "update-after", beforeRunId: "ub", results });
+  await seed(db, gcs, "ua2", { kind: "update-after", beforeRunId: "ub", results });
+  assert.deepEqual(ok(await decide(deps, BY, visual("ua1", 1))).baseline, { kind: "updated", from: 3, to: 4 });
+  assert.deepEqual(ok(await decide(deps, BY, visual("ua1", 2))).baseline, { kind: "updated", to: 1 });
+  const second = [ok(await decide(deps, BY, visual("ua2", 1))), ok(await decide(deps, BY, visual("ua2", 2)))];
+  assert.deepEqual(second.map((o) => o.baseline), [{ kind: "kept", reason: "advanced" }, { kind: "kept", reason: "advanced" }]);
+  assert.deepEqual([(await baselineDoc(db, 1))?.["version"], (await baselineDoc(db, 2))?.["version"]], [4, 1]);
+  assert.deepEqual((await approvalsOf(db, "ua2")).map((a) => a["baselineKept"]).sort(), ["advanced", "advanced"]);
+});
+
 // ---- 412 と孤児 ----
 
 emulatorTest("ファイルの作成で 412 を起こしたとき、版が進んでいれば daily は baseline_advanced・update-after は kept、進んでいなければ版を 1 つ飛ばして作る", async (db) => {

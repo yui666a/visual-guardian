@@ -45,7 +45,8 @@ export type Run = Readonly<{
   completedAt?: Timestamp;
   triggeredBy: string;
   beforeRunId?: string;
-  afterDeployment?: string;
+  /** 毎日の見守りで、前回の見守りの後に本番デプロイを記録したサイトとその SHA */
+  afterDeployment?: Readonly<Record<string, string>>;
   state: RunState;
   rejectReason?: RejectReason;
   failedCondition?: FailedCondition;

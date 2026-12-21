@@ -17,7 +17,7 @@ import { IMAGE_MAX_BYTES } from "@vg/shared/manifest";
 import { runKindSchema } from "@vg/shared/capture-input";
 import { captureConfigPath, CONFIG_ACTIVE_PATH, configGenerationPath, DEPLOY_LOCK_PATH, shardId, type RejectReason, type RunKind, type RunState } from "@vg/shared/models";
 import {
-  captureBucketApi, cleanupActiveRuns, cleanupRun, cloudRunJobsApi, finalizeRun, googleAuthRequest, markNotified, missingDailySites, prepareRun, repeatedFailures,
+  GCP_REGION, RUN_WORKFLOW, captureBucketApi, cleanupActiveRuns, cleanupRun, cloudRunJobsApi, finalizeRun, googleAuthRequest, markNotified, missingDailySites, prepareRun, repeatedFailures,
   resendNotifications, runDocSchema, unlockSites, workflowsApi, type CaptureBucket, type CleanupOutcome, type Deps, type GcsBucketLike, type PrepareRequest, type RunDoc,
 } from "@vg/shared/store";
 import { launch } from "./browser.ts";
@@ -37,7 +37,7 @@ export const firstLine = (e: unknown): string => messageOf(e).split("\n")[0] ?? 
 // ---- 引数（infra/workflows/vg-run.yaml が渡す形。書式は Workflows の入力検証が見るので、ここでは繰り返さない） ----
 
 export type ModeArgs = Readonly<
-  | { mode: "prepare"; req: PrepareRequest; releaseId?: string; beforeRunId?: string }
+  | { mode: "prepare"; req: PrepareRequest }
   | { mode: "finalize"; runId: string; execId: string }
   | { mode: "check-daily"; execId: string }
   | { mode: "unlock"; execId: string; target: Readonly<{ kind: "run"; runId: string } | { kind: "sites"; siteIds: readonly string[]; env: z.output<typeof envSchema> }>; assumeNotFoundEnded: boolean }
@@ -93,9 +93,13 @@ export function parseModeArgs(mode: string, args: readonly string[]): Result.Res
       const before = blankToUndefined(beforeRunId);
       return Result.succeed({
         mode,
-        req: { kind: k.data, runId, env: e.data, execId, triggeredBy, ...(site === undefined ? {} : { siteId: site }), ...(acceptShrink === "true" ? { acceptShrink: true } : {}) },
-        ...(release === undefined ? {} : { releaseId: release }),
-        ...(before === undefined ? {} : { beforeRunId: before }),
+        req: {
+          kind: k.data, runId, env: e.data, execId, triggeredBy,
+          ...(site === undefined ? {} : { siteId: site }),
+          ...(acceptShrink === "true" ? { acceptShrink: true } : {}),
+          ...(release === undefined ? {} : { releaseId: release }),
+          ...(before === undefined ? {} : { beforeRunId: before }),
+        },
       });
     }
     case "finalize": {
@@ -199,8 +203,10 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
         ? await db.collection("runs").doc(runId).collection("shards").doc(only).get().then((d) => shardViewSchema.safeParse(d.data()).data?.observedVersion, () => undefined)
         : undefined;
     const lock = reason === "deploying" ? await db.doc(DEPLOY_LOCK_PATH).get().then((d) => deployLockViewSchema.safeParse(d.data()), () => undefined) : undefined;
+    const failedCondition = reason === "no_valid_before" ? (run ?? (await readRun(runId).catch(() => undefined)))?.failedCondition : undefined;
     const message = rejectedMessage({
       runId, kind, reason,
+      ...(failedCondition === undefined ? {} : { failedCondition }),
       ...(observedVersion === undefined ? {} : { observedVersion }),
       ...(lock?.success === true ? { deployLock: { holder: lock.data.holder, acquiredAt: lock.data.acquiredAt.toDate() } } : {}),
     });
@@ -267,12 +273,16 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
     const read = await (async () => {
       const summary = summaryViewSchema.parse((await db.collection("runSummaries").doc(runId).get()).data());
       // 持ち越しと通知の画像は ingest が毎日の見守りにしか作らないので、ほかの種類では読み取りの失敗で完了の投稿を遅らせないよう読まない
-      return { summary, shards: await readShards(runId, run.shards), changes: run.kind === "daily" ? await readChanges(runId) : [] };
+      // 読み直しの失敗で例外にしないのは、有効期限が出ないだけで、完了の投稿そのものを遅らせないため
+      const completedAt = run.completedAt ?? (run.kind === "update-before" ? await readRun(runId).then((r) => r?.completedAt, () => undefined) : undefined);
+      return { summary, completedAt, shards: await readShards(runId, run.shards), changes: run.kind === "daily" ? await readChanges(runId) : [] };
     })().catch((e: unknown) => {
       throw new Error(`集計の文書を読めません: ${messageOf(e)}`);
     });
     const counted = { run: viewOf(run), shards: read.shards, audience, changes: read.changes };
-    const message = summaryMessage({ runId, ...counted, summary: read.summary, startedAt: run.startedAt.toDate(), webOrigin: ctx.webOrigin });
+    const message = summaryMessage({
+      runId, ...counted, summary: read.summary, startedAt: run.startedAt.toDate(), ...(read.completedAt === undefined ? {} : { completedAt: read.completedAt.toDate() }), webOrigin: ctx.webOrigin,
+    });
     if (message === undefined) return;
     if (ctx.webOrigin === undefined) log("web_url_unset", { severity: "WARNING", runId });
     await (audience === "channel" ? notifier.postChannel(message, await readNotifyImages(notifyImages(counted))) : notifier.postTo(run.triggeredBy, message));
@@ -440,8 +450,6 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
 
 // ---- 本物の依存 ----
 
-const REGION = "asia-northeast1";
-const WORKFLOW = "vg-run";
 
 // 入力値・Cookie・Authorization（spec §6）。値を持つ文字列（例外の文）はキーでは見分けられないので、出所で捨てる
 const SECRET_KEYS: ReadonlySet<string> = new Set(["password", "passwd", "username", "cookie", "set-cookie", "authorization", "proxy-authorization", "credentials", "httpcredentials"]);
@@ -488,11 +496,11 @@ async function gcpClients() {
 
 async function realContext(): Promise<ModeContext & Readonly<{ close: () => Promise<void> }>> {
   const { auth, project, db, bucket } = await gcpClients();
-  const where = { project, location: REGION };
+  const where = { project, location: GCP_REGION };
   const loadBundle = onceOnSuccess(() => loadActiveBundle(bucket("config")));
   return {
     db,
-    workflows: workflowsApi({ ...where, workflow: WORKFLOW }, new ExecutionsClient()),
+    workflows: workflowsApi({ ...where, workflow: RUN_WORKFLOW }, new ExecutionsClient()),
     jobs: cloudRunJobsApi(where, googleAuthRequest(await auth.getClient())),
     capture: captureBucketApi(bucket("capture")),
     now: () => new Date(),
