@@ -487,6 +487,8 @@ emulatorTest("コミットの応答だけが失われて SDK がトランザク�
   const w = world(db);
   const first = await initial(w);
   await seedAfter(db, "after-c", { visual: ["r1"] });
+  // 1 つ前の記録（導入時）で既に使えなかった「前」。呼び直しで 1 つ前の記録を失うと、この人に DM が送られる
+  await seedBefore(db, "before-stale", { stgVersionBefore: D });
   const retried = new Proxy(db, {
     get(target, prop) {
       const v: unknown = Reflect.get(target, prop, target);
@@ -503,6 +505,7 @@ emulatorTest("コミットの応答だけが失われて SDK がトランザク�
   assert.equal((await recordsOf(db)).length, 2);
   assert.ok(r.posts.some((p) => p.to === BY.email));
   assert.ok(r.posts.some((p) => p.to === "channel"));
+  assert.equal(r.posts.some((p) => p.to === "other@example.com"), false);
 });
 
 emulatorTest("迂回の投稿に失敗しても記録は成功し、notifyPending が残り mattermost_post_failed が出る。本人あての失敗も記録を変えない", async (db) => {
