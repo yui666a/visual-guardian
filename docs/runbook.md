@@ -214,7 +214,7 @@ done
 
 これ以外の主体がいると、上書き付きの起動で環境変数を差し込んで Secret を読めるか、`vg-run` や撮影ジョブの定義を書き換えられるか、Firestore や設定・tfstate のバケットに書けるか、自分に権限を付け直せます（計画 4.1）。見つけたら、組織管理者に外してもらいます。
 
-- 結果が合わないとき: Workflows は、Policy Analyzer の元のデータへの同期が 7 時間ごとです（https://docs.cloud.google.com/asset-inventory/docs/supported-asset-types ）。apply の直後に問うと、付与がまだ出ないことがあります。7 時間ほど置いて問い直します。IAM のポリシーの変更は最大で 36 時間ほど遅れることがある（https://docs.cloud.google.com/asset-inventory/docs/asset-types ）ので、それでも合わなければ、apply から 36 時間を過ぎてから問い直します。Job への付与（`vg-launcher` の `run.jobsExecutorWithOverrides`）が結果に出なければ、デプロイ担当が `gcloud run jobs get-iam-policy <Job> --region=asia-northeast1 --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` を Job ごとに流して確かめます。
+- 結果が合わないとき: シークレットと Workflows は、Policy Analyzer の元のデータへの同期が 7 時間ごとです（https://docs.cloud.google.com/asset-inventory/docs/supported-asset-types ）。apply の直後に問うと、付与がまだ出ないことがあります。7 時間ほど置いて問い直します。IAM のポリシーの変更は最大で 36 時間ほど遅れることがある（https://docs.cloud.google.com/asset-inventory/docs/asset-types ）ので、それでも合わなければ、apply から 36 時間を過ぎてから問い直します。Job への付与（`vg-launcher` の `run.jobsExecutorWithOverrides`）が結果に出なければ、デプロイ担当が `gcloud run jobs get-iam-policy <Job> --region=asia-northeast1 --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` を Job ごとに流して確かめます。
 - フォルダの下にプロジェクトを置くときは、フォルダの `setIamPolicy` を持つ主体を、組織管理者と同じ信頼の範囲として扱います。自分にプロジェクトの権限を付けられますが、付けるまではこの問いに出ないためです。
 
 #### Policy Analyzer で見えないもの
@@ -818,7 +818,7 @@ curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' https://vg.example.com
 curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' -X POST https://vg.example.com/
 ```
 
-どちらも、IAP が止めていること（`302` で `accounts.google.com` へ、または `401`・`403`）を確かめます。`2xx` が返ったら IAP を通らずに `vg-web` に届いているので、取り込まずに組織管理者に知らせ、下の「外す」の 1・4・5 でマッピングを消します（取り込んでいないので、2・3 は要りません）。続けて、ブラウザでこの URL を開いて一覧が出ることと、承認などの操作が通ることを確かめます（状態を変える POST は `Origin` を `https://<Host>` と比べるので、独自ドメインでも通ります）。ここまで済んでから取り込みます。通知のリンクを、開けると確かめたドメインに切り替えるためです。
+GET は、`302` で `https://accounts.google.com/` へ送られることを確かめます（IAP がこのドメインの要求を止めてログインに送っています）。POST は、`2xx` でないことを確かめたうえで、vg-web のログにその時刻の `iap_rejected` が出ていないことを見ます（`gcloud logging read 'resource.labels.service_name="vg-web" AND jsonPayload.event="iap_rejected"' --project=vg-example-123456 --freshness=10m $I`）。vg-web 自身も JWT の無い要求に `401` を返す（そのとき `iap_rejected` を出す）ので、応答のコードだけでは、IAP が止めたのか vg-web まで届いたのかを見分けられないためです。GET が `302` で `accounts.google.com` へ送られない、`2xx` が返る、`iap_rejected` が出る、本文が「IAP の公開鍵を取得できません」の `503` が返る（vg-web が返すもので、`iap_rejected` を出しません）、のどれかなら、IAP を通らずに vg-web に届いているか確かめられていないので、取り込まずに組織管理者に知らせ、下の「外す」の 1・4・5 でマッピングを消します（取り込んでいないので、2・3 は要りません）。続けて、ブラウザでこの URL を開いて一覧が出ることと、承認などの操作が通ることを確かめます（状態を変える POST は `Origin` を `https://<Host>` と比べるので、独自ドメインでも通ります）。ここまで済んでから取り込みます。通知のリンクを、開けると確かめたドメインに切り替えるためです。
 
 取り込む（2 名とも）:
 
