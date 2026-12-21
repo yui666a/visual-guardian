@@ -147,6 +147,12 @@ emulatorTest("記録が無いサイトは判定せず、最新の記録も無い
   assert.equal(await record(world(db), form({ sha: P })), "recorded_initial");
 });
 
+emulatorTest("guard の ID が記録の ID の形でなければ、deployments の外の文書を読まずに例外にする", async (db) => {
+  await seedRecord(db, "nested/sub/r1", P, ts(Date.now() - HOUR));
+  await assert.rejects(releaseView(db, SITE, C, new Date()));
+  await assert.rejects(async () => record(world(db), form()));
+});
+
 emulatorTest("全て完了すれば「大丈夫」（blockers が空）、承認待ちの「後」があれば未完了の一覧に出る", async (db) => {
   await seedRecord(db, "biz_r1", P, ts(Date.now() - 3 * HOUR));
   await seedAfter(db, "after-c1");

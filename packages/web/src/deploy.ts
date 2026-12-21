@@ -10,6 +10,7 @@ import {
   BEFORE_VALID_MS, deployedSinceBefore, releaseStatus, resultState,
   type LatestDeployment, type ReleaseApproval, type ReleaseDocs, type ReleaseRun, type ReleaseStatus, type ReleaseSummary,
 } from "@vg/shared/release";
+import { deploymentGuardDocSchema } from "@vg/shared/store";
 import { approvalViewSchema, summaryViewSchema } from "./data.ts";
 
 export type Log = (event: string, fields: Readonly<Record<string, unknown>>) => void;
@@ -26,7 +27,6 @@ type RunStateCovered = Covers<z.output<typeof runStateSchema>, RunState>;
 const releaseRunSchema = z
   .object({ siteIds: z.array(z.string()), state: runStateSchema, startedAt: timestamp, completedAt: timestamp.optional(), releaseId: z.string().optional() })
   .refine((r) => (r.state !== "finalized" && r.state !== "notified") || r.completedAt !== undefined, "集計済みの run に completedAt がありません");
-const guardSchema = z.object({ latestDeploymentId: z.string().optional() });
 
 type DeploymentDoc = z.output<typeof deploymentDocSchema>;
 export type LatestRecord = Readonly<{ id: string; doc: DeploymentDoc }>;
@@ -53,8 +53,9 @@ export async function readReleaseDocs(db: Firestore, siteId: string, sha: string
     async (tx) => {
       const existingSnap = key === undefined ? undefined : await tx.get(db.collection("deployments").doc(deploymentId(siteId, key)));
       const existing = existingSnap?.exists === true ? deploymentDocSchema.parse(existingSnap.data()) : undefined;
+      // store.ts の readLatestDeployment を使わないのは、画面が記録した人と迂回の理由も出すので、記録を全ての欄（deploymentDocSchema）で読むため
       const guardSnap = await tx.get(db.collection("deploymentGuards").doc(siteId));
-      const latestDeploymentId = guardSnap.exists ? guardSchema.parse(guardSnap.data()).latestDeploymentId : undefined;
+      const latestDeploymentId = guardSnap.exists ? deploymentGuardDocSchema.parse(guardSnap.data()).latestDeploymentId : undefined;
       if (latestDeploymentId === undefined) return { existing, latest: undefined, docs: EMPTY_DOCS };
       const latestSnap = await tx.get(db.collection("deployments").doc(latestDeploymentId));
       if (!latestSnap.exists) throw new Error(`deploymentGuards/${siteId} が指す deployments/${latestDeploymentId} がありません`);
@@ -226,7 +227,7 @@ export async function recordDeployment(deps: DeployDeps, by: Decider, siteId: st
     const again = await tx.get(ref);
     if (again.exists) return { kind: "done" as const, outcome: sameRecord(deploymentDocSchema.parse(again.data()), siteId, input) };
     const g = await tx.get(guardRef);
-    const now = g.exists ? guardSchema.parse(g.data()).latestDeploymentId : undefined;
+    const now = g.exists ? deploymentGuardDocSchema.parse(g.data()).latestDeploymentId : undefined;
     if (now !== guardId) return { kind: "done" as const, outcome: initial ? ("initial_exists" as const) : ("stale" as const) };
     const previous: LatestDeployment = now === undefined ? undefined : deploymentDocSchema.parse((await tx.get(db.collection("deployments").doc(now))).data());
     tx.create(ref, {
