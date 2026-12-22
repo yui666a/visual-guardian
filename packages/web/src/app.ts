@@ -493,7 +493,9 @@ export function createApp(deps: AppDeps): Hono<Env> {
     const keepable = (k: string): boolean => view.keyRecorded !== true || (view.latest?.id === deploymentId(siteId, k) && view.latest.doc.sha === view.sha);
     const kept = candidate !== undefined && keepable(candidate) ? candidate : undefined;
     const key = kept ?? `ui-${randomUUID()}`;
-    return page(c, releasePage({ siteId, siteName: site.name, view, key, retry: key === kept, ...(rawSha === undefined ? {} : { rawSha }), done: c.req.query("done") }));
+    // 引き継がない記録済みのキーは、unknown の「自分の記録が無ければ押し直す」の代わりに記録済みと伝える。最新の記録が他人のものだと、自分の記録が画面に出ないため
+    const done = candidate !== undefined && kept === undefined && view.keyRecorded === true ? "unknown_recorded" : c.req.query("done");
+    return page(c, releasePage({ siteId, siteName: site.name, view, key, retry: key === kept, ...(rawSha === undefined ? {} : { rawSha }), ...(done === undefined ? {} : { done }) }));
   });
 
   // 応答を 303 にするのは、再読み込みで送り直さないため（判断の POST と同じ）

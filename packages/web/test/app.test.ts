@@ -803,7 +803,7 @@ describe("本番デプロイの判定と記録", () => {
     assert.doesNotMatch(reopened, /value="ui-00000000-0000-0000-0000-000000000000"/);
   });
 
-  test("unknown で戻っても、そのキーの記録が既にあれば、それが最新で版が画面と同じときだけキーを引き継ぐ", async () => {
+  test("unknown で戻っても、そのキーの記録が既にあれば、それが最新で版が画面と同じときだけキーを引き継ぎ、引き継がないときは記録済みと伝える", async () => {
     const K = "ui-00000000-0000-0000-0000-000000000000";
     const mine = { id: "biz_00000000-0000-0000-0000-000000000000", doc: { auditId: "a", auditPending: false, siteId: "biz", sha: C, recordedAt: T1, recordedBy: { sub: "u", email: "dev@example.com" } } };
     const committed: ReleaseView = { ...emptyView, latest: mine, sha: C, status: { deploymentId: mine.id, blockers: [] }, keyRecorded: true };
@@ -816,6 +816,7 @@ describe("本番デプロイの判定と記録", () => {
     const same = await open(committed, `sha=${C}&key=${K}&done=unknown`);
     assert.match(same, new RegExp(`name="key" value="${K}"`));
     assert.match(same, /記録できたか分からなかった操作の続きです/);
+    assert.match(same, /data-notice="unknown"/);
     assert.deepEqual(keys, [K]);
     // 導入時のフォームから戻り、既定の版が記録の版と違う
     const otherSha = await open({ ...committed, latest: { ...mine, doc: { ...mine.doc, initial: true } }, sha: "d".repeat(40) }, `key=${K}&done=unknown`);
@@ -825,6 +826,8 @@ describe("本番デプロイの判定と記録", () => {
       assert.doesNotMatch(text, new RegExp(`value="${K}"`));
       assert.match(text, /name="key" value="ui-[0-9a-f-]{36}"/);
       assert.doesNotMatch(text, /記録できたか分からなかった操作の続きです/);
+      assert.match(text, /data-notice="unknown_recorded">記録できたか確かめられなかった操作は、記録できていました。押し直さないでください/);
+      assert.doesNotMatch(text, /自分の記録が無ければこの画面のまま押し直してください/);
     }
     // そのキーの記録がまだ無ければ、最新が別の人の記録でも引き継ぐ
     assert.match(await open({ ...committed, latest: { ...mine, id: "biz_x" }, keyRecorded: false }, `sha=${C}&key=${K}&done=unknown`), new RegExp(`name="key" value="${K}"`));

@@ -33,10 +33,11 @@ export const DEPLOY_NOTICE_TEXT = {
   invalid_sha: "commit SHA は 40 桁の 16 進で入力してください",
   malformed: "送った内容を読めませんでした。画面を開き直してください",
   unknown: "記録できたか確かめられませんでした。下の最新のデプロイ記録を確かめ、自分の記録が無ければこの画面のまま押し直してください",
-} as const satisfies Record<RecordOutcome | FormError | "unknown", string>;
+  unknown_recorded: "記録できたか確かめられなかった操作は、記録できていました。押し直さないでください",
+} as const satisfies Record<RecordOutcome | FormError | "unknown" | "unknown_recorded", string>;
 // クエリから来た値で引くので、Map で引く（Object.prototype の名前を文にしないため）
 const DEPLOY_NOTICES: ReadonlyMap<string, string> = new Map(Object.entries(DEPLOY_NOTICE_TEXT));
-const SUCCESS: ReadonlySet<string> = new Set(["recorded", "recorded_reason_dropped", "recorded_initial"] satisfies RecordOutcome[]);
+const SUCCESS: ReadonlySet<string> = new Set(["recorded", "recorded_reason_dropped", "recorded_initial", "unknown_recorded"] satisfies (RecordOutcome | "unknown_recorded")[]);
 
 const RUN_STATE_TEXT = {
   active: "撮影中",
