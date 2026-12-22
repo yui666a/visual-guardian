@@ -4,7 +4,7 @@ import type { Browser } from "playwright";
 import { launch, newContext, type RequestLogEntry } from "../src/browser.ts";
 import type { Viewport } from "@vg/shared/config";
 import { decodePng, type Image } from "@vg/shared/diff";
-import { shootAll, shootPage, type Shot } from "../src/shoot.ts";
+import { matchesVersion, shootAll, shootPage, versionHeaderName, versionHeaders, type Shot, type VersionCheck } from "../src/shoot.ts";
 import { slow, startFixture } from "./fixture/server.ts";
 import { testSite, type TestSiteInput } from "./site.ts";
 
@@ -283,4 +283,56 @@ test("1 つのページを、全ての画面幅で同時に撮る", async () => 
   }
   assert.equal(slow.maxOpen, 2);
   assert.deepEqual(shots.map((x) => [x.viewport, x.kind]), [["desktop", "ok"], ["mobile", "ok"]]);
+});
+
+test("版のヘッダーを確かめる応答は、確かめる origin の 2xx で、フォント・画像・動画以外のもので、その origin のヘッダーの名前を返す", () => {
+  const headers = new Map([["https://stg.example.com", "X-App-Version"], ["https://api.example.com", "X-Api-Version"]]);
+  const at = (url: string, status = 200, resourceType = "fetch") => versionHeaderName({ url, status, resourceType }, headers);
+  assert.equal(at("https://stg.example.com/app.js", 200, "script"), "X-App-Version");
+  assert.equal(at("https://api.example.com/v1/x", 204), "X-Api-Version");
+  assert.equal(at("https://api.example.com/sse", 200, "eventsource"), "X-Api-Version");
+  assert.equal(at("https://other.example.com/x"), undefined, "versionHeader の無い origin は見ない");
+  for (const t of ["font", "image", "media"]) assert.equal(at("https://stg.example.com/f", 200, t), undefined, t);
+  for (const status of [199, 301, 304, 401, 500]) assert.equal(at("https://stg.example.com/x", status), undefined, String(status));
+  assert.equal(at("not a url"), undefined);
+  assert.equal(at("blob:https://stg.example.com/0b7e"), undefined, "blob: は見ない");
+});
+
+test("版のヘッダーを確かめる origin は、baseUrl の origin（versionHeader があれば）と、apiOrigins のうち versionHeader を書いたもの", () => {
+  const env = { baseUrl: "https://stg.example.com/", versionHeader: "X-App-Version", apiOrigins: ["https://plain.example.com", { origin: "https://api.example.com", versionHeader: "X-Api-Version" }, { origin: "https://noheader.example.com" }], expectedErrors: [] };
+  assert.deepEqual([...versionHeaders(env)], [["https://stg.example.com", "X-App-Version"], ["https://api.example.com", "X-Api-Version"]]);
+  assert.deepEqual([...versionHeaders({ ...env, versionHeader: undefined, apiOrigins: [] })], []);
+});
+
+test("版のヘッダーの読み取りが失敗するか上限までに返らなければ、版が違うものとして印を付け、全て読めて一致すれば付けない", async (t) => {
+  const v = "a".repeat(40);
+  const cases: [string, VersionCheck["readHeader"], boolean | undefined][] = [
+    ["全て一致", async () => v, undefined],
+    ["読み取りが失敗", async () => { throw new Error("closed"); }, true],
+    ["上限までに返らない", () => new Promise(() => {}), true],
+  ];
+  for (const [name, readHeader, expected] of cases) {
+    await t.test(name, async () => {
+      const s = site();
+      const { context, log } = await newContext(browser, s, "desktop");
+      try {
+        const check: VersionCheck = { headers: new Map([[new URL(fx.baseUrl).origin, "X-V"]]), expected: v, waitMs: 100, ...(readHeader ? { readHeader } : {}) };
+        const shot = await shootPage(context, log, s, "desktop", fx.baseUrl, undefined, { versionCheck: check });
+        assert.equal(shot.versionMismatch, expected);
+      } finally {
+        await context.close();
+      }
+    });
+  }
+});
+
+test("版のヘッダーの値は、連結された値も含めて全てが期待する版と同じときだけ一致とする", () => {
+  const v = "a".repeat(40);
+  assert.equal(matchesVersion(v, v), true);
+  assert.equal(matchesVersion(` ${v} `, v), true);
+  assert.equal(matchesVersion(`${v}, ${v}`, v), true);
+  assert.equal(matchesVersion(`${v}, ${"b".repeat(40)}`, v), false);
+  assert.equal(matchesVersion(v.toUpperCase(), v), false, "大文字は版と認めない");
+  assert.equal(matchesVersion(null, v), false, "ヘッダーが無い");
+  assert.equal(matchesVersion("", v), false);
 });

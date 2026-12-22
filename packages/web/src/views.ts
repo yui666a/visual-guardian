@@ -1,14 +1,14 @@
-import type { Timestamp } from "@google-cloud/firestore";
-import type { Env, SiteConfig, Viewport } from "@vg/shared/config";
+import { Timestamp } from "@google-cloud/firestore";
+import { configHash, type Env, type SiteConfig, type Viewport } from "@vg/shared/config";
 import {
   RUN_KIND_NAMES, shardId, type ApprovalScope, type Decision, type FailedCondition, type FailReason, type RejectReason, type RunKind, type RunState, type ShardError, type UnconfirmedReason,
 } from "@vg/shared/models";
 import { COMMENT_MAX_CODE_POINTS, decisionTargetKey, latestDecisions, touchesBaseline, WAIVABLE_RUN_KINDS, WAIVABLE_RUN_STATES, type BaselineKeptReason } from "@vg/shared/approvals";
 import { isCandidateSelector } from "@vg/shared/manifest";
-import { FAILED_CONDITION_TEXT, resultState } from "@vg/shared/release";
+import { BEFORE_VALID_MS, FAILED_CONDITION_TEXT, resultState, type BeforeDocs, type SiteConfigNow } from "@vg/shared/release";
 import { countable } from "@vg/shared/store";
 import { html } from "hono/html";
-import { expiresAtOf, type ApprovalRow, type BucketName, type ResultRow, type ResultView, type RunPage, type RunRow, type ShardView } from "./data.ts";
+import { expiresAtOf, type ApprovalRow, type BeforeDocsView, type BucketName, type ResultRow, type ResultView, type RunPage, type RunRow, type RunView, type ShardView } from "./data.ts";
 import { readableUrl } from "./readable-url.ts";
 
 export type Html = ReturnType<typeof html>;
@@ -279,7 +279,7 @@ function statusLine(s: SiteStatus): Html {
 function releaseSitesBlock(sites: readonly SiteConfig[] | undefined): Html | string {
   const apps = (sites ?? []).filter((s) => s.kind === "app");
   return apps.length === 0 ? "" : html`<h2>本番デプロイの判定</h2>
-<ul class="sites">${apps.map((s) => html`<li><a href="${releasePath(s.id)}">${s.name}</a></li>`)}</ul>`;
+<ul class="sites">${apps.map((s) => html`<li><a href="${releasePath(s.id)}">${s.name}</a>${s.environments.stg === undefined ? "" : html`（<a href="/sites/${encodeURIComponent(s.id)}/release-check">リリース前チェック</a>）`}</li>`)}</ul>`;
 }
 
 /** status が undefined のサイトは、毎日の見守りの run を読めなかった */
@@ -402,7 +402,7 @@ function approveEffectText(run: RunRow["run"], status: ResultView["status"] | "b
  * 満たさなかった組の条件ごとの次にすること（計画 3.1 の拒否の表）。「前」を撮り直す案内を「後」の種類で分けるのは、
  * 更新前後チェックは更新済みで「前」を撮り直せず、リリース前チェックは STG に今回の版が入っていてそのまま撮ると same_version になるため
  */
-function conditionNext(kind: RunKind, env: Env, cond: string): string | undefined {
+export function conditionNext(kind: RunKind, env: Env, cond: string): string | undefined {
   if (cond === "not_finished") return "「前」の撮影が終わるのを待ってから、同じ「前」を選んで押し直してください";
   if (cond === "not_found" || cond === "site_env_mismatch" || cond === "kind_mismatch") return "組にする「前」を選び直してください";
   if (kind === "update-after") {
@@ -426,9 +426,38 @@ export const updateAfterExpiredNext = (env: Env): string =>
   env === "prod" ? "WP は更新済みなので、今から「前」を撮っても比べられません。次の毎日の見守りで確認されます" : "更新済みなので「前」を撮り直せません";
 
 /** 取り込みは 40 桁の SHA でない値を unreadable として記録する。記録が無い（取り込みの前に拒否された）ときも同じ言い方にする（通知と同じ） */
-const shaOrUnreadable = (v: string): string => (/^[0-9a-f]{40}$/.test(v) ? v : "読めない値");
+export const shaOrUnreadable = (v: string): string => (/^[0-9a-f]{40}$/.test(v) ? v : "読めない値");
 
-export type RejectVersions = Readonly<{ observed?: string; before?: string }>;
+/** deployedSinceBefore は、no_valid_before の「前」の撮影の開始の後に別の版が本番に出ているか（版の無い「前」は偽） */
+export type RejectVersions = Readonly<{ observed?: string; before?: string; deployedSinceBefore?: boolean }>;
+
+// ---- 更新前後チェックとリリース前チェックの画面で共通の部品 ----
+
+/** 「前」の有効期限（集計済みになった時刻から 24 時間） */
+export const expiryOf = (run: RunView): string => (run.completedAt === undefined ? "—" : when(Timestamp.fromMillis(run.completedAt.toMillis() + BEFORE_VALID_MS)));
+export const unconfirmedOf = (docs: BeforeDocsView, siteId: string): number | undefined => {
+  const perSite = docs.summary === undefined || docs.summary === "malformed" ? undefined : docs.summary.perSite;
+  return perSite === undefined || !Object.hasOwn(perSite, siteId) ? undefined : perSite[siteId]?.unconfirmed;
+};
+export const hidden = (name: string, value: string) => html`<input type="hidden" name="${name}" value="${value}">`;
+
+export const configNow = (sites: readonly SiteConfig[] | undefined, siteId: string | undefined): SiteConfigNow => {
+  if (sites === undefined) return { kind: "unreadable" };
+  const site = sites.find((s) => s.id === siteId);
+  return site === undefined ? { kind: "missing" } : { kind: "ok", configHash: configHash(site) };
+};
+
+/** retakeOffer に渡す「前」。読み取りの失敗は unreadable、文書はあるが読めない run は malformed */
+export const retakeBefore = (before: BeforeDocsView | "unreadable" | undefined): BeforeDocs | "unreadable" | "malformed" =>
+  before === undefined ? { run: undefined, summary: undefined }
+  : before === "unreadable" ? "unreadable"
+  : before.run === "malformed" ? "malformed"
+  : { run: before.run, summary: before.summary === "malformed" ? undefined : before.summary };
+
+/** 失敗した run の次にすること。リリース前チェックの「前」は種類ごとの表示（extra）が撮り直しを案内するので、指示を 2 つ並べない */
+const failedNext = (kind: RunKind): Html | "" =>
+  kind === "release-before" ? ""
+  : html`<p>次にすること：${kind === "release-after" ? "同じ「前」で押し直してください。続くときは運用チームに連絡してください" : "運用チームに連絡してください"}</p>`;
 
 function rejectBlock(run: RunRow["run"], versions: RejectVersions): Html {
   const reason = run.rejectReason;
@@ -436,7 +465,9 @@ function rejectBlock(run: RunRow["run"], versions: RejectVersions): Html {
   const t = REJECT_TEXT[reason];
   const cond = run.failedCondition;
   const condText = cond === undefined ? undefined : (CONDITION_TEXTS.get(cond) ?? cond);
-  const condNext = cond === undefined ? (reason === "no_valid_before" && run.kind === "update-after" ? updateRedoNext(run.env) : undefined) : conditionNext(run.kind, run.env, cond);
+  // 指定の誤り・撮影中・入力の誤り（same_version）は、本番の版にかかわらずその条件の案内のほうが当たる
+  const deployedFirst = versions.deployedSinceBefore === true && cond !== undefined && !["not_found", "site_env_mismatch", "kind_mismatch", "not_finished", "same_version"].includes(cond);
+  const condNext = cond === undefined ? (reason === "no_valid_before" && run.kind === "update-after" ? updateRedoNext(run.env) : undefined) : conditionNext(run.kind, run.env, deployedFirst ? "deployed_since_before" : cond);
   // 「後」が拒否されたときだけ、撮ってある「前」をそのまま使える（「前」自身が拒否されたときは使える「前」が無い）
   const next = reason === "running" && run.kind.endsWith("-after") ? `${t.next}（「前」はそのまま使えます）` : t.next;
   return html`<section class="box warn"><p><strong>${t.text}</strong></p>
@@ -516,12 +547,12 @@ ${input.extra ?? ""}`;
   const body = (() => {
     switch (run.state) {
       case "active":
-        // update-before は種類ごとの表示（extra）が「終わるまで更新しない」を添えて撮影中を出すので、重ねて出さない
-        return run.kind === "update-before" && input.extra ? "" : html`<p>撮影中です。</p>`;
+        // 「前」は種類ごとの表示（extra）が「終わるまで更新・デプロイしない」を添えて撮影中を出すので、重ねて出さない
+        return (run.kind === "update-before" || run.kind === "release-before") && input.extra ? "" : html`<p>撮影中です。</p>`;
       case "rejected":
         return rejectBlock(run, input.versions ?? {});
       case "failed":
-        return html`<section class="box warn"><p><strong>${run.failReason === undefined ? "撮影できませんでした" : FAIL_REASON_TEXT[run.failReason]}</strong></p><p>次にすること：運用チームに連絡してください</p></section>
+        return html`<section class="box warn"><p><strong>${run.failReason === undefined ? "撮影できませんでした" : FAIL_REASON_TEXT[run.failReason]}</strong></p>${failedNext(run.kind)}</section>
 ${runDecisionBlock}`;
       case "finalized":
       case "notified":

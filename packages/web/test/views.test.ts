@@ -741,4 +741,25 @@ describe("トップの本番デプロイの判定の節", () => {
     assert.doesNotMatch(out, /\/sites\/corp\/release/);
     for (const sites of [[site], undefined]) assert.doesNotMatch(await render(topPage({ sites, statuses: [], recent: [] })), /本番デプロイの判定/);
   });
+
+  test("stg のある業務システムには、リリース前チェックの画面へのリンクを並べる", async () => {
+    const withStg = { ...biz, environments: { ...biz.environments, stg: { baseUrl: "https://stg.biz.example.com", versionUrl: "/v", apiOrigins: [], expectedErrors: [] } } };
+    const out = await render(topPage({ sites: [withStg], statuses: [], recent: [] }));
+    assert.match(out, /<li><a href="\/sites\/biz\/release">業務システム<\/a>（<a href="\/sites\/biz\/release-check">リリース前チェック<\/a>）<\/li>/);
+  });
+});
+
+describe("失敗・撮影中の run の次にすること", () => {
+  test("リリース前チェックの「後」の失敗は同じ「前」での押し直しを、「前」の失敗は種類ごとの表示に任せて出さず、ほかは運用チームへの連絡を出す", async () => {
+    const failed = (kind: string) => render(runPage({ now: T1.toMillis(), page: page({ run: { kind, state: "failed" } }), results: [], approvals: [], sites: [site] }));
+    assert.match(await failed("release-after"), /次にすること：同じ「前」で押し直してください。続くときは運用チームに連絡してください/);
+    assert.doesNotMatch(await failed("release-before"), /次にすること/);
+    assert.match(await failed("daily"), /次にすること：運用チームに連絡してください/);
+  });
+
+  test("撮影中の「前」は、種類ごとの表示があれば「撮影中です。」を重ねない", async () => {
+    const active = (kind: string, extra: string) => render(runPage({ now: T1.toMillis(), page: page({ run: { kind, state: "active", completedAt: undefined } }), results: [], approvals: [], sites: [site], extra: extra as never }));
+    assert.doesNotMatch(await active("release-before", "<p>x</p>"), /<p>撮影中です。<\/p>/);
+    assert.match(await active("release-after", "<p>x</p>"), /<p>撮影中です。<\/p>/);
+  });
 });

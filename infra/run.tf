@@ -110,6 +110,12 @@ resource "google_cloud_run_v2_service" "web" {
         }
       }
 
+      # 画面がリリース前チェックの「前」の組の条件（イメージの一致）を確かめるため。VG_IMAGE_DIGEST の名前で渡さないのは、vg-web 自身のイメージと読み違えないため
+      env {
+        name  = "VG_CAPTURE_IMAGE_DIGEST"
+        value = var.capture_digest
+      }
+
       # プロジェクト ID で書かないのは、IAP が aud をプロジェクト番号で入れ、ID では検証が一致しないため（https://docs.cloud.google.com/iap/docs/signed-headers-howto ）
       env {
         name  = "VG_IAP_AUDIENCE"

@@ -130,3 +130,10 @@ describe("判定の画面", () => {
     for (const done of ["nothing", "constructor", "toString"]) assert.doesNotMatch(await render(view(), done), /data-notice/, done);
   });
 });
+
+test("見出しの下に、stg のあるサイトだけ、リリース前チェックの画面へのリンクを出す", async () => {
+  const v: ReleaseView = { latest: undefined, invalidSha: false, sha: undefined, status: undefined, progress: [], startedAt: new Map() };
+  const out = String(await releasePage({ siteId: "biz", siteName: "業務", releaseCheck: true, view: v, key: KEY }));
+  assert.match(out, /<p>サイト：業務（<a href="\/sites\/biz\/release-check">リリース前チェック<\/a>）<\/p>/);
+  assert.match(String(await releasePage({ siteId: "biz", siteName: "業務", view: v, key: KEY })), /<p>サイト：業務<\/p>/, "stg の無いサイトには出さない");
+});

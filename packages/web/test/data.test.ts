@@ -345,3 +345,24 @@ emulatorTest("afterRunsOf はその「前」を比較元にした run の種類�
   });
   assert.deepEqual((await data(db).afterRunsOf("b1")).map((r) => `${r.kind}:${r.state}`).sort(), ["update-after:finalized", "update-after:rejected"]);
 });
+
+emulatorTest("releaseAfters はそのサイトの release-after を新しい順に読み、形の崩れた run は外して警告を出す", async (db) => {
+  const at = (h: number) => Timestamp.fromMillis(T0.toMillis() + h * 3_600_000);
+  await seed(db, {
+    "runs/a1": runDoc({ kind: "release-after", siteIds: ["biz"], env: "stg", releaseId: "a".repeat(40), startedAt: at(1) }),
+    "runs/a2": runDoc({ kind: "release-after", siteIds: ["biz"], env: "stg", releaseId: "b".repeat(40), startedAt: at(3) }),
+    "runs/other": runDoc({ kind: "release-after", siteIds: ["shop"], env: "stg", startedAt: at(4) }),
+    "runs/before": runDoc({ kind: "release-before", siteIds: ["biz"], env: "stg", startedAt: at(5) }),
+    "runs/bad": { kind: "release-after", siteIds: ["biz"], startedAt: at(2) },
+  });
+  const w = warnings();
+  assert.deepEqual((await data(db, w.warn).releaseAfters("biz", 10)).map((r) => r.id), ["a2", "a1"]);
+  assert.deepEqual(w.seen, ["web_malformed_doc"]);
+});
+
+emulatorTest("latestDeployment は guard が指す最新の記録を読み、記録が無ければ undefined、指す記録が無ければ例外にする", async (db) => {
+  assert.equal(await data(db).latestDeployment("biz"), undefined);
+  await seed(db, { "deployments/d1": { sha: "a".repeat(40), recordedAt: T1 }, "deploymentGuards/biz": { latestDeploymentId: "d1" }, "deploymentGuards/gone": { latestDeploymentId: "nowhere" } });
+  assert.equal((await data(db).latestDeployment("biz"))?.sha, "a".repeat(40));
+  await assert.rejects(data(db).latestDeployment("gone"));
+});

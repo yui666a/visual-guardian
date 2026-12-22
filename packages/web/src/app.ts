@@ -9,6 +9,8 @@ import {
   type ApprovalDeps, type BatchItem, type BatchReport, type Decider, type DecisionError, type DecisionOutcome,
 } from "@vg/shared/approvals";
 import { idSchema, VIEWPORTS } from "@vg/shared/config";
+import { normalizeSha } from "@vg/shared/deployments";
+import { deployedSinceBefore } from "@vg/shared/release";
 import { notifierFromEnv } from "@vg/shared/mattermost";
 import { baselineObjectPath, deploymentId, type ApprovalScope } from "@vg/shared/models";
 import { BEFORE_RUN_ID_PATTERN, GCP_REGION, isEndedState, RUN_WORKFLOW, workflowsApi } from "@vg/shared/store";
@@ -18,11 +20,12 @@ import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
   cachedSites, expiresAtOf, firestoreData, gcsBlobs, isCountableResult, loadActiveBundle, loadActiveSites,
-  type BeforeDocsView, type Blobs, type ResultView, type RunPage, type SummaryView, type WebData, type Warn,
+  type BeforeDocsView, type Blobs, type ResultView, type RunPage, type RunView, type SummaryView, type WebData, type Warn,
 } from "./data.ts";
 import { releasePort, returnSha, type ReleasePort } from "./deploy.ts";
 import { AUDIENCE_PATTERN, EMAIL_PATTERN, IAP_JWT_HEADER, keyStoreFromEnv, verifyIap, type IapError, type IapUser } from "./iap.ts";
 import { KEY_PATTERN, runIdOf, workflowsLauncher, type ExecutionState, type Launcher, type LaunchInput } from "./launch.ts";
+import { RELEASE_AFTERS_READ, releaseCheckable, releaseCheckPage, releaseLaunchInput, type Latest } from "./release-check.ts";
 import { releasePage } from "./release-page.ts";
 import { APP_CSS, APP_JS } from "./static.ts";
 import { pendingPage, runExtras, updatePage, updatePairing, type BeforeEntry, type Pending } from "./update-views.ts";
@@ -48,6 +51,8 @@ export type AppDeps = Readonly<{
   launch: Launcher;
   /** vg-run の実行の状態（起動した直後の画面が、prepare が例外で終わったかを見る） */
   executionState: ExecutionState;
+  /** 撮影ジョブのイメージダイジェスト（VG_CAPTURE_IMAGE_DIGEST）。リリース前チェックの「前」が組にできるかに使う。無ければ確かめない（最後に確かめるのは prepare） */
+  captureDigest?: string;
   /** 状態を変える要求の Origin と比べる自分の origin の scheme。本番は https だけ（環境変数にしないのは、設定の誤りで http を許す道を作らないため） */
   scheme: "https" | "http";
 }>;
@@ -151,24 +156,28 @@ async function beforeImage(data: WebData, warn: Warn, now: number, page: RunPage
   return { bucket: "baselines", path: baselineObjectPath({ siteId: r.siteId, env: r.env, role: r.role, viewport: r.viewport, pageKey }, r.baselineVersion) };
 }
 
-/** 拒否の案内に並べる版（計画 3.1）。version_mismatch は STG が返した版、no_valid_before は「前」の版 */
-async function rejectVersions(data: WebData, warn: Warn, p: RunPage): Promise<RejectVersions> {
+/**
+ * 拒否の案内に並べる版（計画 3.1）。version_mismatch は STG が返した版、no_valid_before は「前」の版。
+ * beforeRun は no_valid_before の「前」（本番に別の版が出たかを最新の記録と比べるため）
+ */
+async function rejectVersions(data: WebData, warn: Warn, p: RunPage): Promise<RejectVersions & Readonly<{ beforeRun?: Pick<RunView, "startedAt" | "stgVersionBefore"> }>> {
   if (p.run.state !== "rejected") return {};
   const observed = p.run.shards.map((id) => p.shards[id]?.observedVersion).find((v) => v !== undefined);
-  const before = p.run.rejectReason === "no_valid_before" && p.run.beforeRunId !== undefined && ID_PATTERN.test(p.run.beforeRunId)
+  const beforeRun = p.run.rejectReason === "no_valid_before" && p.run.beforeRunId !== undefined && ID_PATTERN.test(p.run.beforeRunId)
     ? (await data.run(p.run.beforeRunId).catch((e: unknown) => {
         warn("web_before_unreadable", { severity: "WARNING", beforeRunId: p.run.beforeRunId, message: e instanceof Error ? e.message : String(e) });
         return undefined;
-      }))?.run.stgVersionBefore
+      }))?.run
     : undefined;
-  return { ...(observed === undefined ? {} : { observed }), ...(before === undefined ? {} : { before }) };
+  const before = beforeRun?.stgVersionBefore;
+  return { ...(observed === undefined ? {} : { observed }), ...(before === undefined ? {} : { before }), ...(beforeRun === undefined ? {} : { beforeRun }) };
 }
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
-/** 「同じ『前』で撮り直す」を決めるための、集計済みの update-after の「前」。読み取りの失敗は unreadable（ボタンを出さずに開き直しを案内する） */
+/** 「同じ『前』で撮り直す」を決めるための、集計済みの「後」の「前」。読み取りの失敗は unreadable（ボタンを出さずに開き直しを案内する） */
 async function updateAfterBefore(data: WebData, warn: Warn, p: RunPage): Promise<BeforeDocsView | "unreadable" | undefined> {
-  if (p.run.kind !== "update-after" || !isDone(p)) return undefined;
+  if ((p.run.kind !== "update-after" && p.run.kind !== "release-after") || !isDone(p)) return undefined;
   const id = p.run.beforeRunId;
   if (id === undefined || !BEFORE_RUN_ID_PATTERN.test(id)) return undefined;
   return data.beforeDocs(id).catch((e: unknown) => {
@@ -337,6 +346,16 @@ export function createApp(deps: AppDeps): Hono<Env> {
     return page(c, topPage({ sites, statuses, recent }));
   });
 
+  /** リリース前チェックの run だけ、組にできるか・撮り直せるかに使う最新の本番デプロイの記録を読む */
+  const latestOf = async (p: RunPage): Promise<Latest | undefined> => {
+    const [siteId, ...others] = p.run.siteIds;
+    if (!p.run.kind.startsWith("release-") || siteId === undefined || others.length > 0) return undefined;
+    return data.latestDeployment(siteId).catch((e: unknown) => {
+      deps.warn("web_latest_deployment_unreadable", { severity: "WARNING", siteId, message: messageOf(e) });
+      return "unreadable" as const;
+    });
+  };
+
   app.get("/runs/:runId", async (c) => {
     const runId = c.req.param("runId");
     if (!ID_PATTERN.test(runId)) return page(c, notFoundPage(), 404);
@@ -351,11 +370,15 @@ export function createApp(deps: AppDeps): Hono<Env> {
       if (p === undefined) return c.redirect(`/runs/${runId}`, 303);
     }
     if (p === undefined) return page(c, notFoundPage(), 404);
-    const [results, approvals, sites, versions, before] = await Promise.all([
-      isDone(p) ? data.results(p) : [], data.approvals(runId), data.sites(), rejectVersions(data, deps.warn, p), updateAfterBefore(data, deps.warn, p),
+    const [results, approvals, sites, versions, before, latest] = await Promise.all([
+      isDone(p) ? data.results(p) : [], data.approvals(runId), data.sites(), rejectVersions(data, deps.warn, p), updateAfterBefore(data, deps.warn, p), latestOf(p),
     ]);
-    const extra = runExtras({ page: p, results, sites, before, now: deps.now() });
-    return page(c, runPage({ page: p, results, approvals, sites, versions, now: deps.now(), done: c.req.query("done"), extra }));
+    // 拒否された「後」の「前」の後に本番に別の版が出ていれば、期限切れなどが先に当たっても本番に出た版を含む版に戻す案内にする（§7）
+    const deployed = latest !== undefined && latest !== "unreadable" && versions.beforeRun?.stgVersionBefore !== undefined && deployedSinceBefore(versions.beforeRun, latest);
+    const extra = runExtras({
+      page: p, results, sites, before, now: deps.now(), ...(latest === undefined ? {} : { latest }), ...(deps.captureDigest === undefined ? {} : { digest: deps.captureDigest }),
+    });
+    return page(c, runPage({ page: p, results, approvals, sites, versions: { ...versions, ...(deployed ? { deployedSinceBefore: true } : {}) }, now: deps.now(), done: c.req.query("done"), extra }));
   });
 
   app.get("/runs/:runId/results/:resultId", async (c) => {
@@ -476,13 +499,62 @@ export function createApp(deps: AppDeps): Hono<Env> {
     );
   });
 
+  app.get("/sites/:siteId/release-check", async (c) => {
+    const siteId = c.req.param("siteId");
+    const sites = await data.sites();
+    if (sites === undefined) return plain(c, 503, "サイト設定を読めませんでした。しばらくしてから開き直してください");
+    const site = sites.find((s) => s.id === siteId);
+    if (!releaseCheckable(site)) return page(c, notFoundPage(), 404);
+    const param = c.req.query("before");
+    const requested = param !== undefined && BEFORE_RUN_ID_PATTERN.test(param) ? param : undefined;
+    const rawSha = c.req.query("sha");
+    const unreadable = (event: string) => (e: unknown) => {
+      deps.warn(event, { severity: "WARNING", siteId, message: messageOf(e) });
+      return "unreadable" as const;
+    };
+    const [befores, latest, afters] = await Promise.all([
+      (async () => {
+        const listed = (await data.befores("release-before", siteId, "stg", BEFORES_LISTED)).map((r) => r.id);
+        // 一覧の外の「前」を先頭に足すのは、「同じ『前』で撮り直す」から古い「前」を指定したときに、別の「前」を既定にしないため
+        const ids = requested !== undefined && !listed.includes(requested) ? [requested, ...listed] : listed;
+        return Promise.all(ids.map(async (id) => ({ id, listed: listed.includes(id), docs: await data.beforeDocs(id) })));
+      })().catch(unreadable("web_befores_unreadable")),
+      data.latestDeployment(siteId).catch(unreadable("web_latest_deployment_unreadable")),
+      data.releaseAfters(siteId, RELEASE_AFTERS_READ).catch(unreadable("web_release_afters_unreadable")),
+    ]);
+    const sha = rawSha === undefined ? undefined : normalizeSha(rawSha);
+    return page(c, releaseCheckPage({
+      site, befores, latest, afters, requested, requestedInvalid: param !== undefined && requested === undefined, sha,
+      keys: { before: `ui-${randomUUID()}`, after: `ui-${randomUUID()}` }, viewer: c.get("user").email, digest: deps.captureDigest, now: deps.now(),
+    }));
+  });
+
+  // 応答を 303 にするのは、再読み込みで送り直さないため。送り直しても同じキーなので run は 1 つ（計画 2.3）
+  app.post("/sites/:siteId/release-check", async (c) => {
+    const siteId = c.req.param("siteId");
+    const body = await c.req.parseBody().catch(() => undefined);
+    const input = body === undefined ? undefined : releaseLaunchInput(siteId, body, c.get("user").email);
+    if (input === "invalid_sha") return plain(c, 400, "commit SHA は 40 桁の 16 進で入力してください");
+    if (input === undefined) return plain(c, 400, "送った内容を読めませんでした。画面を開き直してください");
+    const sites = await data.sites();
+    if (sites === undefined) return plain(c, 503, "サイト設定を読めませんでした。しばらくしてから押し直してください");
+    if (!releaseCheckable(sites.find((s) => s.id === siteId))) return plain(c, 400, "このサイトではリリース前チェックを使えません");
+    try {
+      const execId = await deps.launch(input);
+      return c.redirect(`/runs/${runIdOf(siteId, input.kind, input.idempotencyKey)}?exec=${encodeURIComponent(execId)}`, 303);
+    } catch (e) {
+      deps.warn("launch_failed", { severity: "ERROR", siteId, kind: input.kind, message: messageOf(e) });
+      return plain(c, 502, "チェックを始められませんでした。しばらくしてから押し直してください");
+    }
+  });
+
   /** 本番デプロイの判定は業務システム（kind: app）だけ。sites が undefined なら設定を読めていない */
   const releaseSite = async (siteId: string) => {
     if (!idSchema.safeParse(siteId).success) return { kind: "not_found" } as const;
     const sites = await data.sites();
     if (sites === undefined) return { kind: "unknown", name: siteId } as const;
     const site = sites.find((s) => s.id === siteId);
-    return site?.kind === "app" ? ({ kind: "app", name: site.name } as const) : ({ kind: "not_found" } as const);
+    return site?.kind === "app" ? ({ kind: "app", name: site.name, releaseCheck: releaseCheckable(site) } as const) : ({ kind: "not_found" } as const);
   };
 
   app.get("/sites/:siteId/release", async (c) => {
@@ -502,7 +574,7 @@ export function createApp(deps: AppDeps): Hono<Env> {
     const key = kept ?? `ui-${randomUUID()}`;
     // 引き継がない記録済みのキーは、unknown の「自分の記録が無ければ押し直す」の代わりに記録済みと伝える。最新の記録が他人のものだと、自分の記録が画面に出ないため
     const done = candidate !== undefined && kept === undefined && view.keyRecorded === true ? "unknown_recorded" : c.req.query("done");
-    return page(c, releasePage({ siteId, siteName: site.name, view, key, retry: key === kept, ...(rawSha === undefined ? {} : { rawSha }), ...(done === undefined ? {} : { done }) }));
+    return page(c, releasePage({ siteId, siteName: site.name, releaseCheck: site.kind === "app" && site.releaseCheck, view, key, retry: key === kept, ...(rawSha === undefined ? {} : { rawSha }), ...(done === undefined ? {} : { done }) }));
   });
 
   // 応答を 303 にするのは、再読み込みで送り直さないため（判断の POST と同じ）
@@ -610,6 +682,7 @@ async function main(): Promise<void> {
     }),
     launch: workflowsLauncher({ project, location: GCP_REGION, workflow: RUN_WORKFLOW }, executions),
     executionState: workflowsApi({ project, location: GCP_REGION, workflow: RUN_WORKFLOW }, executions).executionState,
+    ...(process.env["VG_CAPTURE_IMAGE_DIGEST"] ? { captureDigest: process.env["VG_CAPTURE_IMAGE_DIGEST"] } : {}),
     scheme: "https",
   });
   const server = serve({ fetch: app.fetch, port: port.data }, (info) => console.log(`listening on ${info.port}`));

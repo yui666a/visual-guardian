@@ -1,21 +1,21 @@
 import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Result } from "@praha/byethrow";
-import { errors, type BrowserContext, type Page, type Request as PwRequest } from "playwright";
+import { errors, type BrowserContext, type Page, type Request as PwRequest, type Response as PwResponse } from "playwright";
 import { assertNever } from "@vg/shared/assert-never";
 import { launch, newContext, type Blocked, type NetLog, type RequestLogEntry, type ShootSite } from "./browser.ts";
-import { ANON_ROLE, MAX_PIXELS, MAX_SHOTS, MAX_WIDTH_FACTOR, secretName, VIEWPORTS, type Viewport } from "@vg/shared/config";
+import { ANON_ROLE, MAX_PIXELS, MAX_SHOTS, MAX_WIDTH_FACTOR, secretName, VIEWPORTS, type EnvironmentConfig, type Viewport } from "@vg/shared/config";
 import { compare, decodePng, drawRegions, encodePng, type Image, type Region } from "@vg/shared/diff";
 import { captureImagePath, captureOutDir, pageKey, shardId } from "@vg/shared/models";
 import type { Browser } from "playwright";
 import { FIXED_TIME, parseCaptureInput, type CaptureInput } from "@vg/shared/capture-input";
 import {
-  capList, encodeManifest, isCandidateSelector, LIST_KEYS, LIST_MAX_ITEMS, listUrl, MANIFEST_LISTS_MAX_BYTES, pageHasImage, TEXT_MAX, truncateText,
+  capList, encodeManifest, isCandidateSelector, LIST_KEYS, LIST_MAX_ITEMS, listUrl, MANIFEST_LISTS_MAX_BYTES, pageHasImage, releaseVersion, TEXT_MAX, truncateText,
   type CaptureUnconfirmedReason, type FailedResource, type HealthIssue, type IgnoreCandidate, type Manifest, type ManifestPage,
 } from "@vg/shared/manifest";
 import { rulePath } from "./allow-post.ts";
 import type { Sink } from "./sink.ts";
-import { collectUrls, rejectsBasicAuth, V1_COLLECT, withBasicAuth, type Fetcher } from "./urls.ts";
+import { collectUrls, fetchVersion, rejectsBasicAuth, V1_COLLECT, withBasicAuth, type Fetcher, type VersionFailure } from "./urls.ts";
 import type { Credentials, SecretSource } from "./secrets.ts";
 import { logIn, successSelector, type LoginTimeouts, type Role } from "./login.ts";
 
@@ -44,8 +44,18 @@ export type ShootLimits = Readonly<{ settleMs?: number; measureMs: number; candi
  * password はログインのフォームのパスワードの入力欄のセレクタ
  */
 export type LoginCheck = Readonly<{ url: string; success: string; password: string }>;
+/**
+ * リリース前チェックの各ページの版の確認（spec §5.1）。headers は確かめる origin → 版のヘッダーの名前、expected は期待する版、
+ * waitMs はヘッダーの読み取りを待つ上限（過ぎたら版が違うものとして扱う）。readHeader は読み取りの失敗と遅れをテストで起こすための差し替え口
+ */
+export type VersionCheck = Readonly<{
+  headers: ReadonlyMap<string, string>;
+  expected: string;
+  waitMs: number;
+  readHeader?: (r: PwResponse, name: string) => Promise<string | null>;
+}>;
 /** ignoreCandidates は、安定しないページで ignore の候補を探すか。PoC は候補を使わないので、既定では探さない。 */
-export type ShootOptions = Partial<ShootLimits> & Readonly<{ ignoreCandidates?: boolean; loginCheck?: LoginCheck }>;
+export type ShootOptions = Partial<ShootLimits> & Readonly<{ ignoreCandidates?: boolean; loginCheck?: LoginCheck; versionCheck?: VersionCheck }>;
 const DEFAULT_LIMITS: ShootLimits = { measureMs: 10_000, candidatesMs: 10_000, loginCheckMs: 10_000 };
 
 /**
@@ -74,6 +84,8 @@ type ShotRecord = Readonly<{
   consoleErrors: Capped<string>;
   net?: NetRecord;
   ignoreCandidates?: readonly IgnoreCandidate[];
+  /** 版の確認（ShootOptions の versionCheck）で、版のヘッダーが無いか違う応答を受けた */
+  versionMismatch?: boolean;
 }>;
 
 /** 1 ページを 1 つの画面幅で撮った結果。image は、撮れた最後の 1 枚（PNG）。unstableDiff は、直前の 1 枚との差の赤枠を描いたもの（PNG）。 */
@@ -298,12 +310,31 @@ export async function shootPage(
 type Records = Pick<Shot, "blocked" | "failedResources" | "consoleErrors" | "net">;
 const failedText = (f: FailedResource) => (f.cause === "http_status" ? `HTTP ${f.status} ${f.url}` : `${f.errorText} ${f.url}`);
 
+const UNVERSIONED_TYPES: ReadonlySet<string> = new Set(["font", "image", "media"]);
+
+/** 応答の版のヘッダーを確かめるなら、そのヘッダーの名前（spec §5.1）。確かめない応答は undefined */
+export function versionHeaderName(r: Readonly<{ url: string; status: number; resourceType: string }>, headers: ReadonlyMap<string, string>): string | undefined {
+  // Basic 認証を前に置いた STG では、認証の前の 401 やリダイレクトの 3xx がヘッダー無しで返るので、2xx だけを見る（spec §5.1）
+  if (r.status < 200 || r.status > 299 || UNVERSIONED_TYPES.has(r.resourceType)) return undefined;
+  const u = URL.parse(r.url);
+  // blob: の URL も作った文書の origin を持つが、ヘッダーの無いページの中の値なので見ない
+  return u === null || (u.protocol !== "https:" && u.protocol !== "http:") ? undefined : headers.get(u.origin);
+}
+
+/**
+ * 版のヘッダーの値が期待する版か。同じ名前のヘッダーが 2 つ付くと headerValue は ", " で連結するので、全ての値が一致することを求める。
+ * 大文字を版と認めないのは、versionUrl と同じく 40 桁の小文字の 16 進だけを版とするため
+ */
+export const matchesVersion = (value: string | null, expected: string): boolean =>
+  value !== null && value.split(",").every((v) => v.trim() === expected);
+
 async function shootWithRetries(
   context: BrowserContext, log: NetLog, site: ShootSite, viewport: Viewport, url: string, baseline: Image | undefined, limits: ShootLimits & ShootOptions,
 ): Promise<Shot> {
   const base: Pick<Shot, "url" | "viewport"> = { url, viewport };
   let lastFailure: PageFailure | undefined;
   let lastRecords: Records = { blocked: cap([]), failedResources: cap([]), consoleErrors: cap([]), net: { failed: [], blocked: [] } };
+  let lastMismatch = false;
   attempts: for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
     // 開く前に失敗した試行に、前の URL の撮影で止めた通信を付けない
     log.blocked.length = 0;
@@ -313,20 +344,32 @@ async function shootWithRetries(
       blocked: cap([...log.blocked]), failedResources: cap(failed.map(failedText)), consoleErrors: cap(consoleErrors),
       net: { failed: [...failed], blocked: [...log.blocked] },
     });
-    const fail = (f: PageFailure) => {
+    // 版のヘッダーの読み取り（版が違えば true）。ハンドラーで積み、ページを閉じる前に待つ（閉じた後は読み取りが失敗し、全て違う版に見えるため）
+    const headerReads: Promise<boolean>[] = [];
+    let readingHeaders = true;
+    const versionMismatched = async (): Promise<boolean> => {
+      readingHeaders = false;
+      const check = limits.versionCheck;
+      if (check === undefined || headerReads.length === 0) return false;
+      // 上限までに決まらない読み取りを素通りさせない
+      return withTimeout(Promise.all(headerReads).then((rs) => rs.some(Boolean)), check.waitMs, "版のヘッダーの読み取り").catch(() => true);
+    };
+    const mismatch = async () => ((await versionMismatched()) ? { versionMismatch: true as const } : {});
+    const fail = async (f: PageFailure) => {
       lastFailure = f;
       lastRecords = records();
+      lastMismatch = await versionMismatched();
     };
     try {
       const opened = await tryOnPage(() => context.newPage());
       if (Result.isFailure(opened)) {
-        fail(opened.error);
+        await fail(opened.error);
         continue;
       }
       const page = opened.value;
       const removeCss = await tryOnPage(() => buildRemoveCss(page, site.ignore.filter((i) => i.mode === "remove").map((i) => i.selector)));
       if (Result.isFailure(removeCss)) {
-        fail(removeCss.error);
+        await fail(removeCss.error);
         continue;
       }
       // 本文の文書の遷移の応答（3xx を除く。文書が切り替わる直前）ごとに番号を進め、要求が始まったときの番号を覚える。
@@ -349,6 +392,11 @@ async function shootWithRetries(
       page.on("response", (r) => {
         responded.add(r.request());
         const status = r.status();
+        const check = limits.versionCheck;
+        const header = check && readingHeaders ? versionHeaderName({ url: r.url(), status, resourceType: r.request().resourceType() }, check.headers) : undefined;
+        if (check && header !== undefined) {
+          headerReads.push((check.readHeader ?? ((res, name) => res.headerValue(name)))(r, header).then((v) => !matchesVersion(v, check.expected), () => true));
+        }
         // 本文の文書のステータスは captureOnce が見る
         if (isMainNavigation(r.request(), page)) {
           if (status < 300 || status >= 400) navigation++;
@@ -374,7 +422,7 @@ async function shootWithRetries(
         // 撮っている途中（文書が入れ替わって落ちる）か撮り終えた時点で URL がログインのページなら、ログイン切れにする
         const backToLogin = !left && limits.loginCheck !== undefined && onLoginUrl(page, limits.loginCheck);
         if (Result.isFailure(visited) && !left && !backToLogin) {
-          fail(visited.error);
+          await fail(visited.error);
           continue attempts;
         }
         const raw = Result.isSuccess(visited) ? visited.value : undefined;
@@ -382,23 +430,23 @@ async function shootWithRetries(
         if (left) {
           // 止めた後のページの URL はエラーの画面（chrome-error://）なので、移ろうとした先を残す
           const finalUrl = log.leftOrigin.get(page) ?? page.url();
-          return { ...base, kind: "unconfirmed", reason: "off_origin", ...(raw ? { httpStatus: raw.httpStatus } : {}), finalUrl, shots: n - 1, ...records() };
+          return { ...base, kind: "unconfirmed", reason: "off_origin", ...(raw ? { httpStatus: raw.httpStatus } : {}), finalUrl, shots: n - 1, ...records(), ...(await mismatch()) };
         }
         if (raw?.kind === "skipped") {
-          return { ...base, kind: "unconfirmed", reason: raw.reason, httpStatus: raw.httpStatus, finalUrl: raw.finalUrl, shots: n - 1, ...records() };
+          return { ...base, kind: "unconfirmed", reason: raw.reason, httpStatus: raw.httpStatus, finalUrl: raw.finalUrl, shots: n - 1, ...records(), ...(await mismatch()) };
         }
         if (backToLogin || raw === undefined) {
-          return { ...base, kind: "unconfirmed", reason: "logged_out", ...(raw ? { httpStatus: raw.httpStatus } : {}), finalUrl: page.url(), shots: n - 1, ...records() };
+          return { ...base, kind: "unconfirmed", reason: "logged_out", ...(raw ? { httpStatus: raw.httpStatus } : {}), finalUrl: page.url(), shots: n - 1, ...records(), ...(await mismatch()) };
         }
         const got = toCapture(raw, site.threshold.maxHeightPx[viewport]);
         // 開き直して確かめないのは、基準画像と同じに写った時点で、揺れる場所があっても「異常なし」と決まるため
-        if (baseline && !compare(baseline, got.image, site.threshold).changed) return finish(base, got, n, page.url(), records());
+        if (baseline && !compare(baseline, got.image, site.threshold).changed) return { ...finish(base, got, n, page.url(), records()), ...(await mismatch()) };
         if (prev) {
           const d = compare(prev.image, got.image, site.threshold);
-          if (!d.changed) return finish(base, got, n, page.url(), records());
+          if (!d.changed) return { ...finish(base, got, n, page.url(), records()), ...(await mismatch()) };
           if (n === MAX_SHOTS) {
             // 候補を探すスクロールで起きる通信を混ぜないため、記録を先に確定させる
-            const rec = records();
+            const rec = { ...records(), ...(await mismatch()) };
             return {
               ...base, kind: "unconfirmed", reason: "unstable", finalUrl: page.url(), image: got.png,
               unstableDiff: encodePng(drawRegions(got.image, d.regions)), shots: n, httpStatus: got.httpStatus, ...rec,
@@ -417,7 +465,7 @@ async function shootWithRetries(
     }
   }
   if (!lastFailure) throw new Error("unreachable");
-  return failedShot(base, lastFailure, lastRecords);
+  return { ...failedShot(base, lastFailure, lastRecords), ...(lastMismatch ? { versionMismatch: true as const } : {}) };
 }
 
 export { isCandidateSelector } from "@vg/shared/manifest";
@@ -616,6 +664,8 @@ export type CaptureJobArgs = Readonly<{
   limits?: Partial<ShootLimits>;
   requestLogMaxBytes?: number;
   listsMaxBytes?: number;
+  /** リリース前チェックの「後」の版の待ち合わせ。テストで短くする */
+  versionWait?: Partial<VersionWait>;
 }>;
 
 /** 撮らずに終える理由。manifest を書かないので、そのシャードは「撮影ジョブの失敗」になる。 */
@@ -636,11 +686,7 @@ function checkInput(a: CaptureJobArgs, input: CaptureInput): CaptureRefusal | un
   if (Date.parse(input.fixedTime) !== Date.parse(FIXED_TIME)) return refuse("fixed_time_mismatch", "config.json の fixedTime が撮影の固定の日時と違います");
   const env = input.site.environments[input.env];
   if (!env) return refuse("unknown_env", `サイトに ${input.env} の環境がありません`);
-  // 版の確認をせずに撮ると、撮影中に STG の版が入れ替わっても気づけない（計画 2.1-4 は種類を問わず確かめるとしている）
-  if (env.versionHeader !== undefined || env.apiOrigins.some((o) => typeof o !== "string" && o.versionHeader !== undefined)) {
-    return refuse("unsupported", "versionHeader のある環境はまだ撮れません");
-  }
-  if (input.kind === "release-before" || input.kind === "release-after") return refuse("unsupported", "リリース前チェックはまだ撮れません");
+  if (isRelease(input.kind) && env.versionUrl === undefined) return refuse("unsupported", "versionUrl の無い環境ではリリース前チェックを撮れません");
   return undefined;
 }
 
@@ -731,8 +777,59 @@ const untilDeadline = (deadline: number) => {
   return { promise, cancel: () => clearTimeout(timer) };
 };
 
+// ---- リリース前チェックの版の確認（spec §5.1、計画 2.1-4・2.3）。更新前後チェックは版を確かめない（#70）
+
+const isRelease = (kind: CaptureInput["kind"]): kind is "release-before" | "release-after" => kind === "release-before" || kind === "release-after";
+
+export type VersionWait = Readonly<{ intervalMs: number; holdMs: number; timeoutMs: number }>;
+const VERSION_WAIT: VersionWait = { intervalMs: 5_000, holdMs: 30_000, timeoutMs: 10 * 60_000 };
+const HEADER_WAIT_MS = 10_000;
+
+/** versionUrl を 1 回読んだ値。recorded は manifest に入れる形（40 桁の版か、前後の空白を除いて切った値）、取得の失敗ならどちらも無い */
+// failure は取得の失敗の種類（ログで原因を追うため。本文は持たない）
+type VersionRead = Readonly<{ version?: string; recorded?: string; failure?: VersionFailure }>;
+
+async function readVersion(url: string, fetcher: Fetcher): Promise<VersionRead> {
+  const got = await fetchVersion(url, fetcher);
+  if (Result.isFailure(got)) return { failure: got.error };
+  const version = releaseVersion(got.value);
+  return version === undefined ? { recorded: truncateText(got.value.trim(), TEXT_MAX.version) } : { version, recorded: version };
+}
+
 /**
- * 撮影ジョブの 1 つの task（1 シャード）。撮らずに終えるときは失敗を返し、何も書かない。撮ったときは画像・requests.ndjson・manifest.json の順に書く。
+ * releaseId が続けて返るまで待つ。最初の一致から holdMs たった読み取りでも一致すれば成功。1 回でも違えば数え直す。
+ * 回数で数えないのは、読み取りにかかる時間で間隔が延びても、一致が続いた時間を spec の 30 秒にそろえるため。
+ * 失敗は最後に読んだ、一致しなかった値（一致が続く途中で上限に達したときに、入力した版を「STG が返した版」として出さないため）
+ */
+async function waitForRelease(url: string, fetcher: Fetcher, releaseId: string, wait: VersionWait): Result.ResultAsync<void, VersionRead> {
+  const start = Date.now();
+  let since: number | undefined;
+  let lastOther: VersionRead | undefined;
+  for (;;) {
+    const at = Date.now();
+    const read = await readVersion(url, fetcher);
+    if (read.version === releaseId) {
+      since ??= at;
+      if (at - since >= wait.holdMs) return Result.succeed();
+    } else {
+      since = undefined;
+      lastOther = read;
+    }
+    if (Date.now() - start >= wait.timeoutMs) return Result.fail(lastOther ?? read);
+    await sleep(wait.intervalMs);
+  }
+}
+
+/** 版のヘッダーを確かめる origin と名前。baseUrl の origin と、apiOrigins のうち versionHeader を書いたもの */
+export function versionHeaders(env: EnvironmentConfig): ReadonlyMap<string, string> {
+  const headers = new Map<string, string>();
+  if (env.versionHeader !== undefined) headers.set(new URL(env.baseUrl).origin, env.versionHeader);
+  for (const o of env.apiOrigins) if (typeof o !== "string" && o.versionHeader !== undefined) headers.set(o.origin, o.versionHeader);
+  return headers;
+}
+
+/**
+ * 撮影ジョブの 1 つの task（1 シャード）。入力を受け付けないときは失敗を返し、何も書かない。撮らずに終える版の確認の拒否は manifest.json だけを書く。撮ったときは画像・requests.ndjson・manifest.json の順に書く。
  * ブラウザが落ちたとき、manifest が契約に合わないとき、requests.ndjson・manifest.json を書けないときは例外を投げる（manifest を書かないので、そのシャードは「撮影ジョブの失敗」になる）。
  * ただし manifest.json の書き込みが時間の上限で打ち切られたときは、裏で続いた書き込みが後から成功すると manifest は残り、そのシャードは取り込まれる。
  */
@@ -772,6 +869,30 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
     a.log("basic_auth_failed", { severity: "ERROR", secret: env.basicAuthSecret, kind: "rejected" });
     return Result.fail({ kind: "basic_auth_failed", message: `Basic 認証のシークレット ${env.basicAuthSecret} の値が通りません（401）` });
   }
+
+  const versionUrl = isRelease(input.kind) && env.versionUrl !== undefined ? new URL(env.versionUrl, site.baseUrl).href : undefined;
+  let expected: string | undefined;
+  if (versionUrl !== undefined && input.kind === "release-before") {
+    const read = await readVersion(versionUrl, fetcher);
+    if (read.version === undefined) {
+      a.log("version_prereject", { error: "bad_version", ...read.failure });
+      await writeManifest({ ...head, status: "prereject", error: "bad_version" });
+      return Result.succeed("prereject");
+    }
+    expected = read.version;
+  } else if (versionUrl !== undefined && input.releaseId !== undefined) {
+    const waited = await waitForRelease(versionUrl, fetcher, input.releaseId, { ...VERSION_WAIT, ...a.versionWait });
+    if (Result.isFailure(waited)) {
+      a.log("version_prereject", { error: "version_mismatch", ...waited.error.failure });
+      const observed = waited.error.recorded;
+      await writeManifest({ ...head, status: "prereject", error: "version_mismatch", ...(observed === undefined ? {} : { observedVersion: observed }) });
+      return Result.succeed("prereject");
+    }
+    expected = input.releaseId;
+  }
+  const headers = versionHeaders(env);
+  const versionCheck: VersionCheck | undefined =
+    expected !== undefined && headers.size > 0 ? { headers, expected, waitMs: HEADER_WAIT_MS } : undefined;
   const collected = await collectUrls(site, new Set(input.baselineUrls), fetcher, V1_COLLECT);
   if (Result.isFailure(collected)) {
     const f = collected.error;
@@ -860,7 +981,7 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
         const shoot = async (v: Viewport, url: string): Promise<Shot | "login_failed" | "deadline"> => {
           const c = opened.get(v)!;
           const loginCheck = unit.login && { url: new URL(unit.login.login.url, site.baseUrl).href, success: successSelector(unit.login, v), password: unit.login.login.password };
-          const options = { ...a.limits, ignoreCandidates: true, ...(loginCheck ? { loginCheck } : {}) };
+          const options = { ...a.limits, ignoreCandidates: true, ...(loginCheck ? { loginCheck } : {}), ...(versionCheck ? { versionCheck } : {}) };
           const first = await shootPage(c.context, c.log, site, v, url, undefined, options);
           if (!state || first.kind !== "unconfirmed" || first.reason !== "logged_out") {
             if (state) state.loggedOutInRow = 0;
@@ -911,7 +1032,8 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
               addPage(url, unit.role, v, { unconfirmedReason: "timeout" }, EMPTY_LISTS);
               continue;
             }
-            let reason = unconfirmedReason(shot);
+            // 版の混ざったページは、写った理由にかかわらず判定に使わない（spec §5.1）
+            let reason = shot.versionMismatch === true ? "version_changed" : unconfirmedReason(shot);
             let error = shot.error;
             // 書き込みの要らない結果（404・off_origin など）は、締め切りの近くでも撮れた結果として残す
             if (pageHasImage(reason) && "image" in shot && (skippedImage ||= tooLateToWrite())) {
@@ -933,7 +1055,8 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
               ...(shot.httpStatus !== undefined && shot.httpStatus >= 100 && shot.httpStatus <= 999 ? { httpStatus: shot.httpStatus } : {}),
               ...(reason ? { unconfirmedReason: reason } : {}),
               ...(error !== undefined ? { error: truncateText(error, TEXT_MAX.pageError) } : {}),
-            }, pageLists(shot, site));
+            // 版の混ざったページの ignore の候補は、旧版と新版の違いを指しうる。ignore に書くと本物の変化が写らなくなるので出さない
+            }, shot.versionMismatch === true ? { ...pageLists(shot, site), ignoreCandidates: [] } : pageLists(shot, site));
           }
           if (skippedImage || tooLateToWrite()) {
             deadlineFrom(k, i + 1);
@@ -956,10 +1079,20 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
   const shootSeconds = (finished - started) / 1000;
   if (timedOutUrls.size > 0) a.log("task_deadline", { timedOutUrls: timedOutUrls.size });
 
-  await sink.put("requests.ndjson", requests.text(), "application/x-ndjson");
-  await writeManifest({
-    ...head, status: "ok", urls: urls.all, urlCount: urls.all.length, offOriginUrlCount: urls.offOriginCount,
-    skippedUrlCount: urls.skippedCount, shootSeconds, pages,
-  });
+  // 閉じる直前の版の読み取りを書き込みと並べるのは、読み取りの上限を書き込みの上限に重ね、締め切りの後の余白の見積もりを変えないため
+  const [, atClose] = await Promise.all([
+    sink.put("requests.ndjson", requests.text(), "application/x-ndjson"),
+    versionUrl === undefined ? undefined : readVersion(versionUrl, fetcher),
+  ]);
+  const shot = {
+    ...head, urls: urls.all, urlCount: urls.all.length, offOriginUrlCount: urls.offOriginCount,
+    skippedUrlCount: urls.skippedCount, shootSeconds, pages, ...(input.kind === "release-before" && expected !== undefined ? { stgVersionBefore: expected } : {}),
+  };
+  if (atClose !== undefined && atClose.version !== expected) {
+    a.log("version_changed", { versionAtClose: atClose.version ?? "unreadable", ...atClose.failure });
+    await writeManifest({ ...shot, status: "version_changed", ...(atClose.recorded === undefined ? {} : { versionAtClose: atClose.recorded }) });
+    return Result.succeed("version_changed");
+  }
+  await writeManifest({ ...shot, status: "ok" });
   return Result.succeed("ok");
 }

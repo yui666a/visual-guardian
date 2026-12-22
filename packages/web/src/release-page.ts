@@ -106,10 +106,11 @@ ${done
 
 /** rawSha は画面の ?sha= の値（読めない値のとき、入れた値を欄に戻すため） */
 /** retry は、記録できたか分からなかった直後で、送ったキーを引き継いでいるとき */
-export function releasePage(input: Readonly<{ siteId: string; siteName: string; view: ReleaseView; key: string; rawSha?: string; done?: string; retry?: boolean }>): Html {
+/** releaseCheck は、リリース前チェックの画面を開けるサイト（stg がある）か */
+export function releasePage(input: Readonly<{ siteId: string; siteName: string; releaseCheck?: boolean; view: ReleaseView; key: string; rawSha?: string; done?: string; retry?: boolean }>): Html {
   const { siteId, view, key } = input;
   const head = html`<h1>${TITLE}</h1>
-<p>サイト：${input.siteName}</p>
+<p>サイト：${input.siteName}${input.releaseCheck === true ? html`（<a href="/sites/${encodeURIComponent(siteId)}/release-check">リリース前チェック</a>）` : ""}</p>
 ${noticeBlock(input.done)}`;
   if (view.latest === undefined) return layout(TITLE, html`${head}${initialForm(siteId, key, input.retry === true)}`, { script: true });
   const latest = view.latest.doc;

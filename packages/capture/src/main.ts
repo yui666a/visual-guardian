@@ -16,16 +16,17 @@ import { bypassMessage, resendBypassPosts } from "@vg/shared/deployments";
 import { decodePng } from "@vg/shared/diff";
 import { IMAGE_MAX_BYTES } from "@vg/shared/manifest";
 import { runKindSchema } from "@vg/shared/capture-input";
+import { deployedSinceBefore } from "@vg/shared/release";
 import { captureConfigPath, CONFIG_ACTIVE_PATH, configGenerationPath, DEPLOY_LOCK_PATH, shardId, type RejectReason, type RunKind, type RunState } from "@vg/shared/models";
 import {
   GCP_REGION, RUN_WORKFLOW, captureBucketApi, cleanupActiveRuns, cleanupRun, cloudRunJobsApi, finalizeRun, googleAuthRequest, markNotified, missingDailySites, prepareRun, repeatedFailures,
-  resendNotifications, runDocSchema, unlockSites, workflowsApi, type CaptureBucket, type CleanupOutcome, type Deps, type GcsBucketLike, type PrepareRequest, type RunDoc,
+  readLatestDeployment, resendNotifications, runDocSchema, unlockSites, workflowsApi, type CaptureBucket, type CleanupOutcome, type Deps, type GcsBucketLike, type PrepareRequest, type RunDoc,
 } from "@vg/shared/store";
 import { launch } from "./browser.ts";
 import { artifactsBucketApi, readBucketApi, runIngest, type ArtifactsGcsBucket, type IngestDeps } from "./ingest.ts";
 import {
   audienceOf, checkUnconfirmedMessage, notifierFromEnv, notifyImages, overdueMessage, rejectedMessage, shardViewSchema, stoppedMessage, summaryMessage, summaryViewSchema,
-  versionChangedMessage, webOrigin, type ChangeView, type Log, type Notifier, type RunView, type ShardView,
+  versionChangedMessage, webOrigin, type ChangeView, type Log, type Notifier, type ReleaseBeforeView, type RunView, type ShardView,
 } from "./notify.ts";
 import { ID, runCaptureJob, taskDeadline, type JobLog } from "./shoot.ts";
 import { GCS_PUT_LIMIT_MS, GCS_REQUEST_TIMEOUT_MS, gcsSink, localSink, readGcsConfig, type Sink } from "./sink.ts";
@@ -267,6 +268,25 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
     return images;
   };
 
+  /**
+   * 「前」の版と、最新の本番デプロイの記録と比べた結果（§5.1）。版は finalize が run に写すので、集計の前に読んだ run には無い。
+   * 版か記録を読めなければ unreadable（版の無い「前」で deployedSinceBefore を呼ぶと、記録の版が同じでも真になるため）
+   */
+  const releaseBeforeView = async (runId: string, run: RunDoc): Promise<ReleaseBeforeView> => {
+    const [siteId] = run.siteIds;
+    const version = run.stgVersionBefore;
+    if (siteId === undefined || version === undefined) return { pairing: "unreadable" };
+    const latest = await readLatestDeployment(db, undefined, siteId).then(
+      (l) => ({ l }),
+      (e: unknown) => {
+        log("latest_deployment_unreadable", { severity: "WARNING", runId, siteId, error: messageOf(e) });
+        return undefined;
+      },
+    );
+    if (latest === undefined) return { stgVersionBefore: version, pairing: "unreadable" };
+    return { stgVersionBefore: version, pairing: deployedSinceBefore({ startedAt: run.startedAt, stgVersionBefore: version }, latest.l) ? "deployed_since_before" : "ok" };
+  };
+
   /** 集計の投稿。届かなければ例外（呼び出し側が送り直しを決める） */
   const sendSummary = async (runId: string, run: RunDoc): Promise<void> => {
     const audience = audienceOf(run.kind);
@@ -274,15 +294,23 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
     const read = await (async () => {
       const summary = summaryViewSchema.parse((await db.collection("runSummaries").doc(runId).get()).data());
       // 持ち越しと通知の画像は ingest が毎日の見守りにしか作らないので、ほかの種類では読み取りの失敗で完了の投稿を遅らせないよう読まない
-      // 読み直しの失敗で例外にしないのは、有効期限が出ないだけで、完了の投稿そのものを遅らせないため
-      const completedAt = run.completedAt ?? (run.kind === "update-before" ? await readRun(runId).then((r) => r?.completedAt, () => undefined) : undefined);
-      return { summary, completedAt, shards: await readShards(runId, run.shards), changes: run.kind === "daily" ? await readChanges(runId) : [] };
+      // 読み直しの失敗で例外にしないのは、有効期限と組にできるかが出ないだけで、完了の投稿そのものを遅らせないため
+      const reread = run.completedAt === undefined && audienceOf(run.kind) === "person"
+        ? await readRun(runId).catch((e: unknown) => {
+            log("run_reread_failed", { severity: "WARNING", runId, error: messageOf(e) });
+            return undefined;
+          })
+        : undefined;
+      const completedAt = run.completedAt ?? reread?.completedAt;
+      const releaseBefore = run.kind === "release-before" ? await releaseBeforeView(runId, reread ?? run) : undefined;
+      return { summary, completedAt, releaseBefore, shards: await readShards(runId, run.shards), changes: run.kind === "daily" ? await readChanges(runId) : [] };
     })().catch((e: unknown) => {
       throw new Error(`集計の文書を読めません: ${messageOf(e)}`);
     });
     const counted = { run: viewOf(run), shards: read.shards, audience, changes: read.changes };
     const message = summaryMessage({
       runId, ...counted, summary: read.summary, startedAt: run.startedAt.toDate(), ...(read.completedAt === undefined ? {} : { completedAt: read.completedAt.toDate() }), webOrigin: ctx.webOrigin,
+      ...(read.releaseBefore === undefined ? {} : { releaseBefore: read.releaseBefore }),
     });
     if (message === undefined) return;
     if (ctx.webOrigin === undefined) log("web_url_unset", { severity: "WARNING", runId });
@@ -324,7 +352,21 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
         for (const shard of out.lockCheckFailed) log("lock_check_failed", { severity: "ERROR", runId, shard });
         if (out.versionChanged.length > 0 && audienceOf(run.kind) === "channel") {
           const sites = run.siteIds.filter((s) => out.versionChanged.includes(shardId(s, run.env)));
-          await send("version_changed", runId, () => notifier.postTo(run.triggeredBy, versionChangedMessage(runId, viewOf(run), sites)));
+          // 版を読めないことで案内を落とさない（版は「読めない値」と出す）
+          const [first] = out.versionChanged;
+          const versionAtClose = first === undefined ? undefined : await readShards(runId, [first]).then(
+            (s) => s[first]?.versionAtClose,
+            (e: unknown) => {
+              log("shard_unreadable", { severity: "WARNING", runId, shard: first, error: messageOf(e) });
+              return undefined;
+            },
+          );
+          const at = {
+            ...(run.releaseId === undefined ? {} : { releaseId: run.releaseId }),
+            ...(versionAtClose === undefined ? {} : { versionAtClose }),
+            ...(ctx.webOrigin === undefined ? {} : { webOrigin: ctx.webOrigin }),
+          };
+          await send("version_changed", runId, () => notifier.postTo(run.triggeredBy, versionChangedMessage(runId, viewOf(run), sites, at)));
         }
         const sent = await sendSummary(runId, run).then(
           () => true,
