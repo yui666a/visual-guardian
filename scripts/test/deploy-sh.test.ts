@@ -1,34 +1,36 @@
 import assert from "node:assert/strict";
 import { type SpawnSyncReturns, spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
 const SCRIPTS = join(import.meta.dirname, "..");
-const STUBBED = ["git", "gcloud", "docker", "terraform", "pnpm", "uuidgen", "node"];
+const STUBBED = ["git", "gcloud", "docker", "crane", "terraform", "pnpm", "uuidgen", "node"];
 const TOKEN = "abcdef-0001";
 const CAPTURE = `sha256:${"1".padStart(64, "0")}`;
 const WEB = `sha256:${"2".padStart(64, "0")}`;
 
 type Run = { status: number | null; stderr: string; stdout: string; log: string[]; root: string };
 
-type Options = { env?: Record<string, string>; input?: string; files?: Record<string, string> };
-const run = (script: string, args: string[], { env = {}, input = "yes\nyes\n", files = {} }: Options = {}): Run => {
+// withoutCrane は、bin に crane を置かず、PATH を bin と /usr/bin:/bin に絞る（開発者の端末に入った本物の crane を拾わないため）
+type Options = { env?: Record<string, string>; input?: string; files?: Record<string, string>; withoutCrane?: boolean };
+const run = (script: string, args: string[], { env = {}, input = "yes\nyes\n", files = {}, withoutCrane = false }: Options = {}): Run => {
   const root = mkdtempSync(join(tmpdir(), "vg-deploy-"));
   mkdirSync(join(root, "scripts"));
   mkdirSync(join(root, "infra"));
   mkdirSync(join(root, "bin"));
-  copyFileSync(join(SCRIPTS, script), join(root, "scripts", script));
+  for (const name of new Set([script, "push-image.sh"])) copyFileSync(join(SCRIPTS, name), join(root, "scripts", name));
   writeFileSync(join(root, "infra", "terraform.tfvars"), 'project_id      = "vg-example-123456"\n');
   for (const [path, body] of Object.entries(files)) writeFileSync(join(root, path), body);
-  for (const name of STUBBED) symlinkSync(join(SCRIPTS, "test", "fixture", "stub.sh"), join(root, "bin", name));
+  for (const name of STUBBED.filter((n) => !(withoutCrane && n === "crane"))) symlinkSync(join(SCRIPTS, "test", "fixture", "stub.sh"), join(root, "bin", name));
   const log = join(root, "stub.log");
   writeFileSync(log, "");
+  const path = withoutCrane ? `${join(root, "bin")}:/usr/bin:/bin` : `${join(root, "bin")}:${process.env.PATH}`;
   const res = spawnSync(join(root, "scripts", script), args, {
     input,
     encoding: "utf8",
-    env: { PATH: `${join(root, "bin")}:${process.env.PATH}`, HOME: root, STUB_LOG: log, ...env },
+    env: { PATH: path, HOME: root, STUB_LOG: log, ...env },
   });
   const lines = readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => l.replaceAll(root, "<root>"));
   return { status: res.status, stderr: res.stderr, stdout: res.stdout, log: lines, root };
@@ -458,6 +460,135 @@ test("--unlock は、yes 以外なら消さず、ロックが無ければ何も�
   const changed = deploy(["--unlock"], { STUB_FS_DELETE_IF: "6" }, "yes\n");
   assert.equal(changed.status, 1);
   assert.match(changed.stderr, /変わった/);
+});
+
+test("Terraform の init・plan・apply には、借りる前の本人の token を渡し、シェルに残った GOOGLE_OAUTH_ACCESS_TOKEN は使わない", () => {
+  // スタブの terraform は、GOOGLE_OAUTH_ACCESS_TOKEN が本人の token（user-token）でなければ失敗する
+  for (const mode of [[], ["--infra-only"]]) {
+    const r = deploy(mode, { GOOGLE_OAUTH_ACCESS_TOKEN: "stale-token", STUB_ACTIVE: "old", STUB_GENERATIONS: TOKEN });
+    assert.equal(r.status, 0, `${mode} ${r.stderr}`);
+    for (const sub of ["init", "plan", "apply"]) assert.ok(has(r, `terraform -chdir=infra ${sub} `), `${mode} ${sub}`);
+    // token は引数に載せない
+    assert.ok(!r.log.some((l) => l.includes("user-token")), `${mode}`);
+  }
+});
+
+test("plan の後の確認を挟むので、apply の直前に本人の token を取り直す", () => {
+  const r = deploy([], { STUB_GENERATIONS: TOKEN });
+  assert.equal(r.status, 0, r.stderr);
+  const plan = indexOf(r, "terraform -chdir=infra plan ");
+  const apply = indexOf(r, "terraform -chdir=infra apply ");
+  const between = r.log.slice(plan + 1, apply);
+  assert.ok(between.includes("gcloud auth print-access-token"), JSON.stringify(between));
+});
+
+test("本人の token を取れない（失敗・空）なら、terraform を呼ばずに止めてロックを外す", () => {
+  for (const env of [{ STUB_USER_TOKEN_RC: "1" }, { STUB_USER_TOKEN: "" }] as Record<string, string>[]) {
+    const r = deploy([], env);
+    assert.equal(r.status, 1, JSON.stringify(env));
+    assert.match(r.stderr, /token を取れません/);
+    assert.ok(!has(r, "terraform "), JSON.stringify(env));
+    assert.ok(fsCalls(r).includes(`release ${TOKEN}`), JSON.stringify(env));
+  }
+});
+
+test("gcloud が gcloud auth login のアカウントと別の token を使う設定か、backend だけが借りる SA があれば、ロックを取らずに止める", () => {
+  const cases: [Record<string, string>, string][] = [
+    [{ CLOUDSDK_AUTH_ACCESS_TOKEN_FILE: "/tmp/t" }, "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE"],
+    [{ CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE: "/tmp/c.json" }, "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE"],
+    [{ STUB_GCLOUD_AUTH_IMPERSONATE_SERVICE_ACCOUNT: "x@example.iam.gserviceaccount.com" }, "auth/impersonate_service_account"],
+    [{ STUB_GCLOUD_AUTH_ACCESS_TOKEN_FILE: "/tmp/t" }, "auth/access_token_file"],
+    [{ STUB_GCLOUD_AUTH_CREDENTIAL_FILE_OVERRIDE: "/tmp/c.json" }, "auth/credential_file_override"],
+    [{ GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT: "x@example.iam.gserviceaccount.com" }, "GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT"],
+  ];
+  for (const mode of [[], ["--config-only"], ["--infra-only"]]) {
+    for (const [env, name] of cases) {
+      const r = deploy(mode, env);
+      assert.equal(r.status, 1, `${mode} ${name}`);
+      assert.ok(r.stderr.includes(name), r.stderr);
+      assert.deepEqual(fsCalls(r), [], `${mode} ${name}`);
+    }
+  }
+  // 設定を読めなければ、確かめられないので止める
+  const unreadable = deploy([], { STUB_GCLOUD_CONFIG_GET_RC: "1" });
+  assert.equal(unreadable.status, 1);
+  assert.match(unreadable.stderr, /gcloud の設定 auth\/impersonate_service_account を読めません/);
+  assert.deepEqual(fsCalls(unreadable), []);
+  // --unlock は Terraform を呼ばず、ロックが残ったときの復旧の手段なので止めない
+  const unlock = deploy(["--unlock"], { STUB_GCLOUD_AUTH_IMPERSONATE_SERVICE_ACCOUNT: "x@example.iam.gserviceaccount.com" }, "yes\n");
+  assert.equal(unlock.status, 0, unlock.stderr);
+  assert.ok(fsCalls(unlock).includes("show"));
+  const unlockWithFile = deploy(["--unlock"], { CLOUDSDK_AUTH_ACCESS_TOKEN_FILE: "/tmp/t" }, "yes\n");
+  assert.equal(unlockWithFile.status, 0, unlockWithFile.stderr);
+  // シェルに残った借用の環境変数は、本人の token を取るときに外すので止めない
+  const leftover = deploy([], { CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT: "x@example.iam.gserviceaccount.com", STUB_GENERATIONS: TOKEN });
+  assert.equal(leftover.status, 0, leftover.stderr);
+});
+
+test("OrbStack の Docker では、deploy.sh と build-base.sh の push を docker save と crane push で行い、docker push を使わない", () => {
+  const r = deploy([], { STUB_DOCKER_OS: "OrbStack", STUB_GENERATIONS: TOKEN });
+  assert.equal(r.status, 0, r.stderr);
+  for (const image of ["vg-capture", "vg-web"]) {
+    const ref = `asia-northeast1-docker.pkg.dev/vg-example-123456/vg/${image}:${TOKEN}`;
+    assert.ok(r.log.some((l) => l.startsWith("docker save -o ") && l.endsWith(` ${ref}`)), image);
+    assert.ok(r.log.some((l) => l.startsWith("crane push ") && l.endsWith(` ${ref}`)), image);
+  }
+  assert.ok(!has(r, "docker push"));
+  const b = run("build-base.sh", [], { env: { STUB_DOCKER_OS: "OrbStack" } });
+  assert.equal(b.status, 0, b.stderr);
+  assert.ok(has(b, "docker save -o ") && has(b, "crane push "));
+  assert.ok(!has(b, "docker push"));
+});
+
+test("push-image.sh は、OrbStack でなければ docker push だけを使い、OrbStack では crane が失敗しても一時ディレクトリを残さない", () => {
+  const ref = "asia-northeast1-docker.pkg.dev/vg-example-123456/vg/vg-web:x";
+  const plain = run("push-image.sh", [ref]);
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.ok(plain.log.includes(`docker push ${ref}`));
+  assert.ok(!has(plain, "crane ") && !has(plain, "docker save"));
+  for (const rc of ["0", "1"]) {
+    // TMPDIR をこのテストの中だけに向けるのは、ほかのテストがログの <root> の置き換えに一時ディレクトリの場所を巻き込まないため
+    const tmp = mkdtempSync(join(tmpdir(), "vg-push-tmp-"));
+    const r = run("push-image.sh", [ref], { env: { STUB_DOCKER_OS: "OrbStack", STUB_CRANE_RC: rc, TMPDIR: tmp } });
+    assert.equal(r.status, Number(rc), r.stderr);
+    assert.ok(has(r, "crane push "), rc);
+    assert.ok(r.log.some((l) => l.startsWith(`docker save -o ${tmp}/vg-push.`)), rc);
+    assert.deepEqual(readdirSync(tmp), [], rc);
+  }
+});
+
+test("OrbStack で crane が無ければ、deploy.sh はロックを取る前に、build-base.sh はビルドの前に、入れ方を出して止める", () => {
+  const env = { STUB_DOCKER_OS: "OrbStack" };
+  const check = run("push-image.sh", ["--check"], { env, withoutCrane: true });
+  assert.equal(check.status, 1);
+  assert.match(check.stderr, /brew install crane/);
+  const d = run("deploy.sh", [], { env, withoutCrane: true });
+  assert.equal(d.status, 1);
+  assert.match(d.stderr, /brew install crane/);
+  assert.deepEqual(fsCalls(d), []);
+  assert.ok(!has(d, "pnpm ") && !has(d, "docker build"));
+  const b = run("build-base.sh", [], { env, withoutCrane: true });
+  assert.equal(b.status, 1);
+  assert.match(b.stderr, /brew install crane/);
+  assert.ok(!has(b, "docker build"));
+  // --check を経ずに呼ばれても、push の前に止める
+  const push = run("push-image.sh", ["asia-northeast1-docker.pkg.dev/vg-example-123456/vg/vg-web:x"], { env, withoutCrane: true });
+  assert.equal(push.status, 1);
+  assert.match(push.stderr, /brew install crane/);
+  assert.ok(!has(push, "docker save") && !has(push, "docker push"));
+  // Docker が応答しなければ、OrbStack かを判定できないので止める
+  const down = run("deploy.sh", [], { env: { STUB_DOCKER_INFO_FAIL: "1" } });
+  assert.equal(down.status, 1);
+  assert.match(down.stderr, /Docker が応答しません/);
+  assert.deepEqual(fsCalls(down), []);
+  // OrbStack でなければ crane は要らない
+  assert.equal(run("push-image.sh", ["--check"], { withoutCrane: true }).status, 0);
+  // push しない --config-only・--infra-only は crane を確かめない（PATH を絞ると jq が無いので、ここでは --check を呼ばないことを見る）
+  for (const mode of [["--config-only"], ["--infra-only"]]) {
+    const r = deploy(mode, { STUB_DOCKER_OS: "OrbStack", STUB_ACTIVE: "old", STUB_GENERATIONS: TOKEN });
+    assert.equal(r.status, 0, `${mode} ${r.stderr}`);
+    assert.ok(!has(r, "docker info"), `${mode}`);
+  }
 });
 
 test("build-base.sh は、ベースイメージをビルドして push し、Dockerfile の ARG BASE_DIGEST に書く行を出して docker logout する", () => {
