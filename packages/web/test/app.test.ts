@@ -8,7 +8,8 @@ import { fileURLToPath } from "node:url";
 import { Timestamp } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { decisionInputSchema, type BatchReport, type DecisionError } from "@vg/shared/approvals";
-import { createApp, jsonLog, type AppDeps, type Decide, type DecideBatch, type Verify } from "../src/app.ts";
+import { cachedUsers, createApp, jsonLog, type AppDeps, type Decide, type DecideBatch, type Verify } from "../src/app.ts";
+import type { ReleasePort, ReleaseView } from "../src/deploy.ts";
 import {
   approvalViewSchema, resultViewSchema, runViewSchema, shardViewSchema, summaryViewSchema,
   type Blobs, type ResultView, type RunPage, type WebData,
@@ -208,10 +209,16 @@ const baseDocs: Docs = {
 const shapeOnlyDecide: Decide = async (_by, input) =>
   decisionInputSchema.safeParse(input).success ? Result.succeed({ auditId: "new", baseline: { kind: "none" } }) : Result.fail({ kind: "invalid_input", reason: "malformed" });
 const noBatch: DecideBatch = async () => { throw new Error("decideBatch は呼ばれない想定"); };
+const noRelease: ReleasePort = {
+  view: async () => { throw new Error("release.view は呼ばれない想定"); },
+  record: async () => { throw new Error("release.record は呼ばれない想定"); },
+};
 const noLaunch: Launcher = async () => { throw new Error("launch は呼ばれない想定"); };
 const noExecution: ExecutionState = async () => { throw new Error("executionState は呼ばれない想定"); };
 /** 判断もチェックの起動もしないテストの createApp に渡す口 */
-const noDecisions = { decide: shapeOnlyDecide, decideBatch: noBatch, launch: noLaunch, executionState: noExecution, scheme: "http" } as const satisfies Pick<AppDeps, "decide" | "decideBatch" | "launch" | "executionState" | "scheme">;
+const noDecisions = {
+  decide: shapeOnlyDecide, decideBatch: noBatch, release: noRelease, launch: noLaunch, executionState: noExecution, scheme: "http",
+} as const satisfies Pick<AppDeps, "decide" | "decideBatch" | "release" | "launch" | "executionState" | "scheme">;
 
 type Logged = Readonly<{ event: string; fields: Readonly<Record<string, unknown>> }>;
 
@@ -716,6 +723,159 @@ describe("一括承認（JSON）", () => {
     for (const body of ["{", JSON.stringify({}), JSON.stringify({ items: {} }), JSON.stringify({ items: [] }), JSON.stringify({ items: Array.from({ length: 101 }, () => ({})) })]) {
       assert.equal((await h.post(`/runs/${RUN}/decisions/batch`, body, json)).status, 400, body.slice(0, 20));
     }
+  });
+});
+
+describe("本番デプロイの判定と記録", () => {
+  const C = "c".repeat(40);
+  const emptyView: ReleaseView = { latest: undefined, invalidSha: false, sha: undefined, status: undefined, progress: [], startedAt: new Map() };
+  type Recorded = { by: unknown; siteId: string; siteName: string; body: Readonly<Record<string, unknown>> };
+  const releaseHarness = (record: ReleasePort["record"] = async () => "recorded", sites: readonly typeof site[] | null = [site, biz]) => {
+    const views: (string | undefined)[] = [];
+    const records: Recorded[] = [];
+    const release: ReleasePort = {
+      view: async (_siteId, rawSha) => (views.push(rawSha), emptyView),
+      record: async (by, siteId, siteName, body) => (records.push({ by, siteId, siteName, body }), record(by, siteId, siteName, body)),
+    };
+    return { ...harness(baseDocs, { release }, { sites }), views, records };
+  };
+  const form = (o: Record<string, string>) => new URLSearchParams({ sha: C, key: "ui-00000000-0000-0000-0000-000000000000", expectedDeploymentId: "biz_00000000-0000-0000-0000-000000000000", ...o });
+
+  test("kind: app のサイトの判定の画面を、?sha= をそのまま渡して開く", async () => {
+    const h = releaseHarness();
+    const res = await h.get(`/sites/biz/release?sha=%20${C.toUpperCase()}`);
+    assert.equal(res.status, 200);
+    assert.match(await res.text(), /リリース前チェック：本番デプロイの判定/);
+    assert.deepEqual(h.views, [` ${C.toUpperCase()}`]);
+  });
+
+  test("kind: app でないサイト、知らないサイト、サイト id の書式でないものは 404 で、判定を読まない", async () => {
+    const h = releaseHarness();
+    for (const id of ["corp", "nosuch", "Biz", "a".repeat(21)]) {
+      assert.equal((await h.get(`/sites/${id}/release`)).status, 404, id);
+      assert.equal((await h.post(`/sites/${id}/deployments`, form({}))).status, 404, id);
+    }
+    assert.deepEqual([h.views, h.records], [[], []]);
+  });
+
+  test("判定の画面に、サイト名と done の文言を出す", async () => {
+    const body = await (await releaseHarness().get("/sites/biz/release?done=recorded")).text();
+    assert.match(body, /サイト：業務システム/);
+    assert.match(body, /data-notice="recorded">本番デプロイを記録しました/);
+  });
+
+  test("設定を読めなければ、判定の画面はサイト id で出し、記録は 503 で受け付けない", async () => {
+    const h = releaseHarness(undefined, null);
+    const got = await h.get("/sites/biz/release");
+    assert.equal(got.status, 200);
+    assert.match(await got.text(), /サイト：biz/);
+    const res = await h.post("/sites/biz/deployments", form({}));
+    assert.equal(res.status, 503);
+    assert.deepEqual(h.records, []);
+  });
+
+  test("記録は IAP の利用者とサイト名で呼び、303 で正規化した SHA と done を付けて判定の画面へ戻す", async () => {
+    const h = releaseHarness();
+    const res = await h.post("/sites/biz/deployments", form({ sha: ` ${C.toUpperCase()} `, recordedAt: "2000-01-01T00:00:00Z" }));
+    assert.equal(res.status, 303);
+    assert.equal(res.headers.get("location"), `/sites/biz/release?sha=${C}&done=recorded`);
+    assert.deepEqual(h.records.map((r) => [r.by, r.siteId, r.siteName]), [[{ sub: "s", email: "dev@example.com" }, "biz", "業務システム"]]);
+  });
+
+  test("導入時のフォームと、invalid_sha・malformed の戻り先には SHA を付けない", async () => {
+    const initial = releaseHarness(async () => "recorded_initial");
+    assert.equal((await initial.post("/sites/biz/deployments", form({ expectedDeploymentId: "" }))).headers.get("location"), "/sites/biz/release?done=recorded_initial");
+    for (const done of ["invalid_sha", "malformed"] as const) {
+      const h = releaseHarness(async () => done);
+      assert.equal((await h.post("/sites/biz/deployments", form({}))).headers.get("location"), `/sites/biz/release?done=${done}`, done);
+    }
+  });
+
+  test("記録の処理が例外になれば unknown で戻し、deployment_failed を出す", async () => {
+    const h = releaseHarness(async () => { throw new Error("deadline exceeded"); });
+    const res = await h.post("/sites/biz/deployments", form({}));
+    assert.equal(res.headers.get("location"), `/sites/biz/release?sha=${C}&key=ui-00000000-0000-0000-0000-000000000000&done=unknown`);
+    assert.deepEqual(h.logs.find((l) => l.event === "deployment_failed")?.fields, { severity: "ERROR", siteId: "biz", message: "deadline exceeded" });
+  });
+
+  test("unknown で戻った画面だけが、送ったキーを引き継いで記録のフォームに持たせ、書式の違うキーは使わない", async () => {
+    const latestView: ReleaseView = {
+      ...emptyView,
+      latest: { id: "biz_x", doc: { auditId: "a", auditPending: false, siteId: "biz", sha: C, recordedAt: T1, recordedBy: { sub: "u", email: "dev@example.com" } } },
+      sha: C,
+      status: { deploymentId: "biz_x", blockers: [] },
+    };
+    const h = harness(baseDocs, { release: { ...noRelease, view: async () => latestView } }, { sites: [site, biz] });
+    const kept = await (await h.get(`/sites/biz/release?sha=${C}&key=ui-00000000-0000-0000-0000-000000000000&done=unknown`)).text();
+    assert.match(kept, /name="key" value="ui-00000000-0000-0000-0000-000000000000"/);
+    assert.match(kept, /記録できたか分からなかった操作の続きです/);
+    const fresh = await (await h.get(`/sites/biz/release?sha=${C}&key=ui-x&done=unknown`)).text();
+    assert.doesNotMatch(fresh, /value="ui-x"/);
+    assert.match(fresh, /name="key" value="ui-[0-9a-f-]{36}"/);
+    const reopened = await (await h.get(`/sites/biz/release?sha=${C}&key=ui-00000000-0000-0000-0000-000000000000`)).text();
+    assert.doesNotMatch(reopened, /value="ui-00000000-0000-0000-0000-000000000000"/);
+  });
+
+  test("unknown で戻っても、そのキーの記録が既にあれば、それが最新で版が画面と同じときだけキーを引き継ぎ、引き継がないときは記録済みと伝える", async () => {
+    const K = "ui-00000000-0000-0000-0000-000000000000";
+    const mine = { id: "biz_00000000-0000-0000-0000-000000000000", doc: { auditId: "a", auditPending: false, siteId: "biz", sha: C, recordedAt: T1, recordedBy: { sub: "u", email: "dev@example.com" } } };
+    const committed: ReleaseView = { ...emptyView, latest: mine, sha: C, status: { deploymentId: mine.id, blockers: [] }, keyRecorded: true };
+    const keys: (string | undefined)[] = [];
+    const open = async (v: ReleaseView, query: string) => {
+      const h = harness(baseDocs, { release: { ...noRelease, view: async (_siteId, _sha, key) => (keys.push(key), v) } }, { sites: [site, biz] });
+      return (await h.get(`/sites/biz/release?${query}`)).text();
+    };
+    // 最新が自分の記録で版も同じ: 押し直しは二度押しになるだけなので引き継ぐ
+    const same = await open(committed, `sha=${C}&key=${K}&done=unknown`);
+    assert.match(same, new RegExp(`name="key" value="${K}"`));
+    assert.match(same, /記録できたか分からなかった操作の続きです/);
+    assert.match(same, /data-notice="unknown"/);
+    assert.deepEqual(keys, [K]);
+    // 導入時のフォームから戻り、既定の版が記録の版と違う
+    const otherSha = await open({ ...committed, latest: { ...mine, doc: { ...mine.doc, initial: true } }, sha: "d".repeat(40) }, `key=${K}&done=unknown`);
+    // 古い URL を後日開き、自分の記録の後に別の人が記録している
+    const superseded = await open({ ...committed, latest: { ...mine, id: "biz_x" } }, `sha=${C}&key=${K}&done=unknown`);
+    for (const text of [otherSha, superseded]) {
+      assert.doesNotMatch(text, new RegExp(`value="${K}"`));
+      assert.match(text, /name="key" value="ui-[0-9a-f-]{36}"/);
+      assert.doesNotMatch(text, /記録できたか分からなかった操作の続きです/);
+      assert.match(text, /data-notice="unknown_recorded">記録できたか確かめられなかった操作は、記録できていました。押し直さないでください/);
+      assert.doesNotMatch(text, /自分の記録が無ければこの画面のまま押し直してください/);
+    }
+    // そのキーの記録がまだ無ければ、最新が別の人の記録でも引き継ぐ
+    assert.match(await open({ ...committed, latest: { ...mine, id: "biz_x" }, keyRecorded: false }, `sha=${C}&key=${K}&done=unknown`), new RegExp(`name="key" value="${K}"`));
+    // done=unknown でなければ、キーの記録を読みにいかない
+    keys.length = 0;
+    await open(committed, `sha=${C}&key=${K}`);
+    assert.deepEqual(keys, [undefined]);
+  });
+
+  test("画面自身の origin でない記録の要求は 403 で、記録を呼ばない", async () => {
+    const h = releaseHarness();
+    assert.equal((await h.post("/sites/biz/deployments", form({}), { origin: "https://evil.example" })).status, 403);
+    assert.deepEqual(h.records, []);
+  });
+});
+
+describe("cachedUsers", () => {
+  test("成功した対応表を 60 秒覚え、失敗は覚えずにそのまま投げる", async () => {
+    let t = 0;
+    let loads = 0;
+    let fail = true;
+    const get = cachedUsers(async () => {
+      loads++;
+      if (fail) throw new Error("config down");
+      return { "dev@example.com": "u1" };
+    }, () => t);
+    await assert.rejects(get());
+    fail = false;
+    assert.deepEqual(await get(), { "dev@example.com": "u1" });
+    t = 59_999;
+    await get();
+    assert.equal(loads, 2);
+    t = 60_000;
+    await get();
+    assert.equal(loads, 3);
   });
 });
 

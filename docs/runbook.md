@@ -560,8 +560,8 @@ gcloud scheduler jobs describe $J --location=asia-northeast1 --project=vg-exampl
 | vg: shard_failed | 撮影ジョブが落ちたか、出力を取り込めなかったシャードがある（finalize が出す。`busy`・`sitemap_failed`・`version_changed` では出さない） | 結果画面とそのシャードの取り込みのログ |
 | vg: lock_check_failed | ロックの持ち主の Workflows の実行の状態を確かめられなかった。check-daily では後始末をしなかった run（`runId` 付き）、prepare では拒否した要求、finalize では撮らなかったシャード（`shard` 付き）。手動の unlock はこの event を出さず、`unlock_skipped` を出す | `reason` を、下の「unlock の結果を読む」の `unknown` と同じく読む。prepare・finalize のものは、時間をおいて撮り直す（`ops-` のキー）か、続くなら Workflows API の障害を疑う |
 | vg: daily_overdue | 今日の毎日の見守りが揃っていない | その日の `vg-run` の実行と、下の「`vg-run` の失敗を見る」。実行が「デプロイ中です」で拒まれていれば、外れ損ねたデプロイのロックなので、デプロイ担当に「ロックを外す」を頼み、外れた後に、計画 9 章の撮り直し（`kind: daily`、`ops-` のキー）で撮り直します |
-| vg: mattermost_post_failed | Mattermost への投稿に失敗した（`vg-ops`。P6 からは迂回の記録を投稿する `vg-web` も）。`post` が `summary`（集計）のものは、1 時間後から完了確認が 3 回まで送り直す（`vg-check-daily` を止めている間は、手で起動した完了確認だけが送り直す）。`stopped`・`rejected` などは送り直さない（止まった run は `run_failed` でも届き、拒否は画面に出る） | Mattermost の状態と `VG_MATTERMOST_*`（3 章）。`error` に理由。`error` が「集計の文書を読めません」で始まるときは Mattermost ではなく、`runSummaries/<runId>` と `runs/<runId>/shards` の形か、`runs/<runId>/results` の問い合わせを疑う（この失敗も送り直しの回数に数えられ、3 回で諦める） |
-| vg: dm_unresolved | 本人あての DM を送れず、通知チャンネルに宛先を書いて送った（`vg-ops`。Mattermost のクライアントは `vg-web` と共有なので、P6 で `vg-web` が DM を送るようになれば `vg-web` からも出る） | `reason` が `not_found` なら `config/mattermost-users.yaml` にその人が無い（3 章「本人あての DM の宛先」）。`lookup_error` なら Mattermost の状態と、ボットのトークンの版（無効だと 401 になる）と、設定の世代（`sites/active`）を読めるか。`dm_failed` なら Mattermost の状態と、対応表の ID が古くないか。メールに本文に書けない文字があると、宛先は「表示できない宛先」と出る（値はログにも出さない） |
+| vg: mattermost_post_failed | Mattermost への投稿に失敗した（`vg-ops` と、迂回の記録と記録の後の DM を投稿する `vg-web`）。`post` が `summary`（集計）と `bypass`（迂回の記録。`deploymentId` 付き）のものは、1 時間後から完了確認が 3 回まで送り直す（`vg-check-daily` を止めている間は、手で起動した完了確認だけが送り直す）。`deploy_recorded`（記録した本人あて）と `before_invalidated`（使えなくなった「前」を撮った人あて）は vg-web が出し、送り直さない。`stopped`・`rejected` などは送り直さない（止まった run は `run_failed` でも届き、拒否は画面に出る） | Mattermost の状態と `VG_MATTERMOST_*`（3 章）。`error` に理由。`error` が「集計の文書を読めません」で始まるときは Mattermost ではなく、`runSummaries/<runId>` と `runs/<runId>/shards` の形か、`runs/<runId>/results` の問い合わせを疑う（この失敗も送り直しの回数に数えられ、3 回で諦める） |
+| vg: dm_unresolved | 本人あての DM を送れず、通知チャンネルに宛先を書いて送った（`vg-ops` と、「本番に出した」の記録の後に DM を送る `vg-web`） | `reason` が `not_found` なら `config/mattermost-users.yaml` にその人が無い（3 章「本人あての DM の宛先」）。`lookup_error` なら Mattermost の状態と、ボットのトークンの版（無効だと 401 になる）と、設定の世代（`sites/active`）を読めるか。`dm_failed` なら Mattermost の状態と、対応表の ID が古くないか。メールに本文に書けない文字があると、宛先は「表示できない宛先」と出る（値はログにも出さない） |
 | vg: sitemap_failed_repeated | 同じサイトのサイトマップの取得の失敗が、毎日の見守りで 3 日続いた（`siteId`） | サイトマップの URL（`pages.sitemap`。リダイレクトは追わない）と WAF。完了確認は 1 日 2 回（5:00・17:00）動くので、直るまで 1 日 2 通届きます |
 | vg: login_failed_repeated | 同じサイト・ロールで、全ページが「ログインの失敗」の毎日の見守りが 3 日続いた（`siteId`、`roleId`） | 撮影用アカウントのパスワード（期限切れなど。「サイトのシークレット（ロールのログインと Basic 認証）」）と、シークレットの `vg-origin`。直るまで 1 日 2 通届きます |
 | vg: baseline_unreadable | 基準画像の文書（`baselines/<baselineKey>`）が読み取りのスキーマに合わず、撮るページの一覧から飛ばした（`baselineKey`）。そのページは後ろに回り、`maxPages` を超えるサイトでは撮られなくなりうる（見つからなくなったページにもならない） | Firestore のコンソールで `baselines/<baselineKey>` の形を見る。複数の文書に出ていれば、コードの版のずれ（読み取りのスキーマの変更）を疑う。1 件だけなら issue にする（文書 ID にはサイト id が入るので、issue には書かない） |
@@ -640,7 +640,7 @@ gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-1234
 |---|---|
 | `mode_failed` | モードが例外で落ちた（`mode` と `error` に理由）。prepare・finalize なら Workflows は後始末に回る |
 | `cleanup_failed` | run の後始末（撮影ジョブの取り消しとロックの解放）が失敗した。unlock を押し直す |
-| `notify_resend_error` | 通知の送り直しで、run か集計の記録を読めなかった。直すまで完了確認のたびに出る |
+| `notify_resend_error` | 通知の送り直しで、run か集計の記録（`runId`）、または迂回のデプロイ記録（`deploymentId`。`*` は `deployments` の問い合わせそのものの失敗）を読めなかった。送れた後に送った印を書けなかったときも出る（次の完了確認でもう一度投稿される）。直すまで完了確認のたびに出る |
 | `check_daily_step_failed` | 毎朝の完了確認の手順の 1 つが失敗した（`step` の番号と `error`）。番号は計画 2.4 の手順と同じで、1 は止まった run の後始末、2 は通知の送り直し、3 は今日の結果の揃い、4 は 3 日続きの失敗、5 は監査ログの出し直し（5 は同じ時刻の `audit_resend_failed` を見る） |
 | `audit_resend_failed` | 監査ログの出し直しで、1 件を出せなかった（`collection`、`docId`、`error` は理由のコード。`query_failed` では `docId` が `*` で、`detail` に例外の文）。印（`auditPending`）は残り、次の完了確認でもう一度試す。対処は下の「監査ログの出し直しの失敗」 |
 
@@ -675,7 +675,7 @@ issue に残すのは、コレクションと理由のコードと `audit_resend
 
 #### vg-web のログの event
 
-アラートを持つ vg-web の event（`web_error`・`decision_failed`・`baseline_orphans_exhausted`・`iap_keys_fetch_failed`・`iap_rejected`）は、上の「アラートの表」にあります。次の event は独自のアラートを持ちません。どれも 1 画面の一部が欠けるだけか、外から起こせるか、次の完了確認が直すものです。利用者からの問い合わせを受けたら、vg-web のログを `jsonPayload.event="<event>"` で探します。`audit_emit_failed` は、画面で承認・差し戻し・確認不要を記録したとき（vg-web が `decide` を呼んだとき）に出ます。
+アラートを持つ vg-web の event（`web_error`・`decision_failed`・`baseline_orphans_exhausted`・`iap_keys_fetch_failed`・`iap_rejected`）は、上の「アラートの表」にあります。次の event は独自のアラートを持ちません。どれも 1 画面の一部が欠けるだけか、外から起こせるか、次の完了確認が直すか、押した人の画面に失敗が出るものです（`deployment_failed` は画面に「記録できたか確かめられませんでした」と出て、判定に使う文書の崩れは画面を開いたときの `web_error` のアラートでも届きます。「前」の DM が欠けても、その「前」で「後」を押すと拒否されて気づけます）。利用者からの問い合わせを受けたら、vg-web のログを `jsonPayload.event="<event>"` で探します。`audit_emit_failed` は、画面で承認・差し戻し・確認不要を記録したとき（vg-web が `decide` を呼んだとき）に出ます。`audit_emit_failed`・`deployment_failed`・`before_unreadable`・`before_lookup_failed`・`post_commit_timeout`・`bypass_mark_failed` は「本番に出した」を記録したときに出ます。
 
 | event | 意味 | 最初に見るもの |
 |---|---|---|
@@ -686,7 +686,12 @@ issue に残すのは、コレクションと理由のコードと `audit_resend
 | `web_result_list_failed`（WARNING） | 比較の画面で、前後の移動に使う run の結果の一覧を読めなかった（`runId`、`message`）。画面は「前後の結果を読めませんでした」と出し、判断はできる | `message` が Firestore の一時的な失敗なら、開き直してもらう。続くなら、その run の結果の文書の形を疑う |
 | `web_before_unreadable`（WARNING） | 更新前後チェックの比較の画面で、「前」の run の文書を読めず、「前」の画像なしで出した（`beforeRunId`、`message`） | 「前」の run が消えていないか、文書の形が崩れていないか |
 | `origin_rejected`（WARNING） | 状態を変える要求の `Origin` が画面自身の origin（`https://<Host>`）と違ったので 403 にした（`origin`、`host`、`path`） | 利用者が「この操作は受け付けられません」と言うときは、`host` が開いた run.app の URL か、`origin` が `null` でないかを見る。外のサイトが利用者のブラウザから送らせても出るので、アラートにはしない |
-| `audit_emit_failed`（WARNING） | 承認は記録できたが、直後の監査ログの 1 行を出せなかったか、出した後に印（`auditPending`）を外せなかった（`auditId` 付き）。印が残る（出した後なら、出し直しで同じ承認がもう 1 行出る） | 対処は要らない。次の完了確認が `reemitted: true` 付きで出し直す（`vg-check-daily` を止めている間は、手で起動した完了確認だけ）。同じ日に何件も出ていれば、`error` で切り分ける。`schema_mismatch`・`audit_id_mismatch` なら、書いた文書が読み取りのスキーマに合わないコードの不具合。それ以外なら Firestore の一時的な障害か stdout への書き出し（その間の承認は `reemitted` の行だけで監査ログに入る） |
+| `audit_emit_failed`（WARNING） | 承認（`auditId` 付き）かデプロイ記録（`deploymentId` 付き）は記録できたが、直後の監査ログの 1 行を出せなかったか、出した後に印（`auditPending`）を外せなかった。デプロイ記録で、記録を読み直せなかったとき（`error` が読み取りの失敗か `schema_mismatch`）は、使えなくなった「前」の DM も送られない（記録の時刻を読めないため）。印が残る（出した後なら、出し直しで同じ承認がもう 1 行出る） | 対処は要らない。次の完了確認が `reemitted: true` 付きで出し直す（`vg-check-daily` を止めている間は、手で起動した完了確認だけ）。同じ日に何件も出ていれば、`error` で切り分ける。`schema_mismatch`・`audit_id_mismatch` なら、書いた文書が読み取りのスキーマに合わないコードの不具合。それ以外なら Firestore の一時的な障害か stdout への書き出し（その間の承認は `reemitted` の行だけで監査ログに入る） |
+| `deployment_failed`（ERROR） | 「本番に出した」の記録の途中で例外になった（`siteId`、`message`）。画面には「記録できたか確かめられませんでした」と出る | 記録できたかは、判定の画面 `/sites/<siteId>/release` の最新のデプロイ記録で確かめる。`message` が Firestore の一時的な失敗なら、押し直してもらう（記録できたか分からないときに戻る画面は同じ冪等キーを引き継ぐので、1 本目が記録されていても押し直しは 1 件にまとまる。1 本目が記録されていても、それが最新の記録でないか版が画面と違うときは、キーを引き継がずに「記録できていました」と出る。画面を開き直すとキーが変わり、記録済みかを画面で見分けられないので、押し直しは記録できたか分からなかった直後の画面で行う）。`message` が zod の検証エラー（`runs`・`runSummaries`・`approvals`・`deploymentGuards` の欄の名前が出る）なら、判定に使う文書の形が崩れていて、直すまで判定の画面も記録も止まる（崩れた文書を外して「大丈夫」に倒さないため）。`web_error` に同じ文書の崩れが出ていれば同じ原因。「が指す deployments/」を含むなら `deploymentGuards/<siteId>` が指す記録が無く、手で消されたものを疑う。「が別のサイトの記録」を含むなら `deploymentGuards/<siteId>` の `latestDeploymentId` が他のサイトの記録を指していて、手での書き換えを疑う（押し直しても直らない） |
+| `before_unreadable`（WARNING） | 記録の後に、使えなくなった「前」を探したとき、読めない「前」の run を飛ばした（`runId`）。その「前」を撮った人に DM は届いていない | `runs/<runId>` の形。DM は送り直さない（その「前」で「後」を押すと拒否されて気づける） |
+| `before_lookup_failed`（WARNING） | 記録の後に、使えなくなった「前」を探す問い合わせが失敗した（`deploymentId`、`error`）。「前」を撮った人に DM は届いていない | `error` が `FAILED_PRECONDITION` ならインデックス（`runs` の `kind` + `siteIds` + `env` + `startedAt`）の不足。DM は送り直さない |
+| `post_commit_timeout`（WARNING） | 記録の後の監査ログ・投稿・DM が 120 秒で終わらず、打ち切って応答した（`deploymentId`） | Mattermost の応答の遅さ。迂回の投稿と監査ログは印が残っていれば完了確認が送り直す。本人あてと「前」の DM は送り直さない |
+| `bypass_mark_failed`（WARNING） | 迂回の投稿は送れたが、送った印（`notifyPending`）を外せなかった（`deploymentId`） | 対処は要らない。1 時間後からの完了確認が同じ投稿をもう一度送る（完了確認の送り直しで同じことが起きたときは `notify_resend_error` になる） |
 
 #### 承認したのに基準が変わらない
 

@@ -91,7 +91,8 @@ export async function logIn(
     return e instanceof errors.TimeoutError ? "login_timeout" : "login_page_failed";
   } finally {
     gate.closeLogin();
-    // 上限を付けるのは、ページの JS が同じ origin のリダイレクトへ移っている最中だと、close が返らないことがあるため（#388）
+    // 上限を外さないのは、close が返らない Chromium の不具合（#388。起動引数で止めている）の上流の修正が一度取り消されており、版を上げたときに
+    // 返らなくなっても止めないため
     await within(page.close(), PAGE_CLOSE_LIMIT_MS).catch(() => {});
   }
 }

@@ -449,6 +449,10 @@ describe("resultPage", () => {
   });
 });
 
+test("app.js は done と一緒に、引き継いだ冪等キー（key）も URL から外す", () => {
+  assert.ok(APP_JS.includes(`here.searchParams.delete("key")`));
+});
+
 test("app.js は DOM に HTML として解釈させる書き方を使わない", () => {
   for (const api of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "DOMParser", "createContextualFragment", "setHTMLUnsafe", "setHTML", "parseHTMLUnsafe", "srcdoc"]) {
     assert.ok(!APP_JS.includes(api), api);
@@ -575,6 +579,12 @@ describe("判断のフォームと一括承認", () => {
     for (const run of [{ kind: "daily", state: "finalized", env: "prod", shards: ["corp_prod"] }, { kind: "release-before", state: "finalized" }, { kind: "release-after", state: "active" }, { kind: "release-after", state: "rejected" }, { kind: "release-after", state: "finalized", siteIds: ["corp", "biz"], shards: ["corp_stg", "biz_stg"] }]) {
       assert.ok(!hasForm(await at(run)), JSON.stringify(run));
     }
+  });
+
+  test("リリース前チェックの「後」の実行全体の確認不要のフォームの前にだけ、差し戻した変化が直ったときの理由の例（C で修正済み）を出す", async () => {
+    const at = (kind: string) => render(runPage({ now: T1.toMillis(), page: page({ run: { kind, env: "stg", shards: ["corp_stg"], state: "notified" }, summary: null }), results: [], approvals: [], sites: [site] }));
+    assert.match(await at("release-after"), /<p class="note">例：C（直した版）のチェックで直ったことを確かめたので、C で修正済み<\/p>\n<form[^>]*aria-labelledby="h-run"/);
+    assert.doesNotMatch(await at("update-after"), /C で修正済み/);
   });
 
   test("見た目のフォームの前に、承認で基準の画像に起きることを run の種類・環境・status で出す", async () => {
@@ -721,5 +731,14 @@ describe("比較の画面の上部と前後の移動", () => {
     const out = await compare(rid("corp", "c000000000000003"));
     assert.match(out, /<h2 id="h-health">注意ありの判断<\/h2><p>まだ判断されていません<\/p>/);
     assert.doesNotMatch(out, /判断の記録/);
+  });
+});
+
+describe("トップの本番デプロイの判定の節", () => {
+  test("kind: app のサイトだけを、判定の画面へのリンクで並べる。app のサイトが無いか設定を読めなければ節を出さない", async () => {
+    const out = await render(topPage({ sites: [site, biz], statuses: [], recent: [] }));
+    assert.match(out, /<h2>本番デプロイの判定<\/h2>\n<ul class="sites"><li><a href="\/sites\/biz\/release">業務システム<\/a><\/li><\/ul>/);
+    assert.doesNotMatch(out, /\/sites\/corp\/release/);
+    for (const sites of [[site], undefined]) assert.doesNotMatch(await render(topPage({ sites, statuses: [], recent: [] })), /本番デプロイの判定/);
   });
 });
