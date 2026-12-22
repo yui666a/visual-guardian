@@ -114,7 +114,7 @@ test("vg-web の template に scaling のブロックを書かない（0 は API
   assert.doesNotMatch(block(tf("run.tf"), 'resource "google_cloud_run_v2_service" "web"'), /^\s*scaling\s*\{/m);
 });
 
-test("独自ドメインのマッピングは web_domain があるときだけ置き、vg-web を名前で指し、Terraform からは消さない", () => {
+test("独自ドメインのマッピングは web_domain があるときだけ置き、vg-web を名前で指し、Terraform からは消さず、手で作ったものを import しても置き換えにならない", () => {
   const mapping = block(tf("run.tf"), 'resource "google_cloud_run_domain_mapping" "web"');
   assert.match(mapping, /^\s*count\s*=\s*var\.web_domain == null \? 0 : 1$/m);
   assert.match(mapping, /^\s*name\s*=\s*var\.web_domain$/m);
@@ -123,6 +123,7 @@ test("独自ドメインのマッピングは web_domain があるときだけ�
   assert.match(mapping, /metadata \{\s*namespace\s*=\s*var\.project_id\s*\}/);
   assert.match(mapping, /spec \{\s*route_name\s*=\s*google_cloud_run_v2_service\.web\.name\s*\}/);
   assert.doesNotMatch(mapping, /force_override/);
+  assert.match(mapping, /lifecycle \{\s*ignore_changes\s*=\s*\[spec\[0\]\.certificate_mode\]\s*\}/, "手で作ったマッピングを import しても置き換えにならない");
   assert.equal([...allTf().matchAll(/resource "google_cloud_run_domain_mapping"/g)].length, 1);
 });
 
