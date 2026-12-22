@@ -150,6 +150,7 @@ for (const form of forms) {
       return;
     }
     sending = true;
+    syncDraftGuard();
     const all = {};
     for (const f of forms) {
       const c = textOf(f);
@@ -166,8 +167,25 @@ for (const form of forms) {
 // 前後の結果への移動は go の 1 か所で扱う。送信中に移ると、送った判断の結果（古くなった・期限切れの文）が出ないまま遷移で打ち切られる
 const navStatus = document.querySelector("[data-nav-status]");
 let leaving = false;
-const dirty = () => false;
-const syncDraftGuard = () => {};
+/** 書きかけ。送信中と移ると決めた後は、その遷移で確認を出さないために偽にする */
+const dirty = () => !sending && !leaving && forms.some((f) => (textOf(f)?.value ?? "") !== "");
+// 一括承認の holdPage と分けるのは、一括承認の終わりで外したときに書きかけの確認まで外さないため
+const holdDraft = (e) => {
+  if (!dirty()) return;
+  e.preventDefault();
+  e.returnValue = true;
+};
+// 常に付けたまま中で判断せず、書きかけがあるあいだだけ付ける。web.dev の bfcache の記事が、beforeunload は条件付きで付けるよう勧めているため
+let guarded = false;
+const syncDraftGuard = () => {
+  const want = dirty();
+  if (want === guarded) return;
+  guarded = want;
+  if (want) addEventListener("beforeunload", holdDraft);
+  else removeEventListener("beforeunload", holdDraft);
+};
+for (const f of forms) textOf(f)?.addEventListener("input", syncDraftGuard);
+syncDraftGuard();
 const go = (link) => {
   if (sending) {
     if (navStatus !== null) {
@@ -285,6 +303,7 @@ if (batch instanceof HTMLElement && start instanceof HTMLButtonElement && status
     } finally {
       removeEventListener("beforeunload", holdPage);
       sending = false;
+      syncDraftGuard();
     }
   });
 }

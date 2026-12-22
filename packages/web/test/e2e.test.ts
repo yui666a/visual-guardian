@@ -655,3 +655,130 @@ emulatorTest("判断の送信中は → でも前・次・一覧へ戻るのリ�
     assert.deepEqual((await approvalsOf(db)).map((d) => [d.get("resultId"), d.get("decision")]), [[id, "reject"]]);
   }, { seed: approvalSeed([NEW_URL]), objects: approvalObjects([NEW_URL]) });
 });
+
+// ---- 書きかけのコメント ----
+
+/** confirm と beforeunload の確認を数え、answers の順に受け入れる（true）か断る（false） */
+function dialogs(page: Page, answers: boolean[]) {
+  const seen: string[] = [];
+  page.on("dialog", (d) => {
+    seen.push(d.type());
+    void (answers.shift() === true ? d.accept() : d.dismiss());
+  });
+  return seen;
+}
+
+emulatorTest("書きかけがあると、移動のリンクと → で確認が出て、断ると移らず、受け入れると確認は 1 回だけで移る", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    const seen = dialogs(page, [false, false, true]);
+    await page.goto(resultUrl(base, ORDER[0]));
+    await visualForm(page).getByRole("textbox").fill("見た目の書きかけ");
+    await page.locator("h1").click();
+    await page.locator('[data-nav="next"]').click({ modifiers: ["ControlOrMeta"] });
+    await stays(page, ORDER[0]);
+    assert.deepEqual(seen, [], "新しいタブに開くクリックでは確認を出さない");
+    await page.keyboard.press("ArrowRight");
+    await stays(page, ORDER[0]);
+    await page.locator('[data-nav="next"]').click();
+    await stays(page, ORDER[0]);
+    await page.keyboard.press("ArrowRight");
+    await page.waitForURL(atResult(ORDER[1]));
+    assert.deepEqual(seen, ["confirm", "confirm", "confirm"], "移ると決めた後に beforeunload の確認を重ねない");
+  });
+});
+
+emulatorTest("移ると決めた後に遷移が確定しなくても、bfcache から戻った（pageshow）後は送信中の文を消し、書きかけの確認（confirm と beforeunload）をまた出す", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    // Playwright の Chromium は bfcache を切って起動するので goBack は使えない。204 で遷移を確定させず、今の文書のまま pageshow を送る
+    await page.route(`**/results/${ORDER[1]}`, (route) => route.fulfill({ status: 204 }));
+    const seen = dialogs(page, [true, false, false]);
+    await page.goto(resultUrl(base, ORDER[0]));
+    await visualForm(page).getByRole("textbox").fill("見た目の書きかけ");
+    await page.locator("h1").click();
+    await page.keyboard.press("ArrowRight");
+    await stays(page, ORDER[0]);
+    // 送信中に押して出た文が残った状態から戻ったことにする
+    await page.evaluate(() => {
+      document.querySelector("[data-nav-status]")!.textContent = "送信中です。結果が出てから移ってください";
+      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    });
+    assert.equal(await page.locator("[data-nav-status]").textContent(), "");
+    await page.keyboard.press("ArrowRight");
+    await stays(page, ORDER[0]);
+    // locator.click は 204 で止めた遷移の確定を待ち続けるので、DOM の click で押す
+    await Promise.all([page.waitForEvent("dialog"), page.evaluate(() => (document.querySelector("header a") as HTMLAnchorElement).click())]);
+    await stays(page, ORDER[0]);
+    assert.deepEqual(seen, ["confirm", "confirm", "beforeunload"]);
+  });
+});
+
+emulatorTest("送った後に戻した書きかけのある画面で、ほかのリンクで離れようとすると beforeunload の確認が出る", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    const seen = dialogs(page, [false]);
+    const url = resultUrl(base, ORDER[0]);
+    await page.goto(url);
+    await page.evaluate((id) => sessionStorage.setItem("vg-drafts", JSON.stringify({ [`${location.pathname.replace(/\/results\/.*$/, "")}/decisions|visual|${id}`]: "戻した書きかけ" })), ORDER[0]);
+    await page.goto(`${url}?done=stale_latest`);
+    assert.equal(await visualForm(page).getByRole("textbox").inputValue(), "戻した書きかけ");
+    // beforeunload の確認は、利用者が操作した後のページでだけ出る
+    await page.locator("h1").click();
+    await Promise.all([page.waitForEvent("dialog"), page.locator("header a").click({ noWaitAfter: true })]);
+    await stays(page, ORDER[0]);
+    assert.deepEqual(seen, ["beforeunload"]);
+  });
+});
+
+emulatorTest("コメントを書いた画面で、ほかのリンクで離れようとすると beforeunload の確認が 1 回出て、断ると移らない", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    const seen = dialogs(page, [false]);
+    await page.goto(resultUrl(base, ORDER[0]));
+    await visualForm(page).getByRole("textbox").fill("見た目の書きかけ");
+    await page.locator("h1").click();
+    await Promise.all([page.waitForEvent("dialog"), page.locator("header a").click({ noWaitAfter: true })]);
+    await stays(page, ORDER[0]);
+    assert.deepEqual(seen, ["beforeunload"]);
+  });
+});
+
+const UA_RUN = "ui-corp-update-after-1";
+const uaSeed = async (db: Firestore): Promise<void> => {
+  const docs: Record<string, Record<string, unknown>> = {
+    [`runs/${UA_RUN}`]: runDoc({ kind: "update-after" }),
+    [`runSummaries/${UA_RUN}`]: summaryDoc({ needsDecision: { visual: [CHANGED], health: [], unconfirmed: [] } }),
+    [`runs/${UA_RUN}/shards/corp_prod`]: shardDoc(),
+    [`runs/${UA_RUN}/results/${CHANGED}`]: resultDoc({ status: "changed", url: "https://www.example.com/changed", images: { shot: "public/runs/r/e/shot.png" } }),
+  };
+  for (const [path, data] of Object.entries(docs)) await db.doc(path).set(data);
+};
+
+emulatorTest("チェック結果の画面の「実行全体の確認不要」の書きかけも、一括承認の送信中に書いたものを含めて、離れるときに確認が出る。修飾キー付きのクリックでは出ない", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    const seen = dialogs(page, [false]);
+    let release = () => {};
+    const held = new Promise<void>((r) => { release = r; });
+    await page.route("**/decisions/batch", async (route) => {
+      await held;
+      await route.fulfill({ status: 500 });
+    });
+    await page.goto(`${base}/runs/${UA_RUN}`);
+    await page.locator("input[data-pick]").first().check();
+    await page.locator("[data-batch-start]").click();
+    // 一括承認の送信中（sending）に書くと、書きかけの判定は偽になり確認を外す。終わった後に付け直すかを見る
+    await page.locator('form[aria-labelledby="h-run"] textarea').fill("更新に合わせて変えた");
+    release();
+    await page.locator("[data-batch-status]").filter({ hasText: "途中で止まりました" }).waitFor();
+    await page.locator("header a").click({ modifiers: ["ControlOrMeta"] });
+    await page.waitForTimeout(300);
+    assert.deepEqual(seen, [], "新しいタブに開くクリックでは確認を出さない");
+    await page.locator("h1").click();
+    await Promise.all([page.waitForEvent("dialog"), page.locator("header a").click({ noWaitAfter: true })]);
+    await page.waitForTimeout(300);
+    assert.deepEqual(seen, ["beforeunload"]);
+    assert.match(page.url(), new RegExp(`/runs/${UA_RUN}$`));
+  }, { seed: uaSeed });
+});
