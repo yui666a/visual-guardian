@@ -326,6 +326,48 @@ emulatorTest("check-daily は、auditPending の承認とデプロイ記録を�
   assert.equal((await db.doc("deployments/corp_uuid").get()).get("auditPending"), false);
 });
 
+const bypassDoc = (over: Readonly<Record<string, unknown>> = {}) => ({
+  auditId: "d1", auditPending: false, notifyPending: true, siteId: "corp", sha: "a".repeat(40),
+  recordedAt: Timestamp.fromDate(new Date("2026-12-07T04:00:00Z")), recordedBy: { sub: "u", email: "dev@example.com" }, bypassReason: "障害の修正", ...over,
+});
+
+emulatorTest("check-daily は、投稿が残った迂回の記録をサイト名付きで通知チャンネルに送り直し、notifyPending を外す", async (db) => {
+  await db.doc("deployments/corp_uuid").set(bypassDoc());
+  const w = world(db);
+  assert.equal(await runMode(w.ctx, checkDaily), 0);
+  assert.deepEqual(w.posts[0], { to: "channel", message: `判定を見ずに本番に出しました：会社HP ${"a".repeat(40)}（理由: 障害の修正）` });
+  assert.equal((await db.doc("deployments/corp_uuid").get()).get("notifyPending"), false);
+});
+
+emulatorTest("check-daily は、迂回の投稿の送り直しに失敗すれば post: bypass の mattermost_post_failed を出し、読めない記録は notify_resend_error で手順 2 の失敗にする", async (db) => {
+  await db.doc("deployments/corp_uuid").set(bypassDoc());
+  await db.doc("deployments/corp_broken").set(bypassDoc({ sha: 1 }));
+  const w = world(db, { failPosts: true });
+  assert.equal(await runMode(w.ctx, checkDaily), 1);
+  const failed = w.logs.find((l) => l.event === "mattermost_post_failed" && l.fields["post"] === "bypass");
+  assert.deepEqual([failed?.fields["severity"], failed?.fields["deploymentId"], failed?.fields["result"]], ["ERROR", "corp_uuid", "failed"]);
+  assert.equal(w.logs.find((l) => l.event === "notify_resend_error")?.fields["deploymentId"], "corp_broken");
+  assert.deepEqual(w.logs.filter((l) => l.event === "check_daily_step_failed").map((l) => l.fields["step"]), [2]);
+  assert.equal((await db.doc("deployments/corp_uuid").get()).get("notifyAttempts"), 1);
+});
+
+emulatorTest("check-daily は、集計の通知の送り直しの問い合わせが例外になっても、迂回の投稿を送り直す", async (db) => {
+  await db.doc("deployments/corp_uuid").set(bypassDoc());
+  const failing = new Proxy(db, {
+    get(target, prop) {
+      if (prop !== "collection") {
+        const v: unknown = Reflect.get(target, prop, target);
+        return typeof v === "function" ? v.bind(target) : v;
+      }
+      return (name: string) => (name === "runs" ? { where: () => { throw new Error("runs を読めません"); } } : target.collection(name));
+    },
+  });
+  const w = world(failing);
+  assert.equal(await runMode(w.ctx, checkDaily), 1);
+  assert.equal(w.posts.filter((p) => p.message.startsWith("判定を見ずに本番に出しました")).length, 1);
+  assert.equal((await db.doc("deployments/corp_uuid").get()).get("notifyPending"), false);
+});
+
 emulatorTest("check-daily は、承認の問い合わせが失敗すれば query_failed と例外の文を audit_resend_failed に出し、手順 5 の失敗にする", async (db) => {
   const failing = new Proxy(db, {
     get(target, prop) {

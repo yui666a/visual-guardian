@@ -20,7 +20,7 @@ a { color: #0969da; }
 .badge { display: inline-block; font-size: 0.8rem; padding: 0 0.5rem; border-radius: 999px; background: #eef1f4; }
 .badge.warn { background: #ffe7d1; }
 .comment { white-space: pre-wrap; overflow-wrap: anywhere; }
-.decide textarea { width: 100%; box-sizing: border-box; font-size: 1rem; }
+.decide textarea, .decide input[type="text"] { width: 100%; box-sizing: border-box; font-size: 1rem; }
 .buttons { display: flex; flex-wrap: wrap; gap: 1rem; }
 .buttons button { min-height: 44px; padding: 0.5rem 1rem; font-size: 1rem; }
 input[data-pick], input[data-select-all] { width: 24px; height: 24px; margin: 0 0.5rem 0 0; vertical-align: middle; }
@@ -75,11 +75,13 @@ for (const c of document.querySelectorAll("input[data-pick], input[data-select-a
 }
 for (const el of document.querySelectorAll("[data-js]")) el.hidden = false;
 
-// 結果の文を出した後に done を外すのは、再読み込みや URL の共有で同じ文を出し続けないため
+// 結果の文を出した後に done を外すのは、再読み込みや URL の共有で同じ文を出し続けないため。
+// 記録できたか分からないときに引き継いだ冪等キー（key）も外し、後日その URL から開いた画面に古いキーを持たせない
 const here = new URL(location.href);
 const done = here.searchParams.get("done");
 if (done !== null) {
   here.searchParams.delete("done");
+  here.searchParams.delete("key");
   history.replaceState(history.state, "", here.pathname + here.search + here.hash);
 }
 
@@ -110,6 +112,7 @@ const fieldOf = (form, name) => {
   const el = form.elements.namedItem(name);
   return el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el : null;
 };
+const textOf = (form) => fieldOf(form, "comment") ?? fieldOf(form, "bypassReason");
 const keyOf = (form) => [form.getAttribute("action"), fieldOf(form, "scope")?.value ?? "", fieldOf(form, "resultId")?.value ?? ""].join("|");
 const readDrafts = () => {
   try {
@@ -123,10 +126,10 @@ const readDrafts = () => {
 const drafts = done === null ? {} : readDrafts();
 const sent = store.get(SENT);
 store.remove(SENT);
-if (done === "recorded" && sent !== null) delete drafts[sent];
+if ((done === "recorded" || done === "recorded_reason_dropped" || done === "recorded_initial") && sent !== null) delete drafts[sent];
 store.set(DRAFTS, JSON.stringify(drafts));
 for (const form of forms) {
-  const comment = fieldOf(form, "comment");
+  const comment = textOf(form);
   const saved = drafts[keyOf(form)];
   if (comment !== null && typeof saved === "string" && comment.value === "") comment.value = saved;
 }
@@ -141,7 +144,7 @@ for (const form of forms) {
     sending = true;
     const all = {};
     for (const f of forms) {
-      const c = fieldOf(f, "comment");
+      const c = textOf(f);
       if (c !== null && c.value !== "") all[keyOf(f)] = c.value;
     }
     store.set(DRAFTS, JSON.stringify(all));

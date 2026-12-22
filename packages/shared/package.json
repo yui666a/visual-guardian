@@ -14,7 +14,8 @@
     "./store": "./src/store.ts",
     "./approvals": "./src/approvals.ts",
     "./release": "./src/release.ts",
-    "./mattermost": "./src/mattermost.ts"
+    "./mattermost": "./src/mattermost.ts",
+    "./deployments": "./src/deployments.ts"
   },
   "dependencies": {
     "@google-cloud/firestore": "9.4.1",
