@@ -45,7 +45,7 @@ unset GOOGLE_IMPERSONATE_SERVICE_ACCOUNT; unset -f vg_tf
 ```
 
 - token は 1 時間で切れるので、`vg_tf` はコマンドごとに取り直します。`GOOGLE_OAUTH_ACCESS_TOKEN` を export して使い回しません
-- 準備の前に、次の 2 行が何も出さないことを確かめます。`scripts/deploy.sh` が止まる条件と同じで、出たものは `unset` か `gcloud config unset` で外します。gcloud の設定は `env -u` で外れず、別の主体の token を渡すことになり、`TF_` の環境変数は別の変数・引数・state を Terraform に読ませるためです
+- 準備の前に、次の 2 行が何も出さないことを確かめます（`scripts/deploy.sh` が止まる条件のうち、資格情報と Terraform の環境変数の分です。あわせて、`git status --porcelain` が空で、HEAD が `origin/main` と同じことも確かめます）。出たものは `unset` か `gcloud config unset` で外します。gcloud の設定は `env -u` で外れず、別の主体の token を渡すことになり、`TF_` の環境変数は別の変数・引数・state を Terraform に読ませるためです
 
   ```sh
   env | grep -E '^(CLOUDSDK_AUTH_ACCESS_TOKEN_FILE|CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE|GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT|TF_VAR_|TF_CLI_ARGS|TF_WORKSPACE|TF_DATA_DIR|TF_CLI_CONFIG_FILE)'
@@ -794,7 +794,7 @@ gcloud logging read 'protoPayload.serviceName="secretmanager.googleapis.com"' --
 - ドメインマッピングは Preview の機能です（https://docs.cloud.google.com/run/docs/mapping-custom-domains ）。asia-northeast1 で使えます。ドメインは 64 文字までで、マップできるのは `/` だけです
 - マッピングを作れる・消せるのは、ベースのドメイン（`vg.example.com` なら `example.com`）の Search Console での確認済みの所有者で、かつプロジェクトの Editor を持つアカウントだけです（Cloud Run のロールはマッピングに効きません。https://docs.cloud.google.com/run/docs/reference/iam/roles ）。Terraform（`vg-tf-admin`）では作らず、作ったものを取り込んで追跡します。`vg-tf-admin` を所有者にすると、借りられる人がそのドメインの任意のサブドメインのマッピングを作り、ほかのプロジェクトのマッピングも上書きできるためです
 - ベースのドメインの所有者は、どれも同じ理由で、このマッピングを上書きできます。Search Console の所有者の一覧を組織管理者と確かめて受け入れ、一覧を控えておきます
-- デプロイ担当が所有者でなければ、下の「作る」でデプロイ担当を一時的に所有者に足します。そのあいだ、デプロイ担当（とその端末を乗っ取った人）は、Editor を持つどのプロジェクトからでも、そのドメインの任意のサブドメインのマッピングを作り、ほかのプロジェクトのマッピングを上書きでき、作ったものは所有者を外した後も残ります。プロジェクトの外に及ぶ権限なので、ドメインの所有者と組織管理者に、このことを伝えて受け入れてもらってから行い、足してから外すまでを同じ日のうちに済ませます。受け入れられないときは、vg-web 専用に登録したドメインを使うか、ロードバランサーで独自ドメインを付けます（この runbook と `infra/` は扱いません）
+- デプロイ担当が所有者でなければ、下の「作る」「外す」と証明書を見直すときに、デプロイ担当を一時的に所有者に足します。そのあいだ、デプロイ担当（とその端末を乗っ取った人）は、Editor を持つどのプロジェクトからでも、そのドメインの任意のサブドメインのマッピングを作り、ほかのプロジェクトのマッピングを上書きでき、作ったものは所有者を外した後も残ります。プロジェクトの外に及ぶ権限なので、ドメインの所有者と組織管理者に、このことを伝えて受け入れてもらってから行い、どの場面でも、足してから外すまでを同じ日のうちに済ませ、外した後に所有者の一覧が元に戻ったことを確かめます（「作る」の 3）。受け入れられないときは、vg-web 専用に登録したドメインを使うか、ロードバランサーで独自ドメインを付けます（この runbook と `infra/` は扱いません）
 - 証明書は CT ログで公開されます。ホスト名に、顧客名や社内の事情が分かる語を入れません
 
 作る（デプロイ担当）:
@@ -850,13 +850,13 @@ plan にマッピングの置き換え（`-/+`）・削除・作成が出たら:
 
 外す:
 
-1. 1 章「手で terraform を流すとき」で `vg_tf state rm 'google_cloud_run_domain_mapping.web[0]'`（Terraform は `deletion_policy` でマッピングを消しません）
+1. 1 章「手で terraform を流すとき」で `vg_tf state rm 'google_cloud_run_domain_mapping.web[0]'`（Terraform は `deletion_policy` でマッピングを消しません）。もう 1 人のデプロイ担当に、2 が終わるまでデプロイしないよう頼みます（そのあいだのデプロイは、plan にマッピングの作成を出します）
 2. 2 名の tfvars から `web_domain` を消し、`scripts/deploy.sh --infra-only` を流します（`VG_WEB_URL` が `run.app` に戻ります。DNS を消す前に戻すのは、そのあいだ通知のリンクが開けないドメインを指さないようにするためです）
 3. DNS のレコードを消します。マッピングより先に消すのは、マッピングを消してから DNS を消すと、そのあいだ、ほかの人が同じドメインのマッピングを作って受けられる宙に浮いたレコードが残るためです
 4. 作るときの 1〜3 と同じく（2 の `I=`・`ME=` を定義し直します）、一時的な所有者と `roles/editor` を付けてから `gcloud beta run domain-mappings delete --domain=vg.example.com --region=asia-northeast1 --project=vg-example-123456` を流し、両方を外します
 5. 段 D の全てのロールの表で、`roles/editor` が残っていないことを確かめます
 
-証明書が切れて独自ドメインで開けなくなったら、`describe` の `conditions` の理由を見ます（ドメインの所有者から一時的な所有者を外した後も、証明書は発行・更新される前提です。作るときの 5 で Ready にならないか、後から切れたら、一時的な所有者を足し直して `describe` を見直し、issue にします）。
+証明書が切れて独自ドメインで開けなくなったら、`describe` の `conditions` の理由を見ます（ドメインの所有者から一時的な所有者を外した後も、証明書は発行・更新される前提です。作るときの 5 で Ready にならないか、後から切れたら、作るときの 1 と 3 と同じく一時的な所有者を足して外し、そのあいだに `describe` を見直して、issue にします）。
 
 ### ロックを外す
 
