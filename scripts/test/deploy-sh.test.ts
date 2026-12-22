@@ -519,6 +519,8 @@ test("gcloud が gcloud auth login のアカウントと別の token を使う�
   const unlock = deploy(["--unlock"], { STUB_GCLOUD_AUTH_IMPERSONATE_SERVICE_ACCOUNT: "x@example.iam.gserviceaccount.com" }, "yes\n");
   assert.equal(unlock.status, 0, unlock.stderr);
   assert.ok(fsCalls(unlock).includes("show"));
+  const unlockWithFile = deploy(["--unlock"], { CLOUDSDK_AUTH_ACCESS_TOKEN_FILE: "/tmp/t" }, "yes\n");
+  assert.equal(unlockWithFile.status, 0, unlockWithFile.stderr);
   // シェルに残った借用の環境変数は、本人の token を取るときに外すので止めない
   const leftover = deploy([], { CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT: "x@example.iam.gserviceaccount.com", STUB_GENERATIONS: TOKEN });
   assert.equal(leftover.status, 0, leftover.stderr);
