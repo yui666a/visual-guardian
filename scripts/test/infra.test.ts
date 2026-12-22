@@ -140,7 +140,11 @@ test("Compute Engine の既定の SA に自動で付く editor を、API の有�
   assert.match(remove, /^\s*role\s*=\s*"roles\/editor"$/m);
   assert.match(remove, /^\s*member\s*=\s*"serviceAccount:\$\{local\.project_number\}-compute@developer\.gserviceaccount\.com"$/m);
   assert.match(remove, /^\s*project\s*=\s*var\.project_id$/m);
-  assert.match(remove, /^\s*depends_on\s*=\s*\[google_project_service\.apis\]$/m);
+  assert.match(remove, /^\s*depends_on\s*=\s*\[google_project_service\.apis, /m);
+  // ロックを取らずにポリシーを書き換えるので、同じ apply のプロジェクトの IAM の変更の後に回す
+  for (const dep of ["google_project_iam_member.project", "google_project_iam_member.cap_secrets", "google_project_iam_audit_config.iam", "google_project_iam_audit_config.secretmanager"]) {
+    assert.match(remove, new RegExp(`depends_on\\s*=\\s*\\[[^\\]]*\\b${dep.replaceAll(".", "\\.")}\\b`), dep);
+  }
   assert.equal([...allTf().matchAll(/"roles\/editor"/g)].length, 1);
 });
 
