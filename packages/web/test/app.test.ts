@@ -1428,6 +1428,10 @@ describe("リリース前チェックの画面と起動", () => {
     assert.match(out, /次にすること：STG を、本番に出た版を含む版/);
     const quiet = await (await harness({ runs: { rb1: old, ra1: rejected } }, {}, { sites: withStg }).get("/runs/ra1")).text();
     assert.match(quiet, /次にすること：STG を前の版に戻して「デプロイ前を撮る」から行ってください/, "記録が無ければ期限切れの案内のまま");
+    const unreadable = await (await harness({ runs: { rb1: old, ra1: rejected } }, {}, { sites: withStg, latest: new Error("down") }).get("/runs/ra1")).text();
+    assert.match(unreadable, /次にすること：STG を前の版に戻して/, "記録を読めなければ期限切れの案内のまま");
+    const same = { ...rejected, run: { ...rejected.run, failedCondition: "same_version" } };
+    assert.doesNotMatch(await (await harness({ runs: { rb1: old, ra1: same } }, {}, { sites: withStg, latest: after }).get("/runs/ra1")).text(), /本番に出た版を含む版/, "入力の誤り（same_version）はその案内のまま");
   });
 
   test("集計済みの release-after の画面は「前」を読み、撮影に失敗したシャードがあれば同じ「前」で撮り直すリンクを出す", async () => {

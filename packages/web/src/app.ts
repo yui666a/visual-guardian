@@ -156,8 +156,10 @@ async function beforeImage(data: WebData, warn: Warn, now: number, page: RunPage
   return { bucket: "baselines", path: baselineObjectPath({ siteId: r.siteId, env: r.env, role: r.role, viewport: r.viewport, pageKey }, r.baselineVersion) };
 }
 
-/** 拒否の案内に並べる版（計画 3.1）。version_mismatch は STG が返した版、no_valid_before は「前」の版 */
-/** beforeRun は no_valid_before の「前」（本番に別の版が出たかを最新の記録と比べるため） */
+/**
+ * 拒否の案内に並べる版（計画 3.1）。version_mismatch は STG が返した版、no_valid_before は「前」の版。
+ * beforeRun は no_valid_before の「前」（本番に別の版が出たかを最新の記録と比べるため）
+ */
 async function rejectVersions(data: WebData, warn: Warn, p: RunPage): Promise<RejectVersions & Readonly<{ beforeRun?: Pick<RunView, "startedAt" | "stgVersionBefore"> }>> {
   if (p.run.state !== "rejected") return {};
   const observed = p.run.shards.map((id) => p.shards[id]?.observedVersion).find((v) => v !== undefined);

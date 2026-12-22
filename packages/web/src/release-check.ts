@@ -171,15 +171,15 @@ export function releaseCheckPage(input: ReleaseCheckInput): Html {
     const selected = input.requested !== undefined || input.requestedInvalid ? (requestedFailed === undefined ? input.requested : undefined) : own?.id;
     const selectedOthers = requested !== undefined && requestedFailed === undefined && !sameEmail(runOf(requested)?.triggeredBy, input.viewer);
     const capturing = rows.some((r) => r.failed === "not_finished");
-    // 本番に別の版が出た「前」があれば、その戻し方を先に出す。「前の版」に戻して撮り直すと、本番に出た版の変化が「前」に入らず見逃すため（§7）
-    // 指定した「前」の行が次にすることを出しているときは重ねない
+    // 本番に別の版が出た「前」があれば、その戻し方を先に出す。「前の版」に戻して撮り直すと、本番に出た版の変化が「前」に入らず見逃すため（§7）。
+    // 期限を過ぎた「前」は見ない。本番に出した後の次のリリースで、使い終えた「前」のせいで毎回「戻して撮る・迂回で出す」と案内してしまうため
+    // （設定・イメージの違いは期限より後に判定されるので、その「前」は期限の内）
+    const deployedWithin = rows.some((r) => r.failed === "deployed_since_before" || ((r.failed === "config_mismatch" || r.failed === "digest_mismatch") && deployedAfter(r.docs, latest)));
     // 指定した「前」の行が戻し方を出しているときは重ねない。指定の誤り（無い「前」など）では、選び直す先も無いので待つか撮るよう案内する
-    // 本番に別の版が出た戻し方は、期限の内で組の条件に当たった「前」だけで決める。期限を過ぎた「前」まで見ると、本番に出した後の
-    // 次のリリースで、使い終えた「前」のせいで毎回「戻して撮る・迂回で出す」と案内してしまうため
     const noCandidate = requestedFailed !== undefined && !CHOOSE_AGAIN.has(requestedFailed) ? ""
       : capturing ? (requestedFailed === "not_finished" ? "" : "撮影中の「前」は、終わるのを待ってから開き直してください。")
+      : deployedWithin ? `${RELEASE_BEFORE_DEPLOYED_TEXT}。`
       : requestedFailed !== undefined || rows.length === 0 ? "デプロイの前に「デプロイ前を撮る」から撮ってください。"
-      : rows.some((r) => r.failed === "deployed_since_before") ? `${RELEASE_BEFORE_DEPLOYED_TEXT}。`
       : `${REDO_TEXT}。`;
 
     const requestedLine = requestedFailed === undefined
