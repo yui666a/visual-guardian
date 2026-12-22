@@ -42,7 +42,7 @@ describe("readableUrl", () => {
     assert.equal(readableUrl(`${O}/%E0%A4%95%E0%A4%BF%CC%81`), `${O}/\u0915\u093f%CC%81`, "幅を取る結合文字（Mc）の後");
   });
 
-  test("ポート付き・IPv6 のホストでも origin はそのまま、後ろだけを戻し、空文字は空文字のまま", () => {
+  test("ポート付き・IPv6 のホストでも origin は直列化した形（大文字のスキームとホストは小文字）のまま、後ろだけを戻し、空文字は空文字のまま", () => {
     assert.equal(readableUrl("https://www.example.com:8443/%E6%97%A5"), "https://www.example.com:8443/日");
     assert.equal(readableUrl("http://[::1]:8080/%E6%97%A5"), "http://[::1]:8080/日");
     assert.equal(readableUrl("HTTPS://WWW.EXAMPLE.COM/%E6%97%A5"), "https://www.example.com/日");
