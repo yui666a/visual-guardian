@@ -352,7 +352,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
         for (const shard of out.lockCheckFailed) log("lock_check_failed", { severity: "ERROR", runId, shard });
         if (out.versionChanged.length > 0 && audienceOf(run.kind) === "channel") {
           const sites = run.siteIds.filter((s) => out.versionChanged.includes(shardId(s, run.env)));
-          // 版を読めなくても案内は送る（版は「読めない値」と出す）
+          // 版を読めないことで案内を落とさない（版は「読めない値」と出す）
           const [first] = out.versionChanged;
           const versionAtClose = first === undefined ? undefined : await readShards(runId, [first]).then(
             (s) => s[first]?.versionAtClose,

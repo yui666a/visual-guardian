@@ -209,8 +209,11 @@ export function summaryMessage(input: Readonly<{
   if (counted.length === 0 && quiet) return undefined;
   const newChanges = Math.max(0, sum.changed - sum.carried);
   const [first, ...others] = counted;
+  // 比べた結果の無い「後」に「変化はありません」と出さないのは、見出しだけを読んで確認が通ったと受け取らないため
+  const unchecked = run.kind !== "daily" && summary.failedShards.length > 0;
   const firstLine =
     newChanges > 0 ? `${heading}：${newChanges} 件で見た目が変わりました`
+    : unchecked ? `${heading}：撮影できなかった部分があります`
     : quiet && first !== undefined ? `${heading}：${first.name}${others.length > 0 ? ` ほか ${others.length} サイト` : ""}、全 ${total(sum)} 件異常なし ✅`
     : `${heading}：見た目の変化はありません`;
   return [firstLine, ...decisionLines, ...loginLines, ...failureLines, ...infoLines, footer].join("\n");
@@ -218,11 +221,14 @@ export function summaryMessage(input: Readonly<{
 
 export type ReleaseBeforeView = Readonly<{ stgVersionBefore?: string; pairing: "ok" | "deployed_since_before" | "unreadable" }>;
 
-/** release-before の組にできるかと STG の版（§5.1）。撮影の失敗を先に見るのは、記録を読めなくても使えないことは確かなため */
+/**
+ * release-before の組にできるかと STG の版（§5.1）。本番に別の版が出たことを撮影の失敗より先に見るのは、「前の版」に戻して撮り直すと
+ * 本番に出た版の変化を見逃すため（§7）。撮影の失敗を記録の読み取りより先に見るのは、記録を読めなくても使えないことは確かなため
+ */
 function releaseBeforeLines(failed: boolean, view: ReleaseBeforeView | undefined, expiry: string): readonly string[] {
-  const pair = failed ? RELEASE_BEFORE_UNUSABLE_TEXT
+  const pair = view?.pairing === "deployed_since_before" ? RELEASE_BEFORE_DEPLOYED_TEXT
+    : failed ? RELEASE_BEFORE_UNUSABLE_TEXT
     : view === undefined || view.pairing === "unreadable" ? "組にできるかを確かめられませんでした。結果の画面で確かめてください"
-    : view.pairing === "deployed_since_before" ? RELEASE_BEFORE_DEPLOYED_TEXT
     : `${RELEASE_BEFORE_PAIRABLE_TEXT}${expiry}`;
   return [pair, `STG の版: ${shaOrUnreadable(view?.stgVersionBefore)}`];
 }

@@ -510,6 +510,15 @@ test("「後」は入力した版が続けて返るまで待ち、違う版を�
   assert.ok(versionReads.slice(8).every((r) => r.body === P));
 });
 
+test("「後」は、一致が続く途中で版を読めない（取得の失敗）と数え直す", async () => {
+  versionCase((n) => ({ status: n === 8 ? 503 : 200, body: P }));
+  const { result } = await run(releaseRun("release-after"), fastWait);
+  assert.deepEqual(result, Result.succeed("ok"));
+  const restart = versionReads[8]!.at;
+  const go = versionReads.at(-2)!.at;
+  assert.ok(go - restart >= 480, `取得の失敗の後の最初の一致から 500ms 続いてから撮る: ${go - restart}`);
+});
+
 test("「後」は上限まで入力した版が続かなければ、撮らずに version_mismatch の prereject を書き、最後に読んだ値を残す", async (t) => {
   const cases: [string, (n: number) => { status: number; body: string }, string | undefined][] = [
     ["別の版", () => ({ status: 200, body: Q }), Q],

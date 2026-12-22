@@ -138,6 +138,8 @@ describe("リリース前チェックの画面", () => {
     assert.match(await render(releaseCheckPage(base())), /組にできる「前」がありません。デプロイの前に「デプロイ前を撮る」から撮ってください。/);
     const expired = await render(releaseCheckPage(base({ befores: [entry("old", beforeDoc({ completedAt: Timestamp.fromMillis(NOW - 25 * HOUR) }))] })));
     assert.match(expired, /組にできる「前」がありません。デプロイの前なら「デプロイ前を撮る」から撮り直してください。デプロイした後なら、STG を前の版に戻してから/);
+    const expiredAfterDeploy = await render(releaseCheckPage(base({ befores: [entry("old", beforeDoc({ completedAt: Timestamp.fromMillis(NOW - 25 * HOUR) }))], latest: deployed(A, NOW - 30 * 60 * 1000) })));
+    assert.match(expiredAfterDeploy, /組にできる「前」がありません。この撮影は使えません（撮った後に本番に別の版が出ました）/, "期限切れでも、撮影の開始の後に本番に別の版が出ていればその戻し方");
   });
 
   test("撮影中の「前」があれば、終わるのを待つよう案内する", async () => {
@@ -160,6 +162,10 @@ describe("リリース前チェックの画面", () => {
     assert.equal(checkedId(out), undefined);
     const invalid = await render(releaseCheckPage(base({ befores: [entry("own", beforeDoc())], requestedInvalid: true })));
     assert.match(invalid, /満たさなかった条件：指定した「前」が無い）。組にする「前」を選び直してください/);
+    const onlyOld = await render(releaseCheckPage(base({ befores: [entry("old", beforeDoc({ completedAt: Timestamp.fromMillis(NOW - 25 * HOUR) }))], requested: "old" })));
+    assert.match(onlyOld, /組にできる「前」がありません。<\/p>/, "指定した「前」の行と次にすることを重ねない");
+    const nothing = await render(releaseCheckPage(base({ requested: "gone" })));
+    assert.match(nothing, /組にできる「前」がありません。デプロイの前に「デプロイ前を撮る」から撮ってください。/, "選べる「前」が無ければ撮るよう案内する");
   });
 
   test("「前」か最新のデプロイ記録を読めなければ、候補と一覧を出さない", async () => {
@@ -232,6 +238,24 @@ describe("チェック結果の画面のリリース前チェックの表示", (
       }
     });
 
+    test("期限切れなどが先に当たっても、撮影の開始の後に別の版が本番に出ていれば、本番に出た版を含む版に戻す案内を出す", async () => {
+      const out = await render(releaseBeforeBlock(extras(before({ completedAt: Timestamp.fromMillis(NOW - 25 * HOUR) }), { latest: deployed(A, NOW - 30 * 60 * 1000) }), "biz"));
+      assert.match(out, /満たさなかった条件：期限切れ/);
+      assert.match(out, /本番に出た版を含む版に戻してから「デプロイ前を撮る」から行ってください/);
+      assert.doesNotMatch(out, /STG を前の版に戻して/);
+    });
+
+    test("版の無い「前」は、撮影の開始の後に記録があるだけでは本番に別の版が出たとしない", async () => {
+      const out = await render(releaseBeforeBlock(extras(before({ stgVersionBefore: undefined }, { failedShards: ["biz_stg"] }), { latest: deployed(P, NOW - 30 * 60 * 1000) }), "biz"));
+      assert.match(out, /この撮影は使えません。デプロイせずに撮り直してください/);
+      assert.doesNotMatch(out, /本番に別の版が出ました/);
+    });
+
+    test("拒否された「前」には、リリース前チェックの画面へのリンクだけを出す", async () => {
+      const out = await render(releaseBeforeBlock(extras(before({ state: "rejected", rejectReason: "bad_version" })), "biz"));
+      assert.equal(out, '<div class="box"><p><a href="/sites/biz/release-check">リリース前チェックの画面を開く</a></p></div>');
+    });
+
     test("設定か最新のデプロイ記録を読めなければ、確かめられなかったと出す", async () => {
       for (const over of [{ sites: undefined }, { latest: "unreadable" as const }]) {
         const out = await render(releaseBeforeBlock(extras(before(), over), "biz"));
@@ -298,6 +322,13 @@ describe("チェック結果の画面のリリース前チェックの表示", (
         assert.doesNotMatch(out, /入れ直してから/, name);
         assert.doesNotMatch(out, /同じ「前」で撮り直す/, name);
       }
+    });
+
+    test("撮り直せない「後」の次にすることは、「前」の後に別の版が本番に出ていればその戻し方を優先し、リリース前チェックの画面へのリンクを添える", async () => {
+      const old = docsOf(beforeDoc({ completedAt: Timestamp.fromMillis(NOW - 25 * HOUR) }));
+      const out = await render(releaseAfterBlock(extras(pageOf("ra", afterRun(), { failedShards: ["biz_stg"] }), { before: old, latest: deployed(A, NOW - 30 * 60 * 1000) }), "biz"));
+      assert.match(out, /満たさなかった条件：期限切れ）。<\/p>\n<p>次にすること：STG を、本番に出た版を含む版/);
+      assert.match(out, /<a href="\/sites\/biz\/release-check">リリース前チェックの画面を開く<\/a>/);
     });
 
     test("撮り直す理由の無い「後」には、最新の記録を読めなくても撮り直しも確かめられなかったとも出さない", async () => {

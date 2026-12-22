@@ -3,7 +3,7 @@ import { configHash, type SiteConfig } from "@vg/shared/config";
 import { normalizeSha } from "@vg/shared/deployments";
 import type { FailedCondition } from "@vg/shared/models";
 import {
-  beforeCondition, FAILED_CONDITION_TEXT, RELEASE_BEFORE_DEPLOYED_TEXT, RELEASE_BEFORE_PAIRABLE_TEXT, RELEASE_BEFORE_STOPPED_TEXT, RELEASE_BEFORE_UNUSABLE_TEXT,
+  beforeCondition, deployedSinceBefore, FAILED_CONDITION_TEXT, RELEASE_BEFORE_DEPLOYED_TEXT, RELEASE_BEFORE_PAIRABLE_TEXT, RELEASE_BEFORE_STOPPED_TEXT, RELEASE_BEFORE_UNUSABLE_TEXT,
   retakeOffer, type LatestDeployment,
 } from "@vg/shared/release";
 import { BEFORE_RUN_ID_PATTERN } from "@vg/shared/store";
@@ -52,15 +52,31 @@ export function releasePairing(site: SiteConfig, docs: BeforeDocsView, latest: L
   return Result.isFailure(r) ? r.error : undefined;
 }
 
-/** 組にできない「前」の次にすること（spec §5.1・§7） */
-function unusableNext(cond: FailedCondition): string {
+/**
+ * 組にできない「前」の次にすること（spec §5.1・§7）。deployed は、その「前」の撮影の開始の後に別の版が本番に出たか。
+ * 期限切れなどが先に当たっても本番に出た版を含む版に戻す案内を優先するのは、「前の版」に戻して撮り直すと本番に出た版の変化を見逃すため
+ */
+function unusableNext(cond: FailedCondition, deployed: boolean): string {
+  if (cond === "deployed_since_before" || (deployed && !CHOOSE_AGAIN.has(cond))) return RELEASE_BEFORE_DEPLOYED_TEXT;
   if (cond === "failed_shards" || cond === "before_failed") return RELEASE_BEFORE_UNUSABLE_TEXT;
-  if (cond === "deployed_since_before") return RELEASE_BEFORE_DEPLOYED_TEXT;
   if (cond === "expired" || cond === "config_mismatch" || cond === "digest_mismatch") return REDO_TEXT;
   return conditionNext("release-after", "stg", cond) ?? REDO_TEXT;
 }
 
+const CHOOSE_AGAIN: ReadonlySet<FailedCondition> = new Set(["not_found", "site_env_mismatch", "kind_mismatch", "not_finished"]);
+// 版の無い「前」を除くのは、deployedSinceBefore が版を比べられず、記録が撮影の開始の後にあるだけで真になるため
+const deployedAfter = (docs: BeforeDocsView, latest: LatestDeployment): boolean =>
+  docs.run !== undefined && docs.run !== "malformed" && docs.run.stgVersionBefore !== undefined && deployedSinceBefore(docs.run, latest);
+
 const shaText = (v: string | undefined): string => (v !== undefined && normalizeSha(v) === v ? v : "読めない値");
+
+/** 撮り直せない「後」の次にすること。「後」を撮った人はデプロイ済みなので、「デプロイの前なら」の文は出さない */
+function blockedNext(cond: FailedCondition, before: BeforeDocsView | Unreadable | undefined, latest: Latest): string {
+  const deployed = before !== undefined && before !== "unreadable" && latest !== "unreadable" && deployedAfter(before, latest);
+  return conditionNext("release-after", "stg", deployed && !CHOOSE_AGAIN.has(cond) ? "deployed_since_before" : cond) ?? REDO_TEXT;
+}
+
+const openCheck = (siteId: string): Html => html`<p><a href="${releaseCheckPath(siteId)}">リリース前チェックの画面を開く</a></p>`;
 
 /**
  * 拒否・失敗した「後」からの戻り方。same_sha は同じ「前」と同じ SHA で押し直せる、same_before は SHA を入れ直す（入力の誤りでありうる）、
@@ -134,7 +150,7 @@ export function releaseCheckPage(input: ReleaseCheckInput): Html {
   const action = releaseCheckPath(site.id);
   const beforeForm = html`<section class="box"><h2>デプロイ前を撮る</h2>
 <p>撮影が終わるまで（数十分）、STG にデプロイしないでください。終わったら本人あてに知らせます。</p>
-<form method="post" action="${action}">${hidden("kind", "release-before")}${hidden("key", input.keys.before)}
+<form method="post" action="${action}" autocomplete="off">${hidden("kind", "release-before")}${hidden("key", input.keys.before)}
 <p class="buttons"><button type="submit">デプロイ前を撮る</button></p></form></section>`;
   const unreadable = html`<p class="warn">読めませんでした。開き直してください。</p>`;
   const afterHeading = html`<h2>デプロイ後を撮って比べる</h2>`;
@@ -156,14 +172,18 @@ export function releaseCheckPage(input: ReleaseCheckInput): Html {
     const selectedOthers = requested !== undefined && requestedFailed === undefined && !sameEmail(runOf(requested)?.triggeredBy, input.viewer);
     const capturing = rows.some((r) => r.failed === "not_finished");
     // 本番に別の版が出た「前」があれば、その戻し方を先に出す。「前の版」に戻して撮り直すと、本番に出た版の変化が「前」に入らず見逃すため（§7）
-    const noCandidate = capturing ? (requestedFailed === "not_finished" ? "" : "撮影中の「前」は、終わるのを待ってから開き直してください。")
+    // 指定した「前」の行が次にすることを出しているときは重ねない
+    const others = rows.filter((r) => r.id !== input.requested);
+    // 指定の誤り（無い「前」など）で、ほかに選べる「前」も無ければ、選び直しの案内だけでは行き止まりになる
+    const noCandidate = requestedFailed !== undefined ? (others.length === 0 && CHOOSE_AGAIN.has(requestedFailed) && requestedFailed !== "not_finished" ? "デプロイの前に「デプロイ前を撮る」から撮ってください。" : "")
+      : capturing ? "撮影中の「前」は、終わるのを待ってから開き直してください。"
       : rows.length === 0 ? "デプロイの前に「デプロイ前を撮る」から撮ってください。"
-      : rows.some((r) => r.failed === "deployed_since_before") ? `${RELEASE_BEFORE_DEPLOYED_TEXT}。`
+      : rows.some((r) => r.failed !== undefined && (r.failed === "deployed_since_before" || (!CHOOSE_AGAIN.has(r.failed) && deployedAfter(r.docs, latest)))) ? `${RELEASE_BEFORE_DEPLOYED_TEXT}。`
       : `${REDO_TEXT}。`;
 
     const requestedLine = requestedFailed === undefined
       ? selectedOthers ? html`<p class="warn">${OTHERS_BEFORE_TEXT}</p>` : ""
-      : html`<p class="warn">指定した「前」は組にできません（満たさなかった条件：${FAILED_CONDITION_TEXT[requestedFailed]}）。${requestedFailed === "not_finished" ? "撮影が終わるのを待ってから開き直してください" : unusableNext(requestedFailed)}</p>`;
+      : html`<p class="warn">指定した「前」は組にできません（満たさなかった条件：${FAILED_CONDITION_TEXT[requestedFailed]}）。${requestedFailed === "not_finished" ? "撮影が終わるのを待ってから開き直してください" : unusableNext(requestedFailed, requested !== undefined && deployedAfter(requested.docs, latest))}</p>`;
     const afterForm = pairable.length === 0
       ? html`<p class="warn">組にできる「前」がありません。${noCandidate}</p>`
       : html`<form method="post" action="${action}" class="decide" autocomplete="off">
@@ -199,7 +219,6 @@ ${listed.map((r) => {
     if (input.afters === "unreadable") return unreadable;
     const shown = input.afters.filter((r) => r.run.state !== "rejected").slice(0, RELEASE_AFTERS_SHOWN);
     if (shown.length === 0) return html`<p>まだありません。</p>`;
-    // リリース ID ごとに、最初に現れた（新しい）順でまとめる
     const groups = Map.groupBy(shown, (r) => r.run.releaseId ?? "");
     return html`<ul>${[...groups].map(([sha, runs]) => html`<li>${sha === "" ? "リリース ID なし" : html`<code>${sha}</code>（<a href="${releasePath(site.id)}?sha=${encodeURIComponent(sha)}">承認の進み具合と判定</a>）`}
 <ul>${runs.map((r) => html`<li><a href="${runPath(r.id)}">${when(r.run.startedAt)} に始めたチェック</a>：${STATE_TEXT[r.run.state]}</li>`)}</ul></li>`)}</ul>`;
@@ -246,7 +265,7 @@ export function releaseBeforeBlock(input: ReleaseExtrasInput, siteId: string): H
     return html`<section class="box"><p><strong>${RELEASE_BEFORE_PAIRABLE_TEXT}。</strong></p><p>有効期限：${expiryOf(run)}</p>${facts}
 <p><a href="${releaseCheckPath(siteId, `?before=${encodeURIComponent(input.page.id)}`)}">デプロイ後を撮って比べる</a></p></section>`;
   }
-  return html`<section class="box warn"><p><strong>${unusableNext(failed)}</strong></p><p>満たさなかった条件：${FAILED_CONDITION_TEXT[failed]}</p>${facts}${again}</section>`;
+  return html`<section class="box warn"><p><strong>${unusableNext(failed, deployedAfter({ run, summary }, latest))}</strong></p><p>満たさなかった条件：${FAILED_CONDITION_TEXT[failed]}</p>${facts}${again}</section>`;
 }
 
 /** リリース前チェックの「後」の入力した値・押し直し・撮り直し・判定の画面へのリンク */
@@ -288,6 +307,6 @@ ${run.state === "active" ? html`<p class="warn">撮影が終わるまで、STG �
       return html`${facts}<section class="box warn">${atClose}<p>${config.kind === "unreadable" ? "サイト設定を読めないため、撮り直せるかを確かめられませんでした" : "「前」の状態を確かめられませんでした"}。開き直してください。</p></section>`;
     case "blocked":
       return html`${facts}<section class="box warn">${atClose}<p>同じ「前」では撮り直せません（満たさなかった条件：${FAILED_CONDITION_TEXT[offer.condition]}）。</p>
-<p>次にすること：${conditionNext("release-after", "stg", offer.condition) ?? REDO_TEXT}</p></section>`;
+<p>次にすること：${blockedNext(offer.condition, input.before, input.latest)}</p>${openCheck(siteId)}</section>`;
   }
 }

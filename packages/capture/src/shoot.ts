@@ -869,7 +869,6 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
     return Result.fail({ kind: "basic_auth_failed", message: `Basic 認証のシークレット ${env.basicAuthSecret} の値が通りません（401）` });
   }
 
-  // 撮影を始めるときの版。「前」は STG に入っている版、「後」は入力したリリース ID が続けて返ってから撮る
   const versionUrl = isRelease(input.kind) && env.versionUrl !== undefined ? new URL(env.versionUrl, site.baseUrl).href : undefined;
   let expected: string | undefined;
   if (versionUrl !== undefined && input.kind === "release-before") {
@@ -1055,7 +1054,8 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
               ...(shot.httpStatus !== undefined && shot.httpStatus >= 100 && shot.httpStatus <= 999 ? { httpStatus: shot.httpStatus } : {}),
               ...(reason ? { unconfirmedReason: reason } : {}),
               ...(error !== undefined ? { error: truncateText(error, TEXT_MAX.pageError) } : {}),
-            }, pageLists(shot, site));
+            // 版の混ざったページの ignore の候補は、旧版と新版の違いを指しうる。ignore に書くと本物の変化が写らなくなるので出さない
+            }, shot.versionMismatch === true ? { ...pageLists(shot, site), ignoreCandidates: [] } : pageLists(shot, site));
           }
           if (skippedImage || tooLateToWrite()) {
             deadlineFrom(k, i + 1);

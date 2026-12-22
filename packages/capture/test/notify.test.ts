@@ -353,6 +353,7 @@ test("release-before は、組にできるか・有効期限・STG の版を出�
   const cases: [string, Partial<Parameters<typeof summaryMessage>[0]>, readonly string[]][] = [
     ["組にできる", { releaseBefore: { stgVersionBefore: v, pairing: "ok" } }, ["STG にデプロイしてよい（2026-12-08 12:30 まで）", `STG の版: ${v}`]],
     ["撮影に失敗したシャードがある", { summary: { ...summary({ corp: counts({ captured: 3 }) }), failedShards: ["corp_stg"] }, shards: { corp_stg: { status: "version_changed", ingest: "ok" } }, releaseBefore: { stgVersionBefore: v, pairing: "ok" } }, ["この撮影は使えません。デプロイせずに撮り直してください。既に STG にデプロイしていたら、前の版に戻してから撮ってください", `STG の版: ${v}`]],
+    ["撮影の失敗と撮った後の本番の別の版が重なれば、本番の版の戻し方を優先する", { summary: { ...summary({ corp: counts({ captured: 3 }) }), failedShards: ["corp_stg"] }, shards: { corp_stg: { status: "version_changed", ingest: "ok" } }, releaseBefore: { stgVersionBefore: v, pairing: "deployed_since_before" } }, ["この撮影は使えません（撮った後に本番に別の版が出ました）。本番に出た版を含む版に戻してから「デプロイ前を撮る」から行ってください。戻せなければ迂回で出してください", `STG の版: ${v}`]],
     ["撮った後に本番に別の版が出た", { releaseBefore: { stgVersionBefore: v, pairing: "deployed_since_before" } }, ["この撮影は使えません（撮った後に本番に別の版が出ました）。本番に出た版を含む版に戻してから「デプロイ前を撮る」から行ってください。戻せなければ迂回で出してください", `STG の版: ${v}`]],
     ["記録か版を読めない", { releaseBefore: { pairing: "unreadable" } }, ["組にできるかを確かめられませんでした。結果の画面で確かめてください", "STG の版: 読めない値"]],
     ["40 桁でない版は出さない", { releaseBefore: { stgVersionBefore: "@all", pairing: "unreadable" } }, ["組にできるかを確かめられませんでした。結果の画面で確かめてください", "STG の版: 読めない値"]],
@@ -638,4 +639,14 @@ test("「後」の版の変化の投稿は、STG が今返している版（40 �
     `リリース前チェック（デプロイ後）：撮影中に STG の版が変わりました（会社HP）\n入力した SHA: ${"a".repeat(40)}\nSTG が今返している版: ${"b".repeat(40)}\n${guide}\n結果: https://vg.example.com/runs/ui-x\nrun: ui-x`,
   );
   assert.equal(versionChangedMessage("ui-x", r, ["corp"], { versionAtClose: "unreadable" }), `リリース前チェック（デプロイ後）：撮影中に STG の版が変わりました（会社HP）\n入力した SHA: 読めない値\nSTG が今返している版: 読めない値\n${guide}\nrun: ui-x`);
+});
+
+test("撮影に失敗したシャードのある「後」は、変化が 0 件でも「見た目の変化はありません」と出さない（毎日の見守りは変えない）", () => {
+  const r = run({ kind: "release-after", env: "stg", configSnapshot: { corp: site("会社HP") } });
+  const out = msg({ runId: "ui-x", run: r, summary: { ...summary({ corp: counts() }), failedShards: ["corp_stg"] }, shards: { corp_stg: { status: "version_changed", ingest: "ok" } } });
+  assert.match(out ?? "", /^リリース前チェック（デプロイ後）：撮影できなかった部分があります\n会社HP：撮影中に STG の版が変わりました\n/);
+  const update = run({ kind: "update-after", env: "stg", configSnapshot: { corp: site("会社HP") } });
+  assert.match(msg({ runId: "ui-x", run: update, summary: { ...summary({ corp: counts() }), failedShards: ["corp_stg"] }, shards: { corp_stg: { status: "failed" } } }) ?? "", /^更新前後チェック（更新後）：撮影できなかった部分があります\n/);
+  const daily = msg({ summary: { ...summary({ corp: counts() }), failedShards: ["shop_prod"] } });
+  assert.doesNotMatch(daily ?? "", /撮影できなかった部分があります/);
 });
