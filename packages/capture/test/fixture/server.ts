@@ -96,6 +96,11 @@ export const PAGES: Record<string, Handler> = {
   "/not-found": (_q, r) => send(r, 404, html("ありません")),
   "/always-500": (_q, r) => send(r, 500, html("エラー")),
   "/flaky": (_q, r, n) => n <= 2 ? send(r, 503, html("混雑")) : send(r, 200, html("<h1>回復</h1>")),
+  "/to-blank.html": (_q, r) => send(r, 200, html(`<h1>空へ</h1><script>addEventListener("load", () => setTimeout(() => { location.href = "about:blank"; }, 50))</script>`)),
+  "/to-redirect.html": (_q, r) => send(r, 200, html(`<h1>転送へ</h1><script>addEventListener("load", () => setTimeout(() => { location.href = "/redirect-same"; }, 50))</script>`)),
+  "/redirect-same": (_q, r) => { r.writeHead(302, { location: "/pinging.html" }); r.end(); },
+  "/pinging.html": (_q, r) => send(r, 200, html(`<h1>通信し続ける</h1><script>setInterval(() => fetch("/ping").catch(() => {}), 100)</script>`)),
+  "/ping": (_q, r) => send(r, 200, "ok", "text/plain"),
 };
 const PORT = { value: 0 };
 
