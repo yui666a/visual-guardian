@@ -60,7 +60,7 @@ ul.results li, ul.decisions li { margin-bottom: 0.5rem; }
 `;
 
 /**
- * `/static/app.js`。スライダー、一括承認、判断のフォームの二度押しの防止と書きかけの保存。
+ * `/static/app.js`。スライダー、一括承認、判断のフォームの二度押しの防止と書きかけの保存、比較の画面の前後の結果への移動。
  * DOM には textContent と createElement だけで書く（撮影から来た URL を HTML として解釈させないため）。
  * JS の中でテンプレートリテラルを使わないのは、この TS のテンプレートの中に置くため（差し込むのは 1 回に送る件数の上限だけ）
  */
@@ -163,10 +163,53 @@ for (const form of forms) {
     });
   });
 }
+// 前後の結果への移動は go の 1 か所で扱う。送信中に移ると、送った判断の結果（古くなった・期限切れの文）が出ないまま遷移で打ち切られる
+const navStatus = document.querySelector("[data-nav-status]");
+let leaving = false;
+const dirty = () => false;
+const syncDraftGuard = () => {};
+const go = (link) => {
+  if (sending) {
+    if (navStatus !== null) {
+      // 空にしてから入れ直すのは、同じ文でも読み上げ直させるため
+      navStatus.textContent = "";
+      requestAnimationFrame(() => {
+        if (sending) navStatus.textContent = "送信中です。結果が出てから移ってください";
+      });
+    }
+    return;
+  }
+  if (dirty() && !confirm("書きかけのコメントは送られていません。移りますか")) return;
+  leaving = true;
+  syncDraftGuard();
+  location.assign(link.href);
+};
+for (const link of document.querySelectorAll("a[data-nav]")) {
+  link.addEventListener("click", (e) => {
+    // 修飾キー付きは新しいタブに開くので、今の画面を離れず、確認も要らない
+    if (e.button !== 0 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    e.preventDefault();
+    go(link);
+  });
+}
+const KEY_NAV = new Map([["ArrowLeft", "prev"], ["ArrowRight", "next"]]);
+addEventListener("keydown", (e) => {
+  const nav = KEY_NAV.get(e.key);
+  if (nav === undefined || e.defaultPrevented || e.repeat || e.isComposing || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  // 入力欄・画像の切り替え（ラジオ）・スライダー（range）と、横にスクロールしうる枠は、矢印キーを自分で使う
+  const t = e.target;
+  if (t instanceof HTMLElement && (t.isContentEditable || t.closest("input, textarea, select, .slider-frame") !== null)) return;
+  const link = document.querySelector('a[data-nav="' + nav + '"]');
+  if (link instanceof HTMLAnchorElement) go(link);
+});
+
 addEventListener("pageshow", (e) => {
   if (!e.persisted) return;
   sending = false;
+  leaving = false;
+  if (navStatus !== null) navStatus.textContent = "";
   for (const b of document.querySelectorAll("form[data-decide] button")) b.disabled = false;
+  syncDraftGuard();
 });
 
 for (const all of document.querySelectorAll("input[data-select-all]")) {

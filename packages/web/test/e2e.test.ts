@@ -526,3 +526,132 @@ emulatorTest("一括承認の結果は、古くなった・記録できなかっ
     assert.deepEqual([...sent].sort(), urls.map((u) => `${u}（ログインなし・PC）`).sort());
   }, { seed: approvalSeed(urls), objects: approvalObjects(urls) });
 });
+
+// ---- 比較の画面の前後の移動 ----
+
+/** 既定の種の run の、チェック結果の画面の一覧の順（変化あり → 新しいページ → 注意あり） */
+const ORDER = [CHANGED, JS_URL, XSS] as const;
+const resultUrl = (base: string, id: string) => `${base}/runs/${RUN}/results/${id}`;
+const atResult = (id: string) => new RegExp(`/results/${id}$`);
+const stays = async (page: Page, id: string) => {
+  await page.waitForTimeout(300);
+  assert.match(page.url(), atResult(id));
+};
+const keydown = (page: Page, init: KeyboardEventInit, target = "body") =>
+  page.evaluate(([sel, i]) => document.querySelector(sel!)!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true, ...(i as KeyboardEventInit) })), [target, init] as const);
+
+emulatorTest("比較の画面で → を押すと一覧と同じ順の次の結果へちょうど 1 つ移り、最後では移らず、← と移動のリンクでも移る", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    await page.goto(resultUrl(base, ORDER[0]));
+    await page.keyboard.press("ArrowRight");
+    await page.waitForURL(atResult(ORDER[1]));
+    await stays(page, ORDER[1]);
+    await page.keyboard.press("ArrowRight");
+    await page.waitForURL(atResult(ORDER[2]));
+    await page.keyboard.press("ArrowRight");
+    await stays(page, ORDER[2]);
+    await page.keyboard.press("ArrowLeft");
+    await page.waitForURL(atResult(ORDER[1]));
+    await page.locator('[data-nav="next"]').click();
+    await page.waitForURL(atResult(ORDER[2]));
+    await page.goto(resultUrl(base, ORDER[1]));
+    for (const sel of ['[data-nav="next"]', '[data-nav="prev"]', '[data-nav="list"]']) {
+      assert.ok(((await page.locator(sel).boundingBox())?.height ?? 0) >= 44, `${sel} の高さ`);
+    }
+  });
+});
+
+emulatorTest("先頭の ←・修飾キー付き・押し続け・変換中・処理済みの keydown と、入力欄・スライダー・スライダーの枠の中の → では移らない", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    const cases: readonly (readonly [string, () => Promise<unknown>])[] = [
+      ["先頭の ←", () => page.keyboard.press("ArrowLeft")],
+      ["Alt+→", () => page.keyboard.press("Alt+ArrowRight")],
+      ["Ctrl", () => keydown(page, { ctrlKey: true })],
+      ["Meta", () => keydown(page, { metaKey: true })],
+      ["Shift", () => keydown(page, { shiftKey: true })],
+      ["押し続け", () => keydown(page, { repeat: true })],
+      ["変換中", () => keydown(page, { isComposing: true })],
+      ["処理済み", () => page.evaluate(() => {
+        document.body.addEventListener("keydown", (e) => e.preventDefault(), { once: true });
+        document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+      })],
+      ["コメント欄", async () => { await visualForm(page).getByRole("textbox").focus(); await page.keyboard.press("ArrowRight"); }],
+      ["スライダー", async () => { await page.locator('[data-slider] input[type="range"]').focus(); await page.keyboard.press("ArrowRight"); }],
+      ["スライダーの枠", () => keydown(page, {}, ".slider-frame")],
+    ];
+    for (const [name, act] of cases) {
+      await page.goto(resultUrl(base, ORDER[0]));
+      await page.locator("[data-slider]").waitFor({ state: "visible" });
+      await act();
+      await stays(page, ORDER[0]);
+      // 否定の操作で移っていれば、素の → で 2 つ先に着く
+      await page.locator("h1").click();
+      await page.keyboard.press("ArrowRight");
+      await page.waitForURL(atResult(ORDER[1]));
+      await stays(page, ORDER[1]);
+      assert.match(page.url(), atResult(ORDER[1]), name);
+    }
+  });
+});
+
+emulatorTest("狭い画面で画像の切り替え（ラジオ）にフォーカスがあるときは → で移らない", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(resultUrl(base, ORDER[0]));
+    await page.locator("#v-before").focus();
+    await page.keyboard.press("ArrowRight");
+    await stays(page, ORDER[0]);
+    await page.locator("h1").click();
+    await page.keyboard.press("ArrowRight");
+    await page.waitForURL(atResult(ORDER[1]));
+  });
+});
+
+emulatorTest("修飾キー付きで移動のリンクを押しても今の画面は移らない", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    await page.goto(resultUrl(base, ORDER[0]));
+    await page.locator('[data-nav="next"]').click({ modifiers: ["ControlOrMeta"] });
+    await stays(page, ORDER[0]);
+  });
+});
+
+emulatorTest("判断の送信中は → でも前・次・一覧へ戻るのリンクでも移らず「送信中です」を出し、応答が来ると送った結果の文が出る", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    let release = () => {};
+    const held = new Promise<void>((r) => { release = r; });
+    await page.route("**/decisions", async (route) => {
+      await held;
+      await route.continue();
+    });
+    // 新しいページは、変化あり・新しいページ・見つからなくなったページの並びの真ん中で、前と次の両方のリンクを持つ
+    const id = idOf(NEW_URL);
+    await page.goto(`${base}/runs/${A_RUN}/results/${id}`);
+    let seen: Readonly<{ status: string; href: string }>;
+    try {
+      // POST が止めた経路に入った後は page.evaluate が返らないので、送信から確かめるまでを 1 回の evaluate の中で行う。
+      // locator.click と keyboard.press は遷移の確定まで待つので使わない
+      seen = await page.evaluate(async () => {
+        const before = location.href;
+        (document.querySelector('form[aria-labelledby="h-visual"] button[value="reject"]') as HTMLButtonElement).click();
+        document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+        for (const n of ["prev", "next", "list"]) (document.querySelector(`[data-nav="${n}"]`) as HTMLAnchorElement).click();
+        const status = () => document.querySelector("[data-nav-status]")?.textContent ?? "";
+        for (let i = 0; i < 60 && status() === ""; i++) await new Promise((r) => requestAnimationFrame(r));
+        return { status: status(), href: location.href === before ? "same" : location.href };
+      });
+    } finally {
+      // 失敗しても止めた応答を流し、ブラウザを閉じられるようにする
+      release();
+    }
+    assert.equal(seen.status, "送信中です。結果が出てから移ってください");
+    assert.equal(seen.href, "same");
+    await page.locator('[data-notice="recorded"]').waitFor();
+    assert.match(new URL(page.url()).pathname, atResult(id));
+    assert.deepEqual((await approvalsOf(db)).map((d) => [d.get("resultId"), d.get("decision")]), [[id, "reject"]]);
+  }, { seed: approvalSeed([NEW_URL]), objects: approvalObjects([NEW_URL]) });
+});
