@@ -146,6 +146,8 @@ describe("リリース前チェックの画面", () => {
     const latestAfter = deployed(A, NOW - 30 * 60 * 1000);
     const digestAndDeployed = await render(releaseCheckPage(base({ befores: [recent({ imageDigest: "sha256:old" })], latest: latestAfter })));
     assert.match(digestAndDeployed, /組にできる「前」がありません。この撮影は使えません（撮った後に本番に別の版が出ました）/, "期限の内でイメージの違いが先に当たっても、本番の版の戻し方");
+    const failedAndDeployed = await render(releaseCheckPage(base({ befores: [entry("recent", beforeDoc(), { failedShards: ["biz_stg"] })], latest: latestAfter })));
+    assert.match(failedAndDeployed, /組にできる「前」がありません。この撮影は使えません（撮った後に本番に別の版が出ました）/, "期限の内で撮影に失敗した「前」でも、本番の版の戻し方");
     const wrongWithDeployed = await render(releaseCheckPage(base({ befores: [recent({})], latest: latestAfter, requested: "gone" })));
     assert.match(wrongWithDeployed, /組にできる「前」がありません。この撮影は使えません（撮った後に本番に別の版が出ました）/, "指定の誤りがあっても、本番の版の戻し方を先に出す");
     const wrongAmongExpired = await render(releaseCheckPage(base({ befores: [entry("old", beforeDoc({ completedAt: Timestamp.fromMillis(NOW - 25 * HOUR) }))], requested: "gone" })));

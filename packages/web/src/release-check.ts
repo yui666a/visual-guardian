@@ -3,7 +3,7 @@ import { configHash, type SiteConfig } from "@vg/shared/config";
 import { normalizeSha } from "@vg/shared/deployments";
 import type { FailedCondition } from "@vg/shared/models";
 import {
-  beforeCondition, deployedSinceBefore, FAILED_CONDITION_TEXT, RELEASE_BEFORE_DEPLOYED_TEXT, RELEASE_BEFORE_PAIRABLE_TEXT, RELEASE_BEFORE_STOPPED_TEXT, RELEASE_BEFORE_UNUSABLE_TEXT,
+  BEFORE_VALID_MS, beforeCondition, deployedSinceBefore, FAILED_CONDITION_TEXT, RELEASE_BEFORE_DEPLOYED_TEXT, RELEASE_BEFORE_PAIRABLE_TEXT, RELEASE_BEFORE_STOPPED_TEXT, RELEASE_BEFORE_UNUSABLE_TEXT,
   retakeOffer, type LatestDeployment,
 } from "@vg/shared/release";
 import { BEFORE_RUN_ID_PATTERN } from "@vg/shared/store";
@@ -67,6 +67,9 @@ const CHOOSE_AGAIN: ReadonlySet<FailedCondition> = new Set(["not_found", "site_e
 // 版の無い「前」を除くのは、deployedSinceBefore が版を比べられず、記録が撮影の開始の後にあるだけで真になるため
 const deployedAfter = (docs: BeforeDocsView, latest: LatestDeployment): boolean =>
   docs.run !== undefined && docs.run !== "malformed" && docs.run.stgVersionBefore !== undefined && deployedSinceBefore(docs.run, latest);
+
+const withinValid = (docs: BeforeDocsView, now: number): boolean =>
+  docs.run !== undefined && docs.run !== "malformed" && docs.run.completedAt !== undefined && now - docs.run.completedAt.toMillis() <= BEFORE_VALID_MS;
 
 const shaText = (v: string | undefined): string => shaOrUnreadable(v ?? "");
 
@@ -173,8 +176,8 @@ export function releaseCheckPage(input: ReleaseCheckInput): Html {
     const capturing = rows.some((r) => r.failed === "not_finished");
     // 本番に別の版が出た「前」があれば、その戻し方を先に出す。「前の版」に戻して撮り直すと、本番に出た版の変化が「前」に入らず見逃すため（§7）。
     // 期限を過ぎた「前」は見ない。本番に出した後の次のリリースで、使い終えた「前」のせいで毎回「戻して撮る・迂回で出す」と案内してしまうため
-    // （設定・イメージの違いは期限より後に判定されるので、その「前」は期限の内）
-    const deployedWithin = rows.some((r) => r.failed === "deployed_since_before" || ((r.failed === "config_mismatch" || r.failed === "digest_mismatch") && deployedAfter(r.docs, latest)));
+    // 期限の内かは、組の条件の判定の順ではなく時刻で見る（撮影の失敗は期限より先に判定されるため）
+    const deployedWithin = rows.some((r) => r.failed === "deployed_since_before" || (r.failed !== undefined && !CHOOSE_AGAIN.has(r.failed) && withinValid(r.docs, now) && deployedAfter(r.docs, latest)));
     // 指定した「前」の行が戻し方を出しているときは重ねない。指定の誤り（無い「前」など）では、選び直す先も無いので待つか撮るよう案内する
     const noCandidate = requestedFailed !== undefined && !CHOOSE_AGAIN.has(requestedFailed) ? ""
       : capturing ? (requestedFailed === "not_finished" ? "" : "撮影中の「前」は、終わるのを待ってから開き直してください。")
