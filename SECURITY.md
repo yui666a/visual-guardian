@@ -18,7 +18,7 @@
 
 1. このリポジトリの Security Advisory の下書きに書きます（外部からの報告は、届いた advisory をそのまま使います）
 2. その advisory の一時的な private fork で直し、PR を 1 本にまとめます
-   - private fork では CI が動かず、ブランチの保護も効きません。マージの前に、手元で `pnpm typecheck`・`pnpm test` と、`infra/` を変えたなら `terraform fmt -check`・`validate` を流します
+   - private fork では CI が動かず、ブランチの保護も効きません。マージの前に、`.github/workflows/ci.yml` と同じ検査を手元で流します（`pnpm typecheck`、`pnpm check:config`、Firestore の emulator を使うテストを含めた `packages/shared/scripts/firestore-emulator.sh pnpm test`、`terraform fmt -check -recursive infra` と `validate`）
    - ブランチ名、コミットメッセージ、PR のタイトルと本文、コードのコメント、テスト名には修正の内容だけを書き、攻撃の手順と、動いている環境を特定できる情報（サイト・顧客の名前や URL、プロジェクト ID、サービスアカウント・バケットの名前など）を書きません。マージすると公開の履歴に入るためです
 3. 運用する組織の private な複製に入れてデプロイします。デプロイ担当を advisory の共同作業者に足し（共同作業者は advisory と private fork を見られるので、足すのはデプロイに要る人だけにします）、private fork を複製の remote に登録せず、`git fetch <private fork の URL> <ブランチ>` で取って cherry-pick した PR を、複製でレビューしてマージします。差分は `git diff origin/main...FETCH_HEAD` で読み、`docs/runbook.md` 6 章「upstream を取り込む」と同じ点（`.github/` や依存の変更など）を確かめます
 4. advisory のページで修正の PR を `main` にマージしてから、advisory を公開します。公開すると一時的な private fork が消えるので、マージを先にします。それまでのあいだ、複製の main には upstream に無い修正が入っています。次に複製へ upstream を取り込むときは同じ変更が重なるので、競合したら、複製に入れた修正（複製のレビューで足した手直しを含む）が upstream の修正に全て含まれることを確かめてから、upstream の側を採ります。含まれないものは、手直しを upstream に出すか、複製に残します

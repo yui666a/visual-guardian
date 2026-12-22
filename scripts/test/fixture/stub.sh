@@ -23,7 +23,7 @@ if [[ $cmd == gcloud && ${CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT:-} != "$sa" 
       value=${!env_name:-${!stub_name:-}}
       [[ -z $value ]] || echo "$value"
       [[ -n $value ]] || echo "(unset)" >&2
-      exit 0
+      exit "${STUB_GCLOUD_CONFIG_GET_RC:-0}"
       ;;
   esac
 fi

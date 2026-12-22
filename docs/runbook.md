@@ -332,6 +332,7 @@ unset T
 
 - `vg-ops`・`vg-ingest`・`vg-web` と Workflows の `vg-run` の `deletion_protection`、バケットの `force_destroy = false`（中身のあるバケット）
 - 監査ログのバケット（P3）はロックするので、プロジェクトを消すまで残ります
+- 独自ドメインのマッピング（`web_domain`）は `deletion_policy = "PREVENT"` なので、4 章「vg-web に独自ドメインを付ける」の「外す」で先に外します
 
 ## 3. `mattermost-bot-token`
 
@@ -459,6 +460,7 @@ users:
 | 切り替えは済んでいます。ロックが自分のものと確かめられないので、古い世代の削除だけを飛ばしました | デプロイは終わっています（終了コードは 0）。残った世代は次のデプロイが消します |
 | `sites/active` の書き込みで `412`（Precondition Failed）などのエラー | 切り替えの直前に別の書き込みがありました。`sites/active` は前の世代のままです（通常のデプロイなら apply は済んでいて、Job と service はもう新しいイメージです。`--config-only` はイメージも Terraform も変えていません）。ほかのデプロイが動いていないことを確かめてから、同じモードで流し直します |
 | 環境変数 `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`・`CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` があります、gcloud の設定に `auth/...` があります | gcloud が `gcloud auth login` のアカウントと別の主体の token を返すので、Terraform が借りる元とロックの持ち主が食い違います。表示された環境変数を `unset` するか、設定を `gcloud config unset <プロパティ>` で外してから実行し直します（1 章の「認証」） |
+| gcloud の設定 … を読めません | `gcloud config get` が失敗しました。`gcloud` が動くか（`gcloud info`）と、設定のファイルを読めるかを確かめてから実行し直します。ロックを取る前に止まっています |
 | gcloud の token を取れません | `gcloud auth login` のログインが切れています。ログインし直してから流し直します。plan か apply の前に止まっているので、Terraform は何も変えていません（通常のデプロイでは、イメージの push と設定の世代の配置は済んでいて、`sites/active` は前の世代のままです） |
 | OrbStack の Docker からの push には crane が要ります | `brew install crane` で入れてから実行し直します（1 章の「コマンド」）。ロックを取る前・ビルドの前に止まっています |
 | 環境変数 `TF_...`・`GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT` があります | シェルに Terraform の環境変数が残っています。`unset` してから実行し直します。`TF_CLI_CONFIG_FILE` の中身（provider の mirror など）が要るなら、`~/.terraformrc` に移します |
@@ -825,7 +827,7 @@ curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' https://vg.example.com
 curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' -X POST https://vg.example.com/
 ```
 
-GET は、`302` で `https://accounts.google.com/` へ送られることを確かめます（IAP がこのドメインの要求を止めてログインに送っています）。POST は、`2xx` でないことを確かめたうえで、2 分ほど待ってから（ログの書き込みには遅れがあり、直後に読むと届いた要求を見逃すため）、vg-web のログに `T0` 以降の `iap_rejected` が出ていないことを見ます（`gcloud logging read "resource.labels.service_name=\"vg-web\" AND jsonPayload.event=\"iap_rejected\" AND timestamp>=\"$T0\"" --project=vg-example-123456 $I`）。vg-web 自身も JWT の無い要求に `401` を返す（そのとき `iap_rejected` を出す）ので、応答のコードだけでは、IAP が止めたのか vg-web まで届いたのかを見分けられないためです。GET が `302` で `accounts.google.com` へ送られない、`2xx` が返る、`iap_rejected` が出る、本文が「IAP の公開鍵を取得できません」の `503` が返る（vg-web が返すもので、`iap_rejected` を出しません）、のどれかなら、IAP を通らずに vg-web に届いているか確かめられていないので、取り込まずに組織管理者に知らせ、下の「外す」の 1・4・5 でマッピングを消します（取り込んでいないので、2・3 は要りません）。続けて、ブラウザでこの URL を開いて一覧が出ることと、承認などの操作が通ることを確かめます（状態を変える POST は `Origin` を `https://<Host>` と比べるので、独自ドメインでも通ります）。あわせて、`users_group` にも `ops_group` にもいない組織のアカウントで開き、IAP の 403 になることを確かめます。認証だけでなく、IAP のアクセスの付与もこのドメインで効いていることを見るためです。そういうアカウントが手元に無ければ、組織管理者に頼みます。ここまで済んでから取り込みます。通知のリンクを、開けると確かめたドメインに切り替えるためです。
+GET は、`302` で `https://accounts.google.com/` へ送られることを確かめます（IAP がこのドメインの要求を止めてログインに送っています）。POST は、`2xx` でないことを確かめたうえで、2 分ほど待ってから（ログの書き込みには遅れがあり、直後に読むと届いた要求を見逃すため）、vg-web のログに `T0` 以降の `iap_rejected` が出ていないことを見ます（`gcloud logging read "resource.labels.service_name=\"vg-web\" AND jsonPayload.event=\"iap_rejected\" AND timestamp>=\"$T0\"" --project=vg-example-123456 $I`）。vg-web 自身も JWT の無い要求に `401` を返す（そのとき `iap_rejected` を出す）ので、応答のコードだけでは、IAP が止めたのか vg-web まで届いたのかを見分けられないためです。GET が `302` で `accounts.google.com` へ送られない、`2xx` が返る、`iap_rejected` が出る、本文が「IAP の公開鍵を取得できません」の `503` が返る（vg-web が返すもので、`iap_rejected` を出しません）、のどれかなら、IAP を通らずに vg-web に届いているか確かめられていないので、取り込まずに組織管理者に知らせ、下の「外す」の 3・4・5 でマッピングを消します（取り込んでいないので、1・2 は要りません）。続けて、ブラウザでこの URL を開いて一覧が出ることと、承認などの操作が通ることを確かめます（状態を変える POST は `Origin` を `https://<Host>` と比べるので、独自ドメインでも通ります）。あわせて、`users_group` にも `ops_group` にもいない組織のアカウントで開き、IAP の 403 になることを確かめます。認証だけでなく、IAP のアクセスの付与もこのドメインで効いていることを見るためです。そういうアカウントが手元に無ければ、組織管理者に頼みます。ここまで済んでから取り込みます。通知のリンクを、開けると確かめたドメインに切り替えるためです。
 
 取り込む（2 名とも）:
 
@@ -840,7 +842,7 @@ GET は、`302` で `https://accounts.google.com/` へ送られることを確�
 
 3. `scripts/deploy.sh --infra-only` を流します。plan に出てよいのは、マッピングの `deletion_policy` の変更と、`vg-ops` の `VG_WEB_URL` の変更（`https://vg.example.com`）だけです
 
-plan にマッピングの置き換え（`-/+`）・削除・作成が出たら: マッピングには更新の操作が無く、属性の差は全て置き換えになります。作成は、ほかのプロジェクトで同じドメインのマッピングが作られ、こちらが消えたときに出ます。どれも `yes` を押さずに止め、次の順で Terraform の管理から外します（マッピングそのものは消えません）。作成が出たときは、ほかのプロジェクトがこのドメインを受けているので、1 の前に DNS のレコードを消し（下の「外す」の 1）、組織管理者に知らせて、`SECURITY.md` の「メンテナーの扱い」で扱います。過去の通知のリンクとブックマークが、そのプロジェクトのサービスに届き続けるためです。
+plan にマッピングの置き換え（`-/+`）・削除・作成が出たら: マッピングには更新の操作が無く、属性の差は全て置き換えになります。作成は、ほかのプロジェクトで同じドメインのマッピングが作られ、こちらが消えたときに出ます。どれも `yes` を押さずに止め、次の順で Terraform の管理から外します（マッピングそのものは消えません）。作成が出たときは、ほかのプロジェクトがこのドメインを受けているので、1 の前に DNS のレコードを消し、組織管理者に知らせて、`SECURITY.md` の「メンテナーの扱い」で扱います。過去の通知のリンクとブックマークが、そのプロジェクトのサービスに届き続けるためです。
 
 1. 1 章「手で terraform を流すとき」で `vg_tf state rm 'google_cloud_run_domain_mapping.web[0]'`
 2. 2 名の tfvars から `web_domain` を消し、`scripts/deploy.sh --infra-only` で `VG_WEB_URL` を `run.app` に戻します
@@ -848,9 +850,9 @@ plan にマッピングの置き換え（`-/+`）・削除・作成が出たら:
 
 外す:
 
-1. DNS のレコードを先に消します。マッピングを消してから DNS を消すと、そのあいだ、ほかの人が同じドメインのマッピングを作って受けられる宙に浮いたレコードが残るためです
-2. 1 章「手で terraform を流すとき」で `vg_tf state rm 'google_cloud_run_domain_mapping.web[0]'`（Terraform は `deletion_policy` でマッピングを消しません）
-3. 2 名の tfvars から `web_domain` を消し、`scripts/deploy.sh --infra-only` を流します（`VG_WEB_URL` が `run.app` に戻ります）
+1. 1 章「手で terraform を流すとき」で `vg_tf state rm 'google_cloud_run_domain_mapping.web[0]'`（Terraform は `deletion_policy` でマッピングを消しません）
+2. 2 名の tfvars から `web_domain` を消し、`scripts/deploy.sh --infra-only` を流します（`VG_WEB_URL` が `run.app` に戻ります。DNS を消す前に戻すのは、そのあいだ通知のリンクが開けないドメインを指さないようにするためです）
+3. DNS のレコードを消します。マッピングより先に消すのは、マッピングを消してから DNS を消すと、そのあいだ、ほかの人が同じドメインのマッピングを作って受けられる宙に浮いたレコードが残るためです
 4. 作るときの 1〜3 と同じく（2 の `I=`・`ME=` を定義し直します）、一時的な所有者と `roles/editor` を付けてから `gcloud beta run domain-mappings delete --domain=vg.example.com --region=asia-northeast1 --project=vg-example-123456` を流し、両方を外します
 5. 段 D の全てのロールの表で、`roles/editor` が残っていないことを確かめます
 

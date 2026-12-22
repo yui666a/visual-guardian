@@ -510,6 +510,11 @@ test("gcloud が gcloud auth login のアカウントと別の token を使う�
       assert.deepEqual(fsCalls(r), [], `${mode} ${name}`);
     }
   }
+  // 設定を読めなければ、確かめられないので止める
+  const unreadable = deploy([], { STUB_GCLOUD_CONFIG_GET_RC: "1" });
+  assert.equal(unreadable.status, 1);
+  assert.match(unreadable.stderr, /gcloud の設定 auth\/impersonate_service_account を読めません/);
+  assert.deepEqual(fsCalls(unreadable), []);
   // --unlock は Terraform を呼ばず、ロックが残ったときの復旧の手段なので止めない
   const unlock = deploy(["--unlock"], { STUB_GCLOUD_AUTH_IMPERSONATE_SERVICE_ACCOUNT: "x@example.iam.gserviceaccount.com" }, "yes\n");
   assert.equal(unlock.status, 0, unlock.stderr);
@@ -562,6 +567,11 @@ test("OrbStack で crane が無ければ、deploy.sh はロックを取る前に
   assert.equal(b.status, 1);
   assert.match(b.stderr, /brew install crane/);
   assert.ok(!has(b, "docker build"));
+  // --check を経ずに呼ばれても、push の前に止める
+  const push = run("push-image.sh", ["asia-northeast1-docker.pkg.dev/vg-example-123456/vg/vg-web:x"], { env, withoutCrane: true });
+  assert.equal(push.status, 1);
+  assert.match(push.stderr, /brew install crane/);
+  assert.ok(!has(push, "docker save") && !has(push, "docker push"));
   // OrbStack でなければ crane は要らない
   assert.equal(run("push-image.sh", ["--check"], { withoutCrane: true }).status, 0);
   // push しない --config-only・--infra-only は crane を確かめない（PATH を絞ると jq が無いので、ここでは --check を呼ばないことを見る）
