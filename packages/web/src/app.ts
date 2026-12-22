@@ -8,19 +8,22 @@ import {
   artifactsExistsApi, BATCH_MAX, baselineFilesApi, decide, decideBatch, latestDecisions,
   type ApprovalDeps, type BatchItem, type BatchReport, type Decider, type DecisionError, type DecisionOutcome,
 } from "@vg/shared/approvals";
-import { VIEWPORTS } from "@vg/shared/config";
-import { baselineObjectPath, type ApprovalScope } from "@vg/shared/models";
+import { idSchema, VIEWPORTS } from "@vg/shared/config";
+import { notifierFromEnv } from "@vg/shared/mattermost";
+import { baselineObjectPath, deploymentId, type ApprovalScope } from "@vg/shared/models";
 import { BEFORE_RUN_ID_PATTERN, GCP_REGION, isEndedState, RUN_WORKFLOW, workflowsApi } from "@vg/shared/store";
 import { ExecutionsClient } from "@google-cloud/workflows";
 import { GoogleAuth } from "google-auth-library";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
-  cachedSites, expiresAtOf, firestoreData, gcsBlobs, isCountableResult, loadActiveSites,
+  cachedSites, expiresAtOf, firestoreData, gcsBlobs, isCountableResult, loadActiveBundle, loadActiveSites,
   type BeforeDocsView, type Blobs, type ResultView, type RunPage, type SummaryView, type WebData, type Warn,
 } from "./data.ts";
+import { releasePort, returnSha, type ReleasePort } from "./deploy.ts";
 import { AUDIENCE_PATTERN, EMAIL_PATTERN, IAP_JWT_HEADER, keyStoreFromEnv, verifyIap, type IapError, type IapUser } from "./iap.ts";
 import { KEY_PATTERN, runIdOf, workflowsLauncher, type ExecutionState, type Launcher, type LaunchInput } from "./launch.ts";
+import { releasePage } from "./release-page.ts";
 import { APP_CSS, APP_JS } from "./static.ts";
 import { pendingPage, runExtras, updatePage, updatePairing, type BeforeEntry, type Pending } from "./update-views.ts";
 import {
@@ -39,6 +42,8 @@ export type AppDeps = Readonly<{
   warn: Warn;
   decide: Decide;
   decideBatch: DecideBatch;
+  /** 本番デプロイの判定と「本番に出した」の記録 */
+  release: ReleasePort;
   /** vg-run の実行を作る（更新前後チェック・リリース前チェックの起動） */
   launch: Launcher;
   /** vg-run の実行の状態（起動した直後の画面が、prepare が例外で終わったかを見る） */
@@ -464,6 +469,54 @@ export function createApp(deps: AppDeps): Hono<Env> {
     );
   });
 
+  /** 本番デプロイの判定は業務システム（kind: app）だけ。sites が undefined なら設定を読めていない */
+  const releaseSite = async (siteId: string) => {
+    if (!idSchema.safeParse(siteId).success) return { kind: "not_found" } as const;
+    const sites = await data.sites();
+    if (sites === undefined) return { kind: "unknown", name: siteId } as const;
+    const site = sites.find((s) => s.id === siteId);
+    return site?.kind === "app" ? ({ kind: "app", name: site.name } as const) : ({ kind: "not_found" } as const);
+  };
+
+  app.get("/sites/:siteId/release", async (c) => {
+    const siteId = c.req.param("siteId");
+    const site = await releaseSite(siteId);
+    if (site.kind === "not_found") return page(c, notFoundPage(), 404);
+    const rawSha = c.req.query("sha");
+    // 記録できたか分からない（unknown）ときは同じキーを引き継ぎ、押し直しを二度押しとして 1 件にまとめる。
+    // 新しいキーで押し直すと、1 本目がコミット済みなら記録が重なり、区切りが後ろへずれて間の「後」が判定から外れるため
+    const unknownKey = c.req.query("done") === "unknown" ? c.req.query("key") : undefined;
+    const candidate = unknownKey !== undefined && KEY_PATTERN.test(unknownKey) ? unknownKey : undefined;
+    const view = await deps.release.view(siteId, rawSha, candidate);
+    // 記録済みのキーは、その記録が最新で版が画面と同じとき（押し直しが二度押しになるだけ）に限って引き継ぐ。
+    // それ以外で押すと、判定も区切りの更新もせずに成功か key_conflict が返り、記録したつもりで記録されないため
+    const keepable = (k: string): boolean => view.keyRecorded !== true || (view.latest?.id === deploymentId(siteId, k) && view.latest.doc.sha === view.sha);
+    const kept = candidate !== undefined && keepable(candidate) ? candidate : undefined;
+    const key = kept ?? `ui-${randomUUID()}`;
+    // 引き継がない記録済みのキーは、unknown の「自分の記録が無ければ押し直す」の代わりに記録済みと伝える。最新の記録が他人のものだと、自分の記録が画面に出ないため
+    const done = candidate !== undefined && kept === undefined && view.keyRecorded === true ? "unknown_recorded" : c.req.query("done");
+    return page(c, releasePage({ siteId, siteName: site.name, view, key, retry: key === kept, ...(rawSha === undefined ? {} : { rawSha }), ...(done === undefined ? {} : { done }) }));
+  });
+
+  // 応答を 303 にするのは、再読み込みで送り直さないため（判断の POST と同じ）
+  app.post("/sites/:siteId/deployments", async (c) => {
+    const siteId = c.req.param("siteId");
+    const site = await releaseSite(siteId);
+    if (site.kind === "not_found") return page(c, notFoundPage(), 404);
+    // 存在しないサイトに deploymentGuards を作らないよう、設定を読めないときは記録しない
+    if (site.kind === "unknown") return plain(c, 503, "サイト設定を読めないため記録できません。しばらくしてから開き直してください");
+    const body = await c.req.parseBody().catch(() => undefined);
+    const done = body === undefined
+      ? "malformed"
+      : await deps.release.record(c.get("user"), siteId, site.name, body).catch((e: unknown) => {
+          deps.warn("deployment_failed", { severity: "ERROR", siteId, message: messageOf(e) });
+          return "unknown" as const;
+        });
+    const sha = body === undefined || done === "invalid_sha" || done === "malformed" ? undefined : returnSha(body);
+    const key = done === "unknown" && body !== undefined && typeof body["key"] === "string" && KEY_PATTERN.test(body["key"]) ? body["key"] : undefined;
+    return c.redirect(`/sites/${encodeURIComponent(siteId)}/release?${sha === undefined ? "" : `sha=${sha}&`}${key === undefined ? "" : `key=${key}&`}done=${done}`, 303);
+  });
+
   app.notFound((c) => page(c, notFoundPage(), 404));
   app.onError((e, c) => {
     deps.warn("web_error", { severity: "ERROR", path: c.req.path, message: e.message });
@@ -473,6 +526,25 @@ export function createApp(deps: AppDeps): Hono<Env> {
 }
 
 // ---- 入口 ----
+
+const USERS_TTL_MS = 60_000;
+/** 成功した対応表だけを 60 秒覚える。1 回の記録の DM が何通も対応表に落ちても、同じ設定を重ねて読まないため（失敗は覚えずに投げる） */
+export function cachedUsers(load: () => Promise<Readonly<Record<string, string>>>, now: () => number = Date.now): () => Promise<Readonly<Record<string, string>>> {
+  let cached: Readonly<{ at: number; users: Promise<Readonly<Record<string, string>>> }> | undefined;
+  return () => {
+    if (cached !== undefined && now() - cached.at < USERS_TTL_MS) return cached.users;
+    const users = load();
+    const entry = { at: now(), users };
+    cached = entry;
+    users.catch(() => {
+      if (cached === entry) cached = undefined;
+    });
+    return users;
+  };
+}
+
+/** 記録の後の投稿と DM を打ち切るまでの時間。Cloud Run の要求の時間の上限（既定 300 秒）に、記録までの読み書きと合わせて収める */
+const POST_COMMIT_TIMEOUT_MS = 120_000;
 
 /** Cloud Run は JSON 1 行の severity を重大度として読む。event を後に置くのは、fields の欄で監査ログの sink が絞る event を偽らせないため */
 export const jsonLog: Warn = (event, fields) => {
@@ -501,7 +573,8 @@ async function main(): Promise<void> {
   const project = await new GoogleAuth().getProjectId().catch((e: unknown) => fail(`GCP のプロジェクトを決められません: ${e instanceof Error ? e.message : String(e)}`));
   const db = new Firestore({ projectId: project });
   const storage = new Storage({ projectId: project });
-  const sites = cachedSites(() => loadActiveSites(storage.bucket(`${project}-config`)), jsonLog);
+  const configBucket = storage.bucket(`${project}-config`);
+  const sites = cachedSites(() => loadActiveSites(configBucket), jsonLog);
   const artifacts = storage.bucket(`${project}-artifacts`);
   const approvals: ApprovalDeps = {
     db,
@@ -520,6 +593,14 @@ async function main(): Promise<void> {
     warn: jsonLog,
     decide: (by, input) => decide(approvals, by, input),
     decideBatch: (by, inputs) => decideBatch(approvals, by, inputs),
+    release: releasePort({
+      db,
+      now: () => new Date(),
+      newAuditId: randomUUID,
+      notifier: notifierFromEnv(process.env, { log: jsonLog, loadUsers: cachedUsers(() => loadActiveBundle(configBucket).then((b) => b.mattermostUsers)) }),
+      log: jsonLog,
+      postCommitTimeoutMs: POST_COMMIT_TIMEOUT_MS,
+    }),
     launch: workflowsLauncher({ project, location: GCP_REGION, workflow: RUN_WORKFLOW }, executions),
     executionState: workflowsApi({ project, location: GCP_REGION, workflow: RUN_WORKFLOW }, executions).executionState,
     scheme: "https",

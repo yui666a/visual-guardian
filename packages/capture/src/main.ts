@@ -12,6 +12,7 @@ import type { Browser } from "playwright";
 import { z } from "zod";
 import { envSchema, siteSchema, type SitesBundle } from "@vg/shared/config";
 import { resendAuditLogs } from "@vg/shared/approvals";
+import { bypassMessage, resendBypassPosts } from "@vg/shared/deployments";
 import { decodePng } from "@vg/shared/diff";
 import { IMAGE_MAX_BYTES } from "@vg/shared/manifest";
 import { runKindSchema } from "@vg/shared/capture-input";
@@ -381,6 +382,22 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
         if (r.result === "failed" || r.result === "gave_up") log("mattermost_post_failed", { severity: "ERROR", post: "summary", runId: r.runId, result: r.result, error: r.error });
         if (r.result === "error") {
           log("notify_resend_error", { severity: "ERROR", runId: r.runId, error: r.error });
+          ok = false;
+        }
+      }
+      return ok;
+    });
+    // 集計の通知と別の step にするのは、片方の問い合わせの例外でもう片方の送り直しを止めないため
+    await step(2, async () => {
+      const names = await loadBundle().then(
+        (b) => new Map(b.sites.map((s) => [s.id, s.name])),
+        () => new Map<string, string>(),
+      );
+      let ok = true;
+      for (const r of await resendBypassPosts(deps, (_, d) => notifier.postChannel(bypassMessage(names.get(d.siteId) ?? d.siteId, d.sha, d.bypassReason)))) {
+        if (r.result === "failed" || r.result === "gave_up") log("mattermost_post_failed", { severity: "ERROR", post: "bypass", deploymentId: r.deploymentId, result: r.result, error: r.error });
+        if (r.result === "error") {
+          log("notify_resend_error", { severity: "ERROR", deploymentId: r.deploymentId, error: r.error });
           ok = false;
         }
       }

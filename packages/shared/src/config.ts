@@ -31,7 +31,7 @@ const HTTP_METHODS = ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"
 
 const positiveInt = z.number().int().positive();
 const nonEmpty = z.string().min(1);
-const idSchema = z.string().regex(/^[a-z0-9]+$/).max(20);
+export const idSchema = z.string().regex(/^[a-z0-9]+$/).max(20);
 const pathSchema = z.string().startsWith("/");
 const headerNameSchema = z.string().regex(/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/);
 

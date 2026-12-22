@@ -9,6 +9,7 @@ import { baselineObjectPath, pageKey, resultId, type PageRef } from "@vg/shared/
 import { chromium, type Browser, type Page } from "playwright";
 import { emulatorTest } from "../../shared/test/emulator.ts";
 import { createApp } from "../src/app.ts";
+import { releasePort } from "../src/deploy.ts";
 import { firestoreData, streamBlobs, type Blobs } from "../src/data.ts";
 import { IAP_ISSUER, IAP_JWT_HEADER, keyStoreFromEnv, verifyIap } from "../src/iap.ts";
 import { resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1 } from "./fixtures.ts";
@@ -131,6 +132,7 @@ async function withWeb(db: Firestore, fn: (base: string, browser: Browser) => Pr
     launch: async () => { throw new Error("e2e はチェックを起動しない"); },
     executionState: async () => { throw new Error("e2e はチェックを起動しない"); },
     decideBatch: (by, inputs) => decideBatch(approvals, by, inputs),
+    release: releasePort({ db, now: () => new Date(), newAuditId: randomUUID, notifier: { postChannel: async () => {}, postTo: async () => {} }, log: () => {}, postCommitTimeoutMs: 10_000 }),
     scheme: "http",
   });
   const server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" });
