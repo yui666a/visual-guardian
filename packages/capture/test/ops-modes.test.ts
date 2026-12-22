@@ -192,13 +192,55 @@ emulatorTest("finalize は集計を通知チャンネルに投稿してから no
 });
 
 emulatorTest("finalize は、版が変わったシャードがあり集計がチャンネルあてなら、起動した人にも版の変化を投稿する", async (db) => {
-  await seedFinalizable(db, "ui-a", { kind: "release-after", env: "stg", shards: ["corp_stg"], ingestShards: ["corp_stg"], triggeredBy: "dev@example.com" });
+  await seedFinalizable(db, "ui-a", { kind: "release-after", env: "stg", shards: ["corp_stg"], ingestShards: ["corp_stg"], triggeredBy: "dev@example.com", releaseId: "c".repeat(40) });
   await db.doc("locks/corp_stg").set({ runId: "ui-a", workflowExecution: "exec-run" });
-  await db.doc("runs/ui-a/shards/corp_stg").set({ status: "version_changed", ingest: "ok" });
+  await db.doc("runs/ui-a/shards/corp_stg").set({ status: "version_changed", ingest: "ok", versionAtClose: "b".repeat(40) });
   const w = world(db);
   assert.equal(await runMode(w.ctx, finalize("ui-a")), 0);
   assert.deepEqual(w.posts.map((p) => p.to), ["dev@example.com", "channel"]);
-  assert.equal(w.posts[0]?.message, "リリース前チェック（デプロイ後）：撮影中に STG の版が変わりました（会社HP）\nrun: ui-a");
+  assert.match(w.posts[0]?.message ?? "", new RegExp(`^リリース前チェック（デプロイ後）：撮影中に STG の版が変わりました（会社HP）\n入力した SHA: ${"c".repeat(40)}\nSTG が今返している版: ${"b".repeat(40)}\n自分の版を STG に入れ直してから`));
+});
+
+emulatorTest("finalize は release-before の完了を、集計の後の版と最新の本番デプロイの記録から組にできるかを決めて本人に投稿する", async (db) => {
+  const v = "a".repeat(40);
+  const seed = async (runId: string, deployment: Readonly<{ sha: string; at: Date }> | undefined) => {
+    await seedFinalizable(db, runId, { kind: "release-before", env: "stg", shards: ["corp_stg"], ingestShards: ["corp_stg"], triggeredBy: "dev@example.com", startedAt: Timestamp.fromDate(new Date("2026-12-07T03:00:00Z")) });
+    await db.doc("locks/corp_stg").set({ runId, workflowExecution: "exec-run" });
+    await db.doc(`runs/${runId}/shards/corp_stg`).set({ status: "ok", ingest: "ok", stgVersionBefore: v });
+    if (deployment === undefined) await db.doc("deploymentGuards/corp").delete();
+    else if (deployment.sha === "missing") await db.doc("deploymentGuards/corp").set({ latestDeploymentId: "nowhere" });
+    else {
+      await db.doc(`deployments/d-${runId}`).set({ sha: deployment.sha, recordedAt: Timestamp.fromDate(deployment.at) });
+      await db.doc("deploymentGuards/corp").set({ latestDeploymentId: `d-${runId}` });
+    }
+  };
+  const cases: [string, Readonly<{ sha: string; at: Date }> | undefined, RegExp][] = [
+    ["記録が無い", undefined, new RegExp(`\nSTG にデプロイしてよい（\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2} まで）\nSTG の版: ${v}\n`)],
+    ["撮影の開始の後に別の版を記録", { sha: "c".repeat(40), at: new Date("2026-12-07T03:10:00Z") }, /\nこの撮影は使えません（撮った後に本番に別の版が出ました）/],
+    ["撮影の開始の後に同じ版を記録", { sha: v, at: new Date("2026-12-07T03:10:00Z") }, /\nSTG にデプロイしてよい（/],
+    ["guard が無い記録を指す", { sha: "missing", at: new Date(0) }, /\n組にできるかを確かめられませんでした。結果の画面で確かめてください\n/],
+  ];
+  for (const [i, [name, deployment, expected]] of cases.entries()) {
+    const runId = `ui-rb${i}`;
+    await seed(runId, deployment);
+    const w = world(db);
+    assert.equal(await runMode(w.ctx, finalize(runId)), 0, name);
+    assert.deepEqual(w.posts.map((p) => p.to), ["dev@example.com"], name);
+    assert.match(w.posts[0]?.message ?? "", expected, name);
+  }
+});
+
+emulatorTest("check-daily の送り直しでも、release-before は集計済みの run の版と最新の記録から組にできるかを決める", async (db) => {
+  const v = "a".repeat(40);
+  await seedRun(db, "ui-rb", { kind: "release-before", env: "stg", shards: ["corp_stg"], triggeredBy: "dev@example.com", state: "finalized", completedAt: Timestamp.fromDate(new Date("2026-12-07T04:00:00Z")), stgVersionBefore: v, startedAt: Timestamp.fromDate(new Date("2026-12-07T03:00:00Z")) });
+  await db.doc("runSummaries/ui-rb").set({ perSite: { corp: { captured: 3, unchanged: 0, changed: 0, new: 0, missing: 0, unconfirmed: 0, carried: 0, attention: 0 } }, failedShards: [], offOriginUrlCount: 0, skippedUrlCount: 0, needsDecision: { visual: [], health: [], unconfirmed: [] }, imagesExpireAt: {} });
+  await db.doc("runs/ui-rb/shards/corp_stg").set({ status: "ok", ingest: "ok", stgVersionBefore: v });
+  await db.doc("deployments/d1").set({ sha: "c".repeat(40), recordedAt: Timestamp.fromDate(new Date("2026-12-07T05:00:00Z")) });
+  await db.doc("deploymentGuards/corp").set({ latestDeploymentId: "d1" });
+  const w = world(db);
+  await runMode(w.ctx, checkDaily);
+  const post = w.posts.find((p) => p.to === "dev@example.com");
+  assert.match(post?.message ?? "", new RegExp(`\nこの撮影は使えません（撮った後に本番に別の版が出ました）。[^\n]+\nSTG の版: ${v}\n`));
 });
 
 emulatorTest("finalize の投稿が失敗すると、mattermost_post_failed を出し、finalized のまま 0 で終わる", async (db) => {

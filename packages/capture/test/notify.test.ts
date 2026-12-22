@@ -335,10 +335,29 @@ test("比べずに撮るだけの種類（release-before・update-before）は�
   const r = run({ kind: "update-before", env: "stg", configSnapshot: { corp: site("会社HP") } });
   assert.equal(
     msg({ runId: "ui-x", run: r, summary: summary({ corp: counts({ captured: 30, unconfirmed: 2, new: 4, attention: 1, changed: 1, carried: 1 }) }), shards: { corp_stg: ok }, audience: "person" }),
-    "更新前後チェック（更新前）：撮り終えました\n「後」と組にできます\n確認できなかったページ 2 件\nrun: ui-x",
+    "更新前後チェック（更新前）：撮り終えました（会社HP）\n「後」と組にできます\n確認できなかったページ 2 件\nrun: ui-x",
   );
   const rel = run({ kind: "release-before", env: "stg", configSnapshot: { corp: site("会社HP") } });
-  assert.equal(msg({ runId: "ui-x", run: rel, summary: summary({ corp: counts({ captured: 30 }) }), shards: { corp_stg: ok }, audience: "person" }), "リリース前チェック（デプロイ前）：撮り終えました\nrun: ui-x");
+  assert.equal(
+    msg({ runId: "ui-x", run: rel, summary: summary({ corp: counts({ captured: 30 }) }), shards: { corp_stg: ok }, audience: "person", releaseBefore: { stgVersionBefore: "a".repeat(40), pairing: "ok" } }),
+    `リリース前チェック（デプロイ前）：撮り終えました（会社HP）\nSTG にデプロイしてよい\nSTG の版: ${"a".repeat(40)}\nrun: ui-x`,
+  );
+});
+
+test("release-before は、組にできるか・有効期限・STG の版を出し、撮影の失敗・撮った後の本番の別の版・読めないときはそれぞれの文にする", async (t) => {
+  const v = "a".repeat(40);
+  const rel = run({ kind: "release-before", env: "stg", configSnapshot: { corp: site("会社HP") } });
+  const completedAt = new Date("2026-12-07T03:30:00Z");
+  const lines = (over: Partial<Parameters<typeof summaryMessage>[0]>) =>
+    msg({ runId: "ui-x", run: rel, summary: summary({ corp: counts({ captured: 3 }) }), shards: { corp_stg: ok }, audience: "person", completedAt, ...over })?.split("\n").slice(1, 3);
+  const cases: [string, Partial<Parameters<typeof summaryMessage>[0]>, readonly string[]][] = [
+    ["組にできる", { releaseBefore: { stgVersionBefore: v, pairing: "ok" } }, ["STG にデプロイしてよい（2026-12-08 12:30 まで）", `STG の版: ${v}`]],
+    ["撮影に失敗したシャードがある", { summary: { ...summary({ corp: counts({ captured: 3 }) }), failedShards: ["corp_stg"] }, shards: { corp_stg: { status: "version_changed", ingest: "ok" } }, releaseBefore: { stgVersionBefore: v, pairing: "ok" } }, ["この撮影は使えません。デプロイせずに撮り直してください。既に STG にデプロイしていたら、前の版に戻してから撮ってください", `STG の版: ${v}`]],
+    ["撮った後に本番に別の版が出た", { releaseBefore: { stgVersionBefore: v, pairing: "deployed_since_before" } }, ["この撮影は使えません（撮った後に本番に別の版が出ました）。本番に出た版を含む版に戻してから「デプロイ前を撮る」から行ってください。戻せなければ迂回で出してください", `STG の版: ${v}`]],
+    ["記録か版を読めない", { releaseBefore: { pairing: "unreadable" } }, ["組にできるかを確かめられませんでした。結果の画面で確かめてください", "STG の版: 読めない値"]],
+    ["40 桁でない版は出さない", { releaseBefore: { stgVersionBefore: "@all", pairing: "unreadable" } }, ["組にできるかを確かめられませんでした。結果の画面で確かめてください", "STG の版: 読めない値"]],
+  ];
+  for (const [name, over, expected] of cases) await t.test(name, () => assert.deepEqual(lines(over), expected));
 });
 
 test("update-before の組にできるかには、集計済みになった時刻から 24 時間の有効期限（JST）を添える", () => {
@@ -350,7 +369,7 @@ test("update-before の組にできるかには、集計済みになった時刻
 test("update-before の撮影に失敗したシャードがあれば、「この撮影は使えません。更新せずに撮り直してください」を出す", () => {
   const r = run({ kind: "update-before", env: "stg", configSnapshot: { corp: site("会社HP") } });
   const out = msg({ runId: "ui-x", run: r, summary: { ...summary({ corp: counts({ captured: 3 }) }), failedShards: ["corp_stg"] }, shards: { corp_stg: { status: "failed" } }, audience: "person" });
-  assert.match(out ?? "", /^更新前後チェック（更新前）：撮り終えました\nこの撮影は使えません。更新せずに撮り直してください\n/);
+  assert.match(out ?? "", /^更新前後チェック（更新前）：撮り終えました（会社HP）\nこの撮影は使えません。更新せずに撮り直してください\n/);
   assert.doesNotMatch(out ?? "", /組にできます/);
 });
 
@@ -363,6 +382,10 @@ test("止まりました・版の変化・完了確認の欠け・確かめら�
   const r = run({ siteIds: ["corp", "shop"], configSnapshot: { corp: site("会社HP"), shop: site("店") } });
   assert.equal(stoppedMessage("daily-20261207-1", r), "毎日の見守り：撮影が途中で止まりました（会社HP、店）\nrun: daily-20261207-1");
   assert.equal(versionChangedMessage("ui-x", { ...r, kind: "release-after" }, ["shop"]), "リリース前チェック（デプロイ後）：撮影中に STG の版が変わりました（店）\nrun: ui-x");
+  assert.equal(
+    stoppedMessage("ui-x", { ...r, kind: "release-before" }),
+    "リリース前チェック（デプロイ前）：撮影が途中で止まりました（会社HP、店）\nこの撮影は使えません。デプロイせずに「デプロイ前を撮る」から撮り直してください。既に STG にデプロイしていたら、前の版に戻してから撮ってください\nrun: ui-x",
+  );
   assert.equal(overdueMessage(["会社HP", "@店"]), "今朝のチェックが完了していません（会社HP、＠店）");
   assert.equal(checkUnconfirmedMessage(), "今朝のチェックの完了を確かめられませんでした（設定を読めません）");
 });
@@ -605,4 +628,14 @@ test("/files も、テキストだけの投稿も失敗すると、テキスト�
   await assert.rejects(client(mm.url, l.log).postChannel("本文", [PNG_A]));
   assert.deepEqual(posts(mm.received), [{ channel_id: "chan", message: "本文" }]);
   assert.deepEqual(l.events, [{ event: "image_upload_failed", fields: { severity: "WARNING", reason: "files_503", count: 1 } }]);
+});
+
+test("「後」の版の変化の投稿は、STG が今返している版（40 桁でなければ読めない値）と入れ直しの案内と結果の画面を出す", () => {
+  const r = run({ kind: "release-after", env: "stg", configSnapshot: { corp: site("会社HP") } });
+  const guide = "自分の版を STG に入れ直してから（デプロイした人と調整して）、結果の画面の「同じ『前』で撮り直す」から同じ SHA を入れて押してください（撮り直せないときは結果の画面に理由が出ます）";
+  assert.equal(
+    versionChangedMessage("ui-x", r, ["corp"], { releaseId: "a".repeat(40), versionAtClose: "b".repeat(40), webOrigin: "https://vg.example.com" }),
+    `リリース前チェック（デプロイ後）：撮影中に STG の版が変わりました（会社HP）\n入力した SHA: ${"a".repeat(40)}\nSTG が今返している版: ${"b".repeat(40)}\n${guide}\n結果: https://vg.example.com/runs/ui-x\nrun: ui-x`,
+  );
+  assert.equal(versionChangedMessage("ui-x", r, ["corp"], { versionAtClose: "unreadable" }), `リリース前チェック（デプロイ後）：撮影中に STG の版が変わりました（会社HP）\n入力した SHA: 読めない値\nSTG が今返している版: 読めない値\n${guide}\nrun: ui-x`);
 });

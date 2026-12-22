@@ -68,6 +68,13 @@ export const FAILED_CONDITION_TEXT = {
 /** 更新前後チェックの「前」が組にできるかの文（§5.1。画面と本人あての投稿で同じ文を出す） */
 export const UPDATE_BEFORE_PAIRABLE_TEXT = "「後」と組にできます";
 export const UPDATE_BEFORE_UNUSABLE_TEXT = "この撮影は使えません。更新せずに撮り直してください";
+/** リリース前チェックの「前」が組にできるかの文（§5.1。画面と本人あての投稿で同じ文を出す） */
+export const RELEASE_BEFORE_PAIRABLE_TEXT = "STG にデプロイしてよい";
+// 既にデプロイした人に戻し方を添えるのは、今の STG のまま撮り直すと、今回の版が「前」に入るため（§7）
+const REDO_AFTER_DEPLOY = "既に STG にデプロイしていたら、前の版に戻してから撮ってください";
+export const RELEASE_BEFORE_UNUSABLE_TEXT = `この撮影は使えません。デプロイせずに撮り直してください。${REDO_AFTER_DEPLOY}`;
+export const RELEASE_BEFORE_DEPLOYED_TEXT = "この撮影は使えません（撮った後に本番に別の版が出ました）。本番に出た版を含む版に戻してから「デプロイ前を撮る」から行ってください。戻せなければ迂回で出してください";
+export const RELEASE_BEFORE_STOPPED_TEXT = `この撮影は使えません。デプロイせずに「デプロイ前を撮る」から撮り直してください。${REDO_AFTER_DEPLOY}`;
 
 // ---- 同じ「前」で撮り直す（計画 2.3） ----
 

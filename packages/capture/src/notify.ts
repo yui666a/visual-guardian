@@ -2,7 +2,10 @@ import { z } from "zod";
 import type { Env } from "@vg/shared/config";
 import { plainText } from "@vg/shared/mattermost";
 import { RUN_KIND_NAMES, shardId, type FailedCondition, type RejectReason, type RunKind } from "@vg/shared/models";
-import { BEFORE_VALID_MS, FAILED_CONDITION_TEXT, UPDATE_BEFORE_PAIRABLE_TEXT, UPDATE_BEFORE_UNUSABLE_TEXT } from "@vg/shared/release";
+import {
+  BEFORE_VALID_MS, FAILED_CONDITION_TEXT, RELEASE_BEFORE_DEPLOYED_TEXT, RELEASE_BEFORE_PAIRABLE_TEXT, RELEASE_BEFORE_STOPPED_TEXT, RELEASE_BEFORE_UNUSABLE_TEXT,
+  UPDATE_BEFORE_PAIRABLE_TEXT, UPDATE_BEFORE_UNUSABLE_TEXT,
+} from "@vg/shared/release";
 
 // クライアントを capture に置かないのは、vg-web も迂回の投稿と記録の後の DM で使うため（計画 2.5）
 export {
@@ -53,6 +56,7 @@ export const shardViewSchema = z.object({
   skippedUrlCount: z.number().optional(),
   loginFailedRoles: z.array(z.string()).optional(),
   observedVersion: z.string().optional(),
+  versionAtClose: z.string().optional(),
 });
 export type ShardView = z.output<typeof shardViewSchema>;
 
@@ -154,6 +158,8 @@ export function summaryMessage(input: Readonly<{
   /** 集計済みになった時刻（「前」の有効期限を出すため。読めなければ期限を出さない） */
   completedAt?: Date;
   webOrigin: string | undefined;
+  /** release-before だけ。集計済みの run の版と、最新の本番デプロイの記録と比べた結果（run か記録を読めなければ unreadable） */
+  releaseBefore?: ReleaseBeforeView;
 }>): string | undefined {
   const { runId, run, summary, shards, audience } = input;
   const sites = siteViews(run);
@@ -184,11 +190,13 @@ export function summaryMessage(input: Readonly<{
   const footer = [...(input.webOrigin === undefined ? [] : [`結果: ${input.webOrigin}/runs/${runId}`]), `run: ${runId}`].join("\n");
 
   if (BEFORE_KINDS.has(run.kind)) {
-    // release-before に出さないのは、組にできるかに最新の本番デプロイの記録（guard）の読み取りが要り、リリース前チェックの投稿として別に作るため。
     // 期限を「まで」で添えるのは、送り直しの投稿が期限の後に届いても、今も組にできると読まれないため
     const expiry = input.completedAt === undefined ? "" : `（${jstMinute(new Date(input.completedAt.getTime() + BEFORE_VALID_MS))} まで）`;
-    const pairLine = run.kind === "update-before" ? [summary.failedShards.length === 0 ? `${UPDATE_BEFORE_PAIRABLE_TEXT}${expiry}` : UPDATE_BEFORE_UNUSABLE_TEXT] : [];
-    return [`${heading}：撮り終えました`, ...pairLine, ...countLine("確認できなかったページ", sum.unconfirmed), ...loginLines, ...failureLines, ...infoLines, footer].join("\n");
+    const pairLine = run.kind === "update-before"
+      ? [summary.failedShards.length === 0 ? `${UPDATE_BEFORE_PAIRABLE_TEXT}${expiry}` : UPDATE_BEFORE_UNUSABLE_TEXT]
+      : releaseBeforeLines(summary.failedShards.length > 0, input.releaseBefore, expiry);
+    // サイト名を出すのは、続けて 2 つのサイトの「前」を撮った人が、撮影中のもう一方のサイトを先にデプロイしないため
+    return [`${heading}：撮り終えました（${siteList(run)}）`, ...pairLine, ...countLine("確認できなかったページ", sum.unconfirmed), ...loginLines, ...failureLines, ...infoLines, footer].join("\n");
   }
   const decisionLines = [
     ...countLine("新しいページ", sum.new),
@@ -208,12 +216,39 @@ export function summaryMessage(input: Readonly<{
   return [firstLine, ...decisionLines, ...loginLines, ...failureLines, ...infoLines, footer].join("\n");
 }
 
+export type ReleaseBeforeView = Readonly<{ stgVersionBefore?: string; pairing: "ok" | "deployed_since_before" | "unreadable" }>;
+
+/** release-before の組にできるかと STG の版（§5.1）。撮影の失敗を先に見るのは、記録を読めなくても使えないことは確かなため */
+function releaseBeforeLines(failed: boolean, view: ReleaseBeforeView | undefined, expiry: string): readonly string[] {
+  const pair = failed ? RELEASE_BEFORE_UNUSABLE_TEXT
+    : view === undefined || view.pairing === "unreadable" ? "組にできるかを確かめられませんでした。結果の画面で確かめてください"
+    : view.pairing === "deployed_since_before" ? RELEASE_BEFORE_DEPLOYED_TEXT
+    : `${RELEASE_BEFORE_PAIRABLE_TEXT}${expiry}`;
+  return [pair, `STG の版: ${shaOrUnreadable(view?.stgVersionBefore)}`];
+}
+
+// 取り込みが検証した値でも、40 桁の 16 進でなければ出さない（侵害されたサイトの文字列を投稿に入れないため）
+const shaOrUnreadable = (v: string | undefined): string => (v !== undefined && VERSION_RE.test(v) ? v : "読めない値");
+
 const siteList = (run: Pick<RunView, "siteIds" | "configSnapshot">): string => siteViews(run).map((s) => s.name).join("、");
 
-export const stoppedMessage = (runId: string, run: RunView): string => `${RUN_KIND_NAMES[run.kind]}：撮影が途中で止まりました（${siteList(run)}）\nrun: ${runId}`;
+export const stoppedMessage = (runId: string, run: RunView): string =>
+  `${RUN_KIND_NAMES[run.kind]}：撮影が途中で止まりました（${siteList(run)}）\n${run.kind === "release-before" ? `${RELEASE_BEFORE_STOPPED_TEXT}\n` : ""}run: ${runId}`;
 
-export const versionChangedMessage = (runId: string, run: RunView, siteIds: readonly string[]): string =>
-  `${RUN_KIND_NAMES[run.kind]}：撮影中に STG の版が変わりました（${siteList({ siteIds, configSnapshot: run.configSnapshot })}）\nrun: ${runId}`;
+/** at は release-after のときの、入力したリリース ID、閉じる直前に読んだ版（shards.versionAtClose）、結果の画面の origin */
+export const versionChangedMessage = (
+  runId: string, run: RunView, siteIds: readonly string[], at?: Readonly<{ releaseId?: string; versionAtClose?: string; webOrigin?: string }>,
+): string => [
+  `${RUN_KIND_NAMES[run.kind]}：撮影中に STG の版が変わりました（${siteList({ siteIds, configSnapshot: run.configSnapshot })}）`,
+  ...(at === undefined ? [] : [
+    // 入力した SHA を並べるのは、DM だけを見て STG が返した他人の版を押し直しに入れないため
+    `入力した SHA: ${shaOrUnreadable(at.releaseId)}`,
+    `STG が今返している版: ${shaOrUnreadable(at.versionAtClose)}`,
+    "自分の版を STG に入れ直してから（デプロイした人と調整して）、結果の画面の「同じ『前』で撮り直す」から同じ SHA を入れて押してください（撮り直せないときは結果の画面に理由が出ます）",
+    ...(at.webOrigin === undefined ? [] : [`結果: ${at.webOrigin}/runs/${runId}`]),
+  ]),
+  `run: ${runId}`,
+].join("\n");
 
 export const overdueMessage = (siteNames: readonly string[]): string => `今朝のチェックが完了していません（${siteNames.map(plainText).join("、")}）`;
 
@@ -233,8 +268,7 @@ function rejectText(reason: RejectReason, observedVersion: string | undefined, d
     case "deploying":
       return `本システムのデプロイ中です${deployLock === undefined ? "" : `（デプロイ担当: ${plainText(deployLock.holder)}、${jstMinute(deployLock.acquiredAt)} から）`}`;
     case "version_mismatch":
-      // 取り込みが検証した値でも、40 桁の 16 進でなければ出さない（侵害されたサイトの文字列を投稿に入れないため）
-      return `STG の版が入力した版になりませんでした（10 分待ちました。STG が返した版: ${observedVersion !== undefined && VERSION_RE.test(observedVersion) ? observedVersion : "読めない値"}）`;
+      return `STG の版が入力した版になりませんでした（10 分待ちました。STG が返した版: ${shaOrUnreadable(observedVersion)}）`;
     case "bad_version":
       return "STG の版を読めませんでした";
     case "no_version_url":
