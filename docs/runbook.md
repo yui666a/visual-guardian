@@ -45,7 +45,7 @@ unset GOOGLE_IMPERSONATE_SERVICE_ACCOUNT; unset -f vg_tf
 ```
 
 - token は 1 時間で切れるので、`vg_tf` はコマンドごとに取り直します。`GOOGLE_OAUTH_ACCESS_TOKEN` を export して使い回しません
-- 準備の前に、次の 2 行が何も出さないことを確かめます（`scripts/deploy.sh` が止まる条件のうち、資格情報と Terraform の環境変数の分です。あわせて、`git fetch -q origin main` の後に `git status --porcelain --untracked-files=all` が空で、HEAD が `origin/main` と同じことと、`ls infra/*.auto.tfvars* infra/terraform.tfvars.json infra/*override.tf* 2>/dev/null` が何も出さないこと（Terraform だけが読む、git が無視するファイル）も確かめます）。出たものは `unset` か `gcloud config unset` で外します。gcloud の設定は `env -u` で外れず、別の主体の token を渡すことになり、`TF_` の環境変数は別の変数・引数・state を Terraform に読ませるためです
+- 準備の前に、次の 2 行が何も出さないことを確かめます（`scripts/deploy.sh` が止まる条件のうち、資格情報と Terraform の環境変数の分です。あわせて、`git fetch -q origin main` の後に `git status --porcelain --untracked-files=all` が空で、HEAD が `origin/main` と同じことと、`ls infra/*.auto.tfvars* infra/terraform.tfvars.json infra/*override.tf* 2>/dev/null` が何も出さないこと（Terraform だけが読む、git が無視するファイル）も確かめます）。出たものは `unset` か `gcloud config unset` で外し、ファイルは消すか移します。gcloud の設定は `env -u` で外れず、別の主体の token を渡すことになり、`TF_` の環境変数は別の変数・引数・state を Terraform に読ませるためです
 
   ```sh
   env | grep -E '^(CLOUDSDK_AUTH_ACCESS_TOKEN_FILE|CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE|GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT|TF_VAR_|TF_CLI_ARGS|TF_WORKSPACE|TF_DATA_DIR|TF_CLI_CONFIG_FILE)'
