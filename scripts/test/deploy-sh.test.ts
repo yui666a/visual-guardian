@@ -552,6 +552,7 @@ test("push-image.sh は、OrbStack でなければ docker push だけを使い�
     const r = run("push-image.sh", [ref], { env: { STUB_DOCKER_OS: "OrbStack", STUB_CRANE_RC: rc, TMPDIR: tmp } });
     assert.equal(r.status, Number(rc), r.stderr);
     assert.ok(has(r, "crane push "), rc);
+    assert.ok(r.log.some((l) => l.startsWith(`docker save -o ${tmp}/vg-push.`)), rc);
     assert.deepEqual(readdirSync(tmp), [], rc);
   }
 });
