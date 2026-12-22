@@ -411,7 +411,8 @@ async function shootWithRetries(
       throw new Error("unreachable");
     } finally {
       // 試行ごとにページを閉じる（残すと JS が動き続け、その通信が次のページの記録に混ざる）。
-      // 上限を付けるのは、撮影の途中でページの JS が同じ origin のリダイレクトへ移っていると、close が締め切りまで返らないことがあるため（実測）
+      // 上限を外さないのは、close が返らない Chromium の不具合（#388。起動引数で止めている）の上流の修正が一度取り消されており、版を上げたときに
+      // 返らなくなっても、締め切りとの競争の外で止めないため
       for (const other of context.pages()) await withTimeout(other.close(), PAGE_CLOSE_LIMIT_MS, "ページを閉じる処理").catch(() => {});
     }
   }
@@ -944,7 +945,7 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
           }
         }
       } finally {
-        // 上限を付けるのは、#388 と同じ条件で返らないと、締め切りとの競争の外で task の timeout まで止まるため。返らなくても最後の browser.close で片付く
+        // 上限を外さないのは、版を上げたときに返らなくなっても、締め切りとの競争の外で task の timeout まで止めないため。返らなくても最後の browser.close で片付く
         for (const c of opened.values()) await withTimeout(c.context.close(), PAGE_CLOSE_LIMIT_MS, "コンテキストを閉じる処理").catch(() => {});
       }
     }
