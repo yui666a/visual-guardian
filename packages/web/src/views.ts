@@ -318,6 +318,10 @@ export function sections(rows: readonly ResultRow[], attention: ReadonlySet<stri
   ];
 }
 
+/** チェック結果の画面の一覧と同じ順（run の siteIds の順に、サイトごとの節の順）。比較の画面の前後の移動に使う */
+export const resultOrder = (siteIds: readonly string[], rows: readonly ResultRow[], attention: ReadonlySet<string>): readonly ResultRow[] =>
+  siteIds.flatMap((siteId) => sections(rows.filter((r) => r.result.siteId === siteId), attention).flatMap((s) => s.rows));
+
 /** 一括承認で選べる結果か（見た目の判断が要り、最新の見た目の判断が承認でなく、画像の期限の内） */
 export type Pickable = (row: ResultRow) => boolean;
 
@@ -343,14 +347,15 @@ ${r.carriedFrom !== undefined ? html`<span class="badge">前回から続いて�
 </li>`;
 }
 
-function decisionLine(a: ApprovalRow, status: ResultView["status"] | undefined): Html {
+/** withComment が偽なら、コメントを出さない（比較の画面の上部の最新の行。長いコメントで固定のヘッダーを埋めないため） */
+function decisionLine(a: ApprovalRow, status: ResultView["status"] | undefined, withComment = true): Html {
   // baselineVersionTo は種類を読めなくても見るのは、decide がこの欄だけで「既に基準にした」を決めるため
   const effect = a.baselineVersionTo !== undefined
     ? status === "missing" ? "基準の画像から外しました" : `基準の画像を更新しました（版 ${a.baselineVersionTo}）`
     : a.decision === "approve" ? (keptText(a.baselineKept) ?? "") : "";
   return html`<li><strong>${a.decision === undefined ? "判断（種類を読めません）" : DECISION_TEXT[a.decision]}</strong> <span class="note">${a.userEmail === "" ? "—" : a.userEmail}・${when(a.at)}</span>
 ${effect === "" ? "" : html`<p class="note">${effect}</p>`}
-${a.comment === "" ? "" : html`<p class="comment">${a.comment}</p>`}</li>`;
+${a.comment === "" || !withComment ? "" : html`<p class="comment">${a.comment}</p>`}</li>`;
 }
 
 const BUTTON_TEXT = { approve: "承認する", reject: "差し戻す", waive: "確認不要にする" } as const satisfies Record<Decision, string>;
@@ -578,6 +583,23 @@ const hasErrors = (r: ResultView): boolean =>
   || r.healthIssues.length > 0 || (r.healthIssuesTotal ?? 0) > 0 || r.errors.failedResources.length > 0 || (r.failedResourcesTotal ?? 0) > 0
   || r.blockedRequests.length > 0 || (r.blockedRequestsTotal ?? 0) > 0 || r.errors.console.length > 0 || (r.consoleTotal ?? 0) > 0;
 
+/** 比較の画面の移動の行（一覧へ戻る・前・位置・次）。順はチェック結果の画面の一覧と同じ */
+function pager(page: RunPage, id: string, results: readonly ResultRow[] | "failed"): Html {
+  const list = html`<a href="${runPath(page.id)}" data-nav="list"><span aria-hidden="true">← </span>チェック結果の一覧（${RUN_KIND_NAMES[page.run.kind]}・${when(page.run.startedAt)}）</a>`;
+  const status = html`<p role="status" data-nav-status></p>`;
+  if (results === "failed") return html`<nav class="pager" aria-label="結果の移動">${list}<span>前後の結果を読めませんでした</span>${status}</nav>`;
+  const order = resultOrder(page.run.siteIds, results, new Set(page.summary?.needsDecision.health ?? []));
+  const i = order.findIndex((r) => r.id === id);
+  if (i < 0) return html`<nav class="pager" aria-label="結果の移動">${list}${status}</nav>`;
+  const prev = order[i - 1];
+  const next = order[i + 1];
+  return html`<nav class="pager" aria-label="結果の移動">${list}
+${prev === undefined ? html`<span class="pager-end">前の結果はありません</span>` : html`<a href="${resultPath(page.id, prev.id)}" data-nav="prev" aria-keyshortcuts="ArrowLeft"><span aria-hidden="true">← </span>前の結果</a>`}
+<span>全 ${order.length} 件中 ${i + 1} 件目</span>
+${next === undefined ? html`<span class="pager-end">次の結果はありません</span>` : html`<a href="${resultPath(page.id, next.id)}" data-nav="next" aria-keyshortcuts="ArrowRight">次の結果<span aria-hidden="true"> →</span></a>`}
+${status}</nav>`;
+}
+
 export function resultPage(input: Readonly<{
   page: RunPage;
   id: string;
@@ -587,6 +609,8 @@ export function resultPage(input: Readonly<{
   beforeExpired?: boolean;
   approvals: readonly ApprovalRow[];
   sites: readonly SiteConfig[] | undefined;
+  /** 前後の移動に使う、並べる前の run の一覧（`data.results`）。"failed" は読めなかった */
+  results: readonly ResultRow[] | "failed";
   now: number;
   done?: string;
 }>): Html {
@@ -659,21 +683,29 @@ ${isBroadSelector(c.selector) ? html`<p class="warn">class も id も無いか�
         return decisionForm(page.id, { scope, resultId: id }, expected, ["waive"], `h-${scope}`);
     }
   };
-  const decisions = scopes.map((scope) => {
-    const rows = input.approvals.filter((a) => a.scope === scope && a.resultId === id);
-    return html`<h3 id="h-${scope}">${SCOPE_HEADING[scope]}</h3>${rows.length === 0 ? html`<p>まだ判断されていません</p>` : html`<ul class="decisions">${rows.map((a) => decisionLine(a, r.status))}</ul>`}
-${formOf(scope, rows)}`;
+  const rowsOf = (scope: ApprovalScope): readonly ApprovalRow[] => input.approvals.filter((a) => a.scope === scope && a.resultId === id);
+  const decide = scopes.map((scope) => {
+    const newest = latestFor(latest, scope, id);
+    return html`<section class="review-scope"><h2 id="h-${scope}">${SCOPE_HEADING[scope]}</h2>${newest === undefined ? html`<p>まだ判断されていません</p>` : html`<ul class="decisions">${decisionLine(newest, r.status, false)}</ul>`}
+${formOf(scope, rowsOf(scope))}</section>`;
+  });
+  const history = scopes.flatMap((scope) => {
+    const rows = rowsOf(scope);
+    return rows.length === 0 ? [] : [html`<h3>${SCOPE_HEADING[scope]}の履歴</h3><ul class="decisions">${rows.map((a) => decisionLine(a, r.status))}</ul>`];
   });
 
-  return layout(`${STATUS_TEXT[r.status]} | ${readableUrl(r.url)}`, html`<p><a href="${runPath(page.id)}">← ${RUN_KIND_NAMES[page.run.kind]}（${when(page.run.startedAt)}）</a></p>
+  return layout(`${STATUS_TEXT[r.status]} | ${readableUrl(r.url)}`, html`<div class="review">
+${pager(page, id, input.results)}
 <h1>${STATUS_TEXT[r.status]}${attention ? html` <span class="badge warn">注意あり</span>` : ""}</h1>
-${noticeBlock(input.done)}
 <p>${pageUrl(r)}</p>
 <p class="note">${siteName(input.sites, r.siteId)}・${ENV_TEXT[r.env]}・${roleLabel(input.sites, r)}・${VIEWPORT_TEXT[r.viewport]}</p>
+${noticeBlock(input.done)}
+${decide.length === 0 ? "" : html`<div class="review-decide">${decide}</div>`}
+</div>
 ${imgs}
 <section><h2>撮影時のエラー</h2>${hasErrors(r) ? lists : html`<p>ありません</p>`}</section>
 ${regions === "" && candidates === "" ? "" : html`<section><h2>違いの場所</h2>${regions}${candidates}</section>`}
-${scopes.length === 0 ? "" : html`<section><h2>判断の記録</h2>${decisions}</section>`}`, { script: true });
+${history.length === 0 ? "" : html`<section><h2>判断の記録</h2>${history}</section>`}`, { script: true });
 }
 
 export const notFoundPage = (): Html => layout("見つかりません", html`<h1>見つかりません</h1><p><a href="/">トップに戻る</a></p>`);

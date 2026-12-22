@@ -30,6 +30,13 @@ th, td { border-bottom: 1px solid #d0d7de; padding: 0.25rem 0.5rem; text-align: 
 dl.meta { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 1rem; }
 dl.meta dd { margin: 0; }
 ul.results li, ul.decisions li { margin-bottom: 0.5rem; }
+.review { border-bottom: 1px solid #d0d7de; padding-bottom: 0.5rem; margin-bottom: 1rem; }
+.review h1 { margin: 0.25rem 0; }
+.pager { display: flex; flex-wrap: wrap; align-items: center; gap: 0 1rem; }
+.pager a, .pager-end { display: inline-flex; align-items: center; min-height: 44px; }
+.pager-end { color: #59636e; }
+.pager [data-nav-status] { flex-basis: 100%; margin: 0; }
+.review-scope h2 { margin-top: 1rem; }
 .compare > input { position: absolute; opacity: 0; pointer-events: none; }
 .tabs { display: flex; gap: 0.5rem; margin-bottom: 0.5rem; }
 .tabs label { padding: 0.5rem 1rem; border: 1px solid #d0d7de; border-radius: 6px; cursor: pointer; }
