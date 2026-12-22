@@ -7,7 +7,7 @@ import { after, before, test } from "node:test";
 import { Result } from "@praha/byethrow";
 import type { SiteInput } from "@vg/shared/config";
 import { FIXED_TIME } from "@vg/shared/capture-input";
-import { pageKey } from "@vg/shared/models";
+import { pageKey, type RunKind } from "@vg/shared/models";
 import { LIST_KEYS, listItemBytes, parseManifest, type Manifest } from "@vg/shared/manifest";
 import { runCaptureJob, taskDeadline, TASK_MARGIN_MS, TASK_TIMEOUT_MS, type CaptureJobArgs } from "../src/shoot.ts";
 import { localSink, type Sink } from "../src/sink.ts";
@@ -20,6 +20,16 @@ const html = (r: ServerResponse, body: string, status = 200) => {
   r.end(`<!doctype html><html><body style="margin:0">${body}</body></html>`);
 };
 let crashOnStuck: (() => void) | undefined;
+const P = "a".repeat(40);
+const Q = "b".repeat(40);
+let versionOf: (n: number) => { status: number; body: string } = () => ({ status: 200, body: P });
+const versionReads: { at: number; body: string }[] = [];
+let versionHeaders: Record<string, string | undefined> = {};
+const versioned = (type: string, body: string) => (_q: IncomingMessage, r: ServerResponse) => {
+  const v = versionHeaders[(_q.url ?? "").split("?")[0]!];
+  r.writeHead(200, { "content-type": type, ...(v === undefined ? {} : { "x-v": v }) });
+  r.end(body);
+};
 // Basic 認証の要るパスが受けた Authorization（無ければ null）
 const basicSeen: { path: string; method: string; authorization: string | null }[] = [];
 const BASIC_CREDS = { username: "shooter", password: "pw-basic" };
@@ -78,6 +88,29 @@ const PAGES = {
     r.writeHead(200, { "content-type": "application/xml" });
     r.end(`<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${["/a", "/b", "/a%7E", "/missing"].map((l) => `<url><loc>${l}</loc></url>`).join("")}</urlset>`);
   },
+  // リリース前チェックの版。n 回目の読み取りに versionOf(n) を返し、読んだ時刻と本文を残す
+  "/v": (_q: IncomingMessage, r: ServerResponse) => {
+    const v = versionOf(versionReads.length + 1);
+    versionReads.push({ at: Date.now(), body: v.body });
+    r.writeHead(v.status, { "content-type": "text/plain" });
+    r.end(v.body);
+  },
+  "/v-away": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(302, { location: `${fx.baseUrl.replace("localhost", "127.0.0.1")}v-target` }); r.end(); },
+  "/v-target": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(200, { "content-type": "text/plain" }); r.end(P); },
+  // 版のヘッダー（versionHeaders のパスごとの値。undefined なら付けない）を返す本文・API・EventSource・画像・フォントと、ヘッダーの無い 401 の API
+  "/vh": versioned("text/html; charset=utf-8", `<!doctype html><html><head><style>@font-face{font-family:f;src:url(/vh.woff)}</style></head><body style="margin:0">
+    <h1 style="font-family:f">vh</h1><img src="/vh.png" width="10" height="10"><script>
+    fetch("/vh-api"); fetch("/vh-401"); const es = new EventSource("/vh-sse"); es.onmessage = () => es.close();
+  </script></body></html>`),
+  "/vh-api": versioned("application/json", "{}"),
+  "/vh-sse": versioned("text/event-stream", "data: x\n\n"),
+  "/vh.png": versioned("image/png", ""),
+  "/vh.woff": versioned("font/woff", ""),
+  // 本文は 4xx・5xx で、load の前に読むスクリプトが版のヘッダーを持つ（撮らなかったページと、全ての試行が失敗したページ）
+  "/vh-404": (_q: IncomingMessage, r: ServerResponse) => html(r, `<script src="/vh.js"></script>`, 404),
+  "/vh-500": (_q: IncomingMessage, r: ServerResponse) => html(r, `<script src="/vh.js"></script>`, 500),
+  "/vh.js": versioned("text/javascript", ""),
+  "/vh-401": (_q: IncomingMessage, r: ServerResponse) => { r.writeHead(401, { "content-type": "application/json" }); r.end("{}"); },
   "/big-sitemap.xml": (_q: IncomingMessage, r: ServerResponse) => {
     r.writeHead(200, { "content-type": "application/xml" });
     r.end(`<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${Array.from({ length: 5_003 }, (_, i) => `<url><loc>/p${i}</loc></url>`).join("")}</urlset>`);
@@ -105,15 +138,16 @@ async function run(o: Overrides = {}, extra: Partial<CaptureJobArgs> = {}, wrapS
     openSink: (outDir) => wrapSink(localSink(join(dir, outDir))), deadline: Date.now() + 10 * 60_000,
     log: (event, fields) => events.push({ event, fields }), ...extra, writeLimitMs: extra.writeLimitMs ?? 0,
   });
-  const out = join(dir, "t/out/runs/daily-20260101-1", EXEC, "t_prod");
+  const cfg = JSON.parse(config(o).toString()) as { kind: RunKind; env: string };
+  const out = join(dir, "t/out/runs/daily-20260101-1", EXEC, `t_${cfg.env}`);
   const files = await readdir(out).catch(() => [] as string[]);
   const manifest = files.includes("manifest.json") ? JSON.parse(await readFile(join(out, "manifest.json"), "utf8")) as Manifest : undefined;
   // 取り込み（ingest）と同じ検査に通す。撮影ジョブの出力が取り込みで拒否されないことを、全てのテストで確かめる
   if (manifest) {
     const s = JSON.parse(config(o).toString()).site;
     const checked = parseManifest(manifest, {
-      runId: "daily-20260101-1", shardId: "t_prod", imageDigest: DIGEST, baseUrl: fx.baseUrl, roles: ["anon"],
-      viewports: s.viewports ?? ["desktop", "mobile"], kind: "daily", shardCount: 1, maxPages: s.pages?.maxPages ?? 100,
+      runId: "daily-20260101-1", shardId: `t_${cfg.env}`, imageDigest: DIGEST, baseUrl: fx.baseUrl, roles: ["anon"],
+      viewports: s.viewports ?? ["desktop", "mobile"], kind: cfg.kind, shardCount: 1, maxPages: s.pages?.maxPages ?? 100,
     });
     assert.ok(Result.isSuccess(checked), JSON.stringify(Result.isFailure(checked) && checked.error.issues));
   }
@@ -234,10 +268,7 @@ test("撮らずに終える条件では、何も書かずに理由を返す", as
     ["runId が引数と違う", { config: { runId: "daily-20260101-2" } }, {}, "run_mismatch"],
     ["実行名にパスの区切り", {}, { execution: "../x" }, "run_mismatch"],
     ["別のサイトの config.json", { site: { id: "other" } }, {}, "site_mismatch"],
-    ["リリース前チェックの「前」", { config: { kind: "release-before" } }, {}, "unsupported"],
-    ["リリース前チェックの「後」", { config: { kind: "release-after", releaseId: "a".repeat(40), stgVersionBefore: "b".repeat(40) } }, {}, "unsupported"],
-    ["versionHeader のある環境", stg({ versionHeader: "X-V" }), {}, "unsupported"],
-    ["apiOrigins に versionHeader のある環境", stg({ apiOrigins: [{ origin: "https://api.example.com", versionHeader: "X-V" }] }), {}, "unsupported"],
+    ["versionUrl の無い環境のリリース前チェック", { config: { kind: "release-before" } }, {}, "unsupported"],
     ["config.json の環境がサイトに無い", { config: { env: "stg" } }, {}, "unknown_env"],
     ["読めない config.json", { config: { site: { id: "t" } } }, {}, "invalid_config"],
   ];
@@ -417,4 +448,159 @@ test("最後の URL で書き込みの期限を過ぎたら、その画面幅か
   const { manifest, events } = await run({ site: { pages: { include: ["/a"] }, viewports: ["desktop", "mobile"] } }, { deadline }, stallAfterFirst);
   assert.deepEqual(okPages(manifest).map((p) => [p.viewport, p.unconfirmedReason]), [["desktop", undefined], ["mobile", "timeout"]]);
   assert.deepEqual(events.filter((e) => e.event === "task_deadline").map((e) => e.fields), [{ timedOutUrls: 1 }]);
+});
+
+// ---- リリース前チェックの版の確認（spec §5.1） ----
+
+const releaseRun = (kind: "release-before" | "release-after" | "update-before", env: Record<string, unknown> = {}, include = ["/a"]): Overrides => ({
+  config: {
+    env: "stg", kind, ...(kind === "release-after" ? { releaseId: P, stgVersionBefore: Q } : {}),
+    site: { id: "t", name: "t", kind: "app", dataClass: "public", environments: { stg: { baseUrl: fx.baseUrl, versionUrl: "/v", ...env } }, pages: { include }, viewports: ["desktop"] },
+  },
+});
+const fastWait = { versionWait: { intervalMs: 10, holdMs: 500, timeoutMs: 5_000 } };
+const versionCase = (of: (n: number) => { status: number; body: string }, headers: Record<string, string | undefined> = {}) => {
+  versionOf = of;
+  versionReads.length = 0;
+  versionHeaders = headers;
+};
+
+test("「前」は撮影を始めたときに versionUrl の版を読み（前後の空白は除く）、閉じる直前も同じなら stgVersionBefore 付きの ok で書く", async () => {
+  versionCase(() => ({ status: 200, body: ` ${P}\n` }));
+  const { result, manifest, files } = await run(releaseRun("release-before"));
+  assert.deepEqual(result, Result.succeed("ok"));
+  assert.ok(manifest?.status === "ok");
+  assert.equal(manifest.stgVersionBefore, P);
+  assert.deepEqual(manifest.pages.map((p) => p.unconfirmedReason), [undefined]);
+  assert.ok(files.some((f) => f.endsWith(".png")));
+  assert.equal(versionReads.length, 2, "撮影の前と閉じる直前の 2 回");
+});
+
+test("「前」で版が読めなければ（40 桁でない・5xx・3xx）、撮らずに bad_version の prereject だけを書き、リダイレクトは追わない", async (t) => {
+  const cases: [string, (n: number) => { status: number; body: string }, Record<string, unknown>][] = [
+    ["短い SHA", () => ({ status: 200, body: "abc1234" }), {}],
+    ["HTML のエラーページ", () => ({ status: 200, body: "<html>error</html>" }), {}],
+    ["5xx", () => ({ status: 503, body: P }), {}],
+    ["別の origin への 3xx", () => ({ status: 200, body: P }), { versionUrl: "/v-away" }],
+  ];
+  for (const [name, of, env] of cases) {
+    await t.test(name, async () => {
+      versionCase(of);
+      const before = fx.hits.length;
+      const { result, manifest, files } = await run(releaseRun("release-before", env));
+      assert.deepEqual(result, Result.succeed("prereject"));
+      assert.deepEqual(manifest, { runId: "daily-20260101-1", shardId: "t_stg", imageDigest: DIGEST, status: "prereject", error: "bad_version" });
+      assert.deepEqual(files, ["manifest.json"]);
+      assert.ok(!fx.hits.slice(before).some((h) => h.path === "/a" || h.path === "/v-target"), "ページを撮らず、転送先も取らない");
+    });
+  }
+});
+
+test("「後」は入力した版が続けて返るまで待ち、違う版を挟むと数え直してから撮る", async () => {
+  versionCase((n) => ({ status: 200, body: n === 8 ? Q : P }));
+  const { result, manifest } = await run(releaseRun("release-after"), fastWait);
+  assert.deepEqual(result, Result.succeed("ok"));
+  assert.ok(manifest?.status === "ok");
+  assert.equal(manifest.stgVersionBefore, undefined, "「後」は持たない");
+  const restart = versionReads[8]!.at;
+  const go = versionReads.at(-2)!.at;
+  // サーバーが受けた時刻は、撮影ジョブが読み始めた時刻より通信の分だけ遅れるので、その分を見込む
+  assert.ok(go - restart >= 480, `違う版の後の最初の一致から 500ms 続いてから撮る: ${go - restart}`);
+  assert.ok(versionReads.slice(8, -1).length >= 5, "数え直した後も間隔をおいて読み続ける");
+  assert.ok(versionReads.slice(8).every((r) => r.body === P));
+});
+
+test("「後」は上限まで入力した版が続かなければ、撮らずに version_mismatch の prereject を書き、最後に読んだ値を残す", async (t) => {
+  const cases: [string, (n: number) => { status: number; body: string }, string | undefined][] = [
+    ["別の版", () => ({ status: 200, body: Q }), Q],
+    ["読めない値は前後の空白を除いて残す", () => ({ status: 200, body: " not-a-sha \n" }), "not-a-sha"],
+    ["最後の取得が失敗", () => ({ status: 500, body: "" }), undefined],
+    ["一致が続く途中で上限に達したら、その前の一致しなかった値", (n) => ({ status: 200, body: n === 1 ? Q : P }), Q],
+  ];
+  for (const [name, of, observed] of cases) {
+    await t.test(name, async () => {
+      versionCase(of);
+      const { result, manifest, files } = await run(releaseRun("release-after"), { versionWait: { intervalMs: 10, holdMs: 1_000, timeoutMs: 150 } });
+      assert.deepEqual(result, Result.succeed("prereject"));
+      assert.deepEqual(manifest, {
+        runId: "daily-20260101-1", shardId: "t_stg", imageDigest: DIGEST, status: "prereject", error: "version_mismatch", ...(observed === undefined ? {} : { observedVersion: observed }),
+      });
+      assert.deepEqual(files, ["manifest.json"]);
+    });
+  }
+});
+
+test("閉じる直前に版が変わっていたら、撮った分のページを持つ version_changed で書き、閉じる直前の値を残す", async (t) => {
+  await t.test("「前」", async () => {
+    versionCase((n) => ({ status: 200, body: n === 1 ? P : Q }));
+    const { result, manifest } = await run(releaseRun("release-before"));
+    assert.deepEqual(result, Result.succeed("version_changed"));
+    assert.ok(manifest?.status === "version_changed");
+    assert.equal(manifest.stgVersionBefore, P);
+    assert.equal(manifest.versionAtClose, Q);
+    assert.equal(manifest.pages.length, 1);
+  });
+  await t.test("「後」で閉じる直前の取得が失敗", async () => {
+    let failing = false;
+    versionCase(() => ({ status: failing ? 500 : 200, body: P }));
+    const { manifest } = await run(releaseRun("release-after"), fastWait, (sink) => ({
+      put: async (name, data, type) => {
+        if (name.endsWith(".png")) failing = true;
+        await sink.put(name, data, type);
+      },
+    }));
+    assert.ok(manifest?.status === "version_changed");
+    assert.equal(manifest.versionAtClose, undefined);
+  });
+});
+
+test("versionHeader のある「前」は、本文・API・EventSource の応答の版のヘッダーを確かめ、無いか違えばそのページを version_changed にして画像を書かない", async (t) => {
+  const ok = { "/vh": P, "/vh-api": P, "/vh-sse": P, "/vh.png": Q, "/vh.woff": Q };
+  const cases: [string, Record<string, string | undefined>, string | undefined][] = [
+    ["全て正しい版（画像・フォントと、ヘッダーの無い 401 は見ない）", ok, undefined],
+    ["同じヘッダーが 2 つ付いて同じ版", { ...ok, "/vh-api": `${P}, ${P}` }, undefined],
+    ["API のヘッダーが無い", { ...ok, "/vh-api": undefined }, "version_changed"],
+    ["EventSource の版が違う", { ...ok, "/vh-sse": Q }, "version_changed"],
+    ["本文の版が違う", { ...ok, "/vh": Q }, "version_changed"],
+  ];
+  for (const [name, headers, reason] of cases) {
+    await t.test(name, async () => {
+      versionCase(() => ({ status: 200, body: P }), headers);
+      const before = fx.hits.length;
+      const { manifest, files } = await run(releaseRun("release-before", { versionHeader: "X-V" }, ["/vh"]));
+      const fetched = new Set(fx.hits.slice(before).map((h) => h.path));
+      for (const path of ["/vh-api", "/vh-sse", "/vh.png", "/vh.woff", "/vh-401"]) assert.ok(fetched.has(path), `${path} を読み込んだ`);
+      assert.ok(manifest?.status === "ok");
+      assert.deepEqual(manifest.pages.map((p) => p.unconfirmedReason), [reason]);
+      assert.equal(files.some((f) => f.endsWith(".png")), reason === undefined);
+    });
+  }
+});
+
+test("版の違う応答を受けたページは、撮らなかったページ（4xx）でも全ての試行が失敗したページ（5xx）でも version_changed にする", async () => {
+  versionCase(() => ({ status: 200, body: P }), { "/vh.js": Q });
+  const { manifest } = await run(releaseRun("release-before", { versionHeader: "X-V" }, ["/vh-404", "/vh-500"]));
+  assert.ok(manifest?.status === "ok");
+  assert.deepEqual(manifest.pages.map((p) => [new URL(p.url).pathname, p.unconfirmedReason]), [["/vh-404", "version_changed"], ["/vh-500", "version_changed"]]);
+});
+
+test("versionHeader のある「後」は、入力したリリース ID と版のヘッダーを比べる", async (t) => {
+  for (const [name, version, reason] of [["リリース ID と同じ", P, undefined], ["「前」の版のまま", Q, "version_changed"]] as const) {
+    await t.test(name, async () => {
+      versionCase(() => ({ status: 200, body: P }), { "/vh": version, "/vh-api": version, "/vh-sse": version });
+      const { manifest } = await run(releaseRun("release-after", { versionHeader: "X-V" }, ["/vh"]), fastWait);
+      assert.ok(manifest?.status === "ok");
+      assert.deepEqual(manifest.pages.map((p) => p.unconfirmedReason), [reason]);
+    });
+  }
+});
+
+test("更新前後チェックは、versionUrl・versionHeader のある環境でも版を確かめずに撮る（#70）", async () => {
+  versionCase(() => ({ status: 200, body: Q }), { "/vh": Q });
+  const { result, manifest } = await run(releaseRun("update-before", { versionHeader: "X-V" }, ["/vh"]));
+  assert.deepEqual(result, Result.succeed("ok"));
+  assert.ok(manifest?.status === "ok");
+  assert.deepEqual(manifest.pages.map((p) => p.unconfirmedReason), [undefined]);
+  assert.equal(manifest.stgVersionBefore, undefined);
+  assert.equal(versionReads.length, 0);
 });
