@@ -114,7 +114,7 @@ test("vg-web の template に scaling のブロックを書かない（0 は API
   assert.doesNotMatch(block(tf("run.tf"), 'resource "google_cloud_run_v2_service" "web"'), /^\s*scaling\s*\{/m);
 });
 
-test("独自ドメインのマッピングは web_domain があるときだけ置き、vg-web を名前で指し、Terraform からは消さない", () => {
+test("独自ドメインのマッピングは web_domain があるときだけ置き、vg-web を名前で指し、Terraform からは消さず、手で作ったものを import しても置き換えにならない", () => {
   const mapping = block(tf("run.tf"), 'resource "google_cloud_run_domain_mapping" "web"');
   assert.match(mapping, /^\s*count\s*=\s*var\.web_domain == null \? 0 : 1$/m);
   assert.match(mapping, /^\s*name\s*=\s*var\.web_domain$/m);
