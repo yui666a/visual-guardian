@@ -594,7 +594,7 @@ function pager(page: RunPage, id: string, results: readonly ResultRow[] | "faile
   if (results === "failed") return html`<nav class="pager" aria-label="結果の移動">${list}<span>前後の結果を読めませんでした</span>${status}</nav>`;
   const order = resultOrder(page.run.siteIds, results, new Set(page.summary?.needsDecision.health ?? []));
   const i = order.findIndex((r) => r.id === id);
-  if (i < 0) return html`<nav class="pager" aria-label="結果の移動">${list}${status}</nav>`;
+  if (i < 0) return html`<nav class="pager" aria-label="結果の移動">${list}<span>この結果は一覧に見つかりませんでした</span>${status}</nav>`;
   const prev = order[i - 1];
   const next = order[i + 1];
   return html`<nav class="pager" aria-label="結果の移動">${list}

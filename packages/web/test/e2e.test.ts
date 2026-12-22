@@ -617,6 +617,11 @@ emulatorTest("修飾キー付きで移動のリンクを押しても今の画面
     await page.goto(resultUrl(base, ORDER[0]));
     await page.locator('[data-nav="next"]').click({ modifiers: ["ControlOrMeta"] });
     await stays(page, ORDER[0]);
+    // 修飾キー付きのクリックで移っていれば、素の → で 2 つ先に着く
+    await page.locator("h1").click();
+    await page.keyboard.press("ArrowRight");
+    await page.waitForURL(atResult(ORDER[1]));
+    await stays(page, ORDER[1]);
   });
 });
 
@@ -805,7 +810,14 @@ emulatorTest("幅 1024・高さ 700 以上では比較の画面の上部を固�
     await page.waitForFunction(() => getComputedStyle(document.documentElement).scrollPaddingTop === (document.querySelector(".review") as HTMLElement).offsetHeight + "px");
     const fixed = await stickyState(page);
     assert.equal(fixed.frameMax, `${fixed.inner - fixed.h - 96}px`, "枠は画面から上部と、境目の文と range の分を引いた高さまで");
-    assert.equal(await page.locator(".review").evaluate((e) => getComputedStyle(e).position), "sticky");
+    assert.deepEqual(await page.locator(".review").evaluate((e) => { const c = getComputedStyle(e); return [c.position, c.maxHeight, c.overflowY, c.backgroundColor]; }), ["sticky", `${fixed.inner / 2}px`, "auto", "rgb(255, 255, 255)"]);
+    assert.equal(await page.locator(".url").first().evaluate((e) => getComputedStyle(e).unicodeBidi), "isolate", "URL は周りの文から切り離して左から右に描く");
+    // 上部の大きさだけが変わっても測り直す（上部は 50vh の上限に当たりうるので、縮める側で確かめる）
+    await page.locator(".review-decide").evaluate((e) => { (e as HTMLElement).style.display = "none"; });
+    await page.waitForFunction((before) => {
+      const h = (document.querySelector(".review") as HTMLElement).offsetHeight;
+      return h !== before && getComputedStyle(document.documentElement).scrollPaddingTop === h + "px";
+    }, fixed.h);
     for (const [w, h, expect] of [[1024, 700, "fixed"], [1023, 700, "auto"], [1024, 699, "auto"], [1000, 720, "auto"]] as const) {
       await page.setViewportSize({ width: w, height: h });
       await page.waitForFunction((fixedExpected) => {

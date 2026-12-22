@@ -243,7 +243,6 @@ addEventListener("pageshow", (e) => {
   syncDraftGuard();
 });
 
-
 for (const all of document.querySelectorAll("input[data-select-all]")) {
   all.addEventListener("change", () => {
     for (const c of document.querySelectorAll("input[data-pick]")) if (c.dataset.section === all.dataset.selectAll && !c.disabled) c.checked = all.checked;

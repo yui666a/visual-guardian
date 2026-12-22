@@ -42,7 +42,8 @@ const decodeRun = (run: string): string => {
 
 /**
  * 画面に出す URL の文字（リンクの href には使わない）。URL Standard 4.8 の URL rendering に沿い、
- * origin より後ろのパーセントエンコードを UTF-8 の文字に戻す。origin（ホストの xn-- を含む）は戻さない。
+ * origin より後ろのパーセントエンコードを UTF-8 の文字に戻す。ホストの xn-- を 4.8.3 の勧めのように Unicode に戻さないのは、
+ * 見た目の似た文字を検出せずに戻すと、通信の URL で第三者のホストを正規のドメインに見せかけられるため。
  * ユーザー情報のある URL・読めない文字列・ほかのスキームは戻さず、見えない文字だけを `%XX` にする
  */
 export function readableUrl(url: string): string {
