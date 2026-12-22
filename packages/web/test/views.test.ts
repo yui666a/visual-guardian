@@ -276,6 +276,24 @@ describe("resultPage", () => {
     assert.doesNotMatch(out, /<script>/);
   });
 
+  test("ページの URL・題名・通信の URL は読める文字で出し、リンクの href はエンコードのまま", async () => {
+    const enc = "https://www.example.com/job/%E9%95%B7%E5%B2%A1/";
+    const r = row(ID.changed, {
+      status: "changed", url: enc,
+      healthIssues: [{ cause: "http_status", status: 404, method: "GET", url: "https://cdn.example.com/%E7%94%BB%E5%83%8F.png", resourceType: "image" }], healthIssuesTotal: 1,
+      errors: { console: [], failedResources: [{ cause: "request_failed", method: "GET", url: "https://cdn.example.com/%E5%A4%B1%E6%95%97.css", resourceType: "stylesheet", errorText: "net::ERR_FAILED" }] }, failedResourcesTotal: 1,
+      blockedRequests: [{ reason: "write", method: "POST", url: "https://www.example.com/%E9%80%81%E4%BF%A1" }], blockedRequestsTotal: 1,
+    });
+    const out = await view(r);
+    assert.match(out, /<a class="url" href="https:\/\/www\.example\.com\/job\/%E9%95%B7%E5%B2%A1\/" target="_blank" rel="noopener noreferrer">https:\/\/www\.example\.com\/job\/長岡\/<\/a>/);
+    assert.match(out, /<title>変化あり \| https:\/\/www\.example\.com\/job\/長岡\/ \| 見た目の守り神<\/title>/);
+    assert.match(out, /<span class="url">https:\/\/cdn\.example\.com\/画像\.png<\/span>/);
+    assert.match(out, /<span class="url">https:\/\/cdn\.example\.com\/失敗\.css<\/span>/);
+    assert.match(out, /<span class="url">https:\/\/www\.example\.com\/送信<\/span>/);
+    const missing = await view(row(ID.missing, { status: "missing", url: enc }));
+    assert.match(missing, /<span class="url">https:\/\/www\.example\.com\/job\/長岡\/<\/span>/, "リンクにしない側も読める文字");
+  });
+
   test("リンクにするのは missing 以外の結果の http(s) の URL だけ", async () => {
     assert.match(await view(row(ID.changed, { status: "changed" })), /<a class="url" href="https:\/\/www\.example\.com\/" target="_blank" rel="noopener noreferrer">/);
     assert.doesNotMatch(await view(row(ID.missing, { status: "missing" })), /href="https:\/\/www\.example\.com\/"/);
@@ -598,11 +616,23 @@ describe("判断のフォームと一括承認", () => {
     assert.match(out, /name="scope" value="run">[\s\S]*?name="expectedLatest" value="r-new"/);
   });
 
-  test("チェックボックスの属性に出す URL の \" はエスケープする", async () => {
-    const r = row(ID.news, { status: "new", url: 'https://www.example.com/"><script>x</script>' });
+  test("チェックボックスの属性に出す URL の \" はエスケープする（URL として読めず、そのまま出す文字列で）", async () => {
+    const r = row(ID.news, { status: "new", url: '"><script>x</script>' });
     const out = await render(runPage({ now: T1.toMillis(), page: page({ summary: { needsDecision: { visual: [ID.news], health: [], unconfirmed: [] } } }), results: [r], approvals: [], sites: [site] }));
-    assert.match(out, /data-name="https:\/\/www\.example\.com\/&quot;&gt;&lt;script&gt;x&lt;\/script&gt;（/);
+    assert.match(out, /data-name="&quot;&gt;&lt;script&gt;x&lt;\/script&gt;（/);
     assert.doesNotMatch(out, /<script>x/);
+    const http = row(ID.news, { status: "new", url: 'https://www.example.com/"><script>x</script>' });
+    const out2 = await render(runPage({ now: T1.toMillis(), page: page({ summary: { needsDecision: { visual: [ID.news], health: [], unconfirmed: [] } } }), results: [http], approvals: [], sites: [site] }));
+    assert.match(out2, /data-name="https:\/\/www\.example\.com\/%22%3E%3Cscript%3Ex%3C\/script%3E（/, "http の URL は href の直列化で記号が %XX になる");
+    assert.doesNotMatch(out2, /<script>x/);
+  });
+
+  test("一覧の行の URL とチェックボックスの名前は、パーセントエンコードを読める文字に戻して出す", async () => {
+    const r = row(ID.news, { status: "new", url: "https://www.example.com/job/%E9%95%B7%E5%B2%A1/" });
+    const out = await render(runPage({ now: T1.toMillis(), page: page({ summary: { needsDecision: { visual: [ID.news], health: [], unconfirmed: [] } } }), results: [r], approvals: [], sites: [site] }));
+    assert.match(out, /<span class="url">https:\/\/www\.example\.com\/job\/長岡\/<\/span>/);
+    assert.match(out, /data-name="https:\/\/www\.example\.com\/job\/長岡\/（ログインなし・PC）"[^>]*aria-label="選ぶ：https:\/\/www\.example\.com\/job\/長岡\/（/);
+    assert.doesNotMatch(out, /%E9%95%B7/);
   });
 
   test("確認待ちの数は、見た目は最新が承認、注意ありは承認か確認不要のときだけ外し、差し戻しは残す", () => {

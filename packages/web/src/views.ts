@@ -9,6 +9,7 @@ import { FAILED_CONDITION_TEXT } from "@vg/shared/release";
 import { countable } from "@vg/shared/store";
 import { html } from "hono/html";
 import { expiresAtOf, type ApprovalRow, type BucketName, type ResultRow, type ResultView, type RunPage, type RunRow, type ShardView } from "./data.ts";
+import { readableUrl } from "./readable-url.ts";
 
 type Html = ReturnType<typeof html>;
 
@@ -171,7 +172,7 @@ const isHttpUrl = (url: string): boolean => {
 
 /** リンクにするのは、取り込みで origin を確かめたページの URL（missing 以外の結果の url）だけ */
 const pageUrl = (r: ResultView): Html =>
-  r.status !== "missing" && isHttpUrl(r.url) ? html`<a class="url" href="${r.url}" target="_blank" rel="noopener noreferrer">${r.url}</a>` : html`<span class="url">${r.url}</span>`;
+  r.status !== "missing" && isHttpUrl(r.url) ? html`<a class="url" href="${r.url}" target="_blank" rel="noopener noreferrer">${readableUrl(r.url)}</a>` : html`<span class="url">${readableUrl(r.url)}</span>`;
 
 export const siteName = (sites: readonly SiteConfig[] | undefined, id: string): string => sites?.find((s) => s.id === id)?.name ?? id;
 const roleLabel = (sites: readonly SiteConfig[] | undefined, r: Pick<ResultView, "siteId" | "role">): string =>
@@ -328,7 +329,7 @@ function visualBadge(a: ApprovalRow | undefined): Html | string {
 function resultLine(runId: string, row: ResultRow, sites: readonly SiteConfig[] | undefined, attention: ReadonlySet<string>, latest: LatestDecisions, pick: Readonly<{ section: string; pickable: Pickable }> | undefined): Html {
   const r = row.result;
   const expected = latestFor(latest, "visual", row.id)?.auditId;
-  const name = `${r.url}（${roleLabel(sites, r)}・${VIEWPORT_TEXT[r.viewport]}）`;
+  const name = `${readableUrl(r.url)}（${roleLabel(sites, r)}・${VIEWPORT_TEXT[r.viewport]}）`;
   return html`<li>
 ${pick !== undefined && pick.pickable(row)
   ? html`<input type="checkbox" data-js hidden data-pick data-section="${pick.section}" value="${row.id}" data-name="${name}"${expected === undefined ? "" : html` data-expected="${expected}"`} aria-label="選ぶ：${name}">`
@@ -337,7 +338,7 @@ ${pick !== undefined && pick.pickable(row)
 ${visualBadge(latestFor(latest, "visual", row.id))}
 ${attention.has(row.id) ? html`<span class="badge warn">注意あり</span>` : ""}
 ${r.carriedFrom !== undefined ? html`<span class="badge">前回から続いている違い</span>` : ""}
-<span class="url">${r.url}</span>
+<span class="url">${readableUrl(r.url)}</span>
 <span class="note">${roleLabel(sites, r)}・${VIEWPORT_TEXT[r.viewport]}${r.unconfirmedReason === undefined ? "" : `・${UNCONFIRMED_TEXT[r.unconfirmedReason]}`}</span>
 </li>`;
 }
@@ -560,9 +561,9 @@ export const isBroadSelector = (selector: string): boolean => !isCandidateSelect
 
 function issueLine(i: ResultView["healthIssues"][number]): Html {
   switch (i.cause) {
-    case "http_status": return html`<li>${i.status}（${resourceText(i.resourceType)}） ${i.method} <span class="url">${i.url}</span></li>`;
-    case "request_failed": return html`<li>読み込めなかった通信（${resourceText(i.resourceType)}・${i.errorText}） ${i.method} <span class="url">${i.url}</span></li>`;
-    case "blocked": return html`<li>止めた通信（${BLOCKED_TEXT.get(i.reason) ?? i.reason}） ${i.method} <span class="url">${i.url}</span></li>`;
+    case "http_status": return html`<li>${i.status}（${resourceText(i.resourceType)}） ${i.method} <span class="url">${readableUrl(i.url)}</span></li>`;
+    case "request_failed": return html`<li>読み込めなかった通信（${resourceText(i.resourceType)}・${i.errorText}） ${i.method} <span class="url">${readableUrl(i.url)}</span></li>`;
+    case "blocked": return html`<li>止めた通信（${BLOCKED_TEXT.get(i.reason) ?? i.reason}） ${i.method} <span class="url">${readableUrl(i.url)}</span></li>`;
   }
 }
 
@@ -630,7 +631,7 @@ ${r.errors.pageError === undefined ? "" : html`<p>ページを開けなかった
 ${r.unconfirmedReason === undefined ? "" : html`<p>確認できなかった理由：${UNCONFIRMED_TEXT[r.unconfirmedReason]}</p>`}
 ${r.healthIssues.length === 0 && (r.healthIssuesTotal ?? 0) === 0 ? "" : html`<h3>注意あり（読み込みの問題）</h3><ul>${r.healthIssues.map(issueLine)}</ul>${more(r.healthIssues.length, r.healthIssuesTotal, r.truncated?.["healthIssues"] === true)}`}
 ${r.errors.failedResources.length === 0 && (r.failedResourcesTotal ?? 0) === 0 ? "" : html`<h3>読み込めなかった資源</h3><ul>${r.errors.failedResources.map(issueLine)}</ul>${more(r.errors.failedResources.length, r.failedResourcesTotal, r.truncated?.["failedResources"] === true)}`}
-${r.blockedRequests.length === 0 && (r.blockedRequestsTotal ?? 0) === 0 ? "" : html`<h3>止めた通信</h3><ul>${r.blockedRequests.map((b) => html`<li>${BLOCKED_TEXT.get(b.reason) ?? b.reason} ${b.method} <span class="url">${b.url}</span></li>`)}</ul>${more(r.blockedRequests.length, r.blockedRequestsTotal, r.truncated?.["blockedRequests"] === true)}`}
+${r.blockedRequests.length === 0 && (r.blockedRequestsTotal ?? 0) === 0 ? "" : html`<h3>止めた通信</h3><ul>${r.blockedRequests.map((b) => html`<li>${BLOCKED_TEXT.get(b.reason) ?? b.reason} ${b.method} <span class="url">${readableUrl(b.url)}</span></li>`)}</ul>${more(r.blockedRequests.length, r.blockedRequestsTotal, r.truncated?.["blockedRequests"] === true)}`}
 ${r.errors.console.length === 0 && (r.consoleTotal ?? 0) === 0 ? "" : html`<h3>コンソールのエラー</h3><ul>${r.errors.console.map((c) => html`<li><code>${c}</code></li>`)}</ul>${more(r.errors.console.length, r.consoleTotal, r.truncated?.["console"] === true)}`}`;
 
   const regions = r.regions.length === 0 ? "" : html`<h3>違いの領域</h3>
@@ -664,7 +665,7 @@ ${isBroadSelector(c.selector) ? html`<p class="warn">class も id も無いか�
 ${formOf(scope, rows)}`;
   });
 
-  return layout(`${STATUS_TEXT[r.status]} | ${r.url}`, html`<p><a href="${runPath(page.id)}">← ${RUN_KIND_NAMES[page.run.kind]}（${when(page.run.startedAt)}）</a></p>
+  return layout(`${STATUS_TEXT[r.status]} | ${readableUrl(r.url)}`, html`<p><a href="${runPath(page.id)}">← ${RUN_KIND_NAMES[page.run.kind]}（${when(page.run.startedAt)}）</a></p>
 <h1>${STATUS_TEXT[r.status]}${attention ? html` <span class="badge warn">注意あり</span>` : ""}</h1>
 ${noticeBlock(input.done)}
 <p>${pageUrl(r)}</p>

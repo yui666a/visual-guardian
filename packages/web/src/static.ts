@@ -13,6 +13,7 @@ h2 { font-size: 1.2rem; margin-top: 2rem; }
 h3 { font-size: 1rem; }
 a { color: #0969da; }
 .url, code { overflow-wrap: anywhere; word-break: break-all; }
+.url { direction: ltr; unicode-bidi: isolate; }
 .note { color: #59636e; font-size: 0.9rem; }
 .warn { color: #9a3412; }
 .box { border: 1px solid #d0d7de; border-radius: 6px; padding: 0.5rem 1rem; }
