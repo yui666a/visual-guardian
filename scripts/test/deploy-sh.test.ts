@@ -20,7 +20,6 @@ const run = (script: string, args: string[], { env = {}, input = "yes\nyes\n", f
   mkdirSync(join(root, "scripts"));
   mkdirSync(join(root, "infra"));
   mkdirSync(join(root, "bin"));
-  mkdirSync(join(root, "tmp"));
   for (const name of new Set([script, "push-image.sh"])) copyFileSync(join(SCRIPTS, name), join(root, "scripts", name));
   writeFileSync(join(root, "infra", "terraform.tfvars"), 'project_id      = "vg-example-123456"\n');
   for (const [path, body] of Object.entries(files)) writeFileSync(join(root, path), body);
@@ -31,7 +30,7 @@ const run = (script: string, args: string[], { env = {}, input = "yes\nyes\n", f
   const res = spawnSync(join(root, "scripts", script), args, {
     input,
     encoding: "utf8",
-    env: { PATH: path, HOME: root, TMPDIR: join(root, "tmp"), STUB_LOG: log, ...env },
+    env: { PATH: path, HOME: root, STUB_LOG: log, ...env },
   });
   const lines = readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => l.replaceAll(root, "<root>"));
   return { status: res.status, stderr: res.stderr, stdout: res.stdout, log: lines, root };
@@ -548,10 +547,12 @@ test("push-image.sh は、OrbStack でなければ docker push だけを使い�
   assert.ok(plain.log.includes(`docker push ${ref}`));
   assert.ok(!has(plain, "crane ") && !has(plain, "docker save"));
   for (const rc of ["0", "1"]) {
-    const r = run("push-image.sh", [ref], { env: { STUB_DOCKER_OS: "OrbStack", STUB_CRANE_RC: rc } });
+    // TMPDIR をこのテストの中だけに向けるのは、ほかのテストがログの <root> の置き換えに一時ディレクトリの場所を巻き込まないため
+    const tmp = mkdtempSync(join(tmpdir(), "vg-push-tmp-"));
+    const r = run("push-image.sh", [ref], { env: { STUB_DOCKER_OS: "OrbStack", STUB_CRANE_RC: rc, TMPDIR: tmp } });
     assert.equal(r.status, Number(rc), r.stderr);
     assert.ok(has(r, "crane push "), rc);
-    assert.deepEqual(readdirSync(join(r.root, "tmp")), [], rc);
+    assert.deepEqual(readdirSync(tmp), [], rc);
   }
 });
 
