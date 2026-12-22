@@ -123,6 +123,7 @@ test("独自ドメインのマッピングは web_domain があるときだけ�
   assert.match(mapping, /metadata \{\s*namespace\s*=\s*var\.project_id\s*\}/);
   assert.match(mapping, /spec \{\s*route_name\s*=\s*google_cloud_run_v2_service\.web\.name\s*\}/);
   assert.doesNotMatch(mapping, /force_override/);
+  assert.match(mapping, /lifecycle \{\s*ignore_changes\s*=\s*\[spec\[0\]\.certificate_mode\]\s*\}/, "手で作ったマッピングを import しても置き換えにならない");
   assert.equal([...allTf().matchAll(/resource "google_cloud_run_domain_mapping"/g)].length, 1);
 });
 

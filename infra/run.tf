@@ -154,4 +154,9 @@ resource "google_cloud_run_domain_mapping" "web" {
   spec {
     route_name = google_cloud_run_v2_service.web.name
   }
+
+  # 差を見ないのは、API が certificateMode を返さず、import した state の空の値と provider の既定の AUTOMATIC の差が置き換えになるため
+  lifecycle {
+    ignore_changes = [spec[0].certificate_mode]
+  }
 }
