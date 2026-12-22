@@ -180,8 +180,11 @@ for (const form of forms) {
 // 前後の結果への移動は go の 1 か所で扱う。送信中に移ると、送った判断の結果（古くなった・期限切れの文）が出ないまま遷移で打ち切られる
 const navStatus = document.querySelector("[data-nav-status]");
 let leaving = false;
-/** 書きかけ。送信中と移ると決めた後は、その遷移で確認を出さないために偽にする */
-const dirty = () => !sending && !leaving && forms.some((f) => (textOf(f)?.value ?? "") !== "");
+/**
+ * 書きかけ。送信中と移ると決めた後は、その遷移で確認を出さないために偽にする。
+ * 数えるのは判断のフォームのコメント欄だけ（textOf が拾うリリースの画面の迂回の理由には、離れるときの確認を広げない）
+ */
+const dirty = () => !sending && !leaving && forms.some((f) => (fieldOf(f, "comment")?.value ?? "") !== "");
 // 一括承認の holdPage と分けるのは、一括承認の終わりで外したときに書きかけの確認まで外さないため
 const holdDraft = (e) => {
   if (!dirty()) return;
@@ -197,7 +200,7 @@ const syncDraftGuard = () => {
   if (want) addEventListener("beforeunload", holdDraft);
   else removeEventListener("beforeunload", holdDraft);
 };
-for (const f of forms) textOf(f)?.addEventListener("input", syncDraftGuard);
+for (const f of forms) fieldOf(f, "comment")?.addEventListener("input", syncDraftGuard);
 syncDraftGuard();
 const go = (link) => {
   if (sending) {

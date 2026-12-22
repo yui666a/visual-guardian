@@ -810,7 +810,7 @@ emulatorTest("幅 1024・高さ 700 以上では比較の画面の上部を固�
     await page.waitForFunction(() => getComputedStyle(document.documentElement).scrollPaddingTop === (document.querySelector(".review") as HTMLElement).offsetHeight + "px");
     const fixed = await stickyState(page);
     assert.equal(fixed.frameMax, `${fixed.inner - fixed.h - 96}px`, "枠は画面から上部と、境目の文と range の分を引いた高さまで");
-    assert.deepEqual(await page.locator(".review").evaluate((e) => { const c = getComputedStyle(e); return [c.position, c.maxHeight, c.overflowY, c.backgroundColor]; }), ["sticky", `${fixed.inner / 2}px`, "auto", "rgb(255, 255, 255)"]);
+    assert.deepEqual(await page.locator(".review").evaluate((e) => { const c = getComputedStyle(e); return [c.position, c.maxHeight, c.overflowY, c.backgroundColor, c.zIndex]; }), ["sticky", `${fixed.inner / 2}px`, "auto", "rgb(255, 255, 255)", "2"]);
     assert.equal(await page.locator(".url").first().evaluate((e) => getComputedStyle(e).unicodeBidi), "isolate", "URL は周りの文から切り離して左から右に描く");
     // 上部の大きさだけが変わっても測り直す（上部は 50vh の上限に当たりうるので、縮める側で確かめる）
     await page.locator(".review-decide").evaluate((e) => { (e as HTMLElement).style.display = "none"; });
