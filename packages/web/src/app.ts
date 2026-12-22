@@ -387,13 +387,20 @@ export function createApp(deps: AppDeps): Hono<Env> {
     if (!ID_PATTERN.test(runId) || !ID_PATTERN.test(id)) return page(c, notFoundPage(), 404);
     const [p, r] = await Promise.all([data.run(runId), data.result(runId, id)]);
     if (p === undefined || r === undefined || !isDone(p) || !isCountableResult(p, r)) return page(c, notFoundPage(), 404);
-    const [before, approvals, sites] = await Promise.all([beforeImage(data, deps.warn, deps.now(), p, id, r), data.approvals(runId), data.sites()]);
+    const [before, approvals, sites, results] = await Promise.all([
+      beforeImage(data, deps.warn, deps.now(), p, id, r), data.approvals(runId), data.sites(),
+      // 前後の移動だけに使う一覧なので、読めなくても比較の画面と判断のフォームは出す
+      data.results(p).catch((e: unknown) => {
+        deps.warn("web_result_list_failed", { severity: "WARNING", runId, message: e instanceof Error ? e.message : String(e) });
+        return "failed" as const;
+      }),
+    ]);
     const images = {
       ...(before === undefined || before === "expired" ? {} : { before }),
       ...(r.images.shot === undefined ? {} : { after: { bucket: "artifacts" as const, path: r.images.shot } }),
       ...(r.images.diff === undefined ? {} : { diff: { bucket: "artifacts" as const, path: r.images.diff } }),
     };
-    return page(c, resultPage({ page: p, id, result: r, images, beforeExpired: before === "expired", approvals, sites, now: deps.now(), done: c.req.query("done") }));
+    return page(c, resultPage({ page: p, id, result: r, images, beforeExpired: before === "expired", approvals, sites, results, now: deps.now(), done: c.req.query("done") }));
   });
 
   app.get("/sites/:siteId/update", async (c) => {

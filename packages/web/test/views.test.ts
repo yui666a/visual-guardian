@@ -10,7 +10,7 @@ import {
   isBroadSelector, pendingFor, REJECT_TEXT, resultPage, runPage, sections, shardReasonText, siteStatus, topPage, UNCONFIRMED_TEXT,
 } from "../src/views.ts";
 import { APP_JS } from "../src/static.ts";
-import { approvalDoc, biz, LATER, resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1 } from "./fixtures.ts";
+import { approvalDoc, biz, counts, LATER, resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1 } from "./fixtures.ts";
 
 const render = async (v: unknown): Promise<string> => String(await v);
 const RUN = "daily-20261201-1";
@@ -254,7 +254,7 @@ describe("siteStatus と topPage", () => {
 });
 
 const view = (r: ReturnType<typeof row>, over: Readonly<{ summary?: Record<string, unknown>; approvals?: readonly ApprovalRow[]; now?: number; images?: Parameters<typeof resultPage>[0]["images"] }> = {}) =>
-  render(resultPage({
+  render(resultPage({ results: [],
     page: page({ summary: over.summary ?? {} }), id: r.id, result: r.result, images: over.images ?? {}, approvals: over.approvals ?? [], sites: [site], now: over.now ?? T1.toMillis(),
   }));
 
@@ -274,6 +274,24 @@ describe("resultPage", () => {
     assert.match(out, /&lt;img src=x onerror=alert\(1\)&gt;/);
     assert.doesNotMatch(out, /href="javascript:/);
     assert.doesNotMatch(out, /<script>/);
+  });
+
+  test("ページの URL・題名・通信の URL は読める文字で出し、リンクの href はエンコードのまま", async () => {
+    const enc = "https://www.example.com/job/%E9%95%B7%E5%B2%A1/";
+    const r = row(ID.changed, {
+      status: "changed", url: enc,
+      healthIssues: [{ cause: "http_status", status: 404, method: "GET", url: "https://cdn.example.com/%E7%94%BB%E5%83%8F.png", resourceType: "image" }], healthIssuesTotal: 1,
+      errors: { console: [], failedResources: [{ cause: "request_failed", method: "GET", url: "https://cdn.example.com/%E5%A4%B1%E6%95%97.css", resourceType: "stylesheet", errorText: "net::ERR_FAILED" }] }, failedResourcesTotal: 1,
+      blockedRequests: [{ reason: "write", method: "POST", url: "https://www.example.com/%E9%80%81%E4%BF%A1" }], blockedRequestsTotal: 1,
+    });
+    const out = await view(r);
+    assert.match(out, /<a class="url" href="https:\/\/www\.example\.com\/job\/%E9%95%B7%E5%B2%A1\/" target="_blank" rel="noopener noreferrer">https:\/\/www\.example\.com\/job\/長岡\/<\/a>/);
+    assert.match(out, /<title>変化あり \| https:\/\/www\.example\.com\/job\/長岡\/ \| 見た目の守り神<\/title>/);
+    assert.match(out, /<span class="url">https:\/\/cdn\.example\.com\/画像\.png<\/span>/);
+    assert.match(out, /<span class="url">https:\/\/cdn\.example\.com\/失敗\.css<\/span>/);
+    assert.match(out, /<span class="url">https:\/\/www\.example\.com\/送信<\/span>/);
+    const missing = await view(row(ID.missing, { status: "missing", url: enc }));
+    assert.match(missing, /<span class="url">https:\/\/www\.example\.com\/job\/長岡\/<\/span>/, "リンクにしない側も読める文字");
   });
 
   test("リンクにするのは missing 以外の結果の http(s) の URL だけ", async () => {
@@ -298,11 +316,11 @@ describe("resultPage", () => {
 
   test("「前」の画像だけ期限を過ぎているときは、保存していないと言わずに保存期間が過ぎたことを出す", async () => {
     const r = row(ID.missing, { status: "missing" });
-    const only = await render(resultPage({ page: page(), id: r.id, result: r.result, images: {}, beforeExpired: true, approvals: [], sites: [site], now: T1.toMillis() }));
+    const only = await render(resultPage({ results: [], page: page(), id: r.id, result: r.result, images: {}, beforeExpired: true, approvals: [], sites: [site], now: T1.toMillis() }));
     assert.match(only, /画像の保存期間が過ぎています/);
     assert.doesNotMatch(only, /保存していません/);
     const changed = row(ID.changed, { status: "changed" });
-    const withAfter = await render(resultPage({ page: page(), id: changed.id, result: changed.result, images: { after: { bucket: "artifacts", path: "a.png" } }, beforeExpired: true, approvals: [], sites: [site], now: T1.toMillis() }));
+    const withAfter = await render(resultPage({ results: [], page: page(), id: changed.id, result: changed.result, images: { after: { bucket: "artifacts", path: "a.png" } }, beforeExpired: true, approvals: [], sites: [site], now: T1.toMillis() }));
     assert.match(withAfter, /「前」の画像は保存期間が過ぎています/);
   });
 
@@ -365,7 +383,7 @@ describe("resultPage", () => {
   test("「前」の run の画像（撮影済み・確認できなかった）は「後」でなく「撮影した画像」と出す", async () => {
     for (const over of [{ status: "captured" }, { status: "unconfirmed", unconfirmedReason: "unstable" }]) {
       const r = row(ID.captured, over);
-      const out = await render(resultPage({ page: page({ run: { kind: "release-before", env: "stg", shards: ["corp_stg"] } }), id: r.id, result: r.result, images: { after: { bucket: "artifacts", path: "a.png" } }, approvals: [], sites: [site], now: T1.toMillis() }));
+      const out = await render(resultPage({ results: [], page: page({ run: { kind: "release-before", env: "stg", shards: ["corp_stg"] } }), id: r.id, result: r.result, images: { after: { bucket: "artifacts", path: "a.png" } }, approvals: [], sites: [site], now: T1.toMillis() }));
       assert.match(out, /<label for="v-after">撮影した画像<\/label>/, over.status);
       assert.doesNotMatch(out, />後</, over.status);
     }
@@ -399,7 +417,7 @@ describe("resultPage", () => {
 
     test("needsDecision に入っている scope だけを、新しい順の履歴で出し、無ければ「まだ判断されていません」", async () => {
       const r = row(ID.changed, { status: "changed" });
-      assert.match(await view(r, { summary: needs }), /見た目の判断<\/h3><p>まだ判断されていません/);
+      assert.match(await view(r, { summary: needs }), /見た目の判断<\/h2><p>まだ判断されていません/);
       assert.doesNotMatch(await view(r, { summary: needs }), /注意ありの判断/);
       const rows = [approval({ auditId: "a2", resultId: ID.changed, decision: "reject", at: T1 }), approval({ auditId: "a1", resultId: ID.changed, at: T0 })];
       const out = await view(r, { summary: needs, approvals: rows });
@@ -522,9 +540,9 @@ describe("判断のフォームと一括承認", () => {
 
   test("done のコードの文をページの先頭に出し、知らないコードと Object.prototype の名前では何も出さない", async () => {
     const r = row(ID.changed, { status: "changed" });
-    const done = (code: string) => render(resultPage({ page: page({ summary: needsAll }), id: r.id, result: r.result, images: {}, approvals: [], sites: [site], now: T1.toMillis(), done: code }));
+    const done = (code: string) => render(resultPage({ results: [], page: page({ summary: needsAll }), id: r.id, result: r.result, images: {}, approvals: [], sites: [site], now: T1.toMillis(), done: code }));
     assert.match(await done("stale_baseline"), /<p class="box warn" role="status" data-notice="stale_baseline">この結果は古くなりました。より新しい結果で基準が更新されています/);
-    for (const code of ["nope", "constructor", "__proto__", "toString"]) assert.doesNotMatch(await done(code), /role="status"/, code);
+    for (const code of ["nope", "constructor", "__proto__", "toString"]) assert.doesNotMatch(await done(code), /data-notice/, code);
     assert.match(await render(runPage({ now: T1.toMillis(), page: page(), results: [], approvals: [], sites: [site], done: "recorded" })), /<p class="box" role="status" data-notice="recorded">記録しました/);
   });
 
@@ -573,7 +591,7 @@ describe("判断のフォームと一括承認", () => {
     const needs = { needsDecision: { visual: [ID.changed], health: [], unconfirmed: [] } };
     const at = (run: Record<string, unknown>, status: string) => {
       const r = row(ID.changed, { status, env: run["env"] ?? "prod" });
-      return render(resultPage({ page: page({ run, summary: needs }), id: r.id, result: r.result, images: {}, approvals: [], sites: [site], now: T1.toMillis() }));
+      return render(resultPage({ results: [], page: page({ run, summary: needs }), id: r.id, result: r.result, images: {}, approvals: [], sites: [site], now: T1.toMillis() }));
     };
     assert.match(await at({}, "changed"), /承認すると、この画像を基準の画像にします（戻せません）/);
     assert.match(await at({}, "new"), /承認すると、この画像を基準の画像にします（戻せません）/);
@@ -598,7 +616,7 @@ describe("判断のフォームと一括承認", () => {
 
   test("各フォームは scope の見出しを名前にし、注意ありのコメント欄は確認不要に理由が要ることを名前で示す", async () => {
     const out = await view(row(ID.changed, { status: "changed" }), { summary: needsAll });
-    for (const scope of ["visual", "health", "unconfirmed"]) assert.match(out, new RegExp(`<h3 id="h-${scope}">[\\s\\S]*?aria-labelledby="h-${scope}"`), scope);
+    for (const scope of ["visual", "health", "unconfirmed"]) assert.match(out, new RegExp(`<h2 id="h-${scope}">[\\s\\S]*?aria-labelledby="h-${scope}"`), scope);
     assert.match(forms(out)[1] ?? "", /コメント（確認不要にするときは必須）/);
   });
 
@@ -608,11 +626,23 @@ describe("判断のフォームと一括承認", () => {
     assert.match(out, /name="scope" value="run">[\s\S]*?name="expectedLatest" value="r-new"/);
   });
 
-  test("チェックボックスの属性に出す URL の \" はエスケープする", async () => {
-    const r = row(ID.news, { status: "new", url: 'https://www.example.com/"><script>x</script>' });
+  test("チェックボックスの属性に出す URL の \" はエスケープする（URL として読めず、そのまま出す文字列で）", async () => {
+    const r = row(ID.news, { status: "new", url: '"><script>x</script>' });
     const out = await render(runPage({ now: T1.toMillis(), page: page({ summary: { needsDecision: { visual: [ID.news], health: [], unconfirmed: [] } } }), results: [r], approvals: [], sites: [site] }));
-    assert.match(out, /data-name="https:\/\/www\.example\.com\/&quot;&gt;&lt;script&gt;x&lt;\/script&gt;（/);
+    assert.match(out, /data-name="&quot;&gt;&lt;script&gt;x&lt;\/script&gt;（/);
     assert.doesNotMatch(out, /<script>x/);
+    const http = row(ID.news, { status: "new", url: 'https://www.example.com/"><script>x</script>' });
+    const out2 = await render(runPage({ now: T1.toMillis(), page: page({ summary: { needsDecision: { visual: [ID.news], health: [], unconfirmed: [] } } }), results: [http], approvals: [], sites: [site] }));
+    assert.match(out2, /data-name="https:\/\/www\.example\.com\/%22%3E%3Cscript%3Ex%3C\/script%3E（/, "http の URL は href の直列化で記号が %XX になる");
+    assert.doesNotMatch(out2, /<script>x/);
+  });
+
+  test("一覧の行の URL とチェックボックスの名前は、パーセントエンコードを読める文字に戻して出す", async () => {
+    const r = row(ID.news, { status: "new", url: "https://www.example.com/job/%E9%95%B7%E5%B2%A1/" });
+    const out = await render(runPage({ now: T1.toMillis(), page: page({ summary: { needsDecision: { visual: [ID.news], health: [], unconfirmed: [] } } }), results: [r], approvals: [], sites: [site] }));
+    assert.match(out, /<span class="url">https:\/\/www\.example\.com\/job\/長岡\/<\/span>/);
+    assert.match(out, /data-name="https:\/\/www\.example\.com\/job\/長岡\/（ログインなし・PC）"[^>]*aria-label="選ぶ：https:\/\/www\.example\.com\/job\/長岡\/（/);
+    assert.doesNotMatch(out, /%E9%95%B7/);
   });
 
   test("確認待ちの数は、見た目は最新が承認、注意ありは承認か確認不要のときだけ外し、差し戻しは残す", () => {
@@ -624,6 +654,83 @@ describe("判断のフォームと一括承認", () => {
       [`health:${ID.quietAttention}`, approval({ resultId: ID.quietAttention, scope: "health", decision: "reject" })],
     ]);
     assert.equal(pendingFor("corp", needs, latest), 4, "news（差し戻し）・missing（判断無し）・quietAttention（差し戻し）・unconfirmed（判断無し）");
+  });
+});
+
+describe("比較の画面の上部と前後の移動", () => {
+  const two = () => page({ run: { siteIds: ["corp", "biz"], shards: ["corp_prod", "biz_prod"] }, shards: { corp_prod: shardDoc(), biz_prod: shardDoc() } });
+  const at = (siteId: string, key: string, over: Record<string, unknown> = {}) => row(rid(siteId, key), { siteId, ...(siteId === "biz" ? { url: "https://biz.example.com/dashboard" } : {}), ...over });
+  // サイトと節をわざと混ぜた並び（data.results は文書 ID の順で返すので、画面の順はこれと違う）
+  const rows = [
+    at("biz", "b000000000000001"), at("corp", "c000000000000001"), at("biz", "b000000000000002", { status: "changed" }),
+    at("corp", "c000000000000002", { status: "new" }), at("corp", "c000000000000003", { status: "changed" }), at("corp", "c000000000000004"),
+    at("corp", "c000000000000005", { status: "unconfirmed", unconfirmedReason: "timeout" }), at("biz", "b000000000000003", { status: "new" }),
+    at("corp", "c000000000000006", { status: "changed" }), at("corp", "c000000000000007", { status: "missing" }), at("corp", "c000000000000008", { status: "new" }),
+    at("corp", "c000000000000009", { status: "missing" }), at("corp", "c00000000000000a", { status: "captured" }), at("corp", "c00000000000000b", { status: "unconfirmed", unconfirmedReason: "timeout" }),
+  ];
+  // 変化あり かつ 注意あり（変化ありの節に入る）と、異常なし かつ 注意あり（注意ありの節に入る）を 2 件ずつ
+  const health = [rid("corp", "c000000000000003"), rid("corp", "c000000000000001"), rid("corp", "c000000000000004"), rid("biz", "b000000000000002")];
+  const summary = { perSite: { corp: counts(), biz: counts() }, imagesExpireAt: { corp: LATER, biz: LATER }, needsDecision: { visual: [], health, unconfirmed: [] } };
+  const compare = (id: string, results: Parameters<typeof resultPage>[0]["results"] = rows, over: Readonly<{ approvals?: readonly ApprovalRow[]; summary?: Record<string, unknown> }> = {}) => {
+    const r = rows.find((x) => x.id === id) ?? row(id);
+    return render(resultPage({ page: page({ run: { siteIds: ["corp", "biz"], shards: ["corp_prod", "biz_prod"] }, summary: over.summary ?? summary, shards: { corp_prod: shardDoc(), biz_prod: shardDoc() } }), id, result: r.result, images: {}, approvals: over.approvals ?? [], sites: [site, biz], results, now: T1.toMillis() }));
+  };
+  const hrefOf = (out: string, nav: "prev" | "next") => out.match(new RegExp(`<a href="/runs/${RUN}/results/([^"]+)" data-nav="${nav}"`))?.[1];
+
+  test("前後のリンクは、チェック結果の画面の一覧の並びの隣を指し、位置を「全 N 件中 n 件目」で出す", async () => {
+    const listed = await render(runPage({ now: T1.toMillis(), page: { ...two(), summary: summaryViewSchema.parse(summaryDoc(summary)) }, results: rows, approvals: [], sites: [site, biz] }));
+    const order = [...listed.matchAll(new RegExp(`<a href="/runs/${RUN}/results/([^"]+)">`, "g"))].map((m) => m[1]);
+    assert.equal(order.length, rows.length, "一覧の全ての結果");
+    for (const [i, id] of order.entries()) {
+      const out = await compare(id!);
+      assert.equal(hrefOf(out, "prev"), order[i - 1], `${id} の前`);
+      assert.equal(hrefOf(out, "next"), order[i + 1], `${id} の次`);
+      assert.match(out, new RegExp(`<span>全 ${order.length} 件中 ${i + 1} 件目</span>`));
+    }
+  });
+
+  test("移動の行は「一覧へ戻る・前・位置・次」の順で、矢印は読み上げず、前後のリンクにキーを示し、端は押せない文で出す", async () => {
+    const first = await compare(rid("corp", "c000000000000003"));
+    const nav = first.match(/<nav class="pager" aria-label="結果の移動">[\s\S]*?<\/nav>/)?.[0] ?? "";
+    assert.match(nav, /^<nav class="pager" aria-label="結果の移動"><a href="\/runs\/daily-20261201-1" data-nav="list"><span aria-hidden="true">← <\/span>チェック結果の一覧（毎日の見守り・2026\/12\/01 03:00）<\/a>\n<span class="pager-end">前の結果はありません<\/span>\n<span>全 14 件中 1 件目<\/span>\n<a href="[^"]+" data-nav="next" aria-keyshortcuts="ArrowRight">次の結果<span aria-hidden="true"> →<\/span><\/a>\n<p role="status" data-nav-status><\/p><\/nav>$/);
+    const last = await compare(rid("biz", "b000000000000001"));
+    assert.match(last, /<a href="[^"]+" data-nav="prev" aria-keyshortcuts="ArrowLeft"><span aria-hidden="true">← <\/span>前の結果<\/a>\n<span>全 14 件中 14 件目<\/span>\n<span class="pager-end">次の結果はありません<\/span>/);
+  });
+
+  test("一覧に無い結果では前後と位置を出さず、一覧を読めなかったときはそのことを出す。どちらも一覧へ戻るリンクは出す", async () => {
+    const missing = await compare(rid("corp", "c0000000000000ff"));
+    assert.doesNotMatch(missing, /data-nav="(prev|next)"|件目|前の結果はありません/);
+    assert.match(missing, /data-nav="list"[\s\S]*?<span>この結果は一覧に見つかりませんでした<\/span>/);
+    const failed = await compare(rid("corp", "c000000000000003"), "failed");
+    assert.match(failed, /data-nav="list"[\s\S]*?<span>前後の結果を読めませんでした<\/span>/);
+    assert.doesNotMatch(failed, /data-nav="(prev|next)"|件目/);
+  });
+
+  test("判断のフォームと最新の判断（コメント無し）は画面の上部で画像より前に出し、履歴（コメント付き）は下の「判断の記録」に出す", async () => {
+    const id = rid("corp", "c000000000000003");
+    const approvals = [approval({ auditId: "a2", resultId: id, decision: "reject", comment: "崩れている", at: T1 }), approval({ auditId: "a1", resultId: id, comment: "最初の判断", at: T0 })];
+    const out = await compare(id, rows, { approvals, summary: { ...summary, needsDecision: { visual: [id], health, unconfirmed: [] } } });
+    const review = out.slice(out.indexOf('<div class="review">'), out.indexOf("このページの画像は保存していません"));
+    assert.match(review, /<h2 id="h-visual">見た目の判断<\/h2><ul class="decisions"><li><strong>差し戻し<\/strong>/);
+    assert.match(review, /aria-labelledby="h-visual"/);
+    assert.doesNotMatch(review, /崩れている|最初の判断/, "上部の最新の行にコメントを出さない");
+    assert.ok(out.indexOf('<div class="review">') < out.indexOf("このページの画像は保存していません"), "画像より前");
+    assert.match(out, /<section><h2>判断の記録<\/h2><h3>見た目の判断の履歴<\/h3><ul class="decisions">[\s\S]*?崩れている[\s\S]*?最初の判断/);
+    assert.equal(out.match(/id="h-visual"/g)?.length, 1, "フォームの名前にする見出しは 1 つ");
+    assert.equal(out.match(/id="h-health"/g)?.length, 1);
+  });
+
+  test("一覧が 1 件だけなら前も次も端の文で出し、判断の要らない結果では判断の欄を出さない", async () => {
+    const only = rows[0]!;
+    const out = await compare(only.id, [only], { summary: { ...summary, needsDecision: { visual: [], health: [], unconfirmed: [] } } });
+    assert.match(out, /前の結果はありません[\s\S]*?全 1 件中 1 件目[\s\S]*?次の結果はありません/);
+    assert.doesNotMatch(out, /review-decide|<form/);
+  });
+
+  test("履歴が 1 件も無ければ「判断の記録」の節を出さない", async () => {
+    const out = await compare(rid("corp", "c000000000000003"));
+    assert.match(out, /<h2 id="h-health">注意ありの判断<\/h2><p>まだ判断されていません<\/p>/);
+    assert.doesNotMatch(out, /判断の記録/);
   });
 });
 
