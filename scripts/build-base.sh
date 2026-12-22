@@ -35,10 +35,13 @@ trap 'docker logout "https://$registry_host" >/dev/null 2>&1 || true' EXIT
 trap 'exit 130' INT TERM
 trap 'exit 129' HUP
 
+# ビルドの前に確かめるのは、長いビルドの後に push で止まらないため
+"$root/scripts/push-image.sh" --check
+
 tag=$registry/vg-capture-base:$(date -u +%Y%m%d-%H%M%S)-$commit
 gcloud auth print-access-token | docker login -u oauth2accesstoken --password-stdin "https://$registry_host"
 docker build --platform linux/amd64 -f packages/capture/Dockerfile.base -t "$tag" .
-docker push "$tag"
+"$root/scripts/push-image.sh" "$tag"
 digest=$(gcloud artifacts docker images describe "$tag" --format='value(image_summary.digest)')
 [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || die "ダイジェストを読めません: $digest"
 

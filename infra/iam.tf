@@ -129,6 +129,16 @@ resource "google_project_iam_member" "cap_secrets" {
   }
 }
 
+# Compute Engine の既定の SA の editor を付けたままにしないのは、どのリソースもこの SA を使わないのに、logging.logEntries.create・
+# storage.objects.create・run.jobs.update などを持ち、SA を指定せずに作った実行がこの権限で動くため（runbook 2 章の Policy Analyzer の確認）。
+# ほかのプロジェクトの IAM の付与に依存させるのは、この削除はロックを取らずにポリシーを書き換え、同じ apply の付与と競合しうるため
+resource "google_project_iam_member_remove" "compute_default_editor" {
+  project    = var.project_id
+  role       = "roles/editor"
+  member     = "serviceAccount:${local.project_number}-compute@developer.gserviceaccount.com"
+  depends_on = [google_project_service.apis, google_project_iam_member.project, google_project_iam_member.cap_secrets, google_project_iam_audit_config.iam, google_project_iam_audit_config.secretmanager, google_project_iam_member_remove.cloudbuild_legacy]
+}
+
 # --- シークレット単位の付与（mattermost-bot-token は runbook の手順で手で作る） ---
 
 resource "google_secret_manager_secret_iam_member" "token_ops" {

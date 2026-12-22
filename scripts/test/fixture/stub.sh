@@ -1,18 +1,47 @@
 #!/usr/bin/env bash
-# deploy.sh と build-base.sh のテスト用のスタブ。名前（git・gcloud・docker・terraform・pnpm・uuidgen・node）ごとに、
+# deploy.sh・build-base.sh・push-image.sh のテスト用のスタブ。名前（git・gcloud・docker・crane・terraform・pnpm・uuidgen・node）ごとに、
 # 呼ばれた引数を $STUB_LOG に 1 行で残し、STUB_* の環境変数で決めた結果を返す
 cmd=$(basename "$0")
 echo "$cmd $*" >>"$STUB_LOG"
 digest() { printf 'sha256:%064d' "$1"; }
 
-# vg-tf-admin を借りずに GCP を呼んでいれば、ここで気づけるようにする（ロックの持ち主を読む gcloud config get account だけは借りる前）
+# vg-tf-admin を借りずに GCP を呼んでいれば、ここで気づけるようにする。借りずに呼んでよいのは、手元の設定を読む gcloud config get と、
+# Terraform に渡す本人の token を取る gcloud auth print-access-token だけ
 sa=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
-if [[ ($cmd == gcloud && "$*" != "config get account") || $cmd == node ]] && [[ ${CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT:-} != "$sa" ]]; then
+if [[ $cmd == gcloud && ${CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT:-} != "$sa" ]]; then
+  case "$*" in
+    "auth print-access-token")
+      printf '%s\n' "${STUB_USER_TOKEN-user-token}"
+      exit "${STUB_USER_TOKEN_RC:-0}"
+      ;;
+    "config get account") echo dev@example.com && exit 0 ;;
+    "config get auth/"*)
+      # 実物と同じく、対応する環境変数があればその値を返す（env -u の付け忘れで止まるように）
+      name=$(echo "${3#auth/}" | tr '[:lower:]' '[:upper:]')
+      env_name=CLOUDSDK_AUTH_$name
+      stub_name=STUB_GCLOUD_AUTH_$name
+      value=${!env_name:-${!stub_name:-}}
+      [[ -z $value ]] || echo "$value"
+      [[ -n $value ]] || echo "(unset)" >&2
+      exit "${STUB_GCLOUD_CONFIG_GET_RC:-0}"
+      ;;
+  esac
+fi
+if [[ $cmd == gcloud || $cmd == node ]] && [[ ${CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT:-} != "$sa" ]]; then
   echo "ERROR: vg-tf-admin を借りていません" >&2
   exit 1
 fi
 if [[ $cmd == terraform && ${GOOGLE_IMPERSONATE_SERVICE_ACCOUNT:-} != "$sa" ]]; then
   echo "ERROR: vg-tf-admin を借りていません" >&2
+  exit 1
+fi
+if [[ $cmd == terraform && ${GOOGLE_OAUTH_ACCESS_TOKEN:-} != user-token ]]; then
+  echo "ERROR: 本人の token が渡されていません" >&2
+  exit 1
+fi
+# 本人の token は terraform にだけ渡す（export すると、ほかのコマンドに古い token が残る）
+if [[ $cmd != terraform && ${GOOGLE_OAUTH_ACCESS_TOKEN:-} == user-token ]]; then
+  echo "ERROR: 本人の token が terraform の外に漏れています" >&2
   exit 1
 fi
 
@@ -37,8 +66,17 @@ case $cmd in
     ;;
   docker)
     [[ $1 == build ]] && exit "${STUB_DOCKER_BUILD_RC:-0}"
-    [[ $1 == login ]] && cat >/dev/null
+    # registry へは、借りた vg-tf-admin の token でログインする
+    [[ $1 == login && $(cat) != access-token ]] && exit 1
+    [[ $1 == info && -n ${STUB_DOCKER_INFO_FAIL:-} ]] && exit 1
+    [[ $1 == info ]] && echo "${STUB_DOCKER_OS:-}"
+    [[ $1 == save && $2 == -o ]] && : >"$3"
     exit 0
+    ;;
+  crane)
+    # 実物と同じく、docker save が書いた tar を読めなければ失敗する
+    [[ $1 == push && -f $2 && -n ${3:-} ]] || exit 1
+    exit "${STUB_CRANE_RC:-0}"
     ;;
   terraform)
     [[ "$*" == *" apply "* ]] && exit "${STUB_APPLY_RC:-0}"
@@ -60,7 +98,6 @@ case $cmd in
       exit 1
     fi
     case "$*" in
-      "config get account") echo dev@example.com ;;
       "auth print-access-token") echo access-token ;;
       "artifacts docker images describe "*vg-capture*) digest 1 ;;
       "artifacts docker images describe "*) digest 2 ;;

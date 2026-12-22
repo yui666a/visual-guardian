@@ -46,6 +46,18 @@ registry=$registry_host/$project/vg
 # 借りる前に読むのは、ロックの持ち主を vg-tf-admin ではなく本人にするため
 holder=$(gcloud config get account 2>/dev/null)
 [[ -n $holder ]] || die "gcloud auth login を済ませてください"
+# gcloud が account と別の主体の token を返す設定があると、Terraform が借りる元（下の tf）とロックの持ち主が食い違うので止める。
+# 設定のプロパティは env -u で外れないので、環境変数とは別に読む。--unlock で止めないのは、Terraform を呼ばず、ロックが残ったときの復旧の手段のため
+if [[ $mode != unlock ]]; then
+  for name in CLOUDSDK_AUTH_ACCESS_TOKEN_FILE CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE; do
+    [[ -z ${!name:-} ]] || die "環境変数 $name があります。gcloud が gcloud auth login のアカウントと別の token を使うので、unset してから実行してください"
+  done
+  for property in auth/impersonate_service_account auth/access_token_file auth/credential_file_override; do
+    value=$(env -u CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT gcloud config get "$property" 2>/dev/null) ||
+      die "gcloud の設定 $property を読めません"
+    [[ -z $value ]] || die "gcloud の設定に $property があります。gcloud が gcloud auth login のアカウントと別の token を使うので、gcloud config unset $property してから実行してください"
+  done
+fi
 
 # コマンドごとにフラグを付けると、付け忘れた 1 つが本人の権限や gcloud の既定のプロジェクトで動くので、環境変数で全てに渡す
 export CLOUDSDK_CORE_PROJECT=$project
@@ -53,6 +65,17 @@ export CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT=vg-tf-admin@$project.iam.gservi
 export GOOGLE_IMPERSONATE_SERVICE_ACCOUNT=$CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT
 
 fs() { node "$root/scripts/deploy-firestore.ts" "$project" "$@"; }
+
+# 借りた後の token（CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT の効いた gcloud の token）を渡さないのは、backend が vg-tf-admin で
+# vg-tf-admin を借りようとして 403 になるため。ADC に任せないのは、ADC が gcloud と別のアカウントでも、イメージの push と設定の配置まで進んでから止まるため。
+# 1 回だけ取らないのは、token が 1 時間で切れ、plan の後の確認や --infra-only の待ちを挟むため
+# 変数を token にしないのは、bash の local は呼ばれた先にも見え、ここで die すると EXIT の trap がロックの token の代わりにこれを読み、ロックを外さないため
+tf() {
+  local access_token
+  access_token=$(env -u CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT gcloud auth print-access-token) && [[ -n $access_token ]] ||
+    die "gcloud の token を取れません。gcloud auth login を済ませてから実行してください"
+  GOOGLE_OAUTH_ACCESS_TOKEN=$access_token terraform -chdir=infra "$@"
+}
 
 # 待ち続けないのは、席を外した間もロックを持ち続け、毎日の見守り（3:00）まで撮影を断り続けるため
 confirm() {
@@ -103,8 +126,8 @@ for f in infra/*.auto.tfvars infra/*.auto.tfvars.json infra/terraform.tfvars.jso
   [[ ! -e $f ]] || extra+=("$f")
 done
 ((${#extra[@]} == 0)) || die "${extra[*]} があります。Terraform だけが読むので、消してから実行してください"
-# 同じ理由で、シェルに残った Terraform の環境変数（別の workspace・state・変数・引数を読ませる）も止める
-tf_env=$(env | sed -nE 's/^(TF_VAR_[^=]*|TF_CLI_ARGS[^=]*|TF_WORKSPACE|TF_DATA_DIR|TF_CLI_CONFIG_FILE)=.*/\1/p' | tr '\n' ' ')
+# 同じ理由で、シェルに残った Terraform の環境変数（別の workspace・state・変数・引数・backend だけが借りる SA を読ませる）も止める
+tf_env=$(env | sed -nE 's/^(TF_VAR_[^=]*|TF_CLI_ARGS[^=]*|TF_WORKSPACE|TF_DATA_DIR|TF_CLI_CONFIG_FILE|GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT)=.*/\1/p' | tr '\n' ' ')
 [[ -z $tf_env ]] || die "環境変数 ${tf_env}があります。Terraform だけが読むので、unset してから実行してください"
 # 上の git status で済ませないのは、無視されたファイルを出さず、git add -f を付け忘れたサイト設定や古い clone に残った設定がレビューを経ずにデプロイされるため。
 # 無視されたものに絞らないのは、どの除外の規則（端末のグローバルの ignore を含む）で隠れたかに左右されないため。
@@ -137,6 +160,9 @@ trap 'exit 130' INT TERM
 # 端末を閉じたとき（SIGHUP）もロックを外すため
 # 閉じた端末への書き込みで解放の gcloud が失敗しないよう、標準入出力を外してから終わる
 trap 'exec </dev/null >/dev/null 2>&1; exit 129' HUP
+
+# ロックを取る前に確かめるのは、ビルドの後に push で止まらないため
+[[ $mode != full ]] || "$root/scripts/push-image.sh" --check
 
 # ロックを取る前に作るのは、ビルドや 60 分の待ちの後に設定の誤りで止まらないため。check ではなく build にするのは、
 # check が通す対応表の欠けやサイトが 0 件の状態も、build なら弾くため
@@ -219,9 +245,9 @@ if [[ $mode == full ]]; then
   ca_secret=()
   [[ -z ${NODE_EXTRA_CA_CERTS:-} ]] || ca_secret=(--secret "id=ca,src=$NODE_EXTRA_CA_CERTS")
   docker build --platform linux/amd64 -f packages/capture/Dockerfile --build-arg "BASE_REPO=$registry" ${ca_secret[@]+"${ca_secret[@]}"} -t "$registry/vg-capture:$token" .
-  docker push "$registry/vg-capture:$token"
+  "$root/scripts/push-image.sh" "$registry/vg-capture:$token"
   docker build --platform linux/amd64 -f packages/web/Dockerfile ${ca_secret[@]+"${ca_secret[@]}"} -t "$registry/vg-web:$token" .
-  docker push "$registry/vg-web:$token"
+  "$root/scripts/push-image.sh" "$registry/vg-web:$token"
   capture_digest=$(digest_of "$registry/vg-capture:$token")
   web_digest=$(digest_of "$registry/vg-web:$token")
 fi
@@ -248,11 +274,11 @@ if [[ $mode != config-only ]]; then
     web_digest=${web_digest##*@}
   fi
   [[ $capture_digest =~ ^sha256:[0-9a-f]{64}$ && $web_digest =~ ^sha256:[0-9a-f]{64}$ ]] || die "イメージのダイジェストを読めません（capture: $capture_digest、web: $web_digest）"
-  terraform -chdir=infra init -input=false -backend-config="bucket=$project-tfstate"
-  terraform -chdir=infra plan -input=false -var "capture_digest=$capture_digest" -var "web_digest=$web_digest" -out="$tmp/tfplan"
+  tf init -input=false -backend-config="bucket=$project-tfstate"
+  tf plan -input=false -var "capture_digest=$capture_digest" -var "web_digest=$web_digest" -out="$tmp/tfplan"
   confirm "上の plan を apply します。" || die "apply せずに止めました"
   still_mine
-  terraform -chdir=infra apply -input=false "$tmp/tfplan"
+  tf apply -input=false "$tmp/tfplan"
 fi
 
 [[ $mode != infra-only ]] || exit 0

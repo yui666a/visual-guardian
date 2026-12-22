@@ -166,3 +166,14 @@ variable "ci" {
     error_message = "ci は { connection = \"<接続の名前>\", remote_uri = \"https://github.com/<オーナー>/<名前>.git\" } にしてください。"
   }
 }
+
+variable "web_domain" {
+  description = "vg-web の独自ドメイン（vg.example.com など）。マッピングは Terraform の外で作って import する（docs/runbook.md 4 章「vg-web に独自ドメインを付ける」）。null なら通知のリンクは run.app の URL"
+  type        = string
+  default     = null
+  validation {
+    # 64 文字までにするのは、Cloud Run のドメインマッピングの上限のため
+    condition     = var.web_domain == null || (length(var.web_domain) <= 64 && can(regex("^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$", var.web_domain)))
+    error_message = "web_domain はスキームを付けない英小文字のホスト名（64 文字まで）にしてください。"
+  }
+}
