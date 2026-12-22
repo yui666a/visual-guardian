@@ -523,6 +523,7 @@ emulatorTest("一括承認の結果は、古くなった・記録できなかっ
     // 名前は送った順（画面のチェックボックスの並び）の index で引く
     const sent = await page.locator(`input[data-pick][data-section="corp:new"]`).evaluateAll((els) => els.map((e) => (e instanceof HTMLInputElement ? (e.dataset["name"] ?? "") : "")));
     assert.deepEqual(await page.locator("[data-batch-items] li").allInnerTexts(), [`${sent[1]}：古い`, `${sent[2]}：期限`, `${sent[3]}：不明`, "：形の崩れた番号"]);
+    assert.deepEqual(await page.locator("[data-batch-items] li bdi").allInnerTexts(), [sent[1], sent[2], sent[3], ""], "名前は bdi に入れる");
     assert.deepEqual([...sent].sort(), urls.map((u) => `${u}（ログインなし・PC）`).sort());
   }, { seed: approvalSeed(urls), objects: approvalObjects(urls) });
 });
@@ -781,4 +782,37 @@ emulatorTest("チェック結果の画面の「実行全体の確認不要」の
     assert.deepEqual(seen, ["beforeunload"]);
     assert.match(page.url(), new RegExp(`/runs/${UA_RUN}$`));
   }, { seed: uaSeed });
+});
+
+// ---- 固定の上部 ----
+
+/** 固定のときに上部の高さと等しくなる scroll-padding-top と、スライダーの枠の上限 */
+const stickyState = (page: Page) => page.evaluate(() => {
+  const review = document.querySelector(".review") as HTMLElement;
+  const frame = document.querySelector(".slider-frame") as HTMLElement;
+  return { h: review.offsetHeight, padding: getComputedStyle(document.documentElement).scrollPaddingTop, frameMax: getComputedStyle(frame).maxHeight, inner: innerHeight };
+});
+
+emulatorTest("幅 1024・高さ 700 以上では比較の画面の上部を固定し、その高さを scroll-padding-top とスライダーの枠の上限に使い、それより狭い・低い画面では固定しない", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    await page.setViewportSize({ width: 1280, height: 600 });
+    await page.goto(resultUrl(base, ORDER[0]));
+    await page.locator("[data-slider]").waitFor({ state: "visible" });
+    assert.equal((await stickyState(page)).padding, "auto", "1280×600");
+    // 高さだけで条件をまたいでも測り直す
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.waitForFunction(() => getComputedStyle(document.documentElement).scrollPaddingTop === (document.querySelector(".review") as HTMLElement).offsetHeight + "px");
+    const fixed = await stickyState(page);
+    assert.equal(fixed.frameMax, `${fixed.inner - fixed.h - 96}px`, "枠は画面から上部と、境目の文と range の分を引いた高さまで");
+    assert.equal(await page.locator(".review").evaluate((e) => getComputedStyle(e).position), "sticky");
+    for (const [w, h, expect] of [[1024, 700, "fixed"], [1023, 700, "auto"], [1024, 699, "auto"], [1000, 720, "auto"]] as const) {
+      await page.setViewportSize({ width: w, height: h });
+      await page.waitForFunction((fixedExpected) => {
+        const padding = getComputedStyle(document.documentElement).scrollPaddingTop;
+        return fixedExpected ? padding === (document.querySelector(".review") as HTMLElement).offsetHeight + "px" : padding === "auto";
+      }, expect === "fixed");
+      assert.equal(await page.locator(".review").evaluate((e) => getComputedStyle(e).position), expect === "fixed" ? "sticky" : "static", `${w}×${h}`);
+    }
+  });
 });

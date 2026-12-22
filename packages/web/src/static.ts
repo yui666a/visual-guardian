@@ -1,5 +1,11 @@
 import { BATCH_MAX } from "@vg/shared/approvals";
 
+/**
+ * 比較の画面の上部を固定する画面の大きさ。CSS と app.js の両方で使う。
+ * 狭い・低い画面（スマホ、小さいノート PC、拡大表示）で固定すると、判断の欄が画像を見る場所を埋めるので固定しない
+ */
+const STICKY_MEDIA = "(min-width: 1024px) and (min-height: 700px)";
+
 /** `/static/app.css`。Dockerfile は src だけを写すので、別のファイルにせず定数で持つ */
 export const APP_CSS = `
 :root { color-scheme: light; font-family: system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; line-height: 1.6; }
@@ -57,12 +63,19 @@ ul.results li, ul.decisions li { margin-bottom: 0.5rem; }
   .slider input[type="range"] { width: 100%; }
   .slider-ends { margin: 0.25rem 0 0; font-size: 0.9rem; }
 }
+@media ${STICKY_MEDIA} {
+  html { scroll-padding-top: var(--review-h, 0px); }
+  .review { position: sticky; top: 0; z-index: 2; background: #fff; max-height: 50vh; overflow-y: auto; }
+  .review-decide { display: flex; gap: 1rem; align-items: flex-start; }
+  .review-scope { flex: 1 1 0; min-width: 0; }
+  .slider-frame { max-height: calc(100vh - var(--review-h, 0px) - 6rem); }
+}
 `;
 
 /**
  * `/static/app.js`。スライダー、一括承認、判断のフォームの二度押しの防止と書きかけの保存、比較の画面の前後の結果への移動。
  * DOM には textContent と createElement だけで書く（撮影から来た URL を HTML として解釈させないため）。
- * JS の中でテンプレートリテラルを使わないのは、この TS のテンプレートの中に置くため（差し込むのは 1 回に送る件数の上限だけ）
+ * JS の中でテンプレートリテラルを使わないのは、この TS のテンプレートの中に置くため（差し込むのは 1 回に送る件数の上限と、上部を固定する画面の大きさだけ）
  */
 export const APP_JS = `
 for (const slider of document.querySelectorAll("[data-slider]")) {
@@ -230,6 +243,7 @@ addEventListener("pageshow", (e) => {
   syncDraftGuard();
 });
 
+
 for (const all of document.querySelectorAll("input[data-select-all]")) {
   all.addEventListener("change", () => {
     for (const c of document.querySelectorAll("input[data-pick]")) if (c.dataset.section === all.dataset.selectAll && !c.disabled) c.checked = all.checked;
@@ -289,7 +303,10 @@ if (batch instanceof HTMLElement && start instanceof HTMLButtonElement && status
           if (typeof item?.text !== "string" || item.text === "") continue;
           const li = document.createElement("li");
           const row = Number.isInteger(item.index) ? chunk[item.index] : undefined;
-          li.textContent = (row?.dataset.name ?? "") + "：" + item.text;
+          // 名前を bdi に入れるのは、戻した URL に右から左の文字が入っても、名前と結果の文の並びを入れ替えて見せないため
+          const name = document.createElement("bdi");
+          name.textContent = row?.dataset.name ?? "";
+          li.append(name, "：" + item.text);
           list.append(li);
         }
         sentCount += chunk.length;
@@ -306,5 +323,16 @@ if (batch instanceof HTMLElement && start instanceof HTMLButtonElement && status
       syncDraftGuard();
     }
   });
+}
+
+// 固定した上部の高さを CSS に渡す（フォーカスと、スライダーの枠の下端を、上部の下に隠さないため）。
+// 使う CSS は固定の @media の中だけなので、固定でないときに値が残っても効かない。
+// 末尾に置くのは、古いブラウザで matchMedia の addEventListener が無く止まっても、ほかの初期化を巻き込まないため
+const review = document.querySelector(".review");
+if (review instanceof HTMLElement) {
+  const measure = () => document.documentElement.style.setProperty("--review-h", review.offsetHeight + "px");
+  measure();
+  if (typeof ResizeObserver === "function") new ResizeObserver(measure).observe(review);
+  matchMedia("${STICKY_MEDIA}").addEventListener("change", measure);
 }
 `;
