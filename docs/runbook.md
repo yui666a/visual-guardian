@@ -1094,7 +1094,7 @@ push の前に、次の 3 つを確かめます。どれかに当たれば push 
 ```sh
 git log --merges origin/main..HEAD                                          # 空であること（merge を含めない。cherry-pick だけで作る）
 git log --full-history --name-only --format= origin/main..HEAD -- config/  # 空であること（途中のコミットも config/ に触れていない）
-git log -p origin/main..HEAD                                                # メッセージと差分に、サイト名・顧客名・実サイトの URL が無いことを目で見る
+git log -p origin/main..HEAD                                                # メッセージと差分に、サイト名・顧客名・実サイトの URL・プロジェクト ID・SA やバケットの名前が無いことを目で見る
 ```
 
 cherry-pick はコミットのメッセージも運ぶので、3 つ目を省きません。2 つ目に `config/sites/example.yaml`（upstream で追跡している書式の見本）だけが出るときは、3 つ目でその差分に実在の値が無いことを確かめれば push してよいです。ブランチ名と、upstream に出す PR のタイトルと本文にも、サイト名・顧客名・実サイトの URL を書きません（公開されるため）。
