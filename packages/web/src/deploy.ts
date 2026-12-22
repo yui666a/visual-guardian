@@ -130,15 +130,18 @@ export type ReleaseView = Readonly<{
   progress: readonly ProgressRow[];
   /** 判定で読んだ run の開始時刻（未完了の行に、どのチェックかを時刻で出すため） */
   startedAt: ReadonlyMap<string, Timestamp>;
+  /** key を渡したときだけ。そのキーの記録が既にあるか（判定と同じ時点で読む） */
+  keyRecorded?: boolean;
 }>;
 
 /** rawSha は画面の ?sha= の値。空か無ければ既定の SHA を使い、正規化できなければ判定しない */
-export async function releaseView(db: Firestore, siteId: string, rawSha: string | undefined, now: Date): Promise<ReleaseView> {
+export async function releaseView(db: Firestore, siteId: string, rawSha: string | undefined, now: Date, key?: string): Promise<ReleaseView> {
   const given = rawSha === undefined || rawSha === "" ? undefined : normalizeSha(rawSha);
   const invalidSha = rawSha !== undefined && rawSha !== "" && given === undefined;
   const target = invalidSha ? undefined : (given ?? (await defaultSha(db, siteId)));
-  const read = await readReleaseDocs(db, siteId, target);
-  if (read.latest === undefined || target === undefined) return { latest: read.latest, invalidSha, sha: target, status: undefined, progress: [], startedAt: new Map() };
+  const read = await readReleaseDocs(db, siteId, target, key);
+  const keyRecorded = key === undefined ? {} : { keyRecorded: read.existing !== undefined };
+  if (read.latest === undefined || target === undefined) return { latest: read.latest, invalidSha, sha: target, status: undefined, progress: [], startedAt: new Map(), ...keyRecorded };
   const status = releaseStatus(siteId, target, read.docs, now);
   const progress = [...read.docs.runs]
     .filter(([, r]) => r.releaseId === target && r.state !== "rejected")
@@ -156,7 +159,7 @@ export async function releaseView(db: Firestore, siteId: string, rawSha: string 
       };
     });
   const startedAt = new Map([...read.docs.runs].map(([id, r]) => [id, r.startedAt as Timestamp]));
-  return { latest: read.latest, invalidSha, sha: target, status, progress, startedAt };
+  return { latest: read.latest, invalidSha, sha: target, status, progress, startedAt, ...keyRecorded };
 }
 
 // ---- 「本番に出した」の入力（レーン仕様 3.1） ----
@@ -389,13 +392,14 @@ export function invalidatedBefores(
 // ---- 画面の口 ----
 
 export type ReleasePort = Readonly<{
-  view(siteId: string, rawSha: string | undefined): Promise<ReleaseView>;
+  /** key は記録できたか分からなかったときに引き継ぐ候補（そのキーの記録があるかも読む） */
+  view(siteId: string, rawSha: string | undefined, key?: string): Promise<ReleaseView>;
   /** 本文の検証から記録まで。記録の処理の例外は投げたまま返す（呼ぶ側が unknown にする） */
   record(by: Decider, siteId: string, siteName: string, body: Readonly<Record<string, unknown>>): Promise<RecordOutcome | FormError>;
 }>;
 
 export const releasePort = (deps: DeployDeps): ReleasePort => ({
-  view: (siteId, rawSha) => releaseView(deps.db, siteId, rawSha, deps.now()),
+  view: (siteId, rawSha, key) => releaseView(deps.db, siteId, rawSha, deps.now(), key),
   record: async (by, siteId, siteName, body) => {
     const parsed = parseDeploymentForm(body, siteId);
     return Result.isFailure(parsed) ? parsed.error : recordDeployment(deps, by, siteId, siteName, parsed.value);

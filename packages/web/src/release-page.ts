@@ -32,7 +32,7 @@ export const DEPLOY_NOTICE_TEXT = {
   key_conflict: "同じ操作が別の内容で既に受け付けられています。画面を開き直してから押してください",
   invalid_sha: "commit SHA は 40 桁の 16 進で入力してください",
   malformed: "送った内容を読めませんでした。画面を開き直してください",
-  unknown: "記録できたか確かめられませんでした。画面を開き直して、最新のデプロイ記録を確かめてください",
+  unknown: "記録できたか確かめられませんでした。下の最新のデプロイ記録を確かめ、自分の記録が無ければこの画面のまま押し直してください",
 } as const satisfies Record<RecordOutcome | FormError | "unknown", string>;
 // クエリから来た値で引くので、Map で引く（Object.prototype の名前を文にしないため）
 const DEPLOY_NOTICES: ReadonlyMap<string, string> = new Map(Object.entries(DEPLOY_NOTICE_TEXT));

@@ -671,3 +671,12 @@ emulatorTest("判定の読み取りは、キーを渡すと同じ時点の記録
   assert.equal(read.existing?.sha, P);
   assert.equal(read.latest?.doc.initial, true);
 });
+
+emulatorTest("判定の画面は、キーを渡したときだけ、そのキーの記録が既にあるかを返す", async (db) => {
+  const w = world(db);
+  const body = form({ sha: P });
+  await record(w, body);
+  assert.equal((await releaseView(db, SITE, P, new Date(), String(body.key))).keyRecorded, true);
+  assert.equal((await releaseView(db, SITE, P, new Date(), key())).keyRecorded, false);
+  assert.equal("keyRecorded" in (await releaseView(db, SITE, P, new Date())), false);
+});

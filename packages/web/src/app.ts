@@ -482,14 +482,16 @@ export function createApp(deps: AppDeps): Hono<Env> {
     const siteId = c.req.param("siteId");
     const site = await releaseSite(siteId);
     if (site.kind === "not_found") return page(c, notFoundPage(), 404);
-    const view = await deps.release.view(siteId, c.req.query("sha"));
     const rawSha = c.req.query("sha");
     // 記録できたか分からない（unknown）ときは同じキーを引き継ぎ、押し直しを二度押しとして 1 件にまとめる。
     // 新しいキーで押し直すと、1 本目がコミット済みなら記録が重なり、区切りが後ろへずれて間の「後」が判定から外れるため
-    // 1 本目がコミット済みで、その記録と画面の SHA が違うとき（導入時のフォームから戻ると既定の SHA の画面になる）は引き継がない。押すと key_conflict になるため
     const unknownKey = c.req.query("done") === "unknown" ? c.req.query("key") : undefined;
-    const committedOther = (k: string): boolean => view.latest?.id === deploymentId(siteId, k) && view.latest.doc.sha !== view.sha;
-    const kept = unknownKey !== undefined && KEY_PATTERN.test(unknownKey) && !committedOther(unknownKey) ? unknownKey : undefined;
+    const candidate = unknownKey !== undefined && KEY_PATTERN.test(unknownKey) ? unknownKey : undefined;
+    const view = await deps.release.view(siteId, rawSha, candidate);
+    // 記録済みのキーは、その記録が最新で版が画面と同じとき（押し直しが二度押しになるだけ）に限って引き継ぐ。
+    // それ以外で押すと、判定も区切りの更新もせずに成功か key_conflict が返り、記録したつもりで記録されないため
+    const keepable = (k: string): boolean => view.keyRecorded !== true || (view.latest?.id === deploymentId(siteId, k) && view.latest.doc.sha === view.sha);
+    const kept = candidate !== undefined && keepable(candidate) ? candidate : undefined;
     const key = kept ?? `ui-${randomUUID()}`;
     return page(c, releasePage({ siteId, siteName: site.name, view, key, retry: key === kept, ...(rawSha === undefined ? {} : { rawSha }), done: c.req.query("done") }));
   });

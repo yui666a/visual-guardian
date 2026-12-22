@@ -803,22 +803,35 @@ describe("本番デプロイの判定と記録", () => {
     assert.doesNotMatch(reopened, /value="ui-00000000-0000-0000-0000-000000000000"/);
   });
 
-  test("unknown で戻っても、最新の記録がそのキーの記録（1 本目がコミット済み）で画面の SHA と違えばキーを引き継がず、続きの注記も出さない。SHA が同じなら引き継ぐ", async () => {
-    const committed: ReleaseView = {
-      ...emptyView,
-      latest: { id: "biz_00000000-0000-0000-0000-000000000000", doc: { auditId: "a", auditPending: false, siteId: "biz", sha: C, recordedAt: T1, recordedBy: { sub: "u", email: "dev@example.com" }, initial: true } },
-      sha: "d".repeat(40),
-      status: { deploymentId: "biz_00000000-0000-0000-0000-000000000000", blockers: [] },
+  test("unknown で戻っても、そのキーの記録が既にあれば、それが最新で版が画面と同じときだけキーを引き継ぐ", async () => {
+    const K = "ui-00000000-0000-0000-0000-000000000000";
+    const mine = { id: "biz_00000000-0000-0000-0000-000000000000", doc: { auditId: "a", auditPending: false, siteId: "biz", sha: C, recordedAt: T1, recordedBy: { sub: "u", email: "dev@example.com" } } };
+    const committed: ReleaseView = { ...emptyView, latest: mine, sha: C, status: { deploymentId: mine.id, blockers: [] }, keyRecorded: true };
+    const keys: (string | undefined)[] = [];
+    const open = async (v: ReleaseView, query: string) => {
+      const h = harness(baseDocs, { release: { ...noRelease, view: async (_siteId, _sha, key) => (keys.push(key), v) } }, { sites: [site, biz] });
+      return (await h.get(`/sites/biz/release?${query}`)).text();
     };
-    const h = harness(baseDocs, { release: { ...noRelease, view: async () => committed } }, { sites: [site, biz] });
-    const text = await (await h.get("/sites/biz/release?key=ui-00000000-0000-0000-0000-000000000000&done=unknown")).text();
-    assert.doesNotMatch(text, /value="ui-00000000-0000-0000-0000-000000000000"/);
-    assert.match(text, /name="key" value="ui-[0-9a-f-]{36}"/);
-    assert.doesNotMatch(text, /記録できたか分からなかった操作の続きです/);
-    const sameSha = harness(baseDocs, { release: { ...noRelease, view: async () => ({ ...committed, sha: C }) } }, { sites: [site, biz] });
-    const kept = await (await sameSha.get(`/sites/biz/release?sha=${C}&key=ui-00000000-0000-0000-0000-000000000000&done=unknown`)).text();
-    assert.match(kept, /name="key" value="ui-00000000-0000-0000-0000-000000000000"/);
-    assert.match(kept, /記録できたか分からなかった操作の続きです/);
+    // 最新が自分の記録で版も同じ: 押し直しは二度押しになるだけなので引き継ぐ
+    const same = await open(committed, `sha=${C}&key=${K}&done=unknown`);
+    assert.match(same, new RegExp(`name="key" value="${K}"`));
+    assert.match(same, /記録できたか分からなかった操作の続きです/);
+    assert.deepEqual(keys, [K]);
+    // 導入時のフォームから戻り、既定の版が記録の版と違う
+    const otherSha = await open({ ...committed, latest: { ...mine, doc: { ...mine.doc, initial: true } }, sha: "d".repeat(40) }, `key=${K}&done=unknown`);
+    // 古い URL を後日開き、自分の記録の後に別の人が記録している
+    const superseded = await open({ ...committed, latest: { ...mine, id: "biz_x" } }, `sha=${C}&key=${K}&done=unknown`);
+    for (const text of [otherSha, superseded]) {
+      assert.doesNotMatch(text, new RegExp(`value="${K}"`));
+      assert.match(text, /name="key" value="ui-[0-9a-f-]{36}"/);
+      assert.doesNotMatch(text, /記録できたか分からなかった操作の続きです/);
+    }
+    // そのキーの記録がまだ無ければ、最新が別の人の記録でも引き継ぐ
+    assert.match(await open({ ...committed, latest: { ...mine, id: "biz_x" }, keyRecorded: false }, `sha=${C}&key=${K}&done=unknown`), new RegExp(`name="key" value="${K}"`));
+    // done=unknown でなければ、キーの記録を読みにいかない
+    keys.length = 0;
+    await open(committed, `sha=${C}&key=${K}`);
+    assert.deepEqual(keys, [undefined]);
   });
 
   test("画面自身の origin でない記録の要求は 403 で、記録を呼ばない", async () => {
