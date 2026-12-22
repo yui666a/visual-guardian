@@ -1,11 +1,11 @@
-import { Timestamp } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { configHash, type Env, type SiteConfig } from "@vg/shared/config";
 import type { FailedCondition, RejectReason } from "@vg/shared/models";
-import { BEFORE_VALID_MS, beforeCondition, FAILED_CONDITION_TEXT, retakeOffer, UPDATE_BEFORE_PAIRABLE_TEXT, UPDATE_BEFORE_UNUSABLE_TEXT, type BeforeDocs, type SiteConfigNow } from "@vg/shared/release";
+import { beforeCondition, FAILED_CONDITION_TEXT, retakeOffer, UPDATE_BEFORE_PAIRABLE_TEXT, UPDATE_BEFORE_UNUSABLE_TEXT } from "@vg/shared/release";
 import { html } from "hono/html";
 import type { BeforeDocsView, ResultRow, RunPage, RunView } from "./data.ts";
-import { ENV_TEXT, layout, REJECT_TEXT, runPath, STATE_TEXT, updateAfterExpiredNext, updateRedoNext, when } from "./views.ts";
+import { releaseAfterBlock, releaseBeforeBlock, type Latest } from "./release-check.ts";
+import { configNow, ENV_TEXT, expiryOf, hidden, layout, REJECT_TEXT, retakeBefore, runPath, STATE_TEXT, unconfirmedOf, updateAfterExpiredNext, updateRedoNext, when } from "./views.ts";
 
 type Html = ReturnType<typeof html>;
 
@@ -64,13 +64,6 @@ export function updatePairing(site: SiteConfig, env: Env, docs: BeforeDocsView, 
   return Result.isFailure(r) ? r.error : undefined;
 }
 
-const expiryOf = (run: RunView): string => (run.completedAt === undefined ? "—" : when(Timestamp.fromMillis(run.completedAt.toMillis() + BEFORE_VALID_MS)));
-const unconfirmedOf = (docs: BeforeDocsView, siteId: string): number | undefined => {
-  const perSite = docs.summary === undefined || docs.summary === "malformed" ? undefined : docs.summary.perSite;
-  return perSite === undefined || !Object.hasOwn(perSite, siteId) ? undefined : perSite[siteId]?.unconfirmed;
-};
-
-const hidden = (name: string, value: string) => html`<input type="hidden" name="${name}" value="${value}">`;
 
 export function updatePage(input: UpdatePageInput): Html {
   const { site, env, now } = input;
@@ -130,16 +123,14 @@ export type RunExtrasInput = Readonly<{
   page: RunPage;
   results: readonly ResultRow[];
   sites: readonly SiteConfig[] | undefined;
-  /** update-after の「前」。読み取りに失敗したら unreadable */
+  /** update-after・release-after の「前」。読み取りに失敗したら unreadable */
   before: BeforeDocsView | "unreadable" | undefined;
+  /** release-* だけ。最新の本番デプロイの記録（読めなければ unreadable） */
+  latest?: Latest;
+  /** 撮影ジョブのイメージダイジェスト（VG_CAPTURE_IMAGE_DIGEST） */
+  digest?: string;
   now: number;
 }>;
-
-const configNow = (sites: readonly SiteConfig[] | undefined, siteId: string | undefined): SiteConfigNow => {
-  if (sites === undefined) return { kind: "unreadable" };
-  const site = sites.find((s) => s.id === siteId);
-  return site === undefined ? { kind: "missing" } : { kind: "ok", configHash: configHash(site) };
-};
 
 const CHOOSE_AGAIN: ReadonlySet<FailedCondition> = new Set(["not_found", "site_env_mismatch", "kind_mismatch"]);
 
@@ -165,16 +156,12 @@ function updateBeforeBlock(input: RunExtrasInput, siteId: string): Html | "" {
   return html`<section class="box"><p><strong>${UPDATE_BEFORE_PAIRABLE_TEXT}。</strong></p>${facts}<p><a href="${updatePath(siteId, run.env, `&before=${encodeURIComponent(input.page.id)}`)}">更新後を撮って比べる</a></p></section>`;
 }
 
-/** 更新前後チェックの「後」の「同じ『前』で撮り直す」。release-after は、記録（latest）を読むリリース前チェックの画面が出す */
+/** 更新前後チェックの「後」の「同じ『前』で撮り直す」 */
 function retakeBlock(input: RunExtrasInput, siteId: string): Html | "" {
   const { page } = input;
   const run = page.run;
   const reasons = new Map(input.results.map((r) => [r.id, r.result.unconfirmedReason]));
-  const before: BeforeDocs | "unreadable" | "malformed" =
-    input.before === undefined ? { run: undefined, summary: undefined }
-    : input.before === "unreadable" ? "unreadable"
-    : input.before.run === "malformed" ? "malformed"
-    : { run: input.before.run, summary: input.before.summary === "malformed" ? undefined : input.before.summary };
+  const before = retakeBefore(input.before);
   const config = configNow(input.sites, siteId);
   const offer = retakeOffer(run, config, page.summary, reasons, before, undefined, new Date(input.now));
   switch (offer.kind) {
@@ -198,5 +185,8 @@ export function runExtras(input: RunExtrasInput): Html | "" {
   if (siteId === undefined || others.length > 0) return "";
   if (run.kind === "update-before") return updateBeforeBlock(input, siteId);
   if (run.kind === "update-after") return retakeBlock(input, siteId);
+  const release = { ...input, latest: input.latest, digest: input.digest };
+  if (run.kind === "release-before") return releaseBeforeBlock(release, siteId);
+  if (run.kind === "release-after") return releaseAfterBlock(release, siteId);
   return "";
 }

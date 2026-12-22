@@ -104,6 +104,12 @@ test("結果画面の URL は vg-ops の Job にだけ渡し、独自ドメイ�
   assert.match(block(run, 'resource "google_cloud_run_v2_job" "jobs"'), /^\s*depends_on\s*=\s*\[[^\]]*\bgoogle_cloud_run_domain_mapping\.web\b[^\]]*\]$/m);
 });
 
+test("vg-web には撮影ジョブのイメージダイジェストを VG_CAPTURE_IMAGE_DIGEST の名前でだけ渡す（リリース前チェックの組の条件に使う）", () => {
+  const web = block(tf("run.tf"), 'resource "google_cloud_run_v2_service" "web"');
+  assert.match(web, /env \{\s*name\s*=\s*"VG_CAPTURE_IMAGE_DIGEST"\s*value\s*=\s*var\.capture_digest\s*\}/);
+  assert.match(web, /k != "VG_IMAGE_DIGEST"/, "vg-web 自身のイメージと読み違えないよう、VG_IMAGE_DIGEST は渡さない");
+});
+
 test("vg-web の template に scaling のブロックを書かない（0 は API が返さず、plan に毎回出るため）", () => {
   assert.doesNotMatch(block(tf("run.tf"), 'resource "google_cloud_run_v2_service" "web"'), /^\s*scaling\s*\{/m);
 });

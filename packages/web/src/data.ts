@@ -4,7 +4,8 @@ import { envSchema, siteSchema, viewportSchema, type Env, type SiteConfig } from
 import {
   CONFIG_ACTIVE_PATH, configGenerationPath, shardId, UNCONFIRMED_REASONS, type ApprovalScope, type Decision, type ResultStatus,
 } from "@vg/shared/models";
-import { countable, failedShardsOnlySchema, prepareOutcomeDocSchema, runDocSchema, shardDocSchema, type PrepareOutcomeDoc } from "@vg/shared/store";
+import type { LatestDeployment } from "@vg/shared/release";
+import { countable, failedShardsOnlySchema, prepareOutcomeDocSchema, readLatestDeployment, runDocSchema, shardDocSchema, type PrepareOutcomeDoc } from "@vg/shared/store";
 import { z } from "zod";
 
 // ---- 画面が読む欄のスキーマ ----
@@ -148,6 +149,10 @@ export type WebData = Readonly<{
   beforeDocs(runId: string): Promise<BeforeDocsView>;
   /** その「前」を比較元にした run の種類と状態 */
   afterRunsOf(beforeRunId: string): Promise<readonly Readonly<{ kind: string; state: string }>[]>;
+  /** そのサイトの最新の本番デプロイの記録（記録が無ければ undefined）。guard や記録の形が崩れていれば例外 */
+  latestDeployment(siteId: string): Promise<LatestDeployment>;
+  /** そのサイトの release-after の新しい順。形の崩れた run は外して警告を出す */
+  releaseAfters(siteId: string, limit: number): Promise<readonly RunRow[]>;
 }>;
 
 /** 集計は組の条件に使う failedShards だけを厳しく読み、件数の表示（perSite）は読めなければ省く（prepare と同じ欄で組にできるかを決めるため） */
@@ -235,6 +240,9 @@ export function firestoreData(db: Firestore, sites: () => Promise<readonly SiteC
       const snap = await runs.where("beforeRunId", "==", beforeRunId).select("kind", "state").get();
       return snap.docs.map((d) => ({ kind: String(d.get("kind")), state: String(d.get("state")) }));
     },
+    latestDeployment: (siteId) => readLatestDeployment(db, undefined, siteId),
+    // 判定の画面の既定の SHA（deploy.ts の defaultSha）と同じ問い合わせなので、同じ複合インデックスで足りる
+    releaseAfters: (siteId, limit) => runRows(runs.where("kind", "==", "release-after").where("siteIds", "array-contains", siteId).orderBy("startedAt", "desc").limit(limit), warn),
     async prepareOutcome(execId) {
       const snap = await db.collection("prepareOutcomes").doc(execId).get();
       return snap.exists ? prepareOutcomeDocSchema.parse(snap.data()) : undefined;

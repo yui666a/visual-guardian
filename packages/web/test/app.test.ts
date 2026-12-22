@@ -16,7 +16,8 @@ import {
 } from "../src/data.ts";
 import { IAP_ISSUER, IAP_JWT_HEADER } from "../src/iap.ts";
 import type { ExecutionState, Launcher } from "../src/launch.ts";
-import { configHash } from "@vg/shared/config";
+import { configHash, parseSite } from "@vg/shared/config";
+import type { LatestDeployment } from "@vg/shared/release";
 import { prepareOutcomeDocSchema } from "@vg/shared/store";
 import { approvalDoc, biz, counts, PAGE_KEY, resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1 } from "./fixtures.ts";
 
@@ -106,7 +107,7 @@ type Docs = Readonly<{
   outcomes?: Readonly<Record<string, Record<string, unknown>>>;
 }>;
 
-function fakeData(docs: Docs, opts: Readonly<{ failSite?: string; sites?: readonly typeof site[] | null }> = {}): WebData & { reads: string[] } {
+function fakeData(docs: Docs, opts: Readonly<{ failSite?: string; sites?: readonly typeof site[] | null; latest?: LatestDeployment | Error; failAfters?: boolean }> = {}): WebData & { reads: string[] } {
   const reads: string[] = [];
   const pageOf = (id: string): RunPage | undefined => {
     const d = docs.runs[id];
@@ -158,6 +159,19 @@ function fakeData(docs: Docs, opts: Readonly<{ failSite?: string; sites?: readon
     afterRunsOf: async (beforeRunId) => {
       reads.push(`afterRunsOf ${beforeRunId}`);
       return Object.values(docs.runs).flatMap((d) => (d.run["beforeRunId"] === beforeRunId ? [{ kind: String(d.run["kind"]), state: String(d.run["state"]) }] : []));
+    },
+    latestDeployment: async (siteId) => {
+      reads.push(`latestDeployment ${siteId}`);
+      if (opts.latest instanceof Error) throw opts.latest;
+      return opts.latest;
+    },
+    releaseAfters: async (siteId, limit) => {
+      reads.push(`releaseAfters ${siteId} ${limit}`);
+      if (opts.failAfters === true) throw new Error("afters down");
+      return Object.entries(docs.runs).flatMap(([id, d]) => {
+        const r = runViewSchema.safeParse(d.run);
+        return r.success && r.data.kind === "release-after" && r.data.siteIds.includes(siteId) ? [{ id, run: r.data }] : [];
+      }).sort((a, b) => b.run.startedAt.toMillis() - a.run.startedAt.toMillis()).slice(0, limit);
     },
     prepareOutcome: async (execId) => {
       reads.push(`prepareOutcome ${execId}`);
@@ -1244,11 +1258,9 @@ describe("チェック結果の画面の更新前後チェックの表示", () =
     assert.doesNotMatch(await view(docs("no_before"), AFTER), /同じ「前」で撮り直す/);
   });
 
-  test("失敗したシャードだけの「後」にも撮り直しを出し、release-after には出さない（記録を読むリリース前チェックの画面が出す）", async () => {
+  test("失敗したシャードだけの「後」にも撮り直しを出す", async () => {
     const shardFailed = { failedShards: ["corp_prod"] };
     assert.match(await view({ runs: { [BEFORE]: beforeRun(), [AFTER]: afterRun(shardFailed) } }, AFTER), /同じ「前」で撮り直す<\/a>/);
-    const rel = { ...afterRun(shardFailed), run: runDoc({ kind: "release-after", beforeRunId: BEFORE, releaseId: "a".repeat(40) }) };
-    assert.doesNotMatch(await view({ runs: { [BEFORE]: beforeRun({ kind: "release-before" }), [AFTER]: rel } }, AFTER), /撮り直/);
   });
 
   test("撮り直しは、設定を読めなければ設定のせいと出し、サイトが設定に無い・「前」の設定が違う・集計が崩れていれば、条件と次にすることを出す", async () => {
@@ -1301,4 +1313,120 @@ test("jsonLog は、fields の event で引数の event を上書きさせない
     process.stdout.write = orig;
   }
   assert.deepEqual(JSON.parse(lines[0]!), { severity: "ERROR", event: "real" });
+});
+
+describe("リリース前チェックの画面と起動", () => {
+  const KEY = "ui-0123abcd-0000-4000-8000-0123456789ab";
+  const P = "a".repeat(40);
+  const bizStg = Result.unwrap(parseSite({
+    id: "biz", name: "業務システム", kind: "app", dataClass: "confidential",
+    environments: { stg: { baseUrl: "https://stg.biz.example.com", versionUrl: "/version.txt" } }, pages: { include: ["/dashboard"] },
+  }));
+  const withStg = [site, bizStg];
+  const before = (over: Record<string, unknown> = {}) => ({
+    run: runDoc({
+      kind: "release-before", env: "stg", siteIds: ["biz"], shards: ["biz_stg"], configHashes: { biz: configHash(bizStg) }, stgVersionBefore: P, triggeredBy: "dev@example.com",
+      startedAt: Timestamp.fromMillis(T1.toMillis() - 2 * 3_600_000), completedAt: Timestamp.fromMillis(T1.toMillis() - 3_600_000), ...over,
+    }),
+    summary: summaryDoc({ perSite: { biz: counts() } }),
+    shards: { biz_stg: shardDoc() },
+    results: {},
+  });
+  const launches = () => {
+    const calls: unknown[] = [];
+    const launch: Launcher = async (input) => (calls.push(input), "exec-1");
+    return { calls, launch };
+  };
+
+  test("kind: app で stg のあるサイトだけを開け、本人の「前」を既定にし、最新のデプロイ記録と「後」の一覧を読む", async () => {
+    const h = harness({ runs: { rb1: before() } }, {}, { sites: withStg });
+    const res = await h.get("/sites/biz/release-check?sha=" + P.toUpperCase());
+    assert.equal(res.status, 200);
+    const out = await res.text();
+    assert.match(out, /value="rb1" required checked>/);
+    assert.match(out, new RegExp(`name="releaseId" value="${P}"`));
+    assert.ok(h.data.reads.includes("latestDeployment biz"));
+    assert.ok(h.data.reads.includes("releaseAfters biz 30"));
+    assert.equal((await h.get("/sites/corp/release-check")).status, 404, "WP のサイト");
+    assert.equal((await harness(baseDocs, {}, { sites: [site, biz] }).get("/sites/biz/release-check")).status, 404, "stg の無い業務システム");
+    assert.equal((await harness(baseDocs, {}, { sites: null }).get("/sites/biz/release-check")).status, 503);
+  });
+
+  test("「後」の一覧を読めなければその節だけを読めなかったと出し、一覧の外の ?before は表に出さずに既定にする", async () => {
+    // old より新しい「前」を 10 件置き、old を一覧（新しい順の 10 件）の外にする
+    const newer = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`rb${i}`, before({ startedAt: Timestamp.fromMillis(T1.toMillis() - 2 * 3_600_000 + i * 60_000) })]));
+    const h = harness({ runs: { ...newer, old: before({ startedAt: Timestamp.fromMillis(T1.toMillis() - 3 * 3_600_000) }) } }, {}, { sites: withStg, failAfters: true });
+    const out = await (await h.get("/sites/biz/release-check?before=old")).text();
+    assert.match(out, /<h2>リリースごとのチェック<\/h2>\n<p class="warn">読めませんでした。開き直してください。<\/p>/);
+    assert.ok(h.warned.includes("web_release_afters_unreadable"));
+    assert.match(out, /value="old" required checked>/);
+    assert.doesNotMatch(out, /<a href="\/runs\/old">/, "撮った「前」の表には出さない");
+  });
+
+  test("撮影ジョブのイメージダイジェストを渡すと、違うイメージで撮った「前」を候補にも結果の画面の「デプロイしてよい」にも出さない", async () => {
+    const h = harness({ runs: { rb1: before() } }, { captureDigest: "sha256:new" }, { sites: withStg });
+    assert.doesNotMatch(await (await h.get("/sites/biz/release-check")).text(), /name="beforeRunId"/);
+    assert.match(await (await h.get("/runs/rb1")).text(), /満たさなかった条件：イメージの違い/);
+  });
+
+  test("最新のデプロイ記録を読めなければ、候補を出さずに警告を出す", async () => {
+    const h = harness({ runs: { rb1: before() } }, {}, { sites: withStg, latest: new Error("guard broken") });
+    const out = await (await h.get("/sites/biz/release-check")).text();
+    assert.doesNotMatch(out, /name="beforeRunId"/);
+    assert.ok(h.warned.includes("web_latest_deployment_unreadable"));
+  });
+
+  test("デプロイ前を撮るは stg で起動し、デプロイ後を撮って比べるは正規化したリリース ID と選んだ「前」で起動する", async () => {
+    const l = launches();
+    const h = harness(baseDocs, { launch: l.launch }, { sites: withStg });
+    const a = await h.post("/sites/biz/release-check", form({ kind: "release-before", key: KEY }));
+    assert.equal(a.status, 303);
+    assert.equal(a.headers.get("location"), "/runs/ui-biz-release-before-0123abcd-0000-4000-8000-0123456789ab?exec=exec-1");
+    const b = await h.post("/sites/biz/release-check", form({ kind: "release-after", key: KEY, beforeRunId: "rb1", releaseId: ` ${P.toUpperCase()} ` }));
+    assert.equal(b.headers.get("location"), "/runs/ui-biz-release-after-0123abcd-0000-4000-8000-0123456789ab?exec=exec-1");
+    assert.deepEqual(l.calls, [
+      { kind: "release-before", siteId: "biz", env: "stg", idempotencyKey: KEY, triggeredBy: "dev@example.com" },
+      { kind: "release-after", siteId: "biz", env: "stg", idempotencyKey: KEY, triggeredBy: "dev@example.com", beforeRunId: "rb1", releaseId: P },
+    ]);
+  });
+
+  test("読めない SHA・形の違う本文・使えないサイトは 400、設定を読めなければ 503、起動の失敗は 502 で、どれも起動しない", async () => {
+    const l = launches();
+    const h = harness(baseDocs, { launch: l.launch }, { sites: withStg });
+    const sha = await h.post("/sites/biz/release-check", form({ kind: "release-after", key: KEY, beforeRunId: "rb1", releaseId: "abc1234" }));
+    assert.equal(sha.status, 400);
+    assert.match(await sha.text(), /commit SHA は 40 桁の 16 進で入力してください/);
+    assert.equal((await h.post("/sites/biz/release-check", form({ kind: "release-before", key: "ui-x" }))).status, 400);
+    assert.equal((await h.post("/sites/corp/release-check", form({ kind: "release-before", key: KEY }))).status, 400);
+    assert.equal((await harness(baseDocs, { launch: l.launch }, { sites: null }).post("/sites/biz/release-check", form({ kind: "release-before", key: KEY }))).status, 503);
+    assert.deepEqual(l.calls, []);
+    const failing = harness(baseDocs, { launch: async () => { throw new Error("PERMISSION_DENIED"); } }, { sites: withStg });
+    assert.equal((await failing.post("/sites/biz/release-check", form({ kind: "release-before", key: KEY }))).status, 502);
+    assert.ok(failing.warned.includes("launch_failed"));
+  });
+
+  test("リリース前チェックの run の画面は最新のデプロイ記録を読み、「前」の完了と「後」の撮り直しを出す。ほかの種類では読まない", async () => {
+    const h = harness({ runs: { rb1: before(), [RUN]: baseDocs.runs[RUN]! } }, { captureDigest: "sha256:0" }, { sites: withStg });
+    assert.match(await (await h.get("/runs/rb1")).text(), /STG にデプロイしてよい。/);
+    assert.ok(h.data.reads.includes("latestDeployment biz"));
+    const daily = harness(baseDocs, {}, { sites: withStg });
+    await daily.get(`/runs/${RUN}`);
+    assert.ok(!daily.data.reads.some((r) => r.startsWith("latestDeployment")));
+    const unreadable = harness({ runs: { rb1: before() } }, {}, { sites: withStg, latest: new Error("down") });
+    assert.match(await (await unreadable.get("/runs/rb1")).text(), /組にできるかを確かめられませんでした/);
+  });
+
+  test("集計済みの release-after の画面は「前」を読み、撮影に失敗したシャードがあれば同じ「前」で撮り直すリンクを出す", async () => {
+    const after = {
+      run: runDoc({ kind: "release-after", env: "stg", siteIds: ["biz"], shards: ["biz_stg"], ingestShards: ["biz_stg"], releaseId: "c".repeat(40), beforeRunId: "rb1" }),
+      summary: summaryDoc({ perSite: { biz: counts() }, failedShards: ["biz_stg"] }),
+      shards: { biz_stg: shardDoc({ status: "version_changed", versionAtClose: "d".repeat(40) }) },
+      results: {},
+    };
+    const h = harness({ runs: { rb1: before(), ra1: after } }, {}, { sites: withStg, latest: undefined as LatestDeployment });
+    const out = await (await h.get("/runs/ra1")).text();
+    assert.ok(h.data.reads.includes("beforeDocs rb1"));
+    assert.match(out, new RegExp(`STG が今返している版：<code>${"d".repeat(40)}</code>`));
+    assert.match(out, new RegExp(`<a href="/sites/biz/release-check\\?before=rb1&amp;sha=${"c".repeat(40)}">同じ「前」で撮り直す</a>`));
+  });
 });
