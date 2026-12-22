@@ -516,6 +516,18 @@ emulatorTest("release-after は、版とイメージを確かめ、「前」の�
   assert.equal((await readRun(db, "ui-biz-release-after-2")).failedCondition, "digest_mismatch");
 });
 
+emulatorTest("release-after は、先の「後」が集計済み・拒否（running・version_mismatch）・失敗で終わっても同じ「前」と組になり、失敗した「前」とは組にならない", async (db) => {
+  await seedReleaseBefore(db, "rb1");
+  await seedReleaseBefore(db, "rb-failed", { state: "failed" });
+  await seedRun(db, "old-running", { kind: "release-after", env: "stg", siteIds: ["biz"], state: "rejected", rejectReason: "running", beforeRunId: "rb1" });
+  await seedRun(db, "old-version", { kind: "release-after", env: "stg", siteIds: ["biz"], state: "rejected", rejectReason: "version_mismatch", beforeRunId: "rb1" });
+  await seedRun(db, "old-failed", { kind: "release-after", env: "stg", siteIds: ["biz"], state: "failed", beforeRunId: "rb1" });
+  await seedRun(db, "old-ok", { kind: "release-after", env: "stg", siteIds: ["biz"], state: "finalized", beforeRunId: "rb1" });
+  assert.equal((await prepareRun(testDeps(db), releaseAfter("ui-biz-release-after-1", "rb1"), bundle, DIGEST)).state, "active");
+  assert.equal((await prepareRun(testDeps(db), releaseAfter("ui-biz-release-after-2", "rb-failed"), bundle, DIGEST)).rejectReason, "no_valid_before");
+  assert.equal((await readRun(db, "ui-biz-release-after-2")).failedCondition, "before_failed");
+});
+
 emulatorTest("release-after は組になると、releaseId と「前」の版を config.json に入れる", async (db) => {
   await seedReleaseBefore(db, "rb1");
   const capture = fakeCapture();
