@@ -16,6 +16,8 @@ orbstack() { [[ $(docker info --format '{{.OperatingSystem}}' 2>/dev/null) == Or
 (($# == 1)) || die "使い方: scripts/push-image.sh <参照> | --check"
 
 if [[ $1 == --check ]]; then
+  # 応答しない Docker を OrbStack でないと読むと、ビルドの後の push で digest invalid に当たるので止める
+  docker info >/dev/null 2>&1 || die "Docker が応答しません。Docker（OrbStack など）を起動してから実行してください"
   if orbstack && ! command -v crane >/dev/null; then
     die "OrbStack の Docker からの push には crane が要ります。brew install crane で入れてください（docs/runbook.md の「1. 端末の準備」）"
   fi

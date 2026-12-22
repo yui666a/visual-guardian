@@ -68,6 +68,7 @@ case $cmd in
     [[ $1 == build ]] && exit "${STUB_DOCKER_BUILD_RC:-0}"
     # registry へは、借りた vg-tf-admin の token でログインする
     [[ $1 == login && $(cat) != access-token ]] && exit 1
+    [[ $1 == info && -n ${STUB_DOCKER_INFO_FAIL:-} ]] && exit 1
     [[ $1 == info ]] && echo "${STUB_DOCKER_OS:-}"
     [[ $1 == save && $2 == -o ]] && : >"$3"
     exit 0

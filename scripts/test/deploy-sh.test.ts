@@ -574,6 +574,11 @@ test("OrbStack で crane が無ければ、deploy.sh はロックを取る前に
   assert.equal(push.status, 1);
   assert.match(push.stderr, /brew install crane/);
   assert.ok(!has(push, "docker save") && !has(push, "docker push"));
+  // Docker が応答しなければ、OrbStack かを判定できないので止める
+  const down = run("deploy.sh", [], { env: { STUB_DOCKER_INFO_FAIL: "1" } });
+  assert.equal(down.status, 1);
+  assert.match(down.stderr, /Docker が応答しません/);
+  assert.deepEqual(fsCalls(down), []);
   // OrbStack でなければ crane は要らない
   assert.equal(run("push-image.sh", ["--check"], { withoutCrane: true }).status, 0);
   // push しない --config-only・--infra-only は crane を確かめない（PATH を絞ると jq が無いので、ここでは --check を呼ばないことを見る）
