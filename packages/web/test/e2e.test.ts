@@ -523,6 +523,308 @@ emulatorTest("一括承認の結果は、古くなった・記録できなかっ
     // 名前は送った順（画面のチェックボックスの並び）の index で引く
     const sent = await page.locator(`input[data-pick][data-section="corp:new"]`).evaluateAll((els) => els.map((e) => (e instanceof HTMLInputElement ? (e.dataset["name"] ?? "") : "")));
     assert.deepEqual(await page.locator("[data-batch-items] li").allInnerTexts(), [`${sent[1]}：古い`, `${sent[2]}：期限`, `${sent[3]}：不明`, "：形の崩れた番号"]);
+    assert.deepEqual(await page.locator("[data-batch-items] li bdi").allInnerTexts(), [sent[1], sent[2], sent[3], ""], "名前は bdi に入れる");
     assert.deepEqual([...sent].sort(), urls.map((u) => `${u}（ログインなし・PC）`).sort());
   }, { seed: approvalSeed(urls), objects: approvalObjects(urls) });
+});
+
+// ---- 比較の画面の前後の移動 ----
+
+/** 既定の種の run の、チェック結果の画面の一覧の順（変化あり → 新しいページ → 注意あり） */
+const ORDER = [CHANGED, JS_URL, XSS] as const;
+const resultUrl = (base: string, id: string) => `${base}/runs/${RUN}/results/${id}`;
+const atResult = (id: string) => new RegExp(`/results/${id}$`);
+const stays = async (page: Page, id: string) => {
+  await page.waitForTimeout(300);
+  assert.match(page.url(), atResult(id));
+};
+const keydown = (page: Page, init: KeyboardEventInit, target = "body") =>
+  page.evaluate(([sel, i]) => document.querySelector(sel!)!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true, ...(i as KeyboardEventInit) })), [target, init] as const);
+
+emulatorTest("比較の画面で → を押すと一覧と同じ順の次の結果へちょうど 1 つ移り、最後では移らず、← と移動のリンクでも移る", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    await page.goto(resultUrl(base, ORDER[0]));
+    await page.keyboard.press("ArrowRight");
+    await page.waitForURL(atResult(ORDER[1]));
+    await stays(page, ORDER[1]);
+    await page.keyboard.press("ArrowRight");
+    await page.waitForURL(atResult(ORDER[2]));
+    await page.keyboard.press("ArrowRight");
+    await stays(page, ORDER[2]);
+    await page.keyboard.press("ArrowLeft");
+    await page.waitForURL(atResult(ORDER[1]));
+    await page.locator('[data-nav="next"]').click();
+    await page.waitForURL(atResult(ORDER[2]));
+    await page.goto(resultUrl(base, ORDER[1]));
+    for (const sel of ['[data-nav="next"]', '[data-nav="prev"]', '[data-nav="list"]']) {
+      assert.ok(((await page.locator(sel).boundingBox())?.height ?? 0) >= 44, `${sel} の高さ`);
+    }
+  });
+});
+
+emulatorTest("先頭の ←・修飾キー付き・押し続け・変換中・処理済みの keydown と、入力欄・スライダー・スライダーの枠の中の → では移らない", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    const cases: readonly (readonly [string, () => Promise<unknown>])[] = [
+      ["先頭の ←", () => page.keyboard.press("ArrowLeft")],
+      ["Alt+→", () => page.keyboard.press("Alt+ArrowRight")],
+      ["Ctrl", () => keydown(page, { ctrlKey: true })],
+      ["Meta", () => keydown(page, { metaKey: true })],
+      ["Shift", () => keydown(page, { shiftKey: true })],
+      ["押し続け", () => keydown(page, { repeat: true })],
+      ["変換中", () => keydown(page, { isComposing: true })],
+      ["処理済み", () => page.evaluate(() => {
+        document.body.addEventListener("keydown", (e) => e.preventDefault(), { once: true });
+        document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+      })],
+      ["コメント欄", async () => { await visualForm(page).getByRole("textbox").focus(); await page.keyboard.press("ArrowRight"); }],
+      ["スライダー", async () => { await page.locator('[data-slider] input[type="range"]').focus(); await page.keyboard.press("ArrowRight"); }],
+      ["スライダーの枠", () => keydown(page, {}, ".slider-frame")],
+    ];
+    for (const [name, act] of cases) {
+      await page.goto(resultUrl(base, ORDER[0]));
+      await page.locator("[data-slider]").waitFor({ state: "visible" });
+      await act();
+      await stays(page, ORDER[0]);
+      // 否定の操作で移っていれば、素の → で 2 つ先に着く
+      await page.locator("h1").click();
+      await page.keyboard.press("ArrowRight");
+      await page.waitForURL(atResult(ORDER[1]));
+      await stays(page, ORDER[1]);
+      assert.match(page.url(), atResult(ORDER[1]), name);
+    }
+  });
+});
+
+emulatorTest("狭い画面で画像の切り替え（ラジオ）にフォーカスがあるときは → で移らない", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(resultUrl(base, ORDER[0]));
+    await page.locator("#v-before").focus();
+    await page.keyboard.press("ArrowRight");
+    await stays(page, ORDER[0]);
+    await page.locator("h1").click();
+    await page.keyboard.press("ArrowRight");
+    await page.waitForURL(atResult(ORDER[1]));
+  });
+});
+
+emulatorTest("修飾キー付きで移動のリンクを押しても今の画面は移らない", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    await page.goto(resultUrl(base, ORDER[0]));
+    await page.locator('[data-nav="next"]').click({ modifiers: ["ControlOrMeta"] });
+    await stays(page, ORDER[0]);
+    // 修飾キー付きのクリックで移っていれば、素の → で 2 つ先に着く
+    await page.locator("h1").click();
+    await page.keyboard.press("ArrowRight");
+    await page.waitForURL(atResult(ORDER[1]));
+    await stays(page, ORDER[1]);
+  });
+});
+
+emulatorTest("判断の送信中は → でも前・次・一覧へ戻るのリンクでも移らず「送信中です」を出し、応答が来ると送った結果の文が出る", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    let release = () => {};
+    const held = new Promise<void>((r) => { release = r; });
+    await page.route("**/decisions", async (route) => {
+      await held;
+      await route.continue();
+    });
+    // 新しいページは、変化あり・新しいページ・見つからなくなったページの並びの真ん中で、前と次の両方のリンクを持つ
+    const id = idOf(NEW_URL);
+    await page.goto(`${base}/runs/${A_RUN}/results/${id}`);
+    let seen: Readonly<{ status: string; href: string }>;
+    try {
+      // POST が止めた経路に入った後は page.evaluate が返らないので、送信から確かめるまでを 1 回の evaluate の中で行う。
+      // locator.click と keyboard.press は遷移の確定まで待つので使わない
+      seen = await page.evaluate(async () => {
+        const before = location.href;
+        (document.querySelector('form[aria-labelledby="h-visual"] button[value="reject"]') as HTMLButtonElement).click();
+        document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+        for (const n of ["prev", "next", "list"]) (document.querySelector(`[data-nav="${n}"]`) as HTMLAnchorElement).click();
+        const status = () => document.querySelector("[data-nav-status]")?.textContent ?? "";
+        for (let i = 0; i < 60 && status() === ""; i++) await new Promise((r) => requestAnimationFrame(r));
+        return { status: status(), href: location.href === before ? "same" : location.href };
+      });
+    } finally {
+      // 失敗しても止めた応答を流し、ブラウザを閉じられるようにする
+      release();
+    }
+    assert.equal(seen.status, "送信中です。結果が出てから移ってください");
+    assert.equal(seen.href, "same");
+    await page.locator('[data-notice="recorded"]').waitFor();
+    assert.match(new URL(page.url()).pathname, atResult(id));
+    assert.deepEqual((await approvalsOf(db)).map((d) => [d.get("resultId"), d.get("decision")]), [[id, "reject"]]);
+  }, { seed: approvalSeed([NEW_URL]), objects: approvalObjects([NEW_URL]) });
+});
+
+// ---- 書きかけのコメント ----
+
+/** confirm と beforeunload の確認を数え、answers の順に受け入れる（true）か断る（false） */
+function dialogs(page: Page, answers: boolean[]) {
+  const seen: string[] = [];
+  page.on("dialog", (d) => {
+    seen.push(d.type());
+    void (answers.shift() === true ? d.accept() : d.dismiss());
+  });
+  return seen;
+}
+
+emulatorTest("書きかけがあると、移動のリンクと → で確認が出て、断ると移らず、受け入れると確認は 1 回だけで移る", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    const seen = dialogs(page, [false, false, true]);
+    await page.goto(resultUrl(base, ORDER[0]));
+    await visualForm(page).getByRole("textbox").fill("見た目の書きかけ");
+    await page.locator("h1").click();
+    await page.locator('[data-nav="next"]').click({ modifiers: ["ControlOrMeta"] });
+    await stays(page, ORDER[0]);
+    assert.deepEqual(seen, [], "新しいタブに開くクリックでは確認を出さない");
+    await page.keyboard.press("ArrowRight");
+    await stays(page, ORDER[0]);
+    await page.locator('[data-nav="next"]').click();
+    await stays(page, ORDER[0]);
+    await page.keyboard.press("ArrowRight");
+    await page.waitForURL(atResult(ORDER[1]));
+    assert.deepEqual(seen, ["confirm", "confirm", "confirm"], "移ると決めた後に beforeunload の確認を重ねない");
+  });
+});
+
+emulatorTest("移ると決めた後に遷移が確定しなくても、bfcache から戻った（pageshow）後は送信中の文を消し、書きかけの確認（confirm と beforeunload）をまた出す", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    // Playwright の Chromium は bfcache を切って起動するので goBack は使えない。204 で遷移を確定させず、今の文書のまま pageshow を送る
+    await page.route(`**/results/${ORDER[1]}`, (route) => route.fulfill({ status: 204 }));
+    const seen = dialogs(page, [true, false, false]);
+    await page.goto(resultUrl(base, ORDER[0]));
+    await visualForm(page).getByRole("textbox").fill("見た目の書きかけ");
+    await page.locator("h1").click();
+    await page.keyboard.press("ArrowRight");
+    await stays(page, ORDER[0]);
+    // 送信中に押して出た文が残った状態から戻ったことにする
+    await page.evaluate(() => {
+      document.querySelector("[data-nav-status]")!.textContent = "送信中です。結果が出てから移ってください";
+      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    });
+    assert.equal(await page.locator("[data-nav-status]").textContent(), "");
+    await page.keyboard.press("ArrowRight");
+    await stays(page, ORDER[0]);
+    // locator.click は 204 で止めた遷移の確定を待ち続けるので、DOM の click で押す
+    await Promise.all([page.waitForEvent("dialog"), page.evaluate(() => (document.querySelector("header a") as HTMLAnchorElement).click())]);
+    await stays(page, ORDER[0]);
+    assert.deepEqual(seen, ["confirm", "confirm", "beforeunload"]);
+  });
+});
+
+emulatorTest("送った後に戻した書きかけのある画面で、ほかのリンクで離れようとすると beforeunload の確認が出る", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    const seen = dialogs(page, [false]);
+    const url = resultUrl(base, ORDER[0]);
+    await page.goto(url);
+    await page.evaluate((id) => sessionStorage.setItem("vg-drafts", JSON.stringify({ [`${location.pathname.replace(/\/results\/.*$/, "")}/decisions|visual|${id}`]: "戻した書きかけ" })), ORDER[0]);
+    await page.goto(`${url}?done=stale_latest`);
+    assert.equal(await visualForm(page).getByRole("textbox").inputValue(), "戻した書きかけ");
+    // beforeunload の確認は、利用者が操作した後のページでだけ出る
+    await page.locator("h1").click();
+    await Promise.all([page.waitForEvent("dialog"), page.locator("header a").click({ noWaitAfter: true })]);
+    await stays(page, ORDER[0]);
+    assert.deepEqual(seen, ["beforeunload"]);
+  });
+});
+
+emulatorTest("コメントを書いた画面で、ほかのリンクで離れようとすると beforeunload の確認が 1 回出て、断ると移らない", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    const seen = dialogs(page, [false]);
+    await page.goto(resultUrl(base, ORDER[0]));
+    await visualForm(page).getByRole("textbox").fill("見た目の書きかけ");
+    await page.locator("h1").click();
+    await Promise.all([page.waitForEvent("dialog"), page.locator("header a").click({ noWaitAfter: true })]);
+    await stays(page, ORDER[0]);
+    assert.deepEqual(seen, ["beforeunload"]);
+  });
+});
+
+const UA_RUN = "ui-corp-update-after-1";
+const uaSeed = async (db: Firestore): Promise<void> => {
+  const docs: Record<string, Record<string, unknown>> = {
+    [`runs/${UA_RUN}`]: runDoc({ kind: "update-after" }),
+    [`runSummaries/${UA_RUN}`]: summaryDoc({ needsDecision: { visual: [CHANGED], health: [], unconfirmed: [] } }),
+    [`runs/${UA_RUN}/shards/corp_prod`]: shardDoc(),
+    [`runs/${UA_RUN}/results/${CHANGED}`]: resultDoc({ status: "changed", url: "https://www.example.com/changed", images: { shot: "public/runs/r/e/shot.png" } }),
+  };
+  for (const [path, data] of Object.entries(docs)) await db.doc(path).set(data);
+};
+
+emulatorTest("チェック結果の画面の「実行全体の確認不要」の書きかけも、一括承認の送信中に書いたものを含めて、離れるときに確認が出る。修飾キー付きのクリックでは出ない", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    const seen = dialogs(page, [false]);
+    let release = () => {};
+    const held = new Promise<void>((r) => { release = r; });
+    await page.route("**/decisions/batch", async (route) => {
+      await held;
+      await route.fulfill({ status: 500 });
+    });
+    await page.goto(`${base}/runs/${UA_RUN}`);
+    await page.locator("input[data-pick]").first().check();
+    await page.locator("[data-batch-start]").click();
+    // 一括承認の送信中（sending）に書くと、書きかけの判定は偽になり確認を外す。終わった後に付け直すかを見る
+    await page.locator('form[aria-labelledby="h-run"] textarea').fill("更新に合わせて変えた");
+    release();
+    await page.locator("[data-batch-status]").filter({ hasText: "途中で止まりました" }).waitFor();
+    await page.locator("header a").click({ modifiers: ["ControlOrMeta"] });
+    await page.waitForTimeout(300);
+    assert.deepEqual(seen, [], "新しいタブに開くクリックでは確認を出さない");
+    await page.locator("h1").click();
+    await Promise.all([page.waitForEvent("dialog"), page.locator("header a").click({ noWaitAfter: true })]);
+    await page.waitForTimeout(300);
+    assert.deepEqual(seen, ["beforeunload"]);
+    assert.match(page.url(), new RegExp(`/runs/${UA_RUN}$`));
+  }, { seed: uaSeed });
+});
+
+// ---- 固定の上部 ----
+
+/** 固定のときに上部の高さと等しくなる scroll-padding-top と、スライダーの枠の上限 */
+const stickyState = (page: Page) => page.evaluate(() => {
+  const review = document.querySelector(".review") as HTMLElement;
+  const frame = document.querySelector(".slider-frame") as HTMLElement;
+  return { h: review.offsetHeight, padding: getComputedStyle(document.documentElement).scrollPaddingTop, frameMax: getComputedStyle(frame).maxHeight, inner: innerHeight };
+});
+
+emulatorTest("幅 1024・高さ 700 以上では比較の画面の上部を固定し、その高さを scroll-padding-top とスライダーの枠の上限に使い、それより狭い・低い画面では固定しない", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    await page.setViewportSize({ width: 1280, height: 600 });
+    await page.goto(resultUrl(base, ORDER[0]));
+    await page.locator("[data-slider]").waitFor({ state: "visible" });
+    assert.equal((await stickyState(page)).padding, "auto", "1280×600");
+    // 高さだけで条件をまたいでも測り直す
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.waitForFunction(() => getComputedStyle(document.documentElement).scrollPaddingTop === (document.querySelector(".review") as HTMLElement).offsetHeight + "px");
+    const fixed = await stickyState(page);
+    assert.equal(fixed.frameMax, `${fixed.inner - fixed.h - 96}px`, "枠は画面から上部と、境目の文と range の分を引いた高さまで");
+    assert.deepEqual(await page.locator(".review").evaluate((e) => { const c = getComputedStyle(e); return [c.position, c.maxHeight, c.overflowY, c.backgroundColor, c.zIndex]; }), ["sticky", `${fixed.inner / 2}px`, "auto", "rgb(255, 255, 255)", "2"]);
+    assert.equal(await page.locator(".url").first().evaluate((e) => getComputedStyle(e).unicodeBidi), "isolate", "URL は周りの文から切り離して左から右に描く");
+    // 上部の大きさだけが変わっても測り直す（上部は 50vh の上限に当たりうるので、縮める側で確かめる）
+    await page.locator(".review-decide").evaluate((e) => { (e as HTMLElement).style.display = "none"; });
+    await page.waitForFunction((before) => {
+      const h = (document.querySelector(".review") as HTMLElement).offsetHeight;
+      return h !== before && getComputedStyle(document.documentElement).scrollPaddingTop === h + "px";
+    }, fixed.h);
+    for (const [w, h, expect] of [[1024, 700, "fixed"], [1023, 700, "auto"], [1024, 699, "auto"], [1000, 720, "auto"]] as const) {
+      await page.setViewportSize({ width: w, height: h });
+      await page.waitForFunction((fixedExpected) => {
+        const padding = getComputedStyle(document.documentElement).scrollPaddingTop;
+        return fixedExpected ? padding === (document.querySelector(".review") as HTMLElement).offsetHeight + "px" : padding === "auto";
+      }, expect === "fixed");
+      assert.equal(await page.locator(".review").evaluate((e) => getComputedStyle(e).position), expect === "fixed" ? "sticky" : "static", `${w}×${h}`);
+    }
+  });
 });

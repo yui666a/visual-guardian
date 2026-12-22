@@ -587,7 +587,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
   - P3b（5 人日）: 承認、差し戻し、一括承認、新しいページと見つからなくなったページの承認、監査ログ（`auditPending` と出し直し）、CSRF の対策、画像付きの通知
 - **作業**
   - `web/src/iap.ts`: `x-goog-iap-jwt-assertion` を `google-auth-library` で検証する（署名、issuer `https://cloud.google.com/iap`、audience `/projects/{num}/locations/{region}/services/vg-web`）
-  - `web/src/app.ts`、`views.ts`: §5.8 の画面。用語は §5.8 に合わせる。1 回の実行のチェック結果の画面のパスは `/runs/<runId>` にする（集計の投稿のリンクが指す）。「注意あり」の結果には、原因（止めた通信、読み込めなかった画像など）を出す。`afterDeployment` がある実行には、そのサイトごとに「<サイト名>：リリース（SHA）の後の最初のチェック」と出す。`web/src` は `raw()` を使わない（リポジトリに lint が無いので、`web/test/views.test.ts` で `src` のソースを検査して禁止する）
+  - `web/src/app.ts`、`views.ts`: §5.8 の画面。用語は §5.8 に合わせる。1 回の実行のチェック結果の画面のパスは `/runs/<runId>` にする（集計の投稿のリンクが指す）。「注意あり」の結果には、原因（止めた通信、読み込めなかった画像など）を出す。比較の画面は、判断のフォームと前後の結果への移動（チェック結果の画面の一覧と同じ順）を上部に置く。`afterDeployment` がある実行には、そのサイトごとに「<サイト名>：リリース（SHA）の後の最初のチェック」と出す。`web/src` は `raw()` を使わない（リポジトリに lint が無いので、`web/test/views.test.ts` で `src` のソースを検査して禁止する）
   - 画像を中継するエンドポイント。パスの接頭辞を、artifacts と baselines に限る。`Content-Type` は GCS のメタデータを使わず拡張子で決めた固定の値（png は `image/png`、ndjson は `application/x-ndjson`。それ以外の拡張子は 404）を返し、`X-Content-Type-Options: nosniff` と `Content-Security-Policy: sandbox` を付ける。ndjson は `Content-Disposition: attachment` で返す。侵害された撮影ジョブが `text/html` の型で置いたファイルが、画面と同じ origin で HTML として動き、他サイトの承認を書けるのを防ぐため
   - サイト設定: `gs://<p>-config/sites/active` が指す世代を 60 秒のキャッシュで読む。画面の選択肢（サイト名、ロールのラベル、環境、`kind`）と、`vg-run` を起動する前の入力の検証（サイトと環境が設定にあるか、リリース前チェックの環境に `versionUrl` があるか）に使う
   - 承認・差し戻し・一括承認。1 件ずつ CAS を行い、古くなったものは件数を返す。一括承認は、画面が 100 件ごとにリクエストを分けて順に送り、進み具合を表示する（導入時の数百〜1,000 件の承認で、Cloud Run のリクエストのタイムアウトに当たらないため）

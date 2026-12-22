@@ -106,7 +106,7 @@ type Docs = Readonly<{
   outcomes?: Readonly<Record<string, Record<string, unknown>>>;
 }>;
 
-function fakeData(docs: Docs, opts: Readonly<{ failSite?: string; sites?: readonly typeof site[] | null }> = {}): WebData & { reads: string[] } {
+function fakeData(docs: Docs, opts: Readonly<{ failSite?: string; failResults?: boolean; sites?: readonly typeof site[] | null }> = {}): WebData & { reads: string[] } {
   const reads: string[] = [];
   const pageOf = (id: string): RunPage | undefined => {
     const d = docs.runs[id];
@@ -131,7 +131,10 @@ function fakeData(docs: Docs, opts: Readonly<{ failSite?: string; sites?: readon
     },
     run: async (id) => (reads.push(`run ${id}`), pageOf(id)),
     summary: async (id) => (reads.push(`summary ${id}`), pageOf(id)?.summary),
-    results: async (p) => Object.entries(docs.runs[p.id]?.results ?? {}).map(([id, r]) => ({ id, result: resultViewSchema.parse(r) })),
+    results: async (p) => {
+      if (opts.failResults === true) throw new Error("broken list");
+      return Object.entries(docs.runs[p.id]?.results ?? {}).map(([id, r]) => ({ id, result: resultViewSchema.parse(r) }));
+    },
     result: async (runId, id) => (reads.push(`result ${runId} ${id}`), resultOf(runId, id)),
     // 差し戻しにするのは、確認待ちに残る判断の行で、画面の数え方を変えずに履歴を出すため
     approvals: async (runId) => (reads.push(`approvals ${runId}`), [{ ...approvalViewSchema.parse(approvalDoc({ resultId: ID, at: T1, decision: "reject" })), auditId: "a1" }]),
@@ -360,6 +363,16 @@ describe("画面", () => {
     const res = await h.request("/", { headers: { [IAP_JWT_HEADER]: "ok" } });
     assert.equal(res.status, 200);
     assert.match(await res.text(), /状態を読めませんでした/);
+  });
+
+  test("比較の画面は、run の一覧を読めなくても 200 で出し、前後の代わりに読めなかったことを出して警告する", async () => {
+    const h = harness(baseDocs, {}, { failResults: true });
+    const res = await h.get(`/runs/${RUN}/results/${ID}`);
+    assert.equal(res.status, 200);
+    const out = await res.text();
+    assert.match(out, /前後の結果を読めませんでした/);
+    assert.match(out, /aria-labelledby="h-visual"/, "判断のフォームは出す");
+    assert.deepEqual(h.logs.filter((l) => l.event === "web_result_list_failed"), [{ event: "web_result_list_failed", fields: { severity: "WARNING", runId: RUN, message: "broken list" } }]);
   });
 
   test("形の合わない runId・resultId（%2F を含むものなど）は、データを読まずに 404", async () => {
