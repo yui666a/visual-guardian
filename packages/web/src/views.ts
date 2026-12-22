@@ -420,9 +420,10 @@ export const updateAfterExpiredNext = (env: Env): string =>
   env === "prod" ? "WP は更新済みなので、今から「前」を撮っても比べられません。次の毎日の見守りで確認されます" : "更新済みなので「前」を撮り直せません";
 
 /** 取り込みは 40 桁の SHA でない値を unreadable として記録する。記録が無い（取り込みの前に拒否された）ときも同じ言い方にする（通知と同じ） */
-const shaOrUnreadable = (v: string): string => (/^[0-9a-f]{40}$/.test(v) ? v : "読めない値");
+export const shaOrUnreadable = (v: string): string => (/^[0-9a-f]{40}$/.test(v) ? v : "読めない値");
 
-export type RejectVersions = Readonly<{ observed?: string; before?: string }>;
+/** deployedSinceBefore は、no_valid_before の「前」の撮影の開始の後に別の版が本番に出ているか（版の無い「前」は偽） */
+export type RejectVersions = Readonly<{ observed?: string; before?: string; deployedSinceBefore?: boolean }>;
 
 // ---- 更新前後チェックとリリース前チェックの画面で共通の部品 ----
 
@@ -458,7 +459,9 @@ function rejectBlock(run: RunRow["run"], versions: RejectVersions): Html {
   const t = REJECT_TEXT[reason];
   const cond = run.failedCondition;
   const condText = cond === undefined ? undefined : (CONDITION_TEXTS.get(cond) ?? cond);
-  const condNext = cond === undefined ? (reason === "no_valid_before" && run.kind === "update-after" ? updateRedoNext(run.env) : undefined) : conditionNext(run.kind, run.env, cond);
+  // 指定の誤り・撮影中・入力の誤り（same_version）は、本番の版にかかわらずその条件の案内のほうが当たる
+  const deployedFirst = versions.deployedSinceBefore === true && cond !== undefined && !["not_found", "site_env_mismatch", "kind_mismatch", "not_finished", "same_version"].includes(cond);
+  const condNext = cond === undefined ? (reason === "no_valid_before" && run.kind === "update-after" ? updateRedoNext(run.env) : undefined) : conditionNext(run.kind, run.env, deployedFirst ? "deployed_since_before" : cond);
   // 「後」が拒否されたときだけ、撮ってある「前」をそのまま使える（「前」自身が拒否されたときは使える「前」が無い）
   const next = reason === "running" && run.kind.endsWith("-after") ? `${t.next}（「前」はそのまま使えます）` : t.next;
   return html`<section class="box warn"><p><strong>${t.text}</strong></p>

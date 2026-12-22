@@ -15,7 +15,7 @@ import {
 } from "@vg/shared/manifest";
 import { rulePath } from "./allow-post.ts";
 import type { Sink } from "./sink.ts";
-import { collectUrls, fetchVersion, rejectsBasicAuth, V1_COLLECT, withBasicAuth, type Fetcher } from "./urls.ts";
+import { collectUrls, fetchVersion, rejectsBasicAuth, V1_COLLECT, withBasicAuth, type Fetcher, type VersionFailure } from "./urls.ts";
 import type { Credentials, SecretSource } from "./secrets.ts";
 import { logIn, successSelector, type LoginTimeouts, type Role } from "./login.ts";
 
@@ -786,11 +786,12 @@ const VERSION_WAIT: VersionWait = { intervalMs: 5_000, holdMs: 30_000, timeoutMs
 const HEADER_WAIT_MS = 10_000;
 
 /** versionUrl を 1 回読んだ値。recorded は manifest に入れる形（40 桁の版か、前後の空白を除いて切った値）、取得の失敗ならどちらも無い */
-type VersionRead = Readonly<{ version?: string; recorded?: string }>;
+// failure は取得の失敗の種類（ログで原因を追うため。本文は持たない）
+type VersionRead = Readonly<{ version?: string; recorded?: string; failure?: VersionFailure }>;
 
 async function readVersion(url: string, fetcher: Fetcher): Promise<VersionRead> {
   const got = await fetchVersion(url, fetcher);
-  if (Result.isFailure(got)) return {};
+  if (Result.isFailure(got)) return { failure: got.error };
   const version = releaseVersion(got.value);
   return version === undefined ? { recorded: truncateText(got.value.trim(), TEXT_MAX.version) } : { version, recorded: version };
 }
@@ -828,7 +829,7 @@ export function versionHeaders(env: EnvironmentConfig): ReadonlyMap<string, stri
 }
 
 /**
- * 撮影ジョブの 1 つの task（1 シャード）。撮らずに終えるときは失敗を返し、何も書かない。撮ったときは画像・requests.ndjson・manifest.json の順に書く。
+ * 撮影ジョブの 1 つの task（1 シャード）。入力を受け付けないときは失敗を返し、何も書かない。撮らずに終える版の確認の拒否は manifest.json だけを書く。撮ったときは画像・requests.ndjson・manifest.json の順に書く。
  * ブラウザが落ちたとき、manifest が契約に合わないとき、requests.ndjson・manifest.json を書けないときは例外を投げる（manifest を書かないので、そのシャードは「撮影ジョブの失敗」になる）。
  * ただし manifest.json の書き込みが時間の上限で打ち切られたときは、裏で続いた書き込みが後から成功すると manifest は残り、そのシャードは取り込まれる。
  */
@@ -874,7 +875,7 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
   if (versionUrl !== undefined && input.kind === "release-before") {
     const read = await readVersion(versionUrl, fetcher);
     if (read.version === undefined) {
-      a.log("version_prereject", { error: "bad_version" });
+      a.log("version_prereject", { error: "bad_version", ...read.failure });
       await writeManifest({ ...head, status: "prereject", error: "bad_version" });
       return Result.succeed("prereject");
     }
@@ -882,7 +883,7 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
   } else if (versionUrl !== undefined && input.releaseId !== undefined) {
     const waited = await waitForRelease(versionUrl, fetcher, input.releaseId, { ...VERSION_WAIT, ...a.versionWait });
     if (Result.isFailure(waited)) {
-      a.log("version_prereject", { error: "version_mismatch" });
+      a.log("version_prereject", { error: "version_mismatch", ...waited.error.failure });
       const observed = waited.error.recorded;
       await writeManifest({ ...head, status: "prereject", error: "version_mismatch", ...(observed === undefined ? {} : { observedVersion: observed }) });
       return Result.succeed("prereject");
@@ -1088,7 +1089,7 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
     skippedUrlCount: urls.skippedCount, shootSeconds, pages, ...(input.kind === "release-before" && expected !== undefined ? { stgVersionBefore: expected } : {}),
   };
   if (atClose !== undefined && atClose.version !== expected) {
-    a.log("version_changed", { versionAtClose: atClose.version ?? "unreadable" });
+    a.log("version_changed", { versionAtClose: atClose.version ?? "unreadable", ...atClose.failure });
     await writeManifest({ ...shot, status: "version_changed", ...(atClose.recorded === undefined ? {} : { versionAtClose: atClose.recorded }) });
     return Result.succeed("version_changed");
   }

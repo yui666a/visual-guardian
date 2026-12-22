@@ -633,7 +633,7 @@ test("/files も、テキストだけの投稿も失敗すると、テキスト�
 
 test("「後」の版の変化の投稿は、STG が今返している版（40 桁でなければ読めない値）と入れ直しの案内と結果の画面を出す", () => {
   const r = run({ kind: "release-after", env: "stg", configSnapshot: { corp: site("会社HP") } });
-  const guide = "自分の版を STG に入れ直してから（デプロイした人と調整して）、結果の画面の「同じ『前』で撮り直す」から同じ SHA を入れて押してください（撮り直せないときは結果の画面に理由が出ます）";
+  const guide = "まず結果の画面で「同じ『前』で撮り直す」が出ていることを確かめてください（出ていなければ、画面の理由に従ってください）。出ていれば、自分の版を STG に入れ直してから（デプロイした人と調整して）、そこから同じ SHA を入れて押してください";
   assert.equal(
     versionChangedMessage("ui-x", r, ["corp"], { releaseId: "a".repeat(40), versionAtClose: "b".repeat(40), webOrigin: "https://vg.example.com" }),
     `リリース前チェック（デプロイ後）：撮影中に STG の版が変わりました（会社HP）\n入力した SHA: ${"a".repeat(40)}\nSTG が今返している版: ${"b".repeat(40)}\n${guide}\n結果: https://vg.example.com/runs/ui-x\nrun: ui-x`,

@@ -198,7 +198,7 @@ emulatorTest("finalize は、版が変わったシャードがあり集計がチ
   const w = world(db);
   assert.equal(await runMode(w.ctx, finalize("ui-a")), 0);
   assert.deepEqual(w.posts.map((p) => p.to), ["dev@example.com", "channel"]);
-  assert.match(w.posts[0]?.message ?? "", new RegExp(`^リリース前チェック（デプロイ後）：撮影中に STG の版が変わりました（会社HP）\n入力した SHA: ${"c".repeat(40)}\nSTG が今返している版: ${"b".repeat(40)}\n自分の版を STG に入れ直してから`));
+  assert.match(w.posts[0]?.message ?? "", new RegExp(`^リリース前チェック（デプロイ後）：撮影中に STG の版が変わりました（会社HP）\n入力した SHA: ${"c".repeat(40)}\nSTG が今返している版: ${"b".repeat(40)}\nまず結果の画面で`));
 });
 
 emulatorTest("finalize は release-before の完了を、集計の後の版と最新の本番デプロイの記録から組にできるかを決めて本人に投稿する", async (db) => {

@@ -12,7 +12,7 @@ import type { BeforeDocsView, ResultRow, RunPage, RunRow } from "./data.ts";
 import { EMAIL_PATTERN } from "./iap.ts";
 import { KEY_PATTERN, type LaunchInput } from "./launch.ts";
 import {
-  conditionNext, configNow, expiryOf, hidden, layout, releasePath, retakeBefore, runPath, STATE_TEXT, unconfirmedOf, when, type Html,
+  conditionNext, configNow, expiryOf, hidden, layout, releasePath, retakeBefore, runPath, shaOrUnreadable, STATE_TEXT, unconfirmedOf, when, type Html,
 } from "./views.ts";
 
 // ---- リリース前チェック（spec §5.1・§5.8、計画 2.3） ----
@@ -68,7 +68,7 @@ const CHOOSE_AGAIN: ReadonlySet<FailedCondition> = new Set(["not_found", "site_e
 const deployedAfter = (docs: BeforeDocsView, latest: LatestDeployment): boolean =>
   docs.run !== undefined && docs.run !== "malformed" && docs.run.stgVersionBefore !== undefined && deployedSinceBefore(docs.run, latest);
 
-const shaText = (v: string | undefined): string => (v !== undefined && normalizeSha(v) === v ? v : "読めない値");
+const shaText = (v: string | undefined): string => shaOrUnreadable(v ?? "");
 
 /** 撮り直せない「後」の次にすること。「後」を撮った人はデプロイ済みなので、「デプロイの前なら」の文は出さない */
 function blockedNext(cond: FailedCondition, before: BeforeDocsView | Unreadable | undefined, latest: Latest): string {
@@ -173,12 +173,13 @@ export function releaseCheckPage(input: ReleaseCheckInput): Html {
     const capturing = rows.some((r) => r.failed === "not_finished");
     // 本番に別の版が出た「前」があれば、その戻し方を先に出す。「前の版」に戻して撮り直すと、本番に出た版の変化が「前」に入らず見逃すため（§7）
     // 指定した「前」の行が次にすることを出しているときは重ねない
-    const others = rows.filter((r) => r.id !== input.requested);
-    // 指定の誤り（無い「前」など）で、ほかに選べる「前」も無ければ、選び直しの案内だけでは行き止まりになる
-    const noCandidate = requestedFailed !== undefined ? (others.length === 0 && CHOOSE_AGAIN.has(requestedFailed) && requestedFailed !== "not_finished" ? "デプロイの前に「デプロイ前を撮る」から撮ってください。" : "")
-      : capturing ? "撮影中の「前」は、終わるのを待ってから開き直してください。"
-      : rows.length === 0 ? "デプロイの前に「デプロイ前を撮る」から撮ってください。"
-      : rows.some((r) => r.failed !== undefined && (r.failed === "deployed_since_before" || (!CHOOSE_AGAIN.has(r.failed) && deployedAfter(r.docs, latest)))) ? `${RELEASE_BEFORE_DEPLOYED_TEXT}。`
+    // 指定した「前」の行が戻し方を出しているときは重ねない。指定の誤り（無い「前」など）では、選び直す先も無いので待つか撮るよう案内する
+    // 本番に別の版が出た戻し方は、期限の内で組の条件に当たった「前」だけで決める。期限を過ぎた「前」まで見ると、本番に出した後の
+    // 次のリリースで、使い終えた「前」のせいで毎回「戻して撮る・迂回で出す」と案内してしまうため
+    const noCandidate = requestedFailed !== undefined && !CHOOSE_AGAIN.has(requestedFailed) ? ""
+      : capturing ? (requestedFailed === "not_finished" ? "" : "撮影中の「前」は、終わるのを待ってから開き直してください。")
+      : requestedFailed !== undefined || rows.length === 0 ? "デプロイの前に「デプロイ前を撮る」から撮ってください。"
+      : rows.some((r) => r.failed === "deployed_since_before") ? `${RELEASE_BEFORE_DEPLOYED_TEXT}。`
       : `${REDO_TEXT}。`;
 
     const requestedLine = requestedFailed === undefined

@@ -1416,6 +1416,20 @@ describe("リリース前チェックの画面と起動", () => {
     assert.match(await (await unreadable.get("/runs/rb1")).text(), /組にできるかを確かめられませんでした/);
   });
 
+  test("拒否された「後」は、「前」の撮影の後に本番に別の版が出ていれば、期限切れが先に当たっても本番に出た版を含む版に戻す案内を出す", async () => {
+    const rejected = {
+      run: runDoc({ kind: "release-after", env: "stg", siteIds: ["biz"], shards: ["biz_stg"], state: "rejected", rejectReason: "no_valid_before", failedCondition: "expired", releaseId: "c".repeat(40), beforeRunId: "rb1" }),
+      shards: {}, results: {},
+    };
+    const old = before({ startedAt: Timestamp.fromMillis(T1.toMillis() - 30 * 3_600_000), completedAt: Timestamp.fromMillis(T1.toMillis() - 29 * 3_600_000) });
+    const after = { sha: "d".repeat(40), recordedAt: Timestamp.fromMillis(T1.toMillis() - 3_600_000) };
+    const out = await (await harness({ runs: { rb1: old, ra1: rejected } }, {}, { sites: withStg, latest: after }).get("/runs/ra1")).text();
+    assert.match(out, /満たさなかった条件：期限切れ<\/p>/);
+    assert.match(out, /次にすること：STG を、本番に出た版を含む版/);
+    const quiet = await (await harness({ runs: { rb1: old, ra1: rejected } }, {}, { sites: withStg }).get("/runs/ra1")).text();
+    assert.match(quiet, /次にすること：STG を前の版に戻して「デプロイ前を撮る」から行ってください/, "記録が無ければ期限切れの案内のまま");
+  });
+
   test("集計済みの release-after の画面は「前」を読み、撮影に失敗したシャードがあれば同じ「前」で撮り直すリンクを出す", async () => {
     const after = {
       run: runDoc({ kind: "release-after", env: "stg", siteIds: ["biz"], shards: ["biz_stg"], ingestShards: ["biz_stg"], releaseId: "c".repeat(40), beforeRunId: "rb1" }),

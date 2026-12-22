@@ -10,6 +10,7 @@ import {
 } from "@vg/shared/approvals";
 import { idSchema, VIEWPORTS } from "@vg/shared/config";
 import { normalizeSha } from "@vg/shared/deployments";
+import { deployedSinceBefore } from "@vg/shared/release";
 import { notifierFromEnv } from "@vg/shared/mattermost";
 import { baselineObjectPath, deploymentId, type ApprovalScope } from "@vg/shared/models";
 import { BEFORE_RUN_ID_PATTERN, GCP_REGION, isEndedState, RUN_WORKFLOW, workflowsApi } from "@vg/shared/store";
@@ -19,7 +20,7 @@ import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
   cachedSites, expiresAtOf, firestoreData, gcsBlobs, isCountableResult, loadActiveBundle, loadActiveSites,
-  type BeforeDocsView, type Blobs, type ResultView, type RunPage, type SummaryView, type WebData, type Warn,
+  type BeforeDocsView, type Blobs, type ResultView, type RunPage, type RunView, type SummaryView, type WebData, type Warn,
 } from "./data.ts";
 import { releasePort, returnSha, type ReleasePort } from "./deploy.ts";
 import { AUDIENCE_PATTERN, EMAIL_PATTERN, IAP_JWT_HEADER, keyStoreFromEnv, verifyIap, type IapError, type IapUser } from "./iap.ts";
@@ -156,16 +157,18 @@ async function beforeImage(data: WebData, warn: Warn, now: number, page: RunPage
 }
 
 /** 拒否の案内に並べる版（計画 3.1）。version_mismatch は STG が返した版、no_valid_before は「前」の版 */
-async function rejectVersions(data: WebData, warn: Warn, p: RunPage): Promise<RejectVersions> {
+/** beforeRun は no_valid_before の「前」（本番に別の版が出たかを最新の記録と比べるため） */
+async function rejectVersions(data: WebData, warn: Warn, p: RunPage): Promise<RejectVersions & Readonly<{ beforeRun?: Pick<RunView, "startedAt" | "stgVersionBefore"> }>> {
   if (p.run.state !== "rejected") return {};
   const observed = p.run.shards.map((id) => p.shards[id]?.observedVersion).find((v) => v !== undefined);
-  const before = p.run.rejectReason === "no_valid_before" && p.run.beforeRunId !== undefined && ID_PATTERN.test(p.run.beforeRunId)
+  const beforeRun = p.run.rejectReason === "no_valid_before" && p.run.beforeRunId !== undefined && ID_PATTERN.test(p.run.beforeRunId)
     ? (await data.run(p.run.beforeRunId).catch((e: unknown) => {
         warn("web_before_unreadable", { severity: "WARNING", beforeRunId: p.run.beforeRunId, message: e instanceof Error ? e.message : String(e) });
         return undefined;
-      }))?.run.stgVersionBefore
+      }))?.run
     : undefined;
-  return { ...(observed === undefined ? {} : { observed }), ...(before === undefined ? {} : { before }) };
+  const before = beforeRun?.stgVersionBefore;
+  return { ...(observed === undefined ? {} : { observed }), ...(before === undefined ? {} : { before }), ...(beforeRun === undefined ? {} : { beforeRun }) };
 }
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
@@ -368,10 +371,12 @@ export function createApp(deps: AppDeps): Hono<Env> {
     const [results, approvals, sites, versions, before, latest] = await Promise.all([
       isDone(p) ? data.results(p) : [], data.approvals(runId), data.sites(), rejectVersions(data, deps.warn, p), updateAfterBefore(data, deps.warn, p), latestOf(p),
     ]);
+    // 拒否された「後」の「前」の後に本番に別の版が出ていれば、期限切れなどが先に当たっても本番に出た版を含む版に戻す案内にする（§7）
+    const deployed = latest !== undefined && latest !== "unreadable" && versions.beforeRun?.stgVersionBefore !== undefined && deployedSinceBefore(versions.beforeRun, latest);
     const extra = runExtras({
       page: p, results, sites, before, now: deps.now(), ...(latest === undefined ? {} : { latest }), ...(deps.captureDigest === undefined ? {} : { digest: deps.captureDigest }),
     });
-    return page(c, runPage({ page: p, results, approvals, sites, versions, now: deps.now(), done: c.req.query("done"), extra }));
+    return page(c, runPage({ page: p, results, approvals, sites, versions: { ...versions, ...(deployed ? { deployedSinceBefore: true } : {}) }, now: deps.now(), done: c.req.query("done"), extra }));
   });
 
   app.get("/runs/:runId/results/:resultId", async (c) => {

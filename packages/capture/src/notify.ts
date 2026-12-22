@@ -250,7 +250,7 @@ export const versionChangedMessage = (
     // 入力した SHA を並べるのは、DM だけを見て STG が返した他人の版を押し直しに入れないため
     `入力した SHA: ${shaOrUnreadable(at.releaseId)}`,
     `STG が今返している版: ${shaOrUnreadable(at.versionAtClose)}`,
-    "自分の版を STG に入れ直してから（デプロイした人と調整して）、結果の画面の「同じ『前』で撮り直す」から同じ SHA を入れて押してください（撮り直せないときは結果の画面に理由が出ます）",
+    "まず結果の画面で「同じ『前』で撮り直す」が出ていることを確かめてください（出ていなければ、画面の理由に従ってください）。出ていれば、自分の版を STG に入れ直してから（デプロイした人と調整して）、そこから同じ SHA を入れて押してください",
     ...(at.webOrigin === undefined ? [] : [`結果: ${at.webOrigin}/runs/${runId}`]),
   ]),
   `run: ${runId}`,

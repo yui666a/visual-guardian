@@ -139,7 +139,11 @@ describe("リリース前チェックの画面", () => {
     const expired = await render(releaseCheckPage(base({ befores: [entry("old", beforeDoc({ completedAt: Timestamp.fromMillis(NOW - 25 * HOUR) }))] })));
     assert.match(expired, /組にできる「前」がありません。デプロイの前なら「デプロイ前を撮る」から撮り直してください。デプロイした後なら、STG を前の版に戻してから/);
     const expiredAfterDeploy = await render(releaseCheckPage(base({ befores: [entry("old", beforeDoc({ completedAt: Timestamp.fromMillis(NOW - 25 * HOUR) }))], latest: deployed(A, NOW - 30 * 60 * 1000) })));
-    assert.match(expiredAfterDeploy, /組にできる「前」がありません。この撮影は使えません（撮った後に本番に別の版が出ました）/, "期限切れでも、撮影の開始の後に本番に別の版が出ていればその戻し方");
+    // 本番に出した後の次のリリースで、使い終えた（期限を過ぎた）「前」のせいで「戻して撮る・迂回で出す」と案内しない
+    assert.match(expiredAfterDeploy, /組にできる「前」がありません。デプロイの前なら「デプロイ前を撮る」から撮り直してください。/);
+    assert.doesNotMatch(expiredAfterDeploy, /迂回/);
+    const wrongAmongExpired = await render(releaseCheckPage(base({ befores: [entry("old", beforeDoc({ completedAt: Timestamp.fromMillis(NOW - 25 * HOUR) }))], requested: "gone" })));
+    assert.match(wrongAmongExpired, /組にできる「前」がありません。デプロイの前に「デプロイ前を撮る」から撮ってください。/, "指定の誤りで、ほかに組にできる「前」も無ければ撮るよう案内する");
   });
 
   test("撮影中の「前」があれば、終わるのを待つよう案内する", async () => {
