@@ -55,6 +55,17 @@ for (const [name, make] of Object.entries(IMPLEMENTATIONS)) {
       assert.equal(await artifacts.open("x/y.png"), undefined);
     });
 
+    test("途中までの名前と、ファイルの下を指すパスも、無いものとして扱う", async (t) => {
+      const { artifacts, copyToBaselines } = await make(t);
+      await artifacts.write("x/y.png", b("png"), "image/png");
+      for (const path of ["x", "x/y.png/z"]) {
+        assert.deepEqual(await artifacts.read(path, 1_000_000), { kind: "not_found" }, path);
+        assert.equal(await artifacts.exists(path), false, path);
+        assert.equal(await artifacts.open(path), undefined, path);
+        assert.deepEqual(await copyToBaselines(path, "k"), { kind: "source_missing" }, path);
+      }
+    });
+
     test("書いたものは、exists が true になり、open で中身を流せる", async (t) => {
       const { artifacts } = await make(t);
       await artifacts.write("x/y.png", b("png"), "image/png");

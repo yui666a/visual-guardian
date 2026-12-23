@@ -5,9 +5,15 @@ import type { BlobPurpose, BlobStore, BlobStores, CopyOnce } from "./blob.ts";
 import { isMissingFile } from "./missing-file.ts";
 
 const versionOf = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
+// ENOTDIR も無いものとして扱うのは、Cloud Storage にはフォルダが無く、ファイルの下を指すパスも単に「無い」になるため
 const undefinedIfMissing = (e: unknown): undefined => {
-  if (isMissingFile(e)) return undefined;
+  if (isMissingFile(e) || (e instanceof Error && "code" in e && e.code === "ENOTDIR")) return undefined;
   throw e;
+};
+/** フォルダは、Cloud Storage と同じく無いものとして扱う */
+const fileSize = async (full: string): Promise<number | undefined> => {
+  const s = await stat(full).catch(undefinedIfMissing);
+  return s?.isFile() ? s.size : undefined;
 };
 const isExisting = (e: unknown): boolean => e instanceof Error && "code" in e && e.code === "EEXIST";
 
@@ -19,7 +25,7 @@ const pathIn = (root: string, path: string): string => {
 
 /**
  * 手元のフォルダのストレージ（開発用）。版は中身の sha256。
- * 一時ファイルに書いてから置き換えないのは、開発用で、途中で落ちたときの書きかけを受け入れるため
+ * 一時ファイルに書いてから置き換えないのは、開発用で、途中で落ちたときと、同時に書いているときに、書きかけが見えることを受け入れるため
  */
 export function localBlobStore(root: string): BlobStore {
   const put = async (path: string, bytes: Uint8Array, flag: "w" | "wx"): Promise<void> => {
@@ -30,7 +36,7 @@ export function localBlobStore(root: string): BlobStore {
   return {
     read: async (path, maxBytes, version) => {
       const full = pathIn(root, path);
-      const size = await stat(full).then((s) => s.size, undefinedIfMissing);
+      const size = await fileSize(full);
       if (size === undefined) return { kind: "not_found" };
       if (size > maxBytes) return { kind: "too_large" };
       const bytes = await readFile(full);
@@ -47,16 +53,19 @@ export function localBlobStore(root: string): BlobStore {
       }
     },
     write: (path, bytes) => put(path, bytes, "w"),
-    exists: async (path) => (await stat(pathIn(root, path)).catch(undefinedIfMissing)) !== undefined,
-    open: async (path) => (await open(pathIn(root, path)).catch(undefinedIfMissing))?.createReadStream(),
+    exists: async (path) => (await fileSize(pathIn(root, path))) !== undefined,
+    open: async (path) => {
+      const full = pathIn(root, path);
+      return (await fileSize(full)) === undefined ? undefined : (await open(full).catch(undefinedIfMissing))?.createReadStream();
+    },
   };
 }
 
 // COPYFILE_EXCL で写さないのは、OS によって写し元の時刻を引き継ぎ、「写しを作った時刻」を返せなくなりうるため
 const localCopyOnce = (from: string, to: string): CopyOnce => async (src, dst) => {
-  const bytes = await readFile(pathIn(from, src)).catch(undefinedIfMissing);
-  if (bytes === undefined) return { kind: "source_missing" };
-  const made = await localBlobStore(to).createOnce(dst, bytes, "");
+  const read = await localBlobStore(from).read(src, Infinity);
+  if (read.kind !== "found") return { kind: "source_missing" };
+  const made = await localBlobStore(to).createOnce(dst, read.bytes, "");
   const createdAt = (await stat(pathIn(to, dst))).mtime;
   return made.kind === "created" ? { kind: "created", version: made.version, createdAt } : { kind: "exists", createdAt };
 };

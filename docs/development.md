@@ -123,6 +123,15 @@ data/local/
   secrets/<名前>.json        撮るサイトのログイン情報（形は capture/src/secrets.ts の fileSource）
 ```
 
+設定は次のように置く。
+`config build` には、自分のサイト設定（`config/sites/` の `example.yaml` のほかのファイル）と、対応表（`config/mattermost-users.yaml`。空なら `users: {}`）が要る。
+
+```sh
+mkdir -p data/local/config/sites data/local/secrets
+pnpm vg config build --out data/local/config/sites/g1.json
+echo g1 > data/local/config/sites/active
+```
+
 Cloud Run と Workflows の代わりはまだ無い。
 途中で落ちた run のロックは、`unlock` でも外せない（持ち主が動いているかを Workflows に聞くため）。エミュレーターを起動し直し、上のフォルダを消す。
 モードを順に呼ぶことと、Workflows が Firestore に書く欄（`jobExecutions`・`ingestShards`・`ingestExecution`）を書くことは、呼ぶ側で行う。

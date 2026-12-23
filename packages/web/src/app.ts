@@ -648,8 +648,9 @@ async function main(): Promise<void> {
   const config = loadPlatformConfig(process.env);
   if (Result.isFailure(config)) return fail(config.error);
   // 待ち受けの前にプロジェクトを決めるのは、決まらないまま要求を受けて全てを 500 にしないため
-  const platform = await openPlatform(config.value).catch((e: unknown) => fail(`GCP のプロジェクトを決められません: ${e instanceof Error ? e.message : String(e)}`));
-  const db = platform.db();
+  const { platform, db } = await openPlatform(config.value)
+    .then((p) => ({ platform: p, db: p.db() }))
+    .catch((e: unknown) => fail(`GCP のプロジェクトか、手元のエミュレーターを決められません: ${e instanceof Error ? e.message : String(e)}`));
   const stores = platform.blobs();
   const sites = cachedSites(() => loadActiveSites(stores.config), jsonLog);
   const approvals: ApprovalDeps = {
