@@ -18,7 +18,7 @@ import { loadPlatformConfig, openPlatform, type PlatformConfig } from "@vg/share
 import { taskIdentity } from "@vg/shared/runtime-env";
 import { notifierFromEnv, type Log, type Notifier, type PostMeta } from "@vg/shared/notifier";
 import { deployedSinceBefore } from "@vg/shared/release";
-import { captureConfigPath, CONFIG_ACTIVE_PATH, CONFIG_MAX_BYTES, configGenerationPath, shardId, type RejectReason, type RunKind, type RunState } from "@vg/shared/models";
+import { captureConfigPath, CONFIG_ACTIVE_PATH, CONFIG_MAX_BYTES, configGenerationPath, dateOf, shardId, type RejectReason, type RunKind, type RunState } from "@vg/shared/models";
 import {
   cleanupActiveRuns, cleanupRun, finalizeRun, markNotified, missingDailySites, prepareRun, repeatedFailures,
   readChangedResults, readDeployLock, readLatestDeployment, readNotifyShards, readNotifySummary, readObservedVersion, readRun, resendNotifications, unlockSites, type CleanupOutcome, type Deps, type PrepareRequest, type RunDoc,
@@ -201,7 +201,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
       runId, kind, reason,
       ...(failedCondition === undefined ? {} : { failedCondition }),
       ...(observedVersion === undefined ? {} : { observedVersion }),
-      ...(lock === undefined ? {} : { deployLock: { holder: lock.holder, acquiredAt: lock.acquiredAt.toDate() } }),
+      ...(lock === undefined ? {} : { deployLock: { holder: lock.holder, acquiredAt: dateOf(lock.acquiredAt) } }),
     });
     await send({ event: "rejected", runId }, (meta) => notifier.postTo(triggeredBy, message(), meta, siteNotify));
   };
@@ -231,7 +231,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
     o.kind === "done" && "transitioned" in o && "state" in o && o.transitioned ? o.state : undefined;
 
   const changeViews = async (runId: string): Promise<readonly ChangeView[]> =>
-    (await readChangedResults(db, runId)).map(({ firstSeenAt, ...c }) => ({ ...c, firstSeenAt: firstSeenAt.toDate() }));
+    (await readChangedResults(db, runId)).map(({ firstSeenAt, ...c }) => ({ ...c, firstSeenAt: dateOf(firstSeenAt) }));
   /** 候補を順に読み、見つかったものを NOTIFY_IMAGES_MAX 枚まで返す。GCS の例外なら画像を全てやめる（テキストだけで投稿する） */
   const readNotifyImages = async (candidates: readonly string[]): Promise<readonly Uint8Array[]> => {
     const paths = candidates.slice(0, NOTIFY_IMAGE_TRIES_MAX);
@@ -292,7 +292,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
     });
     const counted = { run: viewOf(run), shards: read.shards, audience, changes: read.changes };
     const message = summaryMessage({
-      escape: notifier.escape, runId, ...counted, summary: read.summary, startedAt: run.startedAt.toDate(), ...(read.completedAt === undefined ? {} : { completedAt: read.completedAt.toDate() }), webOrigin: ctx.webOrigin,
+      escape: notifier.escape, runId, ...counted, summary: read.summary, startedAt: dateOf(run.startedAt), ...(read.completedAt === undefined ? {} : { completedAt: dateOf(read.completedAt) }), webOrigin: ctx.webOrigin,
       ...(read.releaseBefore === undefined ? {} : { releaseBefore: read.releaseBefore }),
     });
     if (message === undefined) return;

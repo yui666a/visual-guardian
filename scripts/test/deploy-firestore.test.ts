@@ -429,7 +429,7 @@ test("デプロイの前に探す期限内の「前」の期限は、組の条�
 });
 
 test("deployedSinceBefore は、組の条件の deployedSinceBefore と同じ入力で同じ値を返す", () => {
-  const at = (iso: string) => ({ toMillis: () => Date.parse(iso) });
+  const at = (iso: string) => ({ seconds: Math.floor(Date.parse(iso) / 1000), nanoseconds: (Date.parse(iso) % 1000) * 1_000_000, toMillis: () => Date.parse(iso) });
   const befores = [{ startedAt: "2026-12-06T10:00:00Z", stgVersionBefore: "a".repeat(40) }, { startedAt: "2026-12-06T10:00:00Z" }];
   const latests = [null, ...["2026-12-06T09:59:59.999Z", "2026-12-06T10:00:00Z", "2026-12-06T10:00:00.001Z"].flatMap((recordedAt) => ["a", "b"].map((c) => ({ recordedAt, sha: c.repeat(40) })))];
   for (const b of befores) {

@@ -1,6 +1,5 @@
-import type { Timestamp } from "@google-cloud/firestore";
 import { COMMENT_MAX_CODE_POINTS } from "@vg/shared/approvals";
-import type { RunState } from "@vg/shared/models";
+import type { RunState, Timestamp } from "@vg/shared/models";
 import type { Blocker } from "@vg/shared/release";
 import { html } from "hono/html";
 import type { FormError, ProgressRow, RecordOutcome, ReleaseView } from "./deploy.ts";

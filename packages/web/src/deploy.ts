@@ -1,11 +1,11 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { FieldValue, Timestamp, type Firestore, type Query, type Transaction } from "@google-cloud/firestore";
+import { FieldValue, Timestamp as FirestoreTimestamp, type Firestore, type Query, type Transaction } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import { COMMENT_MAX_CODE_POINTS, decisionTargetKey, deploymentAuditLine, deploymentDocSchema, latestDecisions, type Decider } from "@vg/shared/approvals";
 import type { SiteConfig } from "@vg/shared/config";
 import { bypassMessage, normalizeSha } from "@vg/shared/deployments";
-import { deploymentId, type Deployment, type RunState } from "@vg/shared/models";
+import { deploymentId, timestampSchema, type Deployment, type RunState, type Timestamp } from "@vg/shared/models";
 import { recipientOf, type Notifier, type PostMeta } from "@vg/shared/notifier";
 import {
   BEFORE_VALID_MS, deployedSinceBefore, releaseStatus, resultState,
@@ -20,14 +20,13 @@ const messageOf = (e: unknown): string => (e instanceof Error ? e.message : Stri
 
 // ---- 判定に使う読み取り（レーン仕様 4 章） ----
 
-const timestamp = z.instanceof(Timestamp);
 const runStateSchema = z.enum(["active", "finalized", "notified", "failed", "rejected"] as const satisfies readonly RunState[]);
 // satisfies は部分集合しか見ないので、RunState に値が足されたときの漏れは逆向きの制約で捕まえる（approvals.ts と同じ）
 type Covers<Schema, Model extends Schema> = Model;
 type RunStateCovered = Covers<z.output<typeof runStateSchema>, RunState>;
 // runViewSchema を使わないのは、判定に関係しない欄の崩れで、そのサイトの判定と記録を止めないため
 const releaseRunSchema = z
-  .object({ siteIds: z.array(z.string()), state: runStateSchema, startedAt: timestamp, completedAt: timestamp.optional(), releaseId: z.string().optional() })
+  .object({ siteIds: z.array(z.string()), state: runStateSchema, startedAt: timestampSchema, completedAt: timestampSchema.optional(), releaseId: z.string().optional() })
   .refine((r) => (r.state !== "finalized" && r.state !== "notified") || r.completedAt !== undefined, "集計済みの run に completedAt がありません");
 
 type DeploymentDoc = z.output<typeof deploymentDocSchema>;
@@ -64,7 +63,7 @@ export async function readReleaseDocs(db: Firestore, siteId: string, sha: string
       const latest = { id: latestDeploymentId, doc: deploymentDocSchema.parse(latestSnap.data()) };
       if (latest.doc.siteId !== siteId) throw new Error(`deploymentGuards/${siteId} が別のサイトの記録 deployments/${latestDeploymentId} を指しています`);
       // 判定の関数はミリ秒に切り捨てて比べるので、問い合わせもミリ秒の境目から読む
-      const cutoff = Timestamp.fromMillis(latest.doc.recordedAt.toMillis());
+      const cutoff = FirestoreTimestamp.fromMillis(latest.doc.recordedAt.toMillis());
       const runs = db.collection("runs");
       const after = runs.where("kind", "==", "release-after");
       const site = after.where("siteIds", "array-contains", siteId);
@@ -153,13 +152,13 @@ export async function releaseView(db: Firestore, siteId: string, rawSha: string 
       return {
         runId,
         state: r.state,
-        startedAt: r.startedAt as Timestamp,
+        startedAt: r.startedAt,
         decided: visual.filter((id) => resultState(latest, "visual", id) === "settled").length,
         total: visual.length,
         waived: latest.get(decisionTargetKey({ scope: "run" }))?.decision === "waive",
       };
     });
-  const startedAt = new Map([...read.docs.runs].map(([id, r]) => [id, r.startedAt as Timestamp]));
+  const startedAt = new Map([...read.docs.runs].map(([id, r]) => [id, r.startedAt]));
   return { latest: read.latest, invalidSha, sha: target, status, progress, startedAt, ...keyRecorded };
 }
 
@@ -348,7 +347,7 @@ async function lookupBefores(deps: DeployDeps, c: Committed, recordedAt: Timesta
         .where("kind", "==", "release-before")
         .where("siteIds", "array-contains", c.siteId)
         .where("env", "==", "stg")
-        .where("startedAt", ">=", Timestamp.fromMillis(recordedAt.toMillis() - BEFORE_LOOKBACK_MS))
+        .where("startedAt", ">=", FirestoreTimestamp.fromMillis(recordedAt.toMillis() - BEFORE_LOOKBACK_MS))
         .orderBy("startedAt", "desc")
         .get(),
     )
@@ -366,7 +365,7 @@ async function lookupBefores(deps: DeployDeps, c: Committed, recordedAt: Timesta
   );
 }
 
-const beforeSchema = z.object({ state: runStateSchema, startedAt: timestamp, completedAt: timestamp.optional(), stgVersionBefore: z.string().optional(), triggeredBy: z.string() });
+const beforeSchema = z.object({ state: runStateSchema, startedAt: timestampSchema, completedAt: timestampSchema.optional(), stgVersionBefore: z.string().optional(), triggeredBy: z.string() });
 export type InvalidatedBefore = Readonly<{ runId: string; triggeredBy: string }>;
 
 /** この記録で使えなくなった期限内の「前」のうち、記録した本人以外の人が撮ったもの（レーン仕様 3.3） */

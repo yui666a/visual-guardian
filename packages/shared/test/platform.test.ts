@@ -172,3 +172,13 @@ test("Firestore・Cloud Storage・Workflows のライブラリを使ってクラ
 test("vg-ops と取り込みの入口は、Firestore を store.ts の関数越しに読み書きする", () => {
   for (const f of ["main", "ingest"]) assert.doesNotMatch(read(`packages/capture/src/${f}.ts`), /\.(collection|doc)\(/, f);
 });
+
+test("Firestore の Timestamp を値として使うのは、問い合わせの境目と書き込む時刻を作る store.ts と deploy.ts だけ", () => {
+  const users = ["shared", "capture", "web"].flatMap((pkg) =>
+    readdirSync(join(root, "packages", pkg, "src"), { recursive: true, encoding: "utf8" })
+      .filter((f) => f.endsWith(".ts"))
+      .map((f) => `${pkg}/src/${f}`)
+      .filter((f) => [...read(`packages/${f}`).matchAll(/^import \{([^}]*)\} from "@google-cloud\/firestore";$/gm)].some((m) => (m[1] ?? "").split(",").some((name) => /^\s*Timestamp\b/.test(name)))),
+  );
+  assert.deepEqual(users.sort(), ["shared/src/store.ts", "web/src/deploy.ts"]);
+});

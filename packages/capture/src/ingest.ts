@@ -1,4 +1,4 @@
-import type { Firestore, Timestamp } from "@google-cloud/firestore";
+import type { Firestore } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { siteSchema, type SiteConfig, type Viewport } from "@vg/shared/config";
 import { taskIdentity } from "@vg/shared/runtime-env";
@@ -9,7 +9,7 @@ import {
 } from "@vg/shared/manifest";
 import {
   artifactImagePath, artifactRequestsPath, baselineObjectPath, captureImagePath, captureManifestPath, captureOutDir, captureRequestsPath, pageKey, resultId, shardId,
-  type ArtifactImage, type PageRef, type ResultDoc, type RunKind, type Shard, type ShardError, type UnconfirmedReason,
+  type ArtifactImage, type PageRef, type ResultDoc, type RunKind, type Shard, type ShardError, type Timestamp, type UnconfirmedReason,
 } from "@vg/shared/models";
 import {
   fencedCreateResult, fencedWriteShard, findCarrySource, manifestExpect, readBaselines, readBefore, readPrevResult, readRunChecked, shortExecutionName, waitIngestExecution,

@@ -9,7 +9,7 @@ import { ALL_SITES, ANON_ROLE, canonicalJson, configHash, envSchema, siteSchema,
 import { MANIFEST_MAX_BYTES, parseManifest, RELEASE_SHA, type ManifestExpect } from "./manifest.ts";
 import { beforeCondition, pairCondition } from "./release.ts";
 import {
-  baselineUrlChunkId, captureConfigPath, captureManifestPath, captureOutDir, DEPLOY_LOCK_PATH, lockId, shardId,
+  baselineUrlChunkId, captureConfigPath, captureManifestPath, captureOutDir, dateOf, DEPLOY_LOCK_PATH, lockId, shardId, timestampSchema,
   SHARD_ERRORS, type ApprovalScope, type Baseline, type BaselineUrlChunk, type Decision, type Deployment, type DeploymentGuard, type FailedCondition, type FailReason, type PrepareOutcome, type RejectReason, type ResultCounts, type ResultDoc, type ResultStatus, type Run, type RunKind, type RunState, type RunSummary,
   type Shard, type ShardLock, type ShardStatus,
 } from "./models.ts";
@@ -109,7 +109,6 @@ type Fits<Model, Read extends Model> = Read;
 // satisfies は各要素が型に含まれるかしか見ないので、models.ts の列挙に値が足されたときの漏れはこの向きの制約で捕まえる
 type Covers<Schema, Model extends Schema> = Model;
 
-const timestampSchema = z.instanceof(Timestamp);
 const runStateSchema = z.enum(["active", "finalized", "notified", "failed", "rejected"] as const satisfies readonly RunState[]);
 const rejectReasonSchema = z.enum([
   "running", "lock_check_failed", "deploying", "version_mismatch", "no_valid_before", "key_conflict", "no_version_url", "bad_version", "unknown_target",
@@ -414,7 +413,7 @@ export async function cleanupRun(deps: Deps, input: CleanupInput): Promise<Clean
   }
   let failReason = input.failReason ?? "error";
   if (run.state === "active" && input.skipLiveness !== true && input.execId !== run.workflowExecution) {
-    const liveness = await checkWorkflowLiveness(deps.workflows, run.workflowExecution, run.startedAt.toDate(), deps.now(), input.assumeNotFoundEnded === true);
+    const liveness = await checkWorkflowLiveness(deps.workflows, run.workflowExecution, dateOf(run.startedAt), deps.now(), input.assumeNotFoundEnded === true);
     if (liveness.kind !== "ended") return liveness;
     if (liveness.state === "CANCELLED") failReason = "cancelled";
   }
@@ -641,7 +640,7 @@ async function releaseStaleOwner(
   if (run === undefined) return { kind: "released", outcome: { kind: "missing" } };
   let failReason: FailReason = "error";
   if (run.state === "active") {
-    const liveness = await checkWorkflowLiveness(deps.workflows, run.workflowExecution, run.startedAt.toDate(), deps.now(), false);
+    const liveness = await checkWorkflowLiveness(deps.workflows, run.workflowExecution, dateOf(run.startedAt), deps.now(), false);
     if (liveness.kind === "live") return { kind: "busy" };
     if (liveness.kind === "unknown") return { kind: "lock_check_failed", reason: liveness.reason };
     if (liveness.state === "CANCELLED") failReason = "cancelled";
@@ -1006,7 +1005,7 @@ export type ShardSnapshot = Readonly<Record<string, ShardDoc | undefined>>;
 export const countable = (s: ShardDoc | undefined): boolean => s?.status === "ok" && s.ingest === "ok";
 const NOT_SHARD_FAILURES: ReadonlySet<ShardStatus | undefined> = new Set(["busy", "lock_check_failed", "sitemap_failed", "version_changed"]);
 
-export type RunSummaryDoc = Omit<RunSummary, "imagesExpireAt" | "notifiedAt" | "notifyAttempts" | "notifyFailed"> & Readonly<{ imagesExpireAt: Readonly<Record<string, Timestamp>> }>;
+export type RunSummaryDoc = Omit<RunSummary, "notifiedAt" | "notifyAttempts" | "notifyFailed">;
 
 export function summarize(run: RunDoc, shards: ShardSnapshot, results: readonly ResultCount[], now: Date): RunSummaryDoc {
   const zero: Record<keyof ResultCounts, number> = { captured: 0, unchanged: 0, changed: 0, new: 0, missing: 0, unconfirmed: 0, carried: 0, attention: 0 };
@@ -1325,7 +1324,7 @@ const resultChangeSchema = z.object({
   firstSeenAt: timestampSchema,
   images: z.object({ notify: z.string().optional() }).optional(),
 });
-export type ChangedResult = Readonly<{ id: string; siteId: string; env: Env; carriedFrom?: string; firstSeenAt: Timestamp; notifyImage?: string }>;
+export type ChangedResult = Readonly<{ id: string; siteId: string; env: Env; carriedFrom?: string; firstSeenAt: ResultDoc["firstSeenAt"]; notifyImage?: string }>;
 
 /** status: changed の results の、通知に使う欄。形の崩れた文書は飛ばす（1 件で集計の投稿を落とさないため） */
 export async function readChangedResults(db: Firestore, runId: string): Promise<readonly ChangedResult[]> {

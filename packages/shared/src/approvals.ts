@@ -1,16 +1,16 @@
-import { FieldValue, Timestamp as FirestoreTimestamp, type DocumentReference, type DocumentSnapshot, type Firestore, type Query, type QuerySnapshot, type Transaction } from "@google-cloud/firestore";
+import { FieldValue, type DocumentReference, type DocumentSnapshot, type Firestore, type Query, type QuerySnapshot, type Transaction } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import type { BlobStore, CopyOnce } from "./blob.ts";
 import { runKindSchema } from "./capture-input.ts";
 import { envSchema, viewportSchema, type Env } from "./config.ts";
-import { baselineKey, baselineObjectPath, pageKey, type Approval, type Baseline, type Deployment, type ResultDoc, type Run, type RunSummary, type Timestamp, type ApprovalScope, type Decision, type PageRef, type ResultStatus, type RunKind, type RunState } from "./models.ts";
+import { baselineKey, baselineObjectPath, dateOf, pageKey, timestampSchema, type Approval, type Baseline, type Deployment, type ResultDoc, type Run, type RunSummary, type Timestamp, type ApprovalScope, type Decision, type PageRef, type ResultStatus, type RunKind, type RunState } from "./models.ts";
 
 // ---- 入力（web との契約） ----
 
 /**
- * IAP の JWT から web が取り出した値。要求の本文とは別の引数で受ける。sub は JWT の sub をそのまま（accounts.google.com: の接頭辞付き）受けて userSub に記録する。
- * 外さないのは、監査ログを IAP 側の記録と同じ値で突き合わせられるようにするため
+ * web が確かめた利用者。要求の本文とは別の引数で受ける。sub は、本番では IAP の JWT の sub をそのまま（accounts.google.com: の接頭辞付き）、
+ * 手元では local: の接頭辞の値を受けて、userSub に記録する。接頭辞を外さないのは、監査ログを IAP 側の記録と同じ値で突き合わせ、手元の行を見分けられるようにするため
  */
 export type Decider = Readonly<{ sub: string; email: string }>;
 
@@ -58,7 +58,7 @@ export type DecisionError = Readonly<
 // ---- 最新の判断 ----
 
 /** auditId は approvals の文書 ID（欄の auditId ではない。偽の文書が欄で別の ID を名乗っても、最新の判断を取り違えないため） */
-export type DecisionRow = Readonly<{ auditId: string; scope: ApprovalScope; resultId?: string; at: FirestoreTimestamp }>;
+export type DecisionRow = Readonly<{ auditId: string; scope: ApprovalScope; resultId?: string; at: Timestamp }>;
 
 export function decisionTargetKey(target: Readonly<{ scope: ApprovalScope; resultId?: string }>): string {
   if (target.scope === "run") return "run";
@@ -291,7 +291,6 @@ export type AuditLog = (event: string, fields: Readonly<Record<string, unknown>>
 export type AuditLine = Readonly<{ event: "approval" | "deployment"; fields: Readonly<Record<string, unknown>> }>;
 export type UnreadableReason = "schema_mismatch" | "audit_id_mismatch";
 
-const timestampSchema = z.instanceof(FirestoreTimestamp);
 const keptSchema = z.enum(["before_mismatch", "advanced", "exists", "missing_after"] as const satisfies readonly BaselineKeptReason[]);
 // satisfies は各要素が型に含まれるかしか見ないので、models.ts の列挙に値が足されたときの漏れはこの向きの制約で捕まえる
 type Covers<Schema, Model extends Schema> = Model;
@@ -341,7 +340,7 @@ export const deploymentDocSchema = z.object({
 });
 type DeploymentFits = Fits<Omit<Deployment, "notifyPending" | "notifyAttempts" | "notifyFailed">, z.output<typeof deploymentDocSchema>>;
 
-const iso = (t: FirestoreTimestamp): string => t.toDate().toISOString();
+const iso = (t: Timestamp): string => dateOf(t).toISOString();
 const withReemitted = (reemitted: boolean) => (reemitted ? { reemitted: true } : {});
 
 // 出す欄を列挙するのは、文書に欄が足されたときに、レビューを経ずに消せないログ（保持ロック 400 日）へ流れないようにするため
@@ -482,7 +481,7 @@ const refs = (db: Firestore, input: DecisionInput) => {
   };
 };
 
-type Snaps = Readonly<{ state: DecisionState; beforeRunId: string | undefined; summaryReadTime: FirestoreTimestamp | undefined }>;
+type Snaps = Readonly<{ state: DecisionState; beforeRunId: string | undefined; summaryReadTime: Timestamp | undefined }>;
 
 /** 判断の一覧は等価だけのクエリで引く。単一フィールドのインデックスで足り、複合インデックスは要らない */
 async function readState(db: Firestore, reader: Reader, input: DecisionInput, beforeStartedAt: Timestamp | undefined): Promise<Snaps> {
@@ -566,7 +565,7 @@ async function commit(
     }
     const { state, summaryReadTime } = await readState(db, txReader(tx), input, beforeStartedAt);
     if (input.target.scope === "visual" && summaryReadTime === undefined) throw new Error(`runSummaries/${input.runId} の読み取りに readTime がありません`);
-    const now = summaryReadTime?.toDate() ?? deps.now();
+    const now = summaryReadTime === undefined ? deps.now() : dateOf(summaryReadTime);
     const planned = planDecision(state, input, by, now);
     if (Result.isFailure(planned)) return { kind: "failed", error: planned.error };
     const { approval, baseline: op } = planned.value;
@@ -607,7 +606,7 @@ function assertDecider(by: Decider): void {
   if (by.sub === "" || by.email === "") throw new Error("判断した人（sub とメール）がありません");
 }
 
-/** 判定 → 画像の確かめ → 基準画像のファイルの写し → トランザクションで立て直して記録 → 監査ログ。入力は信頼境界の外の値、by は IAP で検証した値 */
+/** 判定 → 画像の確かめ → 基準画像のファイルの写し → トランザクションで立て直して記録 → 監査ログ。入力は信頼境界の外の値、by は web が確かめた利用者（本番では IAP で検証した値） */
 export async function decide(deps: ApprovalDeps, by: Decider, raw: unknown): Result.ResultAsync<DecisionOutcome, DecisionError> {
   assertDecider(by);
   const parsed = decisionInputSchema.safeParse(raw);

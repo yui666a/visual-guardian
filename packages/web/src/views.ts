@@ -1,7 +1,6 @@
-import { Timestamp } from "@google-cloud/firestore";
 import { configHash, type Env, type SiteConfig, type Viewport } from "@vg/shared/config";
 import {
-  RUN_KIND_NAMES, shardId, type ApprovalScope, type Decision, type FailedCondition, type FailReason, type RejectReason, type RunKind, type RunState, type ShardError, type UnconfirmedReason,
+  dateOf, RUN_KIND_NAMES, shardId, type ApprovalScope, type Decision, type FailedCondition, type FailReason, type RejectReason, type RunKind, type RunState, type ShardError, type Timestamp, type UnconfirmedReason,
 } from "@vg/shared/models";
 import { COMMENT_MAX_CODE_POINTS, decisionTargetKey, latestDecisions, touchesBaseline, WAIVABLE_RUN_KINDS, WAIVABLE_RUN_STATES, type BaselineKeptReason } from "@vg/shared/approvals";
 import { isCandidateSelector } from "@vg/shared/manifest";
@@ -157,7 +156,7 @@ const STATUS_TEXT = {
 // ---- 表示の部品 ----
 
 const jst = new Intl.DateTimeFormat("ja-JP", { timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
-export const when = (t: Timestamp | undefined): string => (t === undefined ? "—" : jst.format(t.toDate()));
+export const when = (t: Timestamp | undefined): string => (t === undefined ? "—" : jst.format(dateOf(t)));
 
 /** 区切りが空・`.`・`..` のパスは出さない（ブラウザがパスを正規化して、別のバケットの URL にしないため） */
 export const fileUrl = (bucket: BucketName, path: string): string | undefined => {
@@ -434,7 +433,7 @@ export type RejectVersions = Readonly<{ observed?: string; before?: string; depl
 // ---- 更新前後チェックとリリース前チェックの画面で共通の部品 ----
 
 /** 「前」の有効期限（集計済みになった時刻から 24 時間） */
-export const expiryOf = (run: RunView): string => (run.completedAt === undefined ? "—" : when(Timestamp.fromMillis(run.completedAt.toMillis() + BEFORE_VALID_MS)));
+export const expiryOf = (run: RunView): string => (run.completedAt === undefined ? "—" : jst.format(new Date(run.completedAt.toMillis() + BEFORE_VALID_MS)));
 export const unconfirmedOf = (docs: BeforeDocsView, siteId: string): number | undefined => {
   const perSite = docs.summary === undefined || docs.summary === "malformed" ? undefined : docs.summary.perSite;
   return perSite === undefined || !Object.hasOwn(perSite, siteId) ? undefined : perSite[siteId]?.unconfirmed;
