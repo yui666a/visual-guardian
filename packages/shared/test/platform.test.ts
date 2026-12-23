@@ -120,9 +120,10 @@ describe("GCP の口", () => {
     }
   });
 
-  test("region と vg-run は Workflows と Cloud Run の口に渡る", () => {
+  test("Storage の設定は再試行まで含めてそのまま渡り、region と vg-run は Workflows と Cloud Run の口に渡る", () => {
     // クライアントの中の設定は外から見えないので、組み立ての書き方で確かめる
     const src = read("packages/shared/src/platform.ts");
+    assert.match(src, /new Storage\(storageOptions\(project, bounded\)\)/);
     assert.match(src, /const where = \{ project, location: GCP_REGION \};/);
     assert.match(src, /const workflow = \{ \.\.\.where, workflow: RUN_WORKFLOW \};/);
     assert.match(src, /cloudRunJobsApi\(where, /);
