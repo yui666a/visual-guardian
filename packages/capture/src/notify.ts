@@ -138,9 +138,9 @@ function carriedSince(carried: readonly ChangeView[], startedAt: Date): string {
   return days > 0 ? `（${days} 日前から）` : "（今日から）";
 }
 
-/** VG_WEB_URL を https の URL として読み、origin だけを返す（末尾の / やパスは捨てる）。無い・不正なら undefined */
+/** VG_WEB_URL を https（手元では http も）の URL として読み、origin だけを返す（末尾の / やパスは捨てる）。無い・不正なら undefined */
 export function webOrigin(env: Readonly<Record<string, string | undefined>>): string | undefined {
-  const url = z.url({ protocol: /^https$/ }).safeParse(env["VG_WEB_URL"]);
+  const url = z.url({ protocol: env["VG_PLATFORM"] === "local" ? /^https?$/ : /^https$/ }).safeParse(env["VG_WEB_URL"]);
   return url.success ? new URL(url.data).origin : undefined;
 }
 
