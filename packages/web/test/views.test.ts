@@ -666,7 +666,7 @@ describe("判断のフォームと一括承認", () => {
   });
 });
 
-describe("比較の画面の上部と前後の移動", () => {
+describe("比較の画面の帯・横の欄と前後の移動", () => {
   const two = () => page({ run: { siteIds: ["corp", "biz"], shards: ["corp_prod", "biz_prod"] }, shards: { corp_prod: shardDoc(), biz_prod: shardDoc() } });
   const at = (siteId: string, key: string, over: Record<string, unknown> = {}) => row(rid(siteId, key), { siteId, ...(siteId === "biz" ? { url: "https://biz.example.com/dashboard" } : {}), ...over });
   // サイトと節をわざと混ぜた並び（data.results は文書 ID の順で返すので、画面の順はこれと違う）
