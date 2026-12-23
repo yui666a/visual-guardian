@@ -150,7 +150,7 @@ VG_PLATFORM=local VG_LOCAL_DIR=data/local node packages/web/local/main.ts
 
 ログインは無く、判断は `dev@example.com`（記録の利用者 ID は `local:dev@example.com`）として記録される。
 待ち受けは 127.0.0.1 だけで、`localhost` か `127.0.0.1` のほかの名前で開くと 403 になる。
-画面からチェックを始めるボタンは、Workflows の代わりが無いので失敗する。
+画面からチェックを始めるボタンは、次の節の実行役につながっていないので失敗する。
 
 ### 手元の実行役
 
@@ -166,6 +166,7 @@ node packages/capture/src/local-run.ts '{"kind":"daily","siteId":"<サイト id>
 
 `VG_IMAGE_DIGEST` は無くてよい（`local` を使う）。
 別の端末からも動かすときは、`firestore-emulator.sh` をもう一度起動せず、最初のシェルの `FIRESTORE_EMULATOR_HOST` と同じ値を設定する。エミュレーターが別になると、ロックが効かずに同じサイトを二重に撮り、落ちた run も見つからない。
+同じエミュレーターを、別のコンテナや別の PC の実行役と共有しない。pid が見えないので、動いている run を落ちたとみなして片付けてしまう。
 
 撮影の入力での終了コードは、途中の失敗で後始末に回ったときが 1（`sites/active` の置き忘れなど、サイトの設定を読めないときを含む）、入力か環境変数の誤りが 2、ほかは 0（拒否と、既にある run も 0）。結果は最後の `local_run_done` の行に出る。
 `check-daily` と `unlock` の入力では、`main.ts` のそのモードの終了コードで終わり、`local_run_done` は出ない。
@@ -176,7 +177,9 @@ Ctrl-C などで落ちた run は、動作中のまま残る。
 
 - `node packages/capture/src/local-run.ts '{"kind":"unlock","runId":"<runId>"}'`。持ち主が動いているとみなしたときは、`unlock_skipped` を出し、何も外さずに 0 で終わる
 - 別の runId で、同じサイトの同じ環境を撮っても片付く。ただし、落ちた run がそのサイトのロックを持っているときだけで、ロックを取る前に落ちた run は残る
-- `check-daily` の入力も、落ちた run を全て片付ける
+- `check-daily` の入力も、落ちた run をまとめて片付ける（動いているとみなした run は残る）
+
+実行役だけを `kill` したときは、撮影や取り込みの子プロセス（`main.ts capture`・`main.ts ingest`）が残る。残っていれば止めてから片付ける。残したまま撮り直すと、同じサイトを同時に撮ることになる（残った子の結果は取り込まれない）。
 
 `main.ts unlock` を直接打っても、手元では持ち主が動いているかを Workflows に聞けないので、動作中のままの run は外れない（`unlock_skipped` を出して 0 で終わる）。
 

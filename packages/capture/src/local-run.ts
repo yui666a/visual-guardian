@@ -129,7 +129,7 @@ async function ingestShards(deps: LocalDeps, at: Readonly<{ runId: string; execI
 // ---- 手元の Cloud Run と Workflows の代わり ----
 
 const LONG_AGO = new Date(0).toISOString();
-/** 子プロセスの終わりを待ってから次に進むので、vg-ops のモードが動く時点で動いている子は無い */
+/** 子プロセスの終わりを待ってから次に進むので、vg-ops のモードが動く時点で、この実行役の子は動いていない。前の実行役の子が残っているかは分からない（docs/development.md） */
 export const finishedJobs: JobsApi = {
   get: async (_job, execution) => ({ kind: "found", execution: { name: execution, createTime: LONG_AGO, completionTime: LONG_AGO } }),
   list: async () => ({ kind: "found", executions: [] }),

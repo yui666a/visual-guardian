@@ -346,8 +346,7 @@ test("入口から 1 つのサイトを撮って集計まで進み、同じ入�
   await stores.config.write("sites/g-1.json", Buffer.from(JSON.stringify({ sites: [siteInput], mattermostUsers: {} })), "application/json");
   await stores.config.write("sites/active", Buffer.from("g-1\n"), "text/plain");
   const { VG_IMAGE_DIGEST: _i, ...rest } = process.env;
-  // 通知の設定を空にするのは、端末に残った本番の設定で本物のチャンネルに投稿しないため
-  const env = { ...rest, VG_NOTIFY_KIND: "", VG_NOTIFY_WEBHOOK_URL: "", VG_MATTERMOST_URL: "", VG_MATTERMOST_CHANNEL_ID: "", VG_MATTERMOST_TOKEN: "", VG_PLATFORM: "local", VG_LOCAL_DIR: dir };
+  const env = { ...rest, VG_PLATFORM: "local", VG_LOCAL_DIR: dir };
   // 固定サイトがこのプロセスで応えるので、同期で待たない
   const run = async (opsKey: string, over: Readonly<Record<string, string>> = {}) => {
     const input = JSON.stringify({ kind: "daily", siteId, env: "prod", idempotencyKey: `ops-${opsKey}`, triggeredBy: "ops:dev@example.com" });
