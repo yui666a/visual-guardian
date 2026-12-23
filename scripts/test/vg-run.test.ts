@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
+import { RUN_INPUT_KEYS, RUN_INPUT_PATTERNS } from "../../packages/shared/src/run-input.ts";
+import { rejected } from "../../packages/shared/test/run-input-cases.ts";
 
 // yaml をルートの依存に足さないのは、ルートの package.json は開発の道具だけを持ち、yaml は packages/shared の依存にあるため
 const { parse } = createRequire(join(import.meta.dirname, "../../packages/shared/package.json"))("yaml") as {
@@ -230,6 +233,43 @@ test("種類ごとに受け付けるキーと必須のキーは、計画 2.1-1 �
   assert.deepEqual(sorted(assigned.requiredKeys), sorted(Object.fromEntries(Object.entries(KEYS).map(([k, v]) => [k, v.required]))));
 });
 
+// ---- Workflows を通らない実行役の検証（packages/shared/src/run-input.ts）との照合 ----
+
+const validateAssigned = (step: string): Obj => Object.assign({}, ...bodies("validate_input").flatMap((b) => (b.step === step ? asList(b.body.assign) : []))) as Obj;
+
+test("入力のパターンは、run-input.ts のパターンと同じ", () => {
+  assert.deepEqual(validateAssigned("patterns"), Object.fromEntries(Object.entries(RUN_INPUT_PATTERNS).map(([name, re]) => [name, re.source])));
+  // YAML の式にはフラグを付けられない
+  for (const [name, re] of Object.entries(RUN_INPUT_PATTERNS)) assert.equal(re.flags, "", name);
+});
+
+test("種類ごとのキーは、run-input.ts の表と同じ。必須のキーは、2 つ以上欠けたときに先に挙げるものが変わらないよう、順も同じ", () => {
+  const { allowedKeys, requiredKeys } = validateAssigned("keySets");
+  const column = (name: "allowed" | "required") => Object.fromEntries(Object.entries(RUN_INPUT_KEYS).map(([kind, k]) => [kind, [...k[name]]]));
+  const sorted = (m: unknown) => Object.fromEntries(Object.entries(asObj(m)).map(([k, v]) => [k, asList(v).map(String).sort()]));
+  assert.deepEqual(requiredKeys, column("required"));
+  assert.deepEqual(sorted(allowedKeys), sorted(column("allowed")));
+});
+
+test("入力を拒む文は、どれも run-input.ts が同じ文で拒む例（run-input-cases.ts）を持つ", () => {
+  const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // 式の文字列の部分はそのまま、変数の部分は任意の文字列として照らす
+  const pattern = (message: string): RegExp => {
+    const e = expr(message);
+    return new RegExp(`^${e === null ? escape(message) : e.split(/ \+ (?=")|(?<=") \+ /).map((p) => (p.startsWith('"') ? escape(p.slice(1, -1)) : "[^]+")).join("")}$`);
+  };
+  const messagesOf = (sub: string) => bodies(sub).flatMap(({ body }) => (isObj(body.raise) ? [String(body.raise.message)] : []));
+  const checked = callArgs("check_pattern").flatMap((a) => messagesOf("check_pattern").map((m) => m.replace('name + "', `"${String(a.name)}`)));
+  const messages = [...messagesOf("validate_input"), ...checked];
+  assert.equal(messages.length, 29);
+  for (const m of messages) assert.ok(rejected.some(([, got]) => pattern(m).test(got)), m);
+});
+
+test("入力の検証を変えたら、run-input.ts の検証も同じに直してから、このハッシュを更新する", () => {
+  const hash = createHash("sha256").update(JSON.stringify([workflow.validate_input, workflow.check_pattern])).digest("hex");
+  assert.equal(hash, "b1cfb211d8cec5f92ccb21ebb46b3cbe3fb541852e438e820d6e0ce926e6452b");
+});
+
 test("runId は、キーの無い daily・ops-・ui- の 3 つの式で組み立てる（3.1 の表）", () => {
   const e = exprsOf("validate_input");
   for (const want of [
@@ -436,6 +476,7 @@ test("起動を拒まれたとみなすのは 408・429 を除く 4xx だけで�
   );
 });
 
+// 手元の実行役は、owner と同じ条件を store.ts の recordJobExecution に持つ。式を変えたら、そちらも同じ条件に直す
 test("実行名は、ロックの runId・workflowExecution が自分のもので run が active のときだけ書き、409・429・500 系と接続のエラーで 5 回までやり直し、失敗したトランザクションは rollback してから例外を戻す", () => {
   assert.deepEqual(conditionsOf("record_execution", "owner").map((c) => [c.condition, c.next]), [
     ['${map.get(lock, ["fields", "runId", "stringValue"]) == runId and map.get(lock, ["fields", "workflowExecution", "stringValue"]) == execId and map.get(run, ["fields", "state", "stringValue"]) == "active"}', "commit"],
@@ -459,8 +500,18 @@ test("実行名は、ロックの runId・workflowExecution が自分のもの�
   assert.deepEqual(calls("is_connection_error").map(({ sub }) => sub).sort(), ["is_retryable_get", "is_retryable_transaction"]);
 });
 
+// 手元の実行役は、outcomeCheck・runCheck と同じ条件を local-run.ts の prepareAndCapture に、ownLock と同じ条件を store.ts の ownedShards に持つ。式を変えたら、そちらも同じ条件に直す
 test("既にある run は撮らずに返し、撮るシャード・取り込む一覧・取り込みの task の数は自分のロックのシャードだけから作る", () => {
-  assert.ok(conditionsOf("run_capture", "runCheck").some((c) => c.condition === '${map.get(run, ["fields", "workflowExecution", "stringValue"]) != execId}' && asObj(c.return).outcome === "existing"));
+  const branches = (step: string) => conditionsOf("run_capture", step).map((c) => [c.condition, isObj(c.raise) ? c.raise.code : asObj(c.return).outcome]);
+  assert.deepEqual(branches("outcomeCheck"), [
+    ["${outcome == null}", "no_prepare_outcome"],
+    ['${map.get(outcome, ["fields", "outcome", "stringValue"]) == "rejected"}', "rejected"],
+  ]);
+  assert.deepEqual(branches("runCheck"), [
+    ["${run == null}", "no_run"],
+    ['${map.get(run, ["fields", "workflowExecution", "stringValue"]) != execId}', "existing"],
+    ['${map.get(run, ["fields", "state", "stringValue"]) != "active"}', "created"],
+  ]);
   assert.deepEqual(conditionsOf("run_capture", "ownLock").map((c) => c.condition), [
     '${map.get(lock, ["fields", "runId", "stringValue"]) == req.runId and map.get(lock, ["fields", "workflowExecution", "stringValue"]) == execId}',
   ]);

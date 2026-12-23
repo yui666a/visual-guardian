@@ -1,5 +1,6 @@
 import type { WorkflowExecutionState } from "@vg/shared/store";
 import type { Env } from "@vg/shared/config";
+import { RUN_INPUT_PATTERNS, uiRunId } from "@vg/shared/run-input";
 
 export type LaunchKind = "release-before" | "release-after" | "update-before" | "update-after";
 
@@ -16,11 +17,11 @@ export type LaunchInput = Readonly<
 export type Launcher = (input: LaunchInput) => Promise<string>;
 export type ExecutionState = (execId: string) => Promise<WorkflowExecutionState>;
 
-/** 画面が作る冪等キーの形（チェックの起動と「本番に出した」の記録で使う。vg-run.yaml の uiKeyPattern と同じ） */
-export const KEY_PATTERN = /^ui-[0-9a-f-]{36}$/;
+/** 画面が作る冪等キーの形（チェックの起動と「本番に出した」の記録で使う） */
+export const KEY_PATTERN = RUN_INPUT_PATTERNS.uiKeyPattern;
 
 /** vg-run.yaml の runIdUi と同じ組み立て（画面は prepare の前に run の URL を知る必要がある） */
-export const runIdOf = (siteId: string, kind: LaunchKind, idempotencyKey: string): string => `ui-${siteId}-${kind}-${idempotencyKey.slice("ui-".length)}`;
+export const runIdOf: (siteId: string, kind: LaunchKind, idempotencyKey: string) => string = uiRunId;
 
 /** start は、JSON の文字列で受けた入力で vg-run の実行を作り、その ID を返す */
 export const workflowsLauncher = (start: (argument: string) => Promise<string>): Launcher => (input) => start(JSON.stringify(input));

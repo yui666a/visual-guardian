@@ -263,7 +263,7 @@ export const pageKey = (url: string): string => {
   return createHash("sha1").update(u.pathname + u.search).digest("hex").slice(0, 16);
 };
 
-// 組み立ての関数が値を検査しないのは、入る値（サイト id・ロール id・runId・実行名）が、設定のスキーマと vg-run の入力検証を通ったものだけであるため。
+// 組み立ての関数が値を検査しないのは、入る値（サイト id・ロール id・runId・実行名）が、設定のスキーマと vg-run の入力検証（手元では run-input.ts）を通ったものだけであるため。
 // deploymentId の uiKey は vg-run を通らないので、呼び出す側（vg-web）が ^ui-[0-9a-f-]{36}$ で確かめてから渡す
 export type PageRef = Readonly<{ siteId: string; env: Env; role: string; viewport: Viewport; pageKey: string }>;
 export const resultId = (p: PageRef): string => `${p.siteId}_${p.env}_${p.role}_${p.viewport}_${p.pageKey}`;

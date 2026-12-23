@@ -14,7 +14,7 @@ import { bypassMessage, resendBypassPosts } from "@vg/shared/deployments";
 import { decodePng } from "@vg/shared/diff";
 import { IMAGE_MAX_BYTES } from "@vg/shared/manifest";
 import { runKindSchema } from "@vg/shared/capture-input";
-import { loadPlatformConfig, openPlatform, type PlatformConfig } from "@vg/shared/platform";
+import { loadPlatformConfig, openPlatform, type Platform, type PlatformConfig } from "@vg/shared/platform";
 import { taskIdentity } from "@vg/shared/runtime-env";
 import { notifierFromEnv, type Log, type Notifier, type PostMeta } from "@vg/shared/notifier";
 import { deployedSinceBefore } from "@vg/shared/release";
@@ -541,8 +541,8 @@ function platformConfig(): PlatformConfig {
   return config.value;
 }
 
-async function realContext(): Promise<ModeContext & Readonly<{ close: () => Promise<void> }>> {
-  const platform = await openPlatform(platformConfig());
+/** vg-ops のモードの依存。platform を引数で受けるのは、手元の実行役が Cloud Run と Workflows の口を差し替えるため */
+export async function openOps(platform: Platform): Promise<ModeContext & Readonly<{ close: () => Promise<void> }>> {
   const db = platform.db();
   const stores = platform.blobs();
   const loadBundle = onceOnSuccess(() => loadActiveBundle(stores.config));
@@ -563,6 +563,8 @@ async function realContext(): Promise<ModeContext & Readonly<{ close: () => Prom
     close: () => db.terminate(),
   };
 }
+
+const realContext = async () => openOps(await openPlatform(platformConfig()));
 
 // ---- 入口 ----
 
