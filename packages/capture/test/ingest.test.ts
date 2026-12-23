@@ -10,15 +10,14 @@ import {
   type ArtifactImage, type PageRef, type RunKind,
 } from "@vg/shared/models";
 import { finalizeRun } from "@vg/shared/store";
-import type { Bucket } from "@google-cloud/storage";
-import { artifactsBucketApi, ingestWith, readBucketApi, runIngest, type ArtifactsBucket, type IngestDeps } from "../src/ingest.ts";
+import { ingestWith, runIngest, type IngestDeps } from "../src/ingest.ts";
 import { parseRediffArgs, rediff, rediffCommand, type MadeDeps, type RediffArgs } from "../src/rediff.ts";
 import { emulatorTest } from "../../shared/test/emulator.ts";
 
 // ---- 偽物と種 ----
 
 type Stored = { bytes: Buffer; contentType?: string };
-type FakeBucket = ArtifactsBucket & Readonly<{ objects: Map<string, Stored>; reads: Map<string, number>; failOn: Set<string> }>;
+type FakeBucket = IngestDeps["artifacts"] & Readonly<{ objects: Map<string, Stored>; reads: Map<string, number>; failOn: Set<string> }>;
 
 /** read に渡された maxBytes と write の contentType をパスごとに記録する GCS の偽物 */
 function fakeBucket(initial: Readonly<Record<string, Buffer | string>> = {}): FakeBucket {
@@ -449,54 +448,6 @@ emulatorTest("書き直しの書き込みも例外なら、ingest_crashed を出
   assert.ok(h.logs.some((l) => l.event === "ingest_crashed"));
 });
 
-// ---- 本物のアダプタ ----
-
-test("artifactsBucketApi は、contentType を付け、ifGenerationMatch を付けずに保存する", async () => {
-  const saves: { name: string; options: unknown }[] = [];
-  const bucket = {
-    file: (name: string) => ({
-      metadata: {},
-      save: async (_data: Buffer, options: unknown) => void saves.push({ name, options }),
-      getMetadata: async () => [{}] as const,
-      download: async () => [Buffer.alloc(0)] as const,
-    }),
-  };
-  await artifactsBucketApi(bucket).write("public/x/shot.png", new Uint8Array([1, 2]), "image/png");
-  assert.deepEqual(saves, [{ name: "public/x/shot.png", options: { resumable: false, contentType: "image/png" } }]);
-});
-
-/** 本物の @google-cloud/storage の File と同じく、メソッドをプロトタイプに持ち、this を使う偽物 */
-class FakeFile {
-  readonly metadata = {};
-  readonly opened: { name: string; generation?: string | number }[];
-  readonly name: string;
-  readonly generation: string | number | undefined;
-  constructor(name: string, generation: string | number | undefined, opened: { name: string; generation?: string | number }[]) {
-    this.name = name;
-    this.generation = generation;
-    this.opened = opened;
-  }
-  async getMetadata() { return [{ generation: "7", size: "2" }] as const; }
-  async download() { return [Buffer.from(this.generation === "7" ? "ok" : "stale")] as const; }
-  async save() { return undefined; }
-}
-
-test("readBucketApi と artifactsBucketApi の読み取りは、メソッドがプロトタイプにある File でも、大きさを確かめた世代を読む", async () => {
-  for (const api of [readBucketApi, artifactsBucketApi]) {
-    const opened: { name: string; generation?: string | number }[] = [];
-    const bucket = { file: (name: string, options?: { generation?: string | number }) => {
-      opened.push({ name, ...(options?.generation === undefined ? {} : { generation: options.generation }) });
-      return new FakeFile(name, options?.generation, opened);
-    } };
-    const got = await api(bucket).read("a", 10);
-    assert.deepEqual(got, { kind: "found", bytes: Buffer.from("ok") });
-    assert.deepEqual(opened, [{ name: "a" }, { name: "a", generation: "7" }]);
-  }
-});
-
-// 本物の Bucket を渡せることを型で確かめる（ops が main.ts で配線するときの形）
-const _realBuckets = [(b: Bucket) => artifactsBucketApi(b), (b: Bucket) => readBucketApi(b)];
-
 // ---- status: ok の取り込み（毎日の見守り） ----
 
 const solidPng = (width: number, height: number, v = 255): Buffer => encodePng({ width, height, data: new Uint8Array(width * height * 4).fill(v) });
@@ -880,7 +831,7 @@ emulatorTest("results を作る途中でフェンスが外れたら、残りも�
   await seed(db);
   const h = harness(db);
   let writes = 0;
-  const artifacts: ArtifactsBucket = {
+  const artifacts: IngestDeps["artifacts"] = {
     read: h.artifacts.read,
     write: async (path, bytes, contentType) => {
       writes++;
@@ -1147,36 +1098,6 @@ emulatorTest("取り込みの task が shards を書かずに終わったシャ�
   const finalized = await finalizeRun({ db, now: () => new Date("2026-01-02T00:00:00Z") }, RUN, EXEC);
   assert.ok(finalized.kind === "finalized" && finalized.summary.failedShards.includes("s1_prod"));
   assert.ok(finalized.kind === "finalized" && finalized.shardFailed.includes("s1_prod"));
-});
-
-test("artifactsBucketApi の書き込みは、一時的な失敗を待ちを伸ばしながら 3 回まで試し、直らない失敗はやり直さない", async () => {
-  let calls = 0;
-  let failWith: () => unknown = () => new Error("通信の切断");
-  let failures = 2;
-  const bucket = {
-    file: () => ({
-      metadata: {},
-      save: async () => { calls++; if (calls <= failures) throw failWith(); },
-      getMetadata: async () => [{}] as const,
-      download: async () => [Buffer.alloc(0)] as const,
-    }),
-  };
-  const waits: number[] = [];
-  const api = artifactsBucketApi(bucket, async (ms) => void waits.push(ms));
-  await api.write("p", new Uint8Array([1]), "image/png");
-  assert.equal(calls, 3);
-  assert.deepEqual(waits, [1_000, 2_000]);
-
-  calls = 0;
-  failures = 3;
-  failWith = () => Object.assign(new Error("503"), { code: 503 });
-  await assert.rejects(api.write("p", new Uint8Array([1]), "image/png"));
-  assert.equal(calls, 3);
-
-  calls = 0;
-  failWith = () => Object.assign(new Error("403"), { code: 403 });
-  await assert.rejects(api.write("p", new Uint8Array([1]), "image/png"));
-  assert.equal(calls, 1);
 });
 
 emulatorTest("比較元は設定の高さの上限では確かめず、設定を下げる前の背の高い基準画像とも比べて changed にする", async (db) => {

@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { FieldPath, FieldValue, Timestamp, type DocumentReference, type DocumentSnapshot, type Firestore, type Transaction } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
+import type { BlobStore } from "./blob.ts";
 import { captureInputBytes, captureInputSchema, FIXED_TIME, runKindSchema, type CaptureInput } from "./capture-input.ts";
 import { ALL_SITES, ANON_ROLE, canonicalJson, configHash, envSchema, siteSchema, type Env, type SiteConfig, type SitesBundle } from "./config.ts";
 import { MANIFEST_MAX_BYTES, parseManifest, RELEASE_SHA, type ManifestExpect } from "./manifest.ts";
@@ -38,12 +39,6 @@ export type JobsApi = Readonly<{
   /** ジョブの実行を全てのページをたどって返す。ジョブそのものが無いときは job_not_found */
   list(job: string): Promise<Readonly<{ kind: "found"; executions: readonly JobExecution[] } | { kind: "job_not_found" }>>;
   cancel(job: string, execution: string): Promise<void>;
-}>;
-
-export type CaptureBucket = Readonly<{
-  /** 上書きしない作成（ifGenerationMatch: 0）。既にあれば、その中身と generation を返す */
-  createOnce(path: string, bytes: Buffer): Promise<Readonly<{ kind: "created"; generation: string } | { kind: "exists"; generation: string; bytes: Buffer }>>;
-  read(path: string, maxBytes: number): Promise<Readonly<{ kind: "found"; bytes: Buffer } | { kind: "not_found" } | { kind: "too_large" }>>;
 }>;
 
 // ---- 実行名と実行の状態 ----
@@ -223,7 +218,7 @@ export type Deps = Readonly<{
   db: Firestore;
   workflows: WorkflowsApi;
   jobs: JobsApi;
-  capture: CaptureBucket;
+  capture: Pick<BlobStore, "createOnce" | "read">;
   now: () => Date;
   sleep: (ms: number) => Promise<void>;
   warn: (event: string, fields: Readonly<Record<string, unknown>>) => void;
@@ -894,13 +889,13 @@ async function writeCaptureInput(deps: Deps, runId: string, execId: string, site
   };
   // 読む側（撮影ジョブ）と同じスキーマで書く前に確かめ、形の違う config.json を撮影ジョブで初めて拒否させない
   const bytes = captureInputBytes(captureInputSchema.parse(input));
-  const created = await deps.capture.createOnce(captureConfigPath(siteId, runId), bytes);
+  const created = await deps.capture.createOnce(captureConfigPath(siteId, runId), bytes, "application/json");
   if (created.kind === "exists" && !created.bytes.equals(bytes)) {
     throw new Error(`${captureConfigPath(siteId, runId)} が既にあり、run から作った中身と違います`);
   }
   await deps.db.runTransaction(async (tx) => {
     const current = parseDoc(runDocSchema, await tx.get(runRef(deps.db, runId)));
-    if (current?.state === "active") tx.update(runRef(deps.db, runId), new FieldPath("configGenerations", siteId), created.generation);
+    if (current?.state === "active") tx.update(runRef(deps.db, runId), new FieldPath("configGenerations", siteId), created.version);
   });
 }
 
@@ -1340,58 +1335,6 @@ export function cloudRunJobsApi(where: GcpLocation, request: HttpRequest): JobsA
     cancel: async (job, execution) => {
       const res = await request({ url: `${base(job)}/${encodeURIComponent(execution)}:cancel`, method: "POST", data: {} });
       if (res.status !== 200) throw httpError(res.status, res.data, `executions.cancel ${job}/${execution}`);
-    },
-  };
-}
-
-const HTTP_PRECONDITION_FAILED = 412;
-const HTTP_NOT_FOUND = 404;
-const gcsErrorCode = (e: unknown): number | undefined => z.object({ code: z.number() }).safeParse(e).data?.code;
-
-type GcsMetadata = Readonly<{ generation?: string | number | null; size?: string | number | null; contentEncoding?: string | null }>;
-export type GcsFileLike = Readonly<{
-  metadata: GcsMetadata;
-  save(data: Buffer, options: { resumable: boolean; contentType: string; preconditionOpts: { ifGenerationMatch: number } }): Promise<unknown>;
-  getMetadata(): Promise<readonly [GcsMetadata, ...unknown[]]>;
-  download(options: { decompress: boolean }): Promise<readonly [Buffer, ...unknown[]]>;
-}>;
-export type GcsBucketLike = Readonly<{ file(name: string, options?: { generation?: string | number }): GcsFileLike }>;
-
-const generationOf = (m: GcsMetadata, path: string): string => {
-  const g = m.generation;
-  // 世代が取れないまま進むと、撮影ジョブに読めない世代を渡して全シャードが失敗するので、ここで止める
-  if (g === undefined || g === null || g === "") throw new Error(`${path} の generation が取れません`);
-  return String(g);
-};
-
-export function captureBucketApi(bucket: GcsBucketLike): CaptureBucket {
-  return {
-    createOnce: async (path, bytes) => {
-      const file = bucket.file(path);
-      try {
-        await file.save(bytes, { resumable: false, contentType: "application/json", preconditionOpts: { ifGenerationMatch: 0 } });
-        return { kind: "created", generation: generationOf(file.metadata, path) };
-      } catch (e) {
-        if (gcsErrorCode(e) !== HTTP_PRECONDITION_FAILED) throw e;
-        const [metadata] = await file.getMetadata();
-        const generation = generationOf(metadata, path);
-        const [existing] = await bucket.file(path, { generation }).download({ decompress: false });
-        return { kind: "exists", generation, bytes: existing };
-      }
-    },
-    read: async (path, maxBytes) => {
-      try {
-        const [metadata] = await bucket.file(path).getMetadata();
-        const size = Number(metadata.size);
-        // 撮影ジョブは gzip の Content-Encoding を付けて置ける。展開して読むと、小さく置いた中身でメモリが尽きるまで膨らむので、印の付いたものは読まない
-        const encoded = metadata.contentEncoding !== undefined && metadata.contentEncoding !== null && metadata.contentEncoding !== "" && metadata.contentEncoding !== "identity";
-        if (encoded || !Number.isFinite(size) || size > maxBytes) return { kind: "too_large" };
-        const [bytes] = await bucket.file(path, { generation: generationOf(metadata, path) }).download({ decompress: false });
-        return bytes.length > maxBytes ? { kind: "too_large" } : { kind: "found", bytes };
-      } catch (e) {
-        if (gcsErrorCode(e) === HTTP_NOT_FOUND) return { kind: "not_found" };
-        throw e;
-      }
     },
   };
 }

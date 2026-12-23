@@ -4,8 +4,9 @@ import { test } from "node:test";
 import { Timestamp, type DocumentSnapshot, type Firestore, type Transaction } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import {
-  artifactsExistsApi, baselineFilesApi, decide, decideBatch, resendAuditLogs, type ApprovalDeps, type CopyBucketLike, type CopyFileLike, type CopyResult, type Decider,
+  decide, decideBatch, resendAuditLogs, type ApprovalDeps, type Decider,
 } from "../src/approvals.ts";
+import type { BlobCopy } from "../src/blob.ts";
 import { baselineKey, baselineObjectPath, pageKey, type PageRef } from "../src/models.ts";
 import { emulatorTest } from "./emulator.ts";
 import { runSeed } from "./store-fakes.ts";
@@ -32,17 +33,15 @@ function fakeGcs() {
         return artifacts.has(path);
       },
     },
-    files: {
-      copyFromArtifacts: async (src: string, dst: string): Promise<CopyResult> => {
-        copies.push({ src, dst });
-        await hooks.beforeCopy?.(dst);
-        if (!artifacts.has(src)) return { kind: "source_missing" };
-        const existing = baselines.get(dst);
-        if (existing !== undefined) return { kind: "exists", createdAt: existing.createdAt };
-        const created = { generation: String(generation++), createdAt: hooks.createdAt() };
-        baselines.set(dst, created);
-        return { kind: "created", ...created };
-      },
+    copyToBaselines: async (src: string, dst: string): Promise<BlobCopy> => {
+      copies.push({ src, dst });
+      await hooks.beforeCopy?.(dst);
+      if (!artifacts.has(src)) return { kind: "source_missing" };
+      const existing = baselines.get(dst);
+      if (existing !== undefined) return { kind: "exists", createdAt: existing.createdAt };
+      const created = { generation: String(generation++), createdAt: hooks.createdAt() };
+      baselines.set(dst, created);
+      return { kind: "created", version: created.generation, createdAt: created.createdAt };
     },
   };
 }
@@ -53,7 +52,7 @@ function world(db: Firestore, over: Partial<ApprovalDeps> = {}) {
   const gcs = fakeGcs();
   const logs: Logged[] = [];
   const deps: ApprovalDeps = {
-    db, now: () => new Date(), newAuditId: () => randomUUID(), artifacts: gcs.exists, baselines: gcs.files,
+    db, now: () => new Date(), newAuditId: () => randomUUID(), artifacts: gcs.exists, copyToBaselines: gcs.copyToBaselines,
     log: (event, fields) => void logs.push({ event, fields }), ...over,
   };
   return { deps, gcs, logs };
@@ -573,56 +572,6 @@ emulatorTest("decideBatch は入力の順に全件の結果と件数を返し、
   const hundred = await decideBatch(deps, BY, Array.from({ length: 100 }, () => ({ bad: true })));
   assert.equal(hundred.items.length, 100);
   await assert.rejects(decideBatch(deps, BY, Array.from({ length: 101 }, () => ({ bad: true }))));
-});
-
-// ---- GCS のアダプタ ----
-
-type FileCalls = { copies: unknown[] };
-function fakeBucket(objects: Map<string, { generation: number; timeCreated: string }>, calls: FileCalls, copyError?: number): CopyBucketLike {
-  const file = (name: string): CopyFileLike & { name: string } => ({
-    name,
-    copy: async (dest, options) => {
-      const to = String(Reflect.get(Object(dest), "name"));
-      calls.copies.push({ from: name, to, options });
-      if (copyError !== undefined) throw Object.assign(new Error("gcs"), { code: copyError });
-      objects.set(to, { generation: 42, timeCreated: "2026-01-10T00:00:00.000Z" });
-    },
-    getMetadata: async () => {
-      const o = objects.get(name);
-      if (o === undefined) throw Object.assign(new Error("gcs"), { code: 404 });
-      return [o];
-    },
-    exists: async () => [objects.has(name)],
-  });
-  return { file };
-}
-
-test("baselineFilesApi は ifGenerationMatch: 0 で写し、412 は既にある、404 は写し元が無い、成功なら generation と作成時刻を返す", async () => {
-  const calls: FileCalls = { copies: [] };
-  // 写し先の metadata を写し元の偽物からも書けるよう、2 つのバケットで同じ Map を使う
-  const objects = new Map<string, { generation: number; timeCreated: string }>();
-  const api = baselineFilesApi(fakeBucket(objects, calls), fakeBucket(objects, calls));
-  assert.deepEqual(await api.copyFromArtifacts("a.png", "s1/prod/anon/desktop/k/v1.png"), { kind: "created", generation: "42", createdAt: new Date("2026-01-10T00:00:00.000Z") });
-  assert.deepEqual(calls.copies, [{ from: "a.png", to: "s1/prod/anon/desktop/k/v1.png", options: { preconditionOpts: { ifGenerationMatch: 0 } } }]);
-  const existing = new Map([["v2.png", { generation: 1, timeCreated: "2026-01-01T00:00:00.000Z" }]]);
-  assert.deepEqual(await baselineFilesApi(fakeBucket(new Map(), calls, 412), fakeBucket(existing, calls)).copyFromArtifacts("a.png", "v2.png"), { kind: "exists", createdAt: new Date("2026-01-01T00:00:00.000Z") });
-  assert.deepEqual(await baselineFilesApi(fakeBucket(new Map(), calls, 404), fakeBucket(new Map(), calls)).copyFromArtifacts("a.png", "v3.png"), { kind: "source_missing" });
-  await assert.rejects(baselineFilesApi(fakeBucket(new Map([["a.png", { generation: 1, timeCreated: "t" }]]), calls, 404), fakeBucket(new Map(), calls)).copyFromArtifacts("a.png", "v5.png"));
-  await assert.rejects(baselineFilesApi(fakeBucket(new Map(), calls, 503), fakeBucket(new Map(), calls)).copyFromArtifacts("a.png", "v4.png"));
-  // 作成時刻か generation が取れなければ例外（10 分の打ち切りが黙って効かなくならないため）
-  const noTime = new Map<string, { generation: number; timeCreated: string }>();
-  const brokenMeta = fakeBucket(noTime, calls);
-  const badTime: CopyBucketLike = { file: (name) => ({ ...brokenMeta.file(name), getMetadata: async () => [{ generation: 1, timeCreated: "壊れた値" }] }) };
-  await assert.rejects(baselineFilesApi(fakeBucket(noTime, calls), badTime).copyFromArtifacts("a.png", "v6.png"), /作成時刻/);
-  const badGeneration: CopyBucketLike = { file: (name) => ({ ...brokenMeta.file(name), getMetadata: async () => [{ generation: null, timeCreated: "2026-01-10T00:00:00.000Z" }] }) };
-  await assert.rejects(baselineFilesApi(fakeBucket(noTime, calls), badGeneration).copyFromArtifacts("a.png", "v7.png"), /generation/);
-  assert.deepEqual(await baselineFilesApi(fakeBucket(new Map(), calls, 412), fakeBucket(new Map(), calls)).copyFromArtifacts("a.png", "gone.png"), { kind: "exists" });
-});
-
-test("artifactsExistsApi はオブジェクトがあるかを返す", async () => {
-  const api = artifactsExistsApi(fakeBucket(new Map([["x.png", { generation: 1, timeCreated: "t" }]]), { copies: [] }));
-  assert.equal(await api.exists("x.png"), true);
-  assert.equal(await api.exists("y.png"), false);
 });
 
 // ---- 監査ログの出し直し ----

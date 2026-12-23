@@ -5,9 +5,10 @@ import { Storage } from "@google-cloud/storage";
 import { serve } from "@hono/node-server";
 import { Result } from "@praha/byethrow";
 import {
-  artifactsExistsApi, BATCH_MAX, baselineFilesApi, decide, decideBatch, latestDecisions,
+  BATCH_MAX, decide, decideBatch, latestDecisions,
   type ApprovalDeps, type BatchItem, type BatchReport, type Decider, type DecisionError, type DecisionOutcome,
 } from "@vg/shared/approvals";
+import { gcsBlobStores } from "@vg/shared/blob-gcs";
 import { idSchema, VIEWPORTS } from "@vg/shared/config";
 import { normalizeSha } from "@vg/shared/deployments";
 import { deployedSinceBefore } from "@vg/shared/release";
@@ -19,7 +20,7 @@ import { GoogleAuth } from "google-auth-library";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
-  cachedSites, expiresAtOf, firestoreData, gcsBlobs, isCountableResult, loadActiveBundle, loadActiveSites,
+  cachedSites, expiresAtOf, firestoreData, isCountableResult, loadActiveBundle, loadActiveSites,
   type BeforeDocsView, type Blobs, type ResultView, type RunPage, type RunView, type SummaryView, type WebData, type Warn,
 } from "./data.ts";
 import { releasePort, returnSha, type ReleasePort } from "./deploy.ts";
@@ -309,7 +310,7 @@ export function createApp(deps: AppDeps): Hono<Env> {
     if (name === undefined || kind === undefined) return plain(c, 404, "見つかりません");
     let stream: Readable | undefined;
     try {
-      stream = await blobs.open(bucket, name);
+      stream = await blobs[bucket].open(name);
     } catch (e) {
       deps.warn("relay_failed", { severity: "WARNING", bucket, message: e instanceof Error ? e.message : String(e) });
       return plain(c, 502, "読み込めませんでした");
@@ -652,21 +653,20 @@ async function main(): Promise<void> {
   const project = await new GoogleAuth().getProjectId().catch((e: unknown) => fail(`GCP のプロジェクトを決められません: ${e instanceof Error ? e.message : String(e)}`));
   const db = new Firestore({ projectId: project });
   const storage = new Storage({ projectId: project });
-  const configBucket = storage.bucket(`${project}-config`);
-  const sites = cachedSites(() => loadActiveSites(configBucket), jsonLog);
-  const artifacts = storage.bucket(`${project}-artifacts`);
+  const stores = gcsBlobStores((purpose) => storage.bucket(`${project}-${purpose}`));
+  const sites = cachedSites(() => loadActiveSites(stores.config), jsonLog);
   const approvals: ApprovalDeps = {
     db,
     now: () => new Date(),
     newAuditId: randomUUID,
-    artifacts: artifactsExistsApi(artifacts),
-    baselines: baselineFilesApi(artifacts, storage.bucket(`${project}-baselines`)),
+    artifacts: stores.artifacts,
+    copyToBaselines: stores.copyToBaselines,
     log: jsonLog,
   };
   const executions = new ExecutionsClient();
   const app = createApp({
     data: firestoreData(db, sites, jsonLog),
-    blobs: gcsBlobs(storage, project),
+    blobs: stores,
     verify: (token) => verifyIap(token, { audience, keys: keys.value }),
     now: Date.now,
     warn: jsonLog,
@@ -676,7 +676,7 @@ async function main(): Promise<void> {
       db,
       now: () => new Date(),
       newAuditId: randomUUID,
-      notifier: notifierFromEnv(process.env, { log: jsonLog, loadUsers: cachedUsers(() => loadActiveBundle(configBucket).then((b) => b.mattermostUsers)) }),
+      notifier: notifierFromEnv(process.env, { log: jsonLog, loadUsers: cachedUsers(() => loadActiveBundle(stores.config).then((b) => b.mattermostUsers)) }),
       log: jsonLog,
       postCommitTimeoutMs: POST_COMMIT_TIMEOUT_MS,
     }),

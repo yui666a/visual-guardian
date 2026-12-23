@@ -478,8 +478,11 @@ test("固定の IP から出るのは static_egress_sites に書いたサイト�
 test("撮影ジョブは、Terraform が渡す VG_STATIC_EGRESS=1 のときだけ、config.json を読む前に GCS へつながるのを待つ", () => {
   const main = readFileSync(join(import.meta.dirname, "../../packages/capture/src/main.ts"), "utf8");
   assert.match(main, /const egressWait = process\.env\.VG_STATIC_EGRESS === "1" \? waitForEgress : undefined;/);
-  const wait = main.indexOf('await egressWait("https://storage.googleapis.com")');
-  assert.ok(wait >= 0 && wait < main.indexOf("await readGcsConfig("));
+  // ファイル全体で探さないのは、設定の世代を読む処理にも同じ呼び出しがあり、撮影の読み取りの順を確かめたことにならないため
+  const capture = main.slice(main.indexOf("async function capture("));
+  const wait = capture.indexOf('await egressWait("https://storage.googleapis.com")');
+  assert.ok(wait >= 0 && wait < capture.indexOf("await readRequired("));
+  assert.match(capture, /await readRequired\(store, captureConfigPath\(siteId, runId\), CONFIG_MAX_BYTES, generation\)/, "prepare が記録した世代だけを読む");
   assert.match(main, /runCaptureJob\(\{.*\begressWait\b.*\}\)/, "サイトへの待ちも runCaptureJob に渡す");
 });
 

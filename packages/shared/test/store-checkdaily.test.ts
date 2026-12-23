@@ -1,14 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Timestamp, type Firestore } from "@google-cloud/firestore";
-import type { Bucket } from "@google-cloud/storage";
 import type { ExecutionsClient } from "@google-cloud/workflows";
 import { Result } from "@praha/byethrow";
 import type { GoogleAuth } from "google-auth-library";
 import { parseSite, type SiteConfig } from "../src/config.ts";
 import {
-  captureBucketApi, cleanupActiveRuns, cloudRunJobsApi, googleAuthRequest, jstDayStart, missingDailySites, repeatedFailures, resendNotifications,
-  runDocSchema, workflowsApi, type AuthorizedClient, type ExecutionsClientLike, type GcsBucketLike, type HttpRequest,
+  cleanupActiveRuns, cloudRunJobsApi, googleAuthRequest, jstDayStart, missingDailySites, repeatedFailures, resendNotifications,
+  runDocSchema, workflowsApi, type AuthorizedClient, type ExecutionsClientLike, type HttpRequest,
 } from "../src/store.ts";
 import { emulatorTest } from "./emulator.ts";
 import { fakeJobs, fakeWorkflows, running, seedLock, seedRun, testDeps } from "./store-fakes.ts";
@@ -141,8 +140,8 @@ emulatorTest("ページが 0 件のロール（サイトマップの失敗した
 
 test("本物の SDK のクライアントは、差し替え口の型に合う", () => {
   // 合わなければ型検査で落ちる。実行時に確かめることは無い
-  const adapters = [(c: ExecutionsClient): ExecutionsClientLike => c, (a: GoogleAuth): HttpRequest => googleAuthRequest(a), (b: Bucket) => captureBucketApi(b)];
-  assert.equal(adapters.length, 3);
+  const adapters = [(c: ExecutionsClient): ExecutionsClientLike => c, (a: GoogleAuth): HttpRequest => googleAuthRequest(a)];
+  assert.equal(adapters.length, 2);
 });
 
 test("Workflows のアダプタは、状態を文字列で返し、数値の enum も名前に直し、gRPC の NOT_FOUND を not_found にする", async () => {
@@ -188,65 +187,6 @@ test("Cloud Run のアダプタは、404 以外の失敗を例外にする", asy
   await assert.rejects(jobs.list("vg-cap-s1"), /403/);
   await assert.rejects(jobs.get("vg-cap-s1", "a"), /403/);
   await assert.rejects(jobs.cancel("vg-cap-s1", "a"), /403/);
-});
-
-type FakeObject = { bytes: Buffer; generation: number; contentEncoding?: string; size?: number };
-
-function fakeBucket(objects: Map<string, FakeObject>, opts: Readonly<{ generationAfterSave?: boolean }> = {}): GcsBucketLike & { downloads: string[] } {
-  const downloads: string[] = [];
-  const httpError = (code: number) => Object.assign(new Error(`HTTP ${code}`), { code });
-  return {
-    downloads,
-    file: (name, options) => {
-      const metadata: { generation?: number } = {};
-      return {
-        metadata,
-        save: async (data, o) => {
-          if (o.preconditionOpts.ifGenerationMatch === 0 && objects.has(name)) throw httpError(412);
-          objects.set(name, { bytes: data, generation: 7 });
-          if (opts.generationAfterSave !== false) metadata.generation = 7;
-        },
-        getMetadata: async () => {
-          const o = objects.get(name);
-          if (o === undefined) throw httpError(404);
-          return [{ generation: String(o.generation), size: String(o.size ?? o.bytes.length), contentEncoding: o.contentEncoding }];
-        },
-        download: async (o) => {
-          const obj = objects.get(name);
-          if (obj === undefined) throw httpError(404);
-          downloads.push(`${name}@${options?.generation} decompress=${o.decompress}`);
-          return [obj.bytes];
-        },
-      };
-    },
-  };
-}
-
-test("capture バケットのアダプタは、作った世代を返し、既にあれば世代を固定して展開せずに読み戻し、世代が取れなければ例外にする", async () => {
-  const objects = new Map<string, FakeObject>();
-  const bucket = fakeBucket(objects);
-  assert.deepEqual(await captureBucketApi(bucket).createOnce("a.json", Buffer.from("x")), { kind: "created", generation: "7" });
-  const again = await captureBucketApi(bucket).createOnce("a.json", Buffer.from("y"));
-  assert.deepEqual(again, { kind: "exists", generation: "7", bytes: Buffer.from("x") });
-  assert.deepEqual(bucket.downloads, ["a.json@7 decompress=false"]);
-  await assert.rejects(captureBucketApi(fakeBucket(new Map(), { generationAfterSave: false })).createOnce("b.json", Buffer.from("x")), /generation/);
-});
-
-test("capture バケットのアダプタは、無ければ not_found、大きすぎるか Content-Encoding が付いていれば読まずに too_large、読んだ大きさも確かめる", async () => {
-  const objects = new Map<string, FakeObject>([
-    ["ok", { bytes: Buffer.from("abc"), generation: 1 }],
-    ["big", { bytes: Buffer.from("abcdef"), generation: 1 }],
-    ["gzip", { bytes: Buffer.from("a"), generation: 1, contentEncoding: "gzip" }],
-    ["lying", { bytes: Buffer.from("abcdef"), generation: 1, size: 1 }],
-  ]);
-  const bucket = fakeBucket(objects);
-  const api = captureBucketApi(bucket);
-  assert.deepEqual(await api.read("ok", 5), { kind: "found", bytes: Buffer.from("abc") });
-  assert.deepEqual(await api.read("missing", 5), { kind: "not_found" });
-  assert.deepEqual(await api.read("big", 5), { kind: "too_large" });
-  assert.deepEqual(await api.read("gzip", 5), { kind: "too_large" });
-  assert.deepEqual(await api.read("lying", 5), { kind: "too_large" });
-  assert.deepEqual(bucket.downloads, ["ok@1 decompress=false", "lying@1 decompress=false"]);
 });
 
 emulatorTest("読めない run 文書は数えずに警告し、揃っていない側に倒す", async (db) => {

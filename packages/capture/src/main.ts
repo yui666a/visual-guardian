@@ -10,6 +10,8 @@ import { Result } from "@praha/byethrow";
 import { GoogleAuth } from "google-auth-library";
 import type { Browser } from "playwright";
 import { z } from "zod";
+import { readRequired, type BlobPurpose, type BlobStore, type BlobStores } from "@vg/shared/blob";
+import { GCS_PUT_LIMIT_MS, GCS_REQUEST_TIMEOUT_MS, gcsBlobStores } from "@vg/shared/blob-gcs";
 import { envSchema, idSchema, siteSchema, type SitesBundle } from "@vg/shared/config";
 import { resendAuditLogs } from "@vg/shared/approvals";
 import { bypassMessage, resendBypassPosts } from "@vg/shared/deployments";
@@ -18,20 +20,20 @@ import { IMAGE_MAX_BYTES } from "@vg/shared/manifest";
 import { runKindSchema } from "@vg/shared/capture-input";
 import { taskIdentity } from "@vg/shared/runtime-env";
 import { deployedSinceBefore } from "@vg/shared/release";
-import { captureConfigPath, CONFIG_ACTIVE_PATH, configGenerationPath, DEPLOY_LOCK_PATH, shardId, type RejectReason, type RunKind, type RunState } from "@vg/shared/models";
+import { captureConfigPath, CONFIG_ACTIVE_PATH, CONFIG_MAX_BYTES, configGenerationPath, DEPLOY_LOCK_PATH, shardId, type RejectReason, type RunKind, type RunState } from "@vg/shared/models";
 import {
-  GCP_REGION, RUN_WORKFLOW, captureBucketApi, cleanupActiveRuns, cleanupRun, cloudRunJobsApi, finalizeRun, googleAuthRequest, markNotified, missingDailySites, prepareRun, repeatedFailures,
-  readLatestDeployment, resendNotifications, runDocSchema, unlockSites, workflowsApi, type CaptureBucket, type CleanupOutcome, type Deps, type GcsBucketLike, type PrepareRequest, type RunDoc,
+  GCP_REGION, RUN_WORKFLOW, cleanupActiveRuns, cleanupRun, cloudRunJobsApi, finalizeRun, googleAuthRequest, markNotified, missingDailySites, prepareRun, repeatedFailures,
+  readLatestDeployment, resendNotifications, runDocSchema, unlockSites, workflowsApi, type CleanupOutcome, type Deps, type PrepareRequest, type RunDoc,
 } from "@vg/shared/store";
 import { launch } from "./browser.ts";
 import { waitForEgress } from "./egress.ts";
-import { artifactsBucketApi, readBucketApi, runIngest, type ArtifactsGcsBucket, type IngestDeps } from "./ingest.ts";
+import { runIngest, type IngestDeps } from "./ingest.ts";
 import {
   audienceOf, checkUnconfirmedMessage, notifierFromEnv, notifyImages, overdueMessage, rejectedMessage, shardViewSchema, stoppedMessage, summaryMessage, summaryViewSchema,
   versionChangedMessage, webOrigin, type ChangeView, type Log, type Notifier, type ReleaseBeforeView, type RunView, type ShardView,
 } from "./notify.ts";
 import { ID, runCaptureJob, taskDeadline, type JobLog } from "./shoot.ts";
-import { GCS_PUT_LIMIT_MS, GCS_REQUEST_TIMEOUT_MS, gcsSink, localSink, readGcsConfig, type Sink } from "./sink.ts";
+import { blobSink, localSink, type Sink } from "./sink.ts";
 import { fileSource, secretManagerSource, type SecretSource } from "./secrets.ts";
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
@@ -149,7 +151,7 @@ export type ModeContext = Omit<Deps, "warn"> &
     loadBundle: () => Promise<unknown>;
     notifier: Notifier;
     /** 通知に添付する画像（results の images.notify）を読む artifacts バケット */
-    artifacts: Pick<CaptureBucket, "read">;
+    artifacts: Pick<BlobStore, "read">;
     /** 結果画面の origin（VG_WEB_URL）。無ければ集計の投稿にリンクを付けない */
     webOrigin: string | undefined;
     /** VG_IMAGE_DIGEST。prepare が run に記録する */
@@ -540,37 +542,39 @@ export function onceOnSuccess<T>(load: () => Promise<T>): () => Promise<T> {
       throw e;
     }));
 }
-export async function loadActiveBundle(bucket: Readonly<{ file(path: string): { download(): Promise<readonly [Buffer, ...unknown[]]> } }>): Promise<unknown> {
-  const [active] = await bucket.file(CONFIG_ACTIVE_PATH).download();
+export async function loadActiveBundle(config: Pick<BlobStore, "read">): Promise<unknown> {
+  const active = await readRequired(config, CONFIG_ACTIVE_PATH, CONFIG_MAX_BYTES);
   const name = generationNameSchema.parse(active.toString("utf8").trim());
-  const [bytes] = await bucket.file(configGenerationPath(name)).download();
+  const bytes = await readRequired(config, configGenerationPath(name), CONFIG_MAX_BYTES);
   return JSON.parse(bytes.toString("utf8"));
 }
 
-/** vg-ops と vg-ingest が共通に使う GCP のクライアント。バケット名は `<プロジェクト ID>-<用途>`（infra/main.tf） */
+/** バケット名は `<プロジェクト ID>-<用途>`（infra/main.tf） */
+const storesOf = (storage: Storage, project: string): BlobStores => gcsBlobStores((purpose: BlobPurpose) => storage.bucket(`${project}-${purpose}`));
+
+/** vg-ops と vg-ingest が共通に使う GCP のクライアント */
 async function gcpClients() {
   const auth = new GoogleAuth({ scopes: ["https://www.googleapis.com/auth/cloud-platform"] });
   const project = await auth.getProjectId();
-  const storage = new Storage({ projectId: project });
-  return { auth, project, db: new Firestore({ projectId: project }), bucket: (purpose: "capture" | "artifacts" | "baselines" | "config") => storage.bucket(`${project}-${purpose}`) };
+  return { auth, project, db: new Firestore({ projectId: project }), stores: storesOf(new Storage({ projectId: project }), project) };
 }
 
 async function realContext(): Promise<ModeContext & Readonly<{ close: () => Promise<void> }>> {
-  const { auth, project, db, bucket } = await gcpClients();
+  const { auth, project, db, stores } = await gcpClients();
   const where = { project, location: GCP_REGION };
-  const loadBundle = onceOnSuccess(() => loadActiveBundle(bucket("config")));
+  const loadBundle = onceOnSuccess(() => loadActiveBundle(stores.config));
   return {
     db,
     workflows: workflowsApi({ ...where, workflow: RUN_WORKFLOW }, new ExecutionsClient()),
     jobs: cloudRunJobsApi(where, googleAuthRequest(await auth.getClient())),
-    capture: captureBucketApi(bucket("capture")),
+    capture: stores.capture,
     now: () => new Date(),
     sleep: (ms) => sleep(ms),
     log: jsonLog,
     loadBundle,
     notifier: notifierFromEnv(process.env, { log: jsonLog, loadUsers: async () => parseBundle(await loadBundle()).mattermostUsers }),
     // 要求ごとの待ちの上限（撮影ジョブと同じ値）を付けた別の Storage で読むのは、応答の無い読み取りで集計の投稿と check-daily の残りの手順を止めないため
-    artifacts: readBucketApi(new Storage({ projectId: project, timeout: GCS_REQUEST_TIMEOUT_MS, retryOptions: { maxRetries: 3, totalTimeout: GCS_PUT_LIMIT_MS / 1000 } }).bucket(`${project}-artifacts`)),
+    artifacts: storesOf(new Storage({ projectId: project, timeout: GCS_REQUEST_TIMEOUT_MS, retryOptions: { maxRetries: 3, totalTimeout: GCS_PUT_LIMIT_MS / 1000 } }), project).artifacts,
     webOrigin: webOrigin(process.env),
     imageDigest: process.env["VG_IMAGE_DIGEST"] || undefined,
     close: () => db.terminate(),
@@ -591,13 +595,13 @@ export const captureLog: JobLog = (event, fields = {}) => {
   process.stdout.write(`${JSON.stringify({ severity, ...(redact(rest) as object), message: event, event })}\n`);
 };
 
-/** 取り込みの依存。用途とバケットの対応をテストで確かめられるよう、バケットを引数で受ける */
-export const ingestDeps = (db: Firestore, bucket: (purpose: "capture" | "artifacts" | "baselines") => GcsBucketLike & ArtifactsGcsBucket): IngestDeps => ({
+/** 取り込みの依存。欄と用途の対応をテストで確かめられるよう、ストレージを引数で受ける */
+export const ingestDeps = (db: Firestore, stores: BlobStores): IngestDeps => ({
   db,
   sleep: (ms) => sleep(ms),
-  capture: captureBucketApi(bucket("capture")),
-  artifacts: artifactsBucketApi(bucket("artifacts")),
-  baselines: readBucketApi(bucket("baselines")),
+  capture: stores.capture,
+  artifacts: stores.artifacts,
+  baselines: stores.baselines,
   log: jsonLog,
 });
 
@@ -613,9 +617,9 @@ async function ingest(args: readonly string[]): Promise<number> {
     return undefined;
   });
   if (clients === undefined) return 1;
-  const { db, bucket } = clients;
+  const { db, stores } = clients;
   try {
-    return await runIngest(ingestDeps(db, bucket), args, process.env);
+    return await runIngest(ingestDeps(db, stores), args, process.env);
   } finally {
     // 閉じる失敗で終了コードを変えないのは、取り込みの結果（Firestore に書き終えたこと）を Workflows に誤って失敗と見せないため
     await db.terminate().catch((e: unknown) => jsonLog("close_failed", { severity: "WARNING", error: messageOf(e) }));
@@ -671,12 +675,12 @@ async function capture([runId, execId, generation]: string[]): Promise<void> {
       secrets = fileSource(join(dir, "secrets"));
     } else {
       if (egressWait && !(await egressWait("https://storage.googleapis.com"))) captureLog("egress_wait_timeout", { severity: "WARNING", target: "gcs" });
-      // 1 回の要求と再試行の合計に上限を付ける。put の全体の上限は gcsSink が壁時計で当てる
+      // 1 回の要求と再試行の合計に上限を付ける。put の全体の上限は blobSink が壁時計で当てる
       const storage = new Storage({ timeout: GCS_REQUEST_TIMEOUT_MS, retryOptions: { maxRetries: 3, totalTimeout: GCS_PUT_LIMIT_MS / 1000 } });
       const project = await storage.storageTransport.authClient.getProjectId();
-      const bucket = storage.bucket(`${project}-capture`);
-      config = await readGcsConfig(bucket, captureConfigPath(siteId, runId), generation);
-      openSink = (outDir) => gcsSink(bucket, outDir);
+      const store = storesOf(storage, project).capture;
+      config = await readRequired(store, captureConfigPath(siteId, runId), CONFIG_MAX_BYTES, generation);
+      openSink = (outDir) => blobSink(store, outDir, GCS_PUT_LIMIT_MS);
       secrets = secretManagerSource(new SecretManagerServiceClient(), project);
     }
     captureLog("capture_started", { runId, execId, siteId, execution });

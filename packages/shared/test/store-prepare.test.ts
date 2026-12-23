@@ -198,7 +198,7 @@ emulatorTest("prepare は run を作り、ロックを取り、基準画像が�
 
   const stored = capture.objects.get("s1/in/runs/ops-s1-redo/config.json");
   assert.ok(stored !== undefined);
-  assert.equal(run.configGenerations?.["s1"], stored.generation);
+  assert.equal(run.configGenerations?.["s1"], stored.version);
   const input = parseCaptureInput(stored.bytes);
   assert.ok(Result.isSuccess(input));
   assert.deepEqual(input.value.baselineUrls, ["https://s1.example.co.jp/a", "https://s1.example.co.jp/b"]);
@@ -236,7 +236,7 @@ emulatorTest("同じ execId の prepare を 2 つ同時に動かしても、run�
   assert.equal((await db.collection("prepareOutcomes").get()).size, 1);
   assert.deepEqual([...capture.objects.keys()].sort(), ["s1/in/runs/daily-20260101-1/config.json", "s2/in/runs/daily-20260101-1/config.json"]);
   const run = await readRun(db);
-  assert.equal(run.configGenerations?.["s1"], capture.objects.get("s1/in/runs/daily-20260101-1/config.json")?.generation);
+  assert.equal(run.configGenerations?.["s1"], capture.objects.get("s1/in/runs/daily-20260101-1/config.json")?.version);
 });
 
 emulatorTest("同じ execId の 2 つ目の prepare は、あいだに基準画像が足されても、記録した一覧から同じ config.json を作ってその世代を使う", async (db) => {
@@ -248,7 +248,7 @@ emulatorTest("同じ execId の 2 つ目の prepare は、あいだに基準画�
   await db.doc("runs/ops-s1-x").update({ configGenerations: {} });
   assert.equal((await prepareRun(testDeps(db, { capture }), daily({ siteId: "s1", runId: "ops-s1-x" }), bundle, DIGEST)).outcome, "created");
   assert.equal(capture.objects.get("s1/in/runs/ops-s1-x/config.json"), first);
-  assert.equal((await readRun(db, "ops-s1-x")).configGenerations?.["s1"], first?.generation);
+  assert.equal((await readRun(db, "ops-s1-x")).configGenerations?.["s1"], first?.version);
 });
 
 emulatorTest("config.json が既にあって中身が違えば、prepare は例外で終わる", async (db) => {

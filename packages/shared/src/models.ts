@@ -275,6 +275,8 @@ export const artifactRequestsPath = (dataClass: DataClass, runId: string, execId
 
 export const baselineObjectPath = (p: PageRef, version: number): string => `${p.siteId}/${p.env}/${p.role}/${p.viewport}/${p.pageKey}/v${version}.png`;
 export const configGenerationPath = (deployUuid: string): string => `sites/${deployUuid}.json`;
+/** 設定の世代と、撮影ジョブに渡す config.json を読むときの上限 */
+export const CONFIG_MAX_BYTES = 20 * 1024 * 1024;
 export const CONFIG_ACTIVE_PATH = "sites/active";
 
 /** 種類の呼び名。通知（`capture/src/notify.ts`）と結果画面で同じ呼び名を使う */

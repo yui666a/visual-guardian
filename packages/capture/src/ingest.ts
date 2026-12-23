@@ -1,8 +1,8 @@
-import { setTimeout } from "node:timers/promises";
 import { FieldPath, Timestamp, type Firestore } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { siteSchema, viewportSchema, type Env, type SiteConfig, type Viewport } from "@vg/shared/config";
 import { taskIdentity } from "@vg/shared/runtime-env";
+import { readRequired, type BlobStore } from "@vg/shared/blob";
 import { compare, decodePng, drawRegions, encodePng, type DiffResult, type Image, type Region } from "@vg/shared/diff";
 import {
   capList, fitsImageLimits, IMAGE_MAX_BYTES, MANIFEST_MAX_BYTES, pageHasImage, parseManifest, releaseVersion, SHARD_IMAGES_MAX_BYTES, type Manifest, type ManifestExpect, type ManifestPage,
@@ -12,8 +12,8 @@ import {
   type ApprovalScope, type ArtifactImage, type PageRef, type Decision, type ResultDoc, type RunKind, type Shard, type ShardError, type UnconfirmedReason,
 } from "@vg/shared/models";
 import {
-  captureBucketApi, fencedCreateResult, fencedWriteShard, manifestExpect, runDocSchema, shortExecutionName, waitIngestExecution,
-  type CaptureBucket, type GcsBucketLike, type GcsFileLike, type IngestedShard, type IngestFence, type RunDoc,
+  fencedCreateResult, fencedWriteShard, manifestExpect, runDocSchema, shortExecutionName, waitIngestExecution,
+  type IngestedShard, type IngestFence, type RunDoc,
 } from "@vg/shared/store";
 import { z } from "zod";
 
@@ -243,66 +243,18 @@ export function notifyCrop(diff: Image, regions: readonly Region[]): Image | und
 
 // ---- 入口と、Firestore・GCS を読み書きする流れ ----
 
-export type ArtifactsBucket = Pick<CaptureBucket, "read"> & Readonly<{ write(path: string, bytes: Uint8Array, contentType: string): Promise<void> }>;
-
 export type IngestDeps = Readonly<{
   db: Firestore;
   sleep: (ms: number) => Promise<void>;
-  capture: Pick<CaptureBucket, "read">;
-  artifacts: ArtifactsBucket;
-  baselines: Pick<CaptureBucket, "read">;
+  capture: Pick<BlobStore, "read">;
+  /** 上書きを許して書く。書き込みのやり直しで、同じパスに同じ内容を書くため（パスは Workflows の実行 ID を含み、別の run とは重ならない） */
+  artifacts: Pick<BlobStore, "read" | "write">;
+  baselines: Pick<BlobStore, "read">;
   log: (event: string, fields: Readonly<Record<string, unknown>>) => void;
 }>;
 
 export type IngestLimits = Readonly<{ shardImagesMaxBytes: number }>;
 const DEFAULT_LIMITS: IngestLimits = { shardImagesMaxBytes: SHARD_IMAGES_MAX_BYTES };
-
-type WritableFile = Readonly<{ save(data: Buffer, options: { resumable: boolean; contentType: string }): Promise<unknown> }>;
-const WRITE_ATTEMPTS = 3;
-const WRITE_BACKOFF_MS = 1_000;
-const RETRYABLE_STATUS: ReadonlySet<number> = new Set([408, 429, 500, 502, 503, 504]);
-const statusOf = (e: unknown): number | undefined => z.object({ code: z.number() }).safeParse(e).data?.code;
-/** 一時的な失敗（408・429・5xx と、状態コードの無い通信の例外）だけをやり直す */
-const retryable = (e: unknown): boolean => {
-  const code = statusOf(e);
-  return code === undefined || RETRYABLE_STATUS.has(code);
-};
-/** artifacts は上書きを許して書く。書き込みのやり直しで、同じパスに同じ内容を書くため（パスは Workflows の実行 ID を含み、別の run とは重ならない） */
-export type ArtifactsGcsBucket = Readonly<{ file(name: string, options?: { generation?: string | number }): Omit<GcsFileLike, "save"> & WritableFile }>;
-
-/** sleep はテストで待ちを省くための口 */
-export function artifactsBucketApi(bucket: ArtifactsGcsBucket, sleep: (ms: number) => Promise<void> = (ms) => setTimeout(ms)): ArtifactsBucket {
-  // 読み取りは capture と同じ実装を借りる。File を { ...f } で写さないのは、getMetadata・download はクラスのメソッドで写らず、this も外れるため
-  const { read } = captureBucketApi({
-    file: (name, options) => {
-      const f = bucket.file(name, options);
-      return {
-        get metadata() { return f.metadata; },
-        getMetadata: () => f.getMetadata(),
-        download: (o) => f.download(o),
-        save: () => Promise.reject(new Error("artifacts の読み取り口からは書かない")),
-      };
-    },
-  });
-  return {
-    read,
-    write: async (path, bytes, contentType) => {
-      const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      // 前提条件の無い save はクライアントが再試行しないので、ここで数回やり直す（パスは run と実行で一意で、中身は決まっているので上書きしてよい）
-      for (let attempt = 1; ; attempt++) {
-        try {
-          await bucket.file(path).save(data, { resumable: false, contentType });
-          return;
-        } catch (e) {
-          if (attempt >= WRITE_ATTEMPTS || !retryable(e)) throw e;
-          await sleep(WRITE_BACKOFF_MS * 2 ** (attempt - 1));
-        }
-      }
-    },
-  };
-}
-
-export const readBucketApi = (bucket: GcsBucketLike): Pick<CaptureBucket, "read"> => ({ read: captureBucketApi(bucket).read });
 
 /** stack は予想していない例外のときだけ付け、ログにだけ出す */
 export type ShardFailure = Readonly<{ kind: "shard_failed"; error: ShardError; detail: string; stack?: string }>;
@@ -560,11 +512,10 @@ export const decodable = (bytes: Buffer, fits: FitsLimits): boolean => {
   return size !== undefined && fits(size);
 };
 
-async function readRequired(bucket: Pick<CaptureBucket, "read">, path: string, fits: FitsLimits): Promise<Buffer> {
-  const got = await bucket.read(path, IMAGE_MAX_BYTES);
-  if (got.kind !== "found") throw new Error(`${path} を読めません（${got.kind}）`);
-  if (!decodable(got.bytes, fits)) throw new Error(`${path} はデコードしてよい形か大きさではありません`);
-  return got.bytes;
+async function readImage(store: Pick<BlobStore, "read">, path: string, fits: FitsLimits): Promise<Buffer> {
+  const bytes = await readRequired(store, path, IMAGE_MAX_BYTES);
+  if (!decodable(bytes, fits)) throw new Error(`${path} はデコードしてよい形か大きさではありません`);
+  return bytes;
 }
 
 const emptyResultLists = {
@@ -637,7 +588,7 @@ async function ingestShot(deps: IngestDeps, ctx: ShotContext): Promise<Result.Re
         if (shot === undefined) throw new Error(`${id} の画像がありません`);
         const basePath = plan.kind === "compare_baseline" ? baselineObjectPath(ref, plan.baselineVersion) : plan.shot;
         const fits = sourceFits(page.viewport);
-        const base = await readRequired(plan.kind === "compare_baseline" ? deps.baselines : deps.artifacts, basePath, fits);
+        const base = await readImage(plan.kind === "compare_baseline" ? deps.baselines : deps.artifacts, basePath, fits);
         const result = comparePng(base, shot, site.threshold);
         if (!result.changed) {
           status = "unchanged";

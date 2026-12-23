@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 import { Result } from "@praha/byethrow";
 import { browserEnv } from "../src/browser.ts";
 import { Firestore } from "@google-cloud/firestore";
+import { gcsBlobStores } from "@vg/shared/blob-gcs";
+import { FakeBucket } from "../../shared/test/gcs-fake.ts";
 import { captureLog, firstLine, ingestDeps, jsonLog, parseModeArgs } from "../src/main.ts";
 
 const main = fileURLToPath(new URL("../src/main.ts", import.meta.url));
@@ -41,19 +43,12 @@ test("ingest は GCP のクライアントを作った後、取り込みの依�
 });
 
 test("取り込みの依存は、capture・artifacts・baselines をそれぞれの用途のバケットから作る", async () => {
-  const opened: string[] = [];
-  const bucket = (purpose: "capture" | "artifacts" | "baselines") => {
-    const file = (name: string) => {
-      opened.push(`${purpose}:${name}`);
-      return { metadata: {}, getMetadata: async () => [{ generation: "1", size: "1" }] as const, download: async () => [Buffer.from("x")] as const, save: async () => undefined };
-    };
-    return { file };
-  };
-  const deps = ingestDeps(new Firestore({ projectId: "demo-vg-test" }), bucket);
-  await deps.capture.read("c", 10);
-  await deps.artifacts.read("a", 10);
-  await deps.baselines.read("b", 10);
-  assert.deepEqual([...new Set(opened)], ["capture:c", "artifacts:a", "baselines:b"]);
+  const buckets = { capture: new FakeBucket(), artifacts: new FakeBucket(), baselines: new FakeBucket(), config: new FakeBucket() };
+  for (const [purpose, b] of Object.entries(buckets)) b.put("who", purpose);
+  const deps = ingestDeps(new Firestore({ projectId: "demo-vg-test" }), gcsBlobStores((purpose) => buckets[purpose]));
+  for (const purpose of ["capture", "artifacts", "baselines"] as const) assert.deepEqual(await deps[purpose].read("who", 100), { kind: "found", bytes: Buffer.from(purpose) });
+  await deps.artifacts.write("shot", Buffer.from("x"), "image/png");
+  assert.ok(buckets.artifacts.objects.has("shot"));
   await deps.db.terminate();
 });
 

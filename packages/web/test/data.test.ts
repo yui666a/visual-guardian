@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { PassThrough, Readable } from "node:stream";
 import { describe, test } from "node:test";
-import { setImmediate as tick } from "node:timers/promises";
 import { Timestamp, type Firestore } from "@google-cloud/firestore";
+import type { BlobStore } from "@vg/shared/blob";
 import { emulatorTest } from "../../shared/test/emulator.ts";
-import { cachedSites, firestoreData, gcsBlobs, loadActiveBundle, loadActiveSites, streamBlobs, type ConfigBucket, type StorageLike, type Warn } from "../src/data.ts";
+import { cachedSites, firestoreData, loadActiveBundle, loadActiveSites, type Warn } from "../src/data.ts";
 import { approvalDoc, LATER, resultDoc, rid, runDoc, shardDoc, site, siteInput, summaryDoc, T0, T1 } from "./fixtures.ts";
 
 const warnings = () => {
@@ -42,25 +41,22 @@ describe("cachedSites", () => {
 });
 
 describe("loadActiveSites", () => {
-  const bucket = (files: Record<string, string>): ConfigBucket & { read: string[] } => {
-    const read: string[] = [];
+  const bucket = (files: Record<string, string>): Pick<BlobStore, "read"> & { reads: string[] } => {
+    const reads: string[] = [];
     return {
-      read,
-      file: (path) => ({
-        download: async () => {
-          read.push(path);
-          const body = files[path];
-          if (body === undefined) throw new Error(`no ${path}`);
-          return [Buffer.from(body)] as const;
-        },
-      }),
+      reads,
+      read: async (path) => {
+        reads.push(path);
+        const body = files[path];
+        return body === undefined ? { kind: "not_found" } : { kind: "found", bytes: Buffer.from(body) };
+      },
     };
   };
 
   test("sites/active が指す世代のファイルを読み、サイト設定として検証する", async () => {
     const b = bucket({ "sites/active": "g-1\n", "sites/g-1.json": JSON.stringify({ sites: [siteInput], mattermostUsers: {} }) });
     assert.deepEqual(await loadActiveSites(b), [site]);
-    assert.deepEqual(b.read, ["sites/active", "sites/g-1.json"]);
+    assert.deepEqual(b.reads, ["sites/active", "sites/g-1.json"]);
   });
 
   test("loadActiveBundle は、同じ世代のサイト設定と Mattermost の対応表を返す", async () => {
@@ -72,7 +68,7 @@ describe("loadActiveSites", () => {
     for (const name of ["../x", "a/b", "", "a.json"]) {
       const b = bucket({ "sites/active": name });
       await assert.rejects(loadActiveSites(b), Error, name);
-      assert.deepEqual(b.read, ["sites/active"], name);
+      assert.deepEqual(b.reads, ["sites/active"], name);
     }
   });
 
@@ -81,90 +77,6 @@ describe("loadActiveSites", () => {
     await assert.rejects(loadActiveSites(bad));
     const noUsers = bucket({ "sites/active": "g", "sites/g.json": JSON.stringify({ sites: [siteInput] }) });
     await assert.rejects(loadActiveSites(noUsers));
-  });
-});
-
-/** 読まれるまで response も error も出さない、GCS の createReadStream と同じ順のストリーム */
-function lazySource(outcome: Readonly<{ kind: "ok"; body: string } | { kind: "error"; code: number }>) {
-  const state = { requested: false, destroyed: false };
-  const src = new Readable({
-    read() {
-      if (state.requested) return;
-      state.requested = true;
-      setImmediate(() => {
-        if (outcome.kind === "error") {
-          this.destroy(Object.assign(new Error(`status ${outcome.code}`), { code: outcome.code }));
-          return;
-        }
-        this.emit("response", {});
-        this.push(outcome.body);
-      });
-    },
-    destroy(err, cb) {
-      state.destroyed = true;
-      cb(err);
-    },
-  });
-  return { src, state };
-}
-
-const readAll = async (r: Readable) => {
-  let s = "";
-  for await (const chunk of r) s += String(chunk);
-  return s;
-};
-
-describe("streamBlobs", () => {
-  test("読み出しを始めてから response を待ち、本文を流すストリームで解決する", async () => {
-    const { src, state } = lazySource({ kind: "ok", body: "png-bytes" });
-    const opened = streamBlobs(() => src).open("artifacts", "a.png");
-    const out = await opened;
-    assert.ok(state.requested, "要求を送っている");
-    assert.ok(out !== undefined);
-    src.push(null);
-    assert.equal(await readAll(out), "png-bytes");
-  });
-
-  test("オブジェクトが無い（code 404）なら undefined で解決する", async () => {
-    const { src } = lazySource({ kind: "error", code: 404 });
-    assert.equal(await streamBlobs(() => src).open("baselines", "x.png"), undefined);
-  });
-
-  test("404 以外の失敗は reject する", async () => {
-    const { src } = lazySource({ kind: "error", code: 403 });
-    await assert.rejects(streamBlobs(() => src).open("artifacts", "x.png"), /403/);
-  });
-
-  test("解決した後に元のストリームが失敗しても、プロセスは落ちず、返したストリームがエラーで壊れる", async () => {
-    const { src } = lazySource({ kind: "ok", body: "partial" });
-    const out = await streamBlobs(() => src).open("artifacts", "a.png");
-    assert.ok(out instanceof PassThrough);
-    const errored = new Promise<unknown>((resolve) => out.once("error", resolve));
-    src.destroy(new Error("reset"));
-    assert.match(String(await errored), /reset/);
-  });
-
-  test("response を出さずに正常に終わったストリームも、その本文で解決する", async () => {
-    const out = await streamBlobs(() => Readable.from(["x"])).open("artifacts", "a.png");
-    assert.ok(out !== undefined);
-    assert.equal(await readAll(out), "x");
-  });
-
-  test("gcsBlobs は artifacts・baselines を <プロジェクト>-artifacts・-baselines のバケットに対応させる", async () => {
-    const seen: string[] = [];
-    const storage: StorageLike = { bucket: (b) => ({ file: (n) => ({ createReadStream: () => (seen.push(`${b}/${n}`), Readable.from(["x"])) }) }) };
-    const blobs = gcsBlobs(storage, "demo");
-    await blobs.open("artifacts", "public/a.png");
-    await blobs.open("baselines", "corp/prod/anon/desktop/k/v1.png");
-    assert.deepEqual(seen, ["demo-artifacts/public/a.png", "demo-baselines/corp/prod/anon/desktop/k/v1.png"]);
-  });
-
-  test("返したストリームを壊すと、元のストリーム（GCS への要求）も壊れる", async () => {
-    const { src, state } = lazySource({ kind: "ok", body: "x" });
-    const out = await streamBlobs(() => src).open("artifacts", "a.png");
-    out?.destroy();
-    await tick();
-    assert.ok(state.destroyed);
   });
 });
 

@@ -1,5 +1,5 @@
 import { Timestamp, type Firestore } from "@google-cloud/firestore";
-import type { CaptureBucket, Deps, JobExecution, JobsApi, RunDoc, WorkflowExecutionState, WorkflowsApi } from "../src/store.ts";
+import type { Deps, JobExecution, JobsApi, RunDoc, WorkflowExecutionState, WorkflowsApi } from "../src/store.ts";
 import { shortExecutionName } from "../src/store.ts";
 
 export const STARTED_AT = new Date("2026-01-01T00:00:00Z");
@@ -56,17 +56,17 @@ export function fakeWorkflows(states: Readonly<Record<string, WorkflowExecutionS
   };
 }
 
-export function fakeCapture(objects: Readonly<Record<string, string>> = {}): CaptureBucket & { objects: Map<string, { bytes: Buffer; generation: string }> } {
-  const stored = new Map<string, { bytes: Buffer; generation: string }>(Object.entries(objects).map(([path, text]) => [path, { bytes: Buffer.from(text), generation: "1" }]));
-  let generation = 100;
+export function fakeCapture(objects: Readonly<Record<string, string>> = {}): Deps["capture"] & { objects: Map<string, { bytes: Buffer; version: string }> } {
+  const stored = new Map<string, { bytes: Buffer; version: string }>(Object.entries(objects).map(([path, text]) => [path, { bytes: Buffer.from(text), version: "1" }]));
+  let version = 100;
   return {
     objects: stored,
     createOnce: async (path, bytes) => {
       const existing = stored.get(path);
-      if (existing !== undefined) return { kind: "exists", generation: existing.generation, bytes: existing.bytes };
-      const created = { bytes, generation: String(generation++) };
+      if (existing !== undefined) return { kind: "exists", version: existing.version, bytes: existing.bytes };
+      const created = { bytes: Buffer.from(bytes), version: String(version++) };
       stored.set(path, created);
-      return { kind: "created", generation: created.generation };
+      return { kind: "created", version: created.version };
     },
     read: async (path, maxBytes) => {
       const o = stored.get(path);

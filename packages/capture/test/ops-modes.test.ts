@@ -3,7 +3,8 @@ import { test } from "node:test";
 import { Timestamp, type CollectionReference, type Firestore, type WhereFilterOp } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { parseSite, type SiteConfig, type SiteInput, type SitesBundle } from "@vg/shared/config";
-import type { CaptureBucket, JobsApi, WorkflowExecutionState, WorkflowsApi } from "@vg/shared/store";
+import type { BlobStore } from "@vg/shared/blob";
+import type { JobsApi, WorkflowExecutionState, WorkflowsApi } from "@vg/shared/store";
 import { emulatorTest } from "../../shared/test/emulator.ts";
 import { jsonLog, loadActiveBundle, onceOnSuccess, runMode, type ModeArgs, type ModeContext } from "../src/main.ts";
 import { notifierFromEnv, type Notifier } from "../src/notify.ts";
@@ -34,8 +35,8 @@ const jobs = (throwOnList = Infinity): JobsApi => {
     cancel: async () => {},
   };
 };
-const capture: CaptureBucket = {
-  createOnce: async () => ({ kind: "created", generation: "1" }),
+const capture: ModeContext["capture"] = {
+  createOnce: async () => ({ kind: "created", version: "1" }),
   read: async () => ({ kind: "not_found" }),
 };
 
@@ -797,14 +798,12 @@ test("ログは severity（無ければ INFO）と event を一番外に置い�
 });
 
 test("設定の世代は、sites/active の名前（前後の空白を除く）で sites/<名前>.json を読み、英数字と - _ 以外を含む名前は拒む", async () => {
-  const bucket = (active: string) => ({
-    file: (path: string) => ({
-      download: async (): Promise<readonly [Buffer]> => {
-        if (path === "sites/active") return [Buffer.from(active)];
-        if (path === "sites/gen-1.json") return [Buffer.from(JSON.stringify({ sites: [], mattermostUsers: {} }))];
-        throw new Error(`知らないパス: ${path}`);
-      },
-    }),
+  const bucket = (active: string): Pick<BlobStore, "read"> => ({
+    read: async (path) => {
+      if (path === "sites/active") return { kind: "found", bytes: Buffer.from(active) };
+      if (path === "sites/gen-1.json") return { kind: "found", bytes: Buffer.from(JSON.stringify({ sites: [], mattermostUsers: {} })) };
+      throw new Error(`知らないパス: ${path}`);
+    },
   });
   assert.deepEqual(await loadActiveBundle(bucket("gen-1\n")), { sites: [], mattermostUsers: {} });
   for (const name of ["../x", "..", "a/b"]) await assert.rejects(loadActiveBundle(bucket(name)), name);
