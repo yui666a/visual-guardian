@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { Timestamp, type Firestore } from "@google-cloud/firestore";
 import { bypassMessage, normalizeSha, resendBypassPosts, type BypassToResend } from "../src/deployments.ts";
+import { plainText } from "../src/mattermost.ts";
 import { emulatorTest } from "./emulator.ts";
 
 const SHA = "0123456789abcdef0123456789abcdef01234567";
@@ -18,7 +19,8 @@ describe("normalizeSha", () => {
 
 describe("bypassMessage", () => {
   test("サイト名・SHA・理由を 1 行で出し、理由とサイト名のメンション・コードの書式・改行を効かせない", () => {
-    assert.equal(bypassMessage("業務@all", SHA, "障害の修正\n@here `x`"), `判定を見ずに本番に出しました：業務＠all ${SHA}（理由: 障害の修正 ＠here ｀x｀）`);
+    assert.equal(bypassMessage(plainText, "業務@all", SHA, "障害の修正\n@here `x`"), `判定を見ずに本番に出しました：業務＠all ${SHA}（理由: 障害の修正 ＠here ｀x｀）`);
+    assert.equal(bypassMessage((s) => `<${s}>`, "業務", SHA, "理由"), `判定を見ずに本番に出しました：<業務> ${SHA}（理由: <理由>）`);
   });
 });
 

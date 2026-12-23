@@ -4,7 +4,8 @@ import { describe, test } from "node:test";
 import { DocumentReference, Timestamp, type Firestore, type Transaction } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import type { Decider } from "@vg/shared/approvals";
-import type { Notifier } from "@vg/shared/mattermost";
+import { plainText } from "@vg/shared/mattermost";
+import { notifierFromEnv, type Notifier, type PostMeta } from "@vg/shared/notifier";
 import { emulatorTest } from "../../shared/test/emulator.ts";
 import {
   invalidatedBefores, parseDeploymentForm, readReleaseDocs, recordDeployment, releasePort, releaseView, returnSha, defaultSha,
@@ -23,25 +24,30 @@ const ts = (ms: number) => Timestamp.fromMillis(ms);
 // ---- 偽物と種 ----
 
 type Post = Readonly<{ to: string; message: string }>;
-type World = { deps: DeployDeps; posts: Post[]; logs: { event: string; fields: Readonly<Record<string, unknown>> }[] };
+type World = { deps: DeployDeps; posts: Post[]; metas: PostMeta[]; logs: { event: string; fields: Readonly<Record<string, unknown>> }[] };
 
-function world(db: Firestore, over: Partial<DeployDeps> & Readonly<{ failChannel?: boolean; failTo?: boolean; hangTo?: boolean }> = {}): World {
+function world(db: Firestore, over: Partial<DeployDeps> & Readonly<{ escape?: Notifier["escape"]; failChannel?: boolean; failTo?: boolean; hangTo?: boolean }> = {}): World {
   const posts: Post[] = [];
+  const metas: PostMeta[] = [];
   const logs: World["logs"] = [];
-  const { failChannel, failTo, hangTo, ...rest } = over;
+  const { escape = plainText, failChannel, failTo, hangTo, ...rest } = over;
   const notifier: Notifier = {
-    postChannel: async (message) => {
+    escape,
+    postChannel: async (message, meta) => {
       if (failChannel === true) throw new Error("Mattermost が 503 を返しました");
+      metas.push(meta);
       posts.push({ to: "channel", message });
     },
-    postTo: async (to, message) => {
+    postTo: async (to, message, meta) => {
       if (hangTo === true) await new Promise(() => {});
       if (failTo === true) throw new Error("Mattermost が 503 を返しました");
+      metas.push(meta);
       posts.push({ to, message });
     },
   };
   return {
     posts,
+    metas,
     logs,
     deps: { db, now: () => new Date(), newAuditId: randomUUID, notifier, log: (event, fields) => void logs.push({ event, fields }), postCommitTimeoutMs: 10_000, ...rest },
   };
@@ -369,6 +375,7 @@ emulatorTest("判定が未完了で理由があれば迂回として記録し、
   const doc = await db.doc(`deployments/${id}`).get();
   assert.deepEqual([doc.get("bypassReason"), doc.get("notifyPending"), doc.get("auditPending")], ["障害の修正", false, false]);
   assert.ok(w.posts.some((p) => p.to === "channel" && p.message === `判定を見ずに本番に出しました：業務システム ${C}（理由: 障害の修正）`));
+  assert.deepEqual(w.metas.filter((m) => m.deploymentId === id), [{ event: "deploy_recorded", deploymentId: id }, { event: "bypass", deploymentId: id }]);
   const line = w.logs.find((l) => l.event === "deployment" && l.fields["deploymentId"] === id);
   assert.equal(line?.fields["bypassReason"], "障害の修正");
   assert.equal(line?.fields["recordedAt"], (doc.get("recordedAt") as Timestamp).toDate().toISOString());
@@ -385,6 +392,18 @@ emulatorTest("判定が完了しているときに書いた理由は記録も投
   const doc = await db.doc(`deployments/${await guardOf(db)}`).get();
   assert.deepEqual([doc.get("bypassReason"), doc.get("notifyPending")], [undefined, false]);
   assert.equal(w.posts.some((p) => p.to === "channel"), false);
+});
+
+emulatorTest("記録の後の投稿の、サイト名と迂回の理由には、通知先のエスケープを当てる", async (db) => {
+  const w = world(db, { escape: (s) => `<${s}>` });
+  const first = await initial(w);
+  await seedAfter(db, "after-c", { visual: ["r1"] });
+  await record(w, form({ expectedDeploymentId: first, bypassReason: "障害の修正" }));
+  assert.deepEqual(w.posts.map((p) => p.message), [
+    `<業務システム>の導入時の記録を作りました（${P}）。次のリリース前チェックは『デプロイ前を撮る』から`,
+    `<業務システム>の本番デプロイを記録しました（${C}）。次のリリース前チェックは『デプロイ前を撮る』から`,
+    `判定を見ずに本番に出しました：<業務システム> ${C}（理由: <障害の修正>）`,
+  ]);
 });
 
 emulatorTest("記録の後、本人あてに「次のリリース前チェックは『デプロイ前を撮る』から」を送る", async (db) => {
@@ -519,6 +538,24 @@ emulatorTest("迂回の投稿に失敗しても記録は成功し、notifyPendin
   assert.deepEqual(posts, ["bypass", "deploy_recorded"]);
 });
 
+emulatorTest("使えなくなった「前」の人への投稿の失敗のログは、post・deploymentId・error だけを持つ", async (db) => {
+  const first = await initial(world(db));
+  await seedAfter(db, "after-c");
+  await seedBefore(db, "before-ok");
+  const failing = world(db, { failTo: true });
+  assert.equal(await record(failing, form({ expectedDeploymentId: first })), "recorded");
+  const log = failing.logs.find((l) => l.event === "mattermost_post_failed" && l.fields["post"] === "before_invalidated");
+  assert.deepEqual(log?.fields, { severity: "ERROR", post: "before_invalidated", deploymentId: await guardOf(db), error: "Mattermost が 503 を返しました" });
+});
+
+emulatorTest("通知の環境変数に不備があっても、記録は成功し、投稿の失敗だけがログに出る", async (db) => {
+  const w = world(db, { notifier: notifierFromEnv({}, { log: () => {}, loadUsers: async () => ({}) }) });
+  assert.equal(await record(w, form({ sha: P })), "recorded_initial");
+  assert.deepEqual(w.logs.filter((l) => l.event === "mattermost_post_failed").map((l) => l.fields), [
+    { severity: "ERROR", post: "deploy_recorded", deploymentId: await guardOf(db), error: "Mattermost の環境変数がありません: VG_MATTERMOST_URL、VG_MATTERMOST_CHANNEL_ID、VG_MATTERMOST_TOKEN" },
+  ]);
+});
+
 emulatorTest("コミットの後の処理が上限の時間を超えたら、打ち切って成功を返し post_commit_timeout を出す", async (db) => {
   const w = world(db, { hangTo: true, postCommitTimeoutMs: 50 });
   assert.equal(await record(w, form({ sha: P })), "recorded_initial");
@@ -615,6 +652,7 @@ emulatorTest("記録で使えなくなった期限内の「前」を撮った人
   assert.equal(await record(w, form({ expectedDeploymentId: first })), "recorded");
   const dms = w.posts.filter((p) => p.to === "other@example.com").map((p) => p.message);
   assert.deepEqual(dms, [`業務システムのリリース前チェックの『前』（run: before-ok）は使えなくなりました（本番に別の版が出ました）。本番に出た版を含む版に戻してから『デプロイ前を撮る』から`]);
+  assert.deepEqual(w.metas.find((m) => m.event === "before_invalidated"), { event: "before_invalidated", runId: "before-ok", deploymentId: await guardOf(db) });
   assert.equal(w.posts.some((p) => p.to === "ops:DEV@example.com"), false);
   assert.ok(w.logs.some((l) => l.event === "before_unreadable" && l.fields["runId"] === "before-broken"));
 });
