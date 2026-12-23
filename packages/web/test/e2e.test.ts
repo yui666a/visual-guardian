@@ -878,9 +878,11 @@ emulatorTest("低い画面で帯と結果の文が高くても、画像の領域
     await page.goto(lUrl(base, L.attention, "?done=stale_baseline"));
     await scriptRan(page);
     assert.ok((await rect(page, ".stage")).height >= 320, `画像の領域の高さ ${(await rect(page, ".stage")).height}`);
-    assert.equal((await rect(page, ".bar")).top >= 0, true);
     await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
     assert.ok((await rect(page, ".side")).bottom <= 500 + 1, "横の欄の下端がスクロールで画面に入る");
+    assert.ok((await rect(page, ".stage")).bottom <= 500 + 1, "画像の領域の下端も入る");
+    await page.evaluate(() => scrollTo(0, 0));
+    assert.ok((await rect(page, ".bar")).top >= 0, "上へ戻せば帯に届く");
   });
 });
 
@@ -893,7 +895,8 @@ emulatorTest("スマホの幅では最初の画面に画像が見え、横の欄
     assert.ok((await rect(page, ".side")).top >= (await rect(page, ".stage")).bottom, "横の欄は画像の下");
     assert.equal(await page.locator("#effect-side").innerText(), "承認すると、この画像を基準の画像にします（戻せません）");
     for (const sel of [".bar-decide button", ".side-decide button", ".views-switch label", "details.side > summary"]) {
-      assert.ok((await rect(page, sel)).height >= 44, `${sel} の高さ`);
+      const heights = await page.locator(sel).evaluateAll((els) => els.map((e) => e.getBoundingClientRect().height));
+      assert.ok(heights.length > 0 && heights.every((h) => h >= 44), `${sel} の高さ ${heights.join("・")}`);
     }
     await visualForm(page).getByRole("button", { name: "承認する" }).scrollIntoViewIfNeeded();
     assert.equal(await visualForm(page).getByRole("button", { name: "承認する" }).isVisible(), true);
@@ -1000,14 +1003,29 @@ emulatorTest("横の欄を閉じた記憶は、閉じても判断に要るもの
     await scriptRan(page);
     assert.equal(await visualForm(page).getByRole("textbox").inputValue(), "戻した書きかけ");
     assert.equal(await sideOpen(page), true);
+    // 記録できたか分からないときの文は判断の記録を確かめるよう求めるので、書きかけが無くても開く。「記録しました」なら閉じた記憶を当てる
+    await page.evaluate(() => sessionStorage.removeItem("vg-drafts"));
+    await page.goto(lUrl(base, L.short, "?done=unknown"));
+    await scriptRan(page);
+    assert.equal(await sideOpen(page), true);
+    await page.goto(lUrl(base, L.short, "?done=recorded"));
+    await scriptRan(page);
+    assert.equal(await sideOpen(page), false);
   });
 });
 
-emulatorTest("横の欄を閉じたまま帯のボタンで送ると、書いてあったコメントも記録される。bfcache から戻った画面では帯のボタンを押せる", async (db) => {
+emulatorTest("横の欄を閉じたまま帯のボタンで送ると、書いてあったコメントも記録される。無効のまま開き直した画面と bfcache から戻った画面では帯のボタンを押せる", async (db) => {
   await withWeb(db, async (base, browser) => {
     const page = await (await signedIn(browser)).newPage();
-    await page.goto(`${base}/runs/${A_RUN}/results/${idOf(CHANGED_URL)}`);
     const barButtons = () => page.locator('button[form="f-visual"]').evaluateAll((els) => els.map((b) => (b as HTMLButtonElement).disabled));
+    // Firefox は再読み込みの後もスクリプトで変えた無効の状態を引き継ぐ。無効のまま届いた HTML で、読み込み時に有効へ戻すことを確かめる
+    await page.route("**/results/*", async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ response, body: (await response.text()).replaceAll('<button type="submit" form="f-visual"', '<button type="submit" form="f-visual" disabled') });
+    }, { times: 1 });
+    await page.goto(`${base}/runs/${A_RUN}/results/${idOf(CHANGED_URL)}`);
+    await page.locator(".views-switch label", { hasText: "スライダー" }).waitFor();
+    assert.deepEqual(await barButtons(), [false, false], "読み込み時");
     // Chromium の Playwright は bfcache を使わないので、戻ったときのイベントを合成する
     await page.evaluate(() => {
       for (const b of document.querySelectorAll('button[form="f-visual"]')) (b as HTMLButtonElement).disabled = true;

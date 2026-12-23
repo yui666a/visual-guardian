@@ -88,11 +88,12 @@ ul.results li, ul.decisions li { margin-bottom: 0.5rem; }
   .bar-row { display: contents; }
   .pager { grid-row: 1; grid-column: 1 / 3; }
   .bar-decide { grid-row: 1; grid-column: 3; display: flex; flex-direction: column; align-items: flex-end; }
-  .bar-decide .note { font-size: 0.8rem; }
+  .bar-decide .note { font-size: 0.8rem; max-width: 22rem; text-align: right; }
   .bar-status { grid-row: 2; grid-column: 1; max-width: 24rem; }
   .bar h1 { white-space: nowrap; }
   .bar-page { grid-row: 2; grid-column: 2; }
-  .bar-url { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+  .bar-url:has(a) { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+  .bar-url a:focus-visible { outline-offset: -2px; }
   .views-switch { grid-row: 2; grid-column: 3; justify-self: end; flex-wrap: nowrap; }
   .review > [data-notice] { grid-row: 2; grid-column: 1 / -1; margin: 0.25rem 1rem; }
   .stage { grid-row: 3; grid-column: 1; min-height: 0; overflow: auto; margin: 0; padding: 0 0.5rem; }
@@ -258,8 +259,9 @@ if (side instanceof HTMLDetailsElement) {
   // toggle でなく summary の click で覚えるのは、下で閉じたときや、開いて出した結果を通っただけで、利用者の選択を上書きしないため。
   // click の時点の open は切り替わる前の値
   side.querySelector(":scope > summary")?.addEventListener("click", () => store.set(SIDE, side.open ? "closed" : "open"));
-  // 戻した書きかけがあるときに閉じないのは、見えないコメントを帯のボタンで気づかずに送らせないため
-  if (store.get(SIDE) === "closed" && side.hasAttribute("data-restore") && forms.every((f) => (fieldOf(f, "comment")?.value ?? "") === "")) side.open = false;
+  // 戻した書きかけがあるときに閉じないのは、見えないコメントを帯のボタンで気づかずに送らせないため。
+  // 記録できなかったことを伝える文が出ているときも閉じないのは、その文が確かめるよう求める判断の記録が横の欄にあるため
+  if (store.get(SIDE) === "closed" && (done === null || done === "recorded") && side.hasAttribute("data-restore") && forms.every((f) => (fieldOf(f, "comment")?.value ?? "") === "")) side.open = false;
 }
 
 // 前後の結果への移動は go の 1 か所で扱う。送信中に移ると、送った判断の結果（古くなった・期限切れの文）が出ないまま遷移で打ち切られる

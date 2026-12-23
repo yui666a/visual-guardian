@@ -766,6 +766,7 @@ describe("比較の画面の上部と前後の移動", () => {
     const baselined = bar(await compare(id, rows, { approvals: [approval({ resultId: id, baselineVersionTo: 2 })], summary: needs }));
     assert.match(baselined, /<span class="badge">承認済み（/);
     assert.doesNotMatch(baselined, /bar-decide|<button|期限切れ/);
+    assert.doesNotMatch(bar(await compare(id, rows, { approvals: [approval({ resultId: id, baselineVersionTo: 2 })], summary: { ...needs, imagesExpireAt: {} } })), /期限切れ/, "基準にした後は、期限が過ぎても基準にしたことだけを出す");
     for (const [name, imagesExpireAt] of [["期限の後", { corp: T1, biz: T1 }], ["期限の無いサイト", {}]] as const) {
       const expired = bar(await compare(id, rows, { summary: { ...needs, imagesExpireAt } }));
       assert.match(expired, /<span class="badge warn">期限切れ<\/span>/, name);
