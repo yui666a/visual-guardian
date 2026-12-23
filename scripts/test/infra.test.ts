@@ -528,6 +528,11 @@ test("NAT は出口のサブネットだけを、手で割り当てた 1 つの 
   assert.match(nat, /source_subnetwork_ip_ranges_to_nat\s*=\s*"LIST_OF_SUBNETWORKS"/);
   assert.deepEqual([...nat.matchAll(/subnetwork \{\s*name\s*=\s*(\S+)/g)].map((m) => m[1]), ["google_compute_subnetwork.egress[0].id"]);
   assert.match(nat, /filter\s*=\s*"ERRORS_ONLY"/);
+  assert.match(nat, /enable_dynamic_port_allocation\s*=\s*true/);
+  assert.match(nat, /enable_endpoint_independent_mapping\s*=\s*false/);
+  assert.match(nat, /min_ports_per_vm\s*=\s*1024$/m);
+  assert.match(nat, /max_ports_per_vm\s*=\s*65536$/m);
+  assert.match(nat, /tcp_time_wait_timeout_sec\s*=\s*30$/m);
   assert.match(block(egress, 'resource "google_compute_address" "egress"'), /prevent_destroy\s*=\s*true/);
   assert.match(block(egress, 'output "static_egress_ip"'), /value\s*=\s*one\(google_compute_address\.egress\[\*\]\.address\)/);
 });

@@ -926,7 +926,7 @@ plan にマッピングの置き換え（`-/+`）・削除・作成が出たら:
 つながらないとき:
 
 - 対象のサイトの撮影ジョブのログに `egress_wait_timeout` が出ていれば、起動から 2 分待っても外へつながっていません。`target` が `gcs` なら、サブネットの限定公開の Google アクセスを、`site` なら、NAT か、サイトの側の拒否を疑います
-- NAT のポート不足などで落ちた通信は、NAT のエラーのログに出ます
+- NAT のポート不足などで落ちた通信は、NAT のエラーのログに出ます。ポートは動的に割り当て（1,024〜65,536）、TIME_WAIT は 30 秒にしてあります。それでも出るなら、撮影の並列数を疑います
 
   ```sh
   gcloud logging read 'resource.type="nat_gateway"' --project=vg-example-123456 --freshness=1d --limit=20 $I
