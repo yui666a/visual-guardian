@@ -606,7 +606,7 @@ function assertDecider(by: Decider): void {
   if (by.sub === "" || by.email === "") throw new Error("判断した人（sub とメール）がありません");
 }
 
-/** 判定 → 画像の確かめ → 基準画像のファイルの写し → トランザクションで立て直して記録 → 監査ログ。入力は信頼境界の外の値、by は web が確かめた利用者（本番では IAP で検証した値） */
+/** 判定 → 画像の確かめ → 基準画像のファイルの写し → トランザクションで立て直して記録 → 監査ログ。入力は信頼境界の外の値、by は web が確かめた利用者（本番では IAP で検証した値、手元では sub が local: の接頭辞の値） */
 export async function decide(deps: ApprovalDeps, by: Decider, raw: unknown): Result.ResultAsync<DecisionOutcome, DecisionError> {
   assertDecider(by);
   const parsed = decisionInputSchema.safeParse(raw);
