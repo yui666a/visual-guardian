@@ -108,7 +108,7 @@ body:has(.review) main { max-width: none; padding: 0; }
   .stage > p { margin: 0.5rem; }
   .side { grid-row: 3; grid-column: 2; min-height: 0; overflow: auto; box-sizing: border-box; width: 22rem; margin: 0; padding: 0 1rem 1rem; border-top: 0; border-left: 1px solid #d0d7de; }
   .side:not([open]) { width: 3rem; padding: 0; }
-  .side:not([open]) > summary { writing-mode: vertical-rl; width: 3rem; padding: 0.75rem 0; }
+  .side:not([open]) > summary { writing-mode: vertical-rl; width: 100%; padding: 0.75rem 0; }
   .side-decide { display: none; }
 }
 `;

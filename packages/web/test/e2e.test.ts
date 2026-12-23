@@ -874,6 +874,7 @@ emulatorTest("PC の幅では 1 画面に収め、注意あり付きで URL の�
     assert.equal(await checkedView(pc), "side");
     await pc.locator("details.side > summary").click();
     assert.ok((await rect(pc, ".side")).width <= 64, "閉じた横の欄の幅");
+    assert.equal(await pc.locator(".side").evaluate((e) => e.scrollWidth <= e.clientWidth), true, "閉じた横の欄は横にスクロールしない");
     assert.ok((await rect(pc, ".f-before")).width >= 451, `並べた 1 列の幅 ${(await rect(pc, ".f-before")).width}`);
   });
 });
@@ -1020,6 +1021,11 @@ emulatorTest("横の欄を閉じた記憶は、閉じても判断に要るもの
     // 送った後に戻した書きかけがあれば、閉じた記憶があっても開く
     await page.evaluate(([run, id]) => sessionStorage.setItem("vg-drafts", JSON.stringify({ [`/runs/${run}/decisions|visual|${id}`]: "戻した書きかけ" })), [L_RUN, L.short] as const);
     await page.goto(lUrl(base, L.short, "?done=stale_latest"));
+    await scriptRan(page);
+    assert.equal(await visualForm(page).getByRole("textbox").inputValue(), "戻した書きかけ");
+    assert.equal(await sideOpen(page), true);
+    // 「記録しました」の画面でも、戻した書きかけが残っていれば開く（送ったフォームの印が無く、書きかけを消せなかったとき）
+    await page.goto(lUrl(base, L.short, "?done=recorded"));
     await scriptRan(page);
     assert.equal(await visualForm(page).getByRole("textbox").inputValue(), "戻した書きかけ");
     assert.equal(await sideOpen(page), true);

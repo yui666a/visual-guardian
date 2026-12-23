@@ -790,7 +790,7 @@ describe("比較の画面の帯・横の欄と前後の移動", () => {
     const r = rows.find((x) => x.id === id)!;
     const beforeExpired = await render(resultPage({ page: page({ run: { siteIds: ["corp", "biz"], shards: ["corp_prod", "biz_prod"] }, summary: only, shards: { corp_prod: shardDoc(), biz_prod: shardDoc() } }), id, result: r.result, images: { after: { bucket: "artifacts", path: "a.png" } }, beforeExpired: true, approvals: [], sites: [site, biz], results: rows, now: T1.toMillis() }));
     assert.equal(restore(beforeExpired), false, "「前」が期限切れ");
-    assert.match(beforeExpired, /「前」の画像は保存期間が過ぎています/);
+    assert.match(beforeExpired, /<div class="stage"[^>]*>\s*<p class="note">「前」の画像は保存期間が過ぎています<\/p><figure class="f-after">/, "「前」が無い理由は、画像の領域の先頭に出す");
   });
 
   test("URL には読める URL の全文を title で添える（1 画面に収める配置では 2 行で切るため）", async () => {

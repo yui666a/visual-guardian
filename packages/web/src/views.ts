@@ -692,13 +692,13 @@ export function resultPage(input: Readonly<{
   const viewSwitch = options.length === 0 ? "" : html`<fieldset class="views-switch"><legend>画像の表示</legend>
 ${options.map((o) => html`<label${o.js ? html` data-js hidden` : ""}><input type="radio" name="view" value="${o.value}"${o.value === shown[0]?.key ? html` checked` : ""}>${o.text}</label>`)}
 </fieldset>`;
-  const stage = noImages ?? html`${shown.map((v) => figure(`f-${v.key}`, v.label, v.url))}
+  // 「前」が無い理由は、無い画像のある場所（画像の領域）に出す。横の欄の末尾では、理由を知らないまま帯のボタンで判断できてしまう
+  const stage = noImages ?? html`${input.beforeExpired === true ? html`<p class="note">「前」の画像は保存期間が過ぎています</p>` : ""}${shown.map((v) => figure(`f-${v.key}`, v.label, v.url))}
 ${both
   ? html`<div class="f-slider" data-slider><div class="slider-head"><p class="slider-ends">境目より左が「前」、右が「後」</p><input type="range" min="0" max="100" value="50" aria-label="「前」と「後」の境目"></div>
 <div class="slider-frame"><img src="${after}" alt="後"><img class="slider-top" src="${before}" alt="前"></div></div>`
   : ""}`;
-  const imageNotes = noImages !== undefined ? "" : html`${input.beforeExpired === true ? html`<p class="note">「前」の画像は保存期間が過ぎています</p>` : ""}
-<p class="note">画像の保存期限：${when(expiresAt)}</p>`;
+  const imageNotes = noImages !== undefined ? "" : html`<p class="note">画像の保存期限：${when(expiresAt)}</p>`;
 
   const lists = html`
 ${r.errors.httpStatus === undefined ? "" : html`<p>ページのステータス：${r.errors.httpStatus}</p>`}
