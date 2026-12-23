@@ -127,6 +127,8 @@ setTimeout(() => {}, 60_000);`;
     const argument = JSON.stringify({ kind: "daily", note: `a b "c" 'd' $(touch ${join(dir, "pwned")}) ; echo x` });
     await withEnv({ VG_TEST_OUT: out }, async () => {
       const execId = await localRunStarter({ exec: process.execPath, script })(argument);
+      const childPid = Number(/^local-(\d+)-/.exec(execId)?.[1]);
+      t.after(() => { try { process.kill(childPid, "SIGKILL"); } catch { /* 既に終わっている */ } });
       let text: string | undefined;
       for (let i = 0; i < 100 && text === undefined; i++) {
         try { text = readFileSync(out, "utf8"); } catch { await sleep(50); }
@@ -136,7 +138,6 @@ setTimeout(() => {}, 60_000);`;
       assert.deepEqual(got.argv, [argument]);
       assert.match(got.suffix, /^[0-9a-f]{12}$/);
       assert.equal(execId, `local-${got.pid}-${got.suffix}`);
-      t.after(() => { try { process.kill(got.pid, "SIGKILL"); } catch { /* 既に終わっている */ } });
       assert.deepEqual(localExecutionAlive(execId), { kind: "state", state: "ACTIVE" });
       // 終わった子がゾンビで残ると、画面が終わった実行を動作中とみなし続ける
       process.kill(got.pid, "SIGKILL");

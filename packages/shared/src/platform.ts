@@ -102,7 +102,7 @@ export const LOCAL_EXEC_SUFFIX = /^[0-9a-f]{12}$/;
 export const newLocalExecSuffix = (): string => randomBytes(6).toString("hex");
 export const localExecId = (pid: number, suffix: string): string => `local-${pid}-${suffix}`;
 
-export const isAlive = (pid: number): boolean => {
+const isAlive = (pid: number): boolean => {
   try {
     process.kill(pid, 0);
     return true;
