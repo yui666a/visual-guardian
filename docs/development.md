@@ -47,7 +47,8 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `shared/src/missing-file.ts` | ファイルかフォルダが無い（ENOENT）例外かどうかの判定 | 無し |
 | `shared/src/assert-never.ts` | 判別共用体の枝を全て扱ったことを確かめる関数 | 無し |
 | `shared/src/capture-input.ts` | 撮影ジョブへの入力（`config.json`）のスキーマとバイト列 | 無し |
-| `shared/src/store.ts` | 実行の記録とロック（prepare・後始末・取り込みのフェンシング・finalize・完了確認）、通知と取り込みが読む文書、Workflows・Cloud Run の差し替え口と本物の実装 | Firestore、Workflows・Cloud Run の API、`blob.ts` の口 |
+| `shared/src/run-input.ts` | `vg-run` の入力の検証と runId の組み立て（`vg-run.yaml` の `validate_input` と同じもの。手元の実行役が使い、画面はキーの形と runId の組み立てだけを使う） | 無し |
+| `shared/src/store.ts` | 実行の記録とロック（prepare・後始末・取り込みのフェンシング・finalize・完了確認）、通知と取り込みが読む文書、Workflows が直接行う読み書きと同じ条件の関数、Workflows・Cloud Run の差し替え口と本物の実装 | Firestore、Workflows・Cloud Run の API、`blob.ts` の口 |
 | `shared/src/blob.ts` | ストレージの口（読む・上書きしない作成・上書き・有無・中継・写し）の型。版の形は実装が決める | 無し |
 | `shared/src/blob-gcs.ts` | ストレージの口の Cloud Storage の実装。世代・412・404・再試行の扱いはここだけに置く | GCS |
 | `shared/src/blob-local.ts` | ストレージの口の手元のフォルダの実装（開発用） | ファイルを読み書きする |
@@ -60,6 +61,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `shared/src/mattermost.ts` | Mattermost の配送（通知チャンネルへの投稿、本人あての DM、本文のエスケープ） | 通信する |
 | `shared/src/webhook.ts` | `{ text }` を受ける webhook の配送（Slack と Mattermost の Incoming Webhook など。画像と本人あては無い）。PoC の投稿も、送る部分はこれを使う | 通信する |
 | `capture/src/main.ts` | v1 の Job の入口。モードの振り分け（prepare・capture・ingest・finalize・check-daily・unlock・cleanup）、引数の検証、依存の組み立て（Secret Manager のほかの GCP のクライアントは `shared/src/platform.ts`）、`--self-check` | Firestore、GCS、Workflows・Cloud Run の API、通知先、ブラウザ、標準出力 |
+| `capture/src/local-run.ts` | 手元の実行役。`vg-run.yaml` の代わりに、1 つの run を準備から集計まで動かす（`VG_PLATFORM=local` でだけ動く） | `main.ts` のモードと子プロセス、Firestore、標準出力・標準エラー |
 | `capture/src/notify.ts` | 集計・拒否・止まりましたの文の組み立て（投稿は `shared/src/notifier.ts`） | 無し |
 | `capture/src/urls.ts` | サイトマップの取得と解析、撮る URL の選び方 | 通信する |
 | `capture/src/browser.ts` | ブラウザの起動と、書き込みの通信を止める設定。撮影の引数の型（`ShootSite`） | ブラウザ |
@@ -133,11 +135,50 @@ pnpm vg config build --out data/local/config/sites/g1.json
 echo g1 > data/local/config/sites/active
 ```
 
-Cloud Run と Workflows の代わりはまだ無い。
-途中で落ちた run のロックは、`unlock` でも外せない（持ち主が動いているかを Workflows に聞くため）。エミュレーターを起動し直し、`capture/`・`artifacts/`・`baselines/` を消す。
-モードを順に呼ぶことと、Workflows が Firestore に書く欄（`jobExecutions`・`ingestShards`・`ingestExecution`）を書くことは、呼ぶ側で行う。
+モードを順に呼ぶのは、次の節の実行役が行う。
 準備から承認と画像の表示までを通す例は `packages/web/test/local.test.ts` にある。
 画面のログインは手元でも IAP の JWT を求めるので、ブラウザで開くことはできない。
+
+### 手元の実行役
+
+`capture/src/local-run.ts` は、Workflows（`infra/workflows/vg-run.yaml`）の代わりに、準備 → 撮影 → 取り込み → 集計を順に動かす。
+引数は `vg-run` と同じ JSON の入力で、検証も同じである。
+
+```sh
+packages/shared/scripts/firestore-emulator.sh "$SHELL"   # 開いたシェルの中で、次を打つ
+export VG_PLATFORM=local VG_LOCAL_DIR=data/local
+node packages/capture/src/local-run.ts '{"kind":"daily","env":"prod"}'
+node packages/capture/src/local-run.ts '{"kind":"daily","siteId":"<サイト id>","env":"prod","idempotencyKey":"ops-try-1","triggeredBy":"ops:<メール>"}'
+```
+
+`VG_IMAGE_DIGEST` は無くてよい（`local` を使う）。
+別の端末からも動かすときは、`firestore-emulator.sh` をもう一度起動せず、最初のシェルの `FIRESTORE_EMULATOR_HOST` と同じ値を設定する。エミュレーターが別になると、ロックが効かずに同じサイトを二重に撮り、落ちた run も見つからない。
+
+撮影の入力での終了コードは、途中の失敗で後始末に回ったときが 1、入力か設定の誤りが 2、ほかは 0（拒否と、既にある run も 0）。結果は最後の `local_run_done` の行に出る。
+`check-daily` と `unlock` の入力では、`main.ts` のそのモードの終了コードで終わり、`local_run_done` は出ない。
+キーの無い `daily` の runId は日ごとに 1 つなので、同じ日の 2 回目は、既にある run として何も撮らずに終わる。撮り直すときは、新しい `ops-` のキーを使う。
+
+Ctrl-C などで落ちた run は、動作中のまま残る。
+次のどちらかで片付く。
+
+- 別の runId で、同じサイトの同じ環境を撮る（準備が、落ちた実行のロックを外してから取る）
+- `node packages/capture/src/local-run.ts '{"kind":"unlock","runId":"<runId>"}'`。持ち主が動いているとみなしたときは、`unlock_skipped` を出し、何も外さずに 0 で終わる
+
+`main.ts unlock` を直接打っても、手元では持ち主が動いているかを Workflows に聞けないので、動作中のままの run は外れない（`unlock_skipped` を出して 0 で終わる）。
+
+Workflows と違うのは次の点である。
+
+| Workflows | 手元 | 理由 |
+|---|---|---|
+| サイトの撮影と取り込みの task を並べて動かす | 1 つずつ順に動かす | 1 台の PC で全サイトのブラウザを同時に動かすと、重さで撮影が崩れる |
+| 起動してから実行名を記録する | 記録してから起動する | 名前を自分で決められるので、ロックを失っていれば撮り始めずに済む |
+| サイトの失敗では、撮影ジョブを取り消してから次へ進む。取り消しも失敗すれば、起動を拒まれたときを除いて run を片付ける | 取り消さずに次へ進む | 失敗した時点で、子プロセスは起動していないか終わっている |
+| サイトごとに、重複した撮影ジョブを取り消す | 最後の 1 回だけ | 二重の起動が起きない |
+| 撮影は 4 時間、取り込みは 2 時間で待つのをやめる | 上限が無い | 撮影は自分の締め切りを持つ。取り込みが固まったら手で止める |
+| `unlock` の結果に、run の状態と残ったロックを返す | 返さない（ログの `unlock_skipped` で見る） | 手元では Firestore を直接見られる |
+| 実行が動いているかを Workflows に聞く | 実行 ID に入れた pid で見分ける | 使い回された pid は動作中とみなす。別のコンテナの pid は見えない |
+
+エミュレーターは複合インデックスを検査しないので、手元で通っても、本番でインデックスが足りないことがある。
 
 ## 設計の規範
 

@@ -169,8 +169,8 @@ test("Firestore・Cloud Storage・Workflows のライブラリを使ってクラ
   assert.deepEqual(makers, ["packages/shared/src/platform.ts"]);
 });
 
-test("vg-ops と取り込みの入口は、Firestore を store.ts の関数越しに読み書きする", () => {
-  for (const f of ["main", "ingest"]) assert.doesNotMatch(read(`packages/capture/src/${f}.ts`), /\.(collection|doc)\(/, f);
+test("vg-ops・取り込み・手元の実行役の入口は、Firestore を store.ts の関数越しに読み書きする", () => {
+  for (const f of ["main", "ingest", "local-run"]) assert.doesNotMatch(read(`packages/capture/src/${f}.ts`), /\.(collection|doc)\(/, f);
 });
 
 test("Firestore の Timestamp を値として使うのは、問い合わせの境目と書き込む時刻を作る store.ts と deploy.ts だけ", () => {
