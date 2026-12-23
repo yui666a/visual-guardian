@@ -137,7 +137,7 @@ export type ReleaseCheckInput = Readonly<{
   sha: string | undefined;
   /** 描いたときに作る冪等キー（ui-<uuid>）。「前」と「後」で別にする */
   keys: Readonly<{ before: string; after: string }>;
-  /** IAP で確かめた、画面を開いた人のメール */
+  /** 入口の verify で確かめた、画面を開いた人のメール */
   viewer: string;
   digest: string | undefined;
   now: number;

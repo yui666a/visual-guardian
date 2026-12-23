@@ -610,11 +610,18 @@ test("結果画面の origin があれば run の行の前にリンクを足し�
   assert.match(msg({ runId: "ui-x", run: before, shards: { corp_stg: ok }, audience: "person", webOrigin: "https://vg.example.com" }) ?? "", /\n結果: https:\/\/vg\.example\.com\/runs\/ui-x\nrun: ui-x$/);
 });
 
-test("VG_WEB_URL は https の URL のときだけ、末尾の / とパスを捨てた origin にする", () => {
+test("VG_PLATFORM が無ければ、VG_WEB_URL は https の URL のときだけ、末尾の / とパスを捨てた origin にする", () => {
   assert.equal(webOrigin({ VG_WEB_URL: "https://vg.example.com" }), "https://vg.example.com");
   assert.equal(webOrigin({ VG_WEB_URL: "https://vg.example.com/" }), "https://vg.example.com");
   assert.equal(webOrigin({ VG_WEB_URL: "https://vg.example.com/app/?q=1#x" }), "https://vg.example.com");
   for (const bad of [undefined, "", "http://vg.example.com", "vg.example.com", "javascript:alert(1)"]) assert.equal(webOrigin({ VG_WEB_URL: bad }), undefined, String(bad));
+});
+
+test("VG_WEB_URL の http は、VG_PLATFORM=local のときだけ受ける", () => {
+  assert.equal(webOrigin({ VG_PLATFORM: "local", VG_WEB_URL: "http://localhost:8080/" }), "http://localhost:8080");
+  assert.equal(webOrigin({ VG_PLATFORM: "local", VG_WEB_URL: "https://vg.example.com" }), "https://vg.example.com");
+  assert.equal(webOrigin({ VG_PLATFORM: "gcp", VG_WEB_URL: "http://localhost:8080/" }), undefined);
+  assert.equal(webOrigin({ VG_PLATFORM: "local", VG_WEB_URL: "javascript:alert(1)" }), undefined);
 });
 
 // ---- 画像の添付 ----

@@ -60,6 +60,7 @@ visual-guardian/
 │  └─ web/
 │     ├─ Dockerfile             # node:24-slim
 │     ├─ src/app.ts, iap.ts, data.ts, views.ts, static.ts, deploy.ts（本番デプロイの判定の読み取りと記録）, release-page.ts（判定の画面）
+│     ├─ local/main.ts         # 手元用の画面の入口（本番のイメージに入れない。§5.8）
 │     └─ test/*.test.ts（e2e.test.ts を含む）
 ├─ infra/                       # main.tf iam.tf data.tf run.tf audit.tf monitoring.tf budget.tf variables.tf versions.tf terraform.tfvars
 │  └─ workflows/vg-run.yaml
@@ -283,7 +284,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
 | `baselines/{baselineKey}` | CAS で更新する | `url`（正規化した URL。基準画像を作るときに元の result の `url` を写す。prepare が基準画像がある URL の一覧を作るのに使う）, `version`, `object`, `generation`, `sourceResultPath`, `approvedBy`, `updatedAt`, `retired`（見つからなくなったページを承認したら true。外すときは `version` を 1 つ上げ、`object`・`generation`・`url` は外す前の版のまま残す。`version` の番号のファイルは作らない（前に落ちた承認の孤児が残っていることはある）） |
 | `approvals/{auditId}` | 内容は書き換えない。`auditPending` を外すときだけ更新する | `auditId`（文書 ID と同じ）, `auditPending`, `runId`, `resultId`（`scope: run` のときは書かない）, `siteId`, `env`, `kind`, `scope`（visual / health / unconfirmed / run）, `decision`（approve / reject / waive。`unconfirmed` と `run` は `waive` だけ、`visual` は `approve`・`reject` だけ）, `comment`, `userSub`, `userEmail`, `at`, `baselineVersionFrom`, `baselineVersionTo`（基準画像を作った・版を上げた・外したときだけ）, `baselineKept`（本番の `update-after` で承認だけを記録したときの理由。before_mismatch / advanced / exists / missing_after） |
 | `prepareOutcomes/{execId}` | トランザクションで、無ければ作る。既にあれば書き換えず、その内容を返す（同じ `execId` の prepare が二重に動いても、同じ結果を返す） | `runId`, `outcome`（created / existing / rejected）, `rejectReason`, `createdAt` |
-| `deployments/{siteId}_{キーの ui- 以降}`（導入時の記録も同じ形。`initial: true`） | 内容は書き換えない。`auditPending` と `notifyPending` を外すときと、`notifyAttempts`・`notifyFailed`（迂回の投稿の送り直し。3 回まで）を書くときだけ更新する | `auditId`, `auditPending`, `notifyPending`（迂回の投稿がまだ）, `notifyAttempts`, `notifyFailed`, `siteId`, `sha`（利用者が入力した SHA）, `recordedAt`（記録した時刻。`serverTimestamp`。次の判定の区切り）, `recordedBy`（IAP の利用者 ID とメール）, `bypassReason`（判定が未完了のまま出したときの理由。1,000 コードポイントまで）, `initial`（サイト導入時の記録なら true） |
+| `deployments/{siteId}_{キーの ui- 以降}`（導入時の記録も同じ形。`initial: true`） | 内容は書き換えない。`auditPending` と `notifyPending` を外すときと、`notifyAttempts`・`notifyFailed`（迂回の投稿の送り直し。3 回まで）を書くときだけ更新する | `auditId`, `auditPending`, `notifyPending`（迂回の投稿がまだ）, `notifyAttempts`, `notifyFailed`, `siteId`, `sha`（利用者が入力した SHA）, `recordedAt`（記録した時刻。`serverTimestamp`。次の判定の区切り）, `recordedBy`（IAP の利用者 ID とメール。手元用の入口では `local:` で始まる固定の利用者）, `bypassReason`（判定が未完了のまま出したときの理由。1,000 コードポイントまで）, `initial`（サイト導入時の記録なら true） |
 | `deploymentGuards/{siteId}` | デプロイ記録のたびに更新する。導入時の記録の可否は `latestDeploymentId` の有無で決める（2.5） | `latestDeploymentId` |
 | `systemLocks/deploy` | `scripts/deploy.sh` が取り、終わりに（失敗しても `trap` で）消す | `holder`（デプロイ担当のメール）, `token`（デプロイごとの UUID）, `acquiredAt`。期限は持たない。解放は `token` が一致するときだけトランザクションで行う。外れ損ねたら、デプロイ担当が `scripts/deploy.sh --unlock` で消す。prepare は run を作るトランザクションの中でこれを読み、あれば `deploying` で拒否する（10.2） |
 | `locks/{siteId}_{env}`（シャードごと） | 更新する | `runId`, `workflowExecution`（フェンシングトークン）, `jobExecution`（Cloud Run Jobs の短い実行名。Workflows が起動直後に書く）。期限は持たない（持ち主の生存で判断する。2.2） |
@@ -619,7 +620,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
     - 見た目の承認・差し戻しは、対象の結果のサイトの `imagesExpireAt.<siteId>` 以後なら拒否し、「画像の保存期間が過ぎています。撮り直してください」を出す（3.1「画像の期限」）
     - 1 件ずつのトランザクションで行い、Firestore の batch は使わない（1 件ごとに基準画像の CAS とファイルの作成があり、1 件の古さで残りを巻き込まないため）。1 回の呼び出しは 100 件まで
   - 承認・差し戻しは 3.1「承認と監査ログ」の手順で書く。トランザクションの後に `{"severity":"NOTICE","event":"approval","auditId":...}` を stdout に出し、`auditPending` を外す。check-daily の出し直し（2.4）もここで作る
-  - 状態を変える POST は、`Origin` ヘッダーが画面自身の origin と一致しなければ 403 を返す。自分の origin は `https://` と `Host` ヘッダーから組み立てる（`run.app` の URL が 2 系統あるため。§5.8）
+  - 状態を変える POST は、`Origin` ヘッダーが画面自身の origin と一致しなければ 403 を返す。本番の入口は、自分の origin を `https://` と `Host` ヘッダーから組み立てる（`run.app` の URL が 2 系統あるため。§5.8）
   - Terraform: IAP、監査ログのバケットと sink、IAM の Data Access の監査ログ（`iam.googleapis.com` の `DATA_READ`。借用の記録も監査ログの sink で同じバケットに送る）
   - `notify.ts`: 新しい変化の画像を最大 3 枚添付する（`POST /api/v4/files` → `POST /api/v4/posts`）。添付する画像は、ingest が作った切り出し画像（赤枠の領域の外接矩形（帯でない領域があれば帯を除く。右の帯は画像の高さ全体を覆いうるため）に 100px の余白を付け、差分画像の範囲に詰めてから切り出し、長辺 2,000px 以下に縮小したもの。`pngjs` で切り出し、縮小は最近傍の間引き。2.1-5）を使う。全画面は結果画面で見せる（§5.7）。`/files` が失敗したら、画像なしのテキストだけで投稿する。それも失敗したら `notify_post_failed` を出す。結果画面へのリンクを付ける。持ち越した確認待ちは 1 行にまとめる
   - `web/test/e2e.test.ts`: Firestore emulator に固定のデータを入れ、web をローカルで起動して、Playwright で操作する。IAP の JWT は、テスト用の鍵で署名したものを使う（検証に使う公開鍵を環境変数で差し替える）。確かめることは次のとおり

@@ -1,0 +1,136 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { generateKeyPairSync, sign } from "node:crypto";
+import { once } from "node:events";
+import { globSync, readFileSync } from "node:fs";
+import { request } from "node:http";
+import { networkInterfaces, tmpdir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
+import { describe, test, type TestContext } from "node:test";
+import ts from "typescript";
+import { IAP_ISSUER, IAP_JWT_HEADER } from "../src/iap.ts";
+
+const root = resolve(import.meta.dirname, "../../..");
+const LOCAL = join(root, "packages/web/local/main.ts");
+const PROD = join(root, "packages/web/src/app.ts");
+const AUDIENCE = "/projects/123/locations/asia-northeast1/services/vg-web";
+/** 届かないエミュレーター。ここで見るのは Firestore を読む前に決まる応答だけ */
+const env = { ...process.env, PORT: "0", VG_PLATFORM: "local", VG_LOCAL_DIR: join(tmpdir(), "vg-local-entry"), FIRESTORE_EMULATOR_HOST: "127.0.0.1:1", VG_IAP_AUDIENCE: AUDIENCE, VG_IAP_PUBLIC_KEYS: undefined, K_SERVICE: undefined };
+
+async function start(t: TestContext, entry: string, over: Readonly<Record<string, string>> = {}): Promise<number> {
+  const child = spawn(process.execPath, [entry], { env: { ...env, ...over }, stdio: ["ignore", "pipe", "inherit"] });
+  t.after(() => child.kill());
+  const [line] = await Promise.race([once(child.stdout, "data"), once(child, "exit").then(() => assert.fail("待ち受ける前に終わった"))]);
+  const port = /listening on (\d+)/.exec(String(line))?.[1];
+  assert.ok(port, String(line));
+  return Number(port);
+}
+
+type Sent = Readonly<{ port: number; path?: string; method?: string; host?: string; headers?: Readonly<Record<string, string>>; address?: string }>;
+
+/** fetch を使わないのは、差し替えた Host を捨てて送るため */
+const send = ({ port, path = "/static/app.css", method = "GET", host = `127.0.0.1:${port}`, headers = {}, address = "127.0.0.1" }: Sent): Promise<number | undefined> =>
+  new Promise((done, reject) => {
+    request({ host: address, port, path, method, headers: { ...headers, host }, signal: AbortSignal.timeout(5_000) }, (res) => { res.resume(); done(res.statusCode); })
+      .on("error", reject)
+      .end();
+  });
+
+/** Origin の検査を通れば、Firestore を読む前に 400 になる POST */
+const post = (port: number, origin: string, headers: Readonly<Record<string, string>> = {}, host = `127.0.0.1:${port}`) =>
+  send({ port, path: "/runs/r1/decisions/batch", method: "POST", host, headers: { origin, ...headers } });
+
+function iap(): Readonly<{ token: string; keys: string }> {
+  const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const b64 = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");
+  const iat = Math.floor(Date.now() / 1000);
+  const input = `${b64({ alg: "ES256", kid: "k1" })}.${b64({ iss: IAP_ISSUER, aud: AUDIENCE, iat, exp: iat + 600, sub: "accounts.google.com:1", email: "dev@example.com" })}`;
+  return {
+    token: `${input}.${sign("sha256", Buffer.from(input), { key: privateKey, dsaEncoding: "ieee-p1363" }).toString("base64url")}`,
+    keys: JSON.stringify({ k1: publicKey.export({ type: "spki", format: "pem" }).toString() }),
+  };
+}
+
+describe("手元用の入口", () => {
+  for (const platform of [undefined, "gcp"]) {
+    // 手元用の変数を外すのは、残っていると loadPlatformConfig が先に失敗し、入口の検査が無くても通るため
+    test(`VG_PLATFORM が ${platform ?? "無い"} なら、待ち受けずに理由を出して 1 で終わる`, () => {
+      const r = spawnSync(process.execPath, [LOCAL], {
+        encoding: "utf8", timeout: 10_000,
+        env: { ...env, VG_PLATFORM: platform, VG_LOCAL_DIR: undefined, VG_CAPTURE_DIR: undefined, FIRESTORE_EMULATOR_HOST: undefined, GOOGLE_CLOUD_PROJECT: "demo-vg-test" },
+      });
+      assert.match(r.stderr, /^手元用の画面は VG_PLATFORM=local のときだけ動きます/);
+      assert.equal(r.status, 1);
+    });
+  }
+
+  test("VG_LOCAL_DIR が無ければ、待ち受けずに理由を出して 1 で終わる", () => {
+    const r = spawnSync(process.execPath, [LOCAL], { encoding: "utf8", timeout: 10_000, env: { ...env, VG_LOCAL_DIR: undefined } });
+    assert.match(r.stderr, /^VG_PLATFORM=local には VG_LOCAL_DIR/);
+    assert.equal(r.status, 1);
+  });
+
+  test("JWT が無くても画面を返す", async (t) => {
+    assert.equal(await send({ port: await start(t, LOCAL) }), 200);
+  });
+
+  test("Host が localhost か 127.0.0.1 の要求だけを受け、ほかは 403 にする", async (t) => {
+    const port = await start(t, LOCAL);
+    for (const host of [`localhost:${port}`, `127.0.0.1:${port}`, "localhost"]) assert.equal(await send({ port, host }), 200, host);
+    for (const host of ["evil.example", `evil.example:${port}`, `evil-localhost:${port}`, `localhost.evil.example:${port}`, `[::1]:${port}`]) assert.equal(await send({ port, host }), 403, host);
+    assert.equal(await post(port, `http://evil.example:${port}`, {}, `evil.example:${port}`), 403);
+  });
+
+  test("状態を変える要求は、http の自分の Origin なら受け、ほかの Origin なら 403 にする", async (t) => {
+    const port = await start(t, LOCAL);
+    assert.equal(await post(port, `http://127.0.0.1:${port}`), 400);
+    for (const origin of [`https://127.0.0.1:${port}`, "http://evil.example", `http://localhost:${port}`]) assert.equal(await post(port, origin), 403, origin);
+  });
+});
+
+test("本番の入口は、VG_PLATFORM=local でも IAP の JWT と https の Origin を求める", async (t) => {
+  const { token, keys } = iap();
+  const port = await start(t, PROD, { VG_IAP_PUBLIC_KEYS: keys });
+  const jwt = { [IAP_JWT_HEADER]: token };
+  assert.equal(await send({ port }), 401);
+  assert.equal(await post(port, `https://127.0.0.1:${port}`, jwt), 400);
+  assert.equal(await post(port, `http://127.0.0.1:${port}`, jwt), 403);
+});
+
+const outside = Object.values(networkInterfaces()).flat().find((a) => a?.family === "IPv4" && !a.internal)?.address;
+test("端末の外からは、本番の入口には届き、手元用の入口には届かない", { skip: outside === undefined && process.env["CI"] === undefined ? "ループバックでない IPv4 が無い" : false }, async (t) => {
+  assert.ok(outside, "ループバックでない IPv4 が無い");
+  assert.equal(await send({ port: await start(t, PROD), address: outside }), 401);
+  await assert.rejects(send({ port: await start(t, LOCAL), address: outside }), { code: "ECONNREFUSED" });
+});
+
+describe("手元用の入口は本番のイメージに入らない", () => {
+  const localDir = join(root, "packages/web/local");
+  /** file が import する先のうち、packages/web/local の下を指すもの */
+  const reaches = (file: string, text: string): readonly string[] =>
+    ts.preProcessFile(text, true, true).importedFiles.map((f) => f.fileName).filter((name) => name.startsWith(".") && !relative(localDir, resolve(dirname(file), name)).startsWith(".."));
+
+  test("packages/*/src のどのファイルも import しない", () => {
+    assert.deepEqual(reaches(PROD, 'import { a } from "../local/main.ts";\nimport { b } from "./iap.ts";'), ["../local/main.ts"]);
+    assert.deepEqual(reaches(PROD, 'const f = async () => { await import("../local/main.ts"); };'), ["../local/main.ts"]);
+    const files = globSync("packages/*/src/**/*.ts", { cwd: root }).map((f) => join(root, f));
+    assert.ok(files.includes(PROD));
+    assert.deepEqual(files.flatMap((f) => reaches(f, readFileSync(f, "utf8")).map(() => f)), []);
+  });
+
+  test("web の Dockerfile が写すのは、依存の定義と src だけ", () => {
+    const copied = [...readFileSync(join(root, "packages/web/Dockerfile"), "utf8").replaceAll("\\\n", " ").matchAll(/^(?:COPY|ADD) (.+) \S+$/gm)].map((m) => m[1]);
+    assert.deepEqual(copied, [
+      "package.json pnpm-lock.yaml pnpm-workspace.yaml",
+      "packages/shared/package.json", "packages/capture/package.json", "packages/web/package.json",
+      "packages/shared/src", "packages/web/src",
+    ]);
+  });
+
+  test(".dockerignore が戻すのは、依存の定義と src とスタブだけ", () => {
+    const lines = readFileSync(join(root, ".dockerignore"), "utf8").split("\n");
+    assert.deepEqual(lines.filter((l) => l.startsWith("!")), [
+      "!package.json", "!pnpm-lock.yaml", "!pnpm-workspace.yaml", "!packages/*/package.json", "!packages/*/src/", "!packages/stub/stub.js",
+    ]);
+  });
+});

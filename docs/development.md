@@ -57,7 +57,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `shared/src/approvals.ts` | 承認・差し戻し・確認不要の判定（純粋関数）と記録（基準画像の CAS、ファイルの写し）、最新の判断、監査ログの 1 行と出し直し | Firestore、`blob.ts` の口、標準出力 |
 | `shared/src/release.ts` | 本番デプロイの判定と「前」「後」の組の条件（純粋関数） | 無し |
 | `shared/src/deployments.ts` | 本番デプロイの記録の部品（SHA の正規化、迂回の投稿の本文、迂回の投稿の送り直し） | Firestore |
-| `shared/src/notifier.ts` | 通知の口。宛先の方針（人でなければ通知チャンネル、本人に届かなければ宛先を付けて通知チャンネル）と、環境変数（`VG_NOTIFY_KIND` で通知先の種類を選ぶ。無ければ Mattermost）からの組み立て。vg-ops（集計・拒否の通知）と vg-web（迂回の投稿と記録の後の DM。計画 2.5）が使う | 通信する、標準出力 |
+| `shared/src/notifier.ts` | 通知の口。宛先の方針（人でなければ通知チャンネル、本人に届かなければ宛先を付けて通知チャンネル）と、環境変数（`VG_NOTIFY_KIND` で通知先の種類を選ぶ。無ければ Mattermost。`VG_PLATFORM=local` では投稿せずにログに出す）からの組み立て。vg-ops（集計・拒否の通知）と vg-web（迂回の投稿と記録の後の DM。計画 2.5）が使う | 通信する、標準出力 |
 | `shared/src/mattermost.ts` | Mattermost の配送（通知チャンネルへの投稿、本人あての DM、本文のエスケープ） | 通信する |
 | `shared/src/webhook.ts` | `{ text }` を受ける webhook の配送（Slack と Mattermost の Incoming Webhook など。画像と本人あては無い）。PoC の投稿も、送る部分はこれを使う | 通信する |
 | `capture/src/main.ts` | v1 の Job の入口。モードの振り分け（prepare・capture・ingest・finalize・check-daily・unlock・cleanup）、引数の検証、依存の組み立て（Secret Manager のほかの GCP のクライアントは `shared/src/platform.ts`）、`--self-check` | Firestore、GCS、Workflows・Cloud Run の API、通知先、ブラウザ、標準出力 |
@@ -79,8 +79,9 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `capture/src/poc/notify.ts` | 通知の文と終了コード、Mattermost への投稿 | 通信する、標準出力 |
 | `capture/src/poc/cli.ts` | コマンドの入口（`run`・`adopt`・`config check`・`config build`・`rediff`） | ファイルを読み書きする、ブラウザ、通信する、Firestore と GCS を読む、標準出力・標準エラー |
 | `stub/stub.js` | 最初の構築で Cloud Run の Job と service を作るためのスタブ（イメージだけで使う） | 通信を受ける、標準出力 |
-| `web/src/app.ts` | 画面の入口（IAP の検証の後に、トップ・チェック結果・比較・本番デプロイの判定の画面と画像の中継を返す。状態を変える要求の `Origin` の検査と、判断の記録・一括承認・「本番に出した」の受け口。`--self-check`） | 通信を受ける、Firestore、ストレージ（`blob.ts` の口）、通知先、標準出力 |
-| `web/src/iap.ts` | IAP の JWT の検証と、公開鍵の取得・キャッシュ | 通信する |
+| `web/src/app.ts` | 本番の画面の入口と、手元用の入口も使う組み立て（利用者を確かめた後に、トップ・チェック結果・比較・本番デプロイの判定の画面と画像の中継を返す。状態を変える要求の `Origin` の検査と、判断の記録・一括承認・「本番に出した」の受け口。`--self-check`） | 通信を受ける、Firestore、ストレージ（`blob.ts` の口）、通知先、標準出力 |
+| `web/local/main.ts` | 手元用の画面の入口。ログインが無く、固定の利用者と http で動く。本番のイメージに入れないよう `src/` の外に置き、`src/` からは import しない | `web/src/app.ts` と同じ（通知先を除く） |
+| `web/src/iap.ts` | 利用者を確かめる口の型と、IAP の JWT の検証、公開鍵の取得・キャッシュ | 通信する |
 | `web/src/data.ts` | 画面が読む Firestore・GCS・サイト設定の口と、読む欄のスキーマ | Firestore、ストレージ（`blob.ts` の口） |
 | `web/src/views.ts` | 画面の HTML と文言（`hono/html`。エスケープを外す書き方は使わない） | 無し |
 | `web/src/deploy.ts` | 本番デプロイの判定に使う文書の読み取り（読み取り専用のトランザクション）、「本番に出した」の入力の検証と記録、記録の後の監査ログ・迂回の投稿・DM | Firestore、通知先、標準出力 |
@@ -96,7 +97,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 
 ## 手元のフォルダで v1 のジョブを動かす
 
-`VG_PLATFORM=local` にすると、vg-ops・撮影・取り込み（`capture/src/main.ts`）と画面（`web/src/app.ts`）が、Cloud Storage の代わりに手元のフォルダを、Firestore の代わりにエミュレーターを使う。
+`VG_PLATFORM=local` にすると、vg-ops・撮影・取り込み（`capture/src/main.ts`）と画面（`web/local/main.ts`）が、Cloud Storage の代わりに手元のフォルダを、Firestore の代わりにエミュレーターを使う。
 `VG_PLATFORM` が無ければ GCP で動く。
 
 | 環境変数 | 値 |
@@ -106,13 +107,16 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `FIRESTORE_EMULATOR_HOST` | Firestore のエミュレーター。`packages/shared/scripts/firestore-emulator.sh <コマンド>` が設定する |
 | `VG_IMAGE_DIGEST` | 撮影のイメージの識別子。手元では何でもよいが、準備と撮影で同じ値にする（違うと撮らない） |
 | `VG_SITE_ID`・`VG_JOB_EXECUTION`・`VG_TASK_INDEX` | 撮影と取り込みが、自分のサイト id・実行名・task の番号として読む（Cloud Run では自動で入る値を使う） |
-| `VG_IAP_AUDIENCE`・`VG_IAP_PUBLIC_KEYS` | 画面だけ。JWT の宛先（`/projects/<番号>/locations/<region>/services/<名前>` の形）と、確かめる公開鍵の JSON（`{"<kid>": "<PEM>"}`） |
+| `VG_WEB_URL` | vg-ops だけ。通知の本文に付ける、結果画面へのリンクの origin（例: `http://localhost:8080`）。無ければリンクを付けない。http を受けるのは手元だけ |
+| `PORT` | 画面だけ。待ち受けるポート。無ければ 8080 |
+| `VG_IAP_AUDIENCE`・`VG_IAP_PUBLIC_KEYS` | 本番の画面の入口（`web/src/app.ts`）を手元で試すときだけ。JWT の宛先（`/projects/<番号>/locations/<region>/services/<名前>` の形）と、確かめる公開鍵の JSON（`{"<kid>": "<PEM>"}`） |
 
 `firestore-emulator.sh` はコマンドが終わるとエミュレーターを止め、中身も消えるが、`VG_LOCAL_DIR` のファイルは残る。
 一連のモードは、1 回の起動の中で流す（例: `packages/shared/scripts/firestore-emulator.sh "$SHELL"` で開いたシェルの中）。
 起動し直したら、フォルダの `capture/`・`artifacts/`・`baselines/` も消す（`config/` と `secrets/` は残してよい）。残すと、前の回の基準画像や config.json とぶつかって、承認や準備が失敗する。
-通知は手元用に切り替わらない。`VG_MATTERMOST_*` か `VG_NOTIFY_WEBHOOK_URL` を設定したシェルで動かすと、手元の実行も本物の通知先に投稿しうる。
-`VG_LOCAL_DIR` か `FIRESTORE_EMULATOR_HOST` があるのに `VG_PLATFORM` が無いか `gcp` のときは、本番につながないよう、上の入口は起動せずに失敗する。
+通知は投稿せず、送るはずの本文と宛先を event `notify_local` のログに出す。`VG_NOTIFY_KIND`・`VG_MATTERMOST_*`・`VG_NOTIFY_WEBHOOK_URL` がシェルに残っていても読まない。
+PoC のコマンド（`pnpm vg run`）は `VG_PLATFORM` を見ないので、`VG_MATTERMOST_WEBHOOK` があれば投稿する。
+`VG_LOCAL_DIR` か `FIRESTORE_EMULATOR_HOST` があるのに `VG_PLATFORM` が無いか `gcp` のときは、本番につながないよう、v1 の入口（vg-ops・撮影・取り込み・画面）は起動せずに失敗する。
 `vg rediff` にはこの検査が無く、エミュレーターのシェルでは、Firestore だけがエミュレーターにつながり、画像は `--project` の本物の Cloud Storage から読む。
 「run が見つからない」などの結果が本番の状態に見えるので、エミュレーターのシェルでは使わない。
 
@@ -137,7 +141,16 @@ echo g1 > data/local/config/sites/active
 
 モードを順に呼ぶのは、次の節の実行役が行う。
 準備から承認と画像の表示までを通す例は `packages/web/test/local.test.ts` にある。
-画面のログインは手元でも IAP の JWT を求めるので、ブラウザで開くことはできない。
+
+画面は、エミュレーターのシェルの中で次のように起動し、`http://localhost:8080` を開く。
+
+```sh
+VG_PLATFORM=local VG_LOCAL_DIR=data/local node packages/web/local/main.ts
+```
+
+ログインは無く、判断は `dev@example.com`（記録の利用者 ID は `local:dev@example.com`）として記録される。
+待ち受けは 127.0.0.1 だけで、`localhost` か `127.0.0.1` のほかの名前で開くと 403 になる。
+画面からチェックを始めるボタンは、Workflows の代わりが無いので失敗する。
 
 ### 手元の実行役
 
