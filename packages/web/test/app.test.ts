@@ -746,13 +746,13 @@ describe("一括承認（JSON）", () => {
 describe("本番デプロイの判定と記録", () => {
   const C = "c".repeat(40);
   const emptyView: ReleaseView = { latest: undefined, invalidSha: false, sha: undefined, status: undefined, progress: [], startedAt: new Map() };
-  type Recorded = { by: unknown; siteId: string; siteName: string; body: Readonly<Record<string, unknown>> };
+  type Recorded = { by: unknown; siteId: string; site: Readonly<{ name: string; notify: boolean }>; body: Readonly<Record<string, unknown>> };
   const releaseHarness = (record: ReleasePort["record"] = async () => "recorded", sites: readonly typeof site[] | null = [site, biz]) => {
     const views: (string | undefined)[] = [];
     const records: Recorded[] = [];
     const release: ReleasePort = {
       view: async (_siteId, rawSha) => (views.push(rawSha), emptyView),
-      record: async (by, siteId, siteName, body) => (records.push({ by, siteId, siteName, body }), record(by, siteId, siteName, body)),
+      record: async (by, siteId, site, body) => (records.push({ by, siteId, site, body }), record(by, siteId, site, body)),
     };
     return { ...harness(baseDocs, { release }, { sites }), views, records };
   };
@@ -791,12 +791,15 @@ describe("本番デプロイの判定と記録", () => {
     assert.deepEqual(h.records, []);
   });
 
-  test("記録は IAP の利用者とサイト名で呼び、303 で正規化した SHA と done を付けて判定の画面へ戻す", async () => {
+  test("記録は IAP の利用者と、サイトの名前・通知の設定で呼び、303 で正規化した SHA と done を付けて判定の画面へ戻す", async () => {
     const h = releaseHarness();
     const res = await h.post("/sites/biz/deployments", form({ sha: ` ${C.toUpperCase()} `, recordedAt: "2000-01-01T00:00:00Z" }));
     assert.equal(res.status, 303);
     assert.equal(res.headers.get("location"), `/sites/biz/release?sha=${C}&done=recorded`);
-    assert.deepEqual(h.records.map((r) => [r.by, r.siteId, r.siteName]), [[{ sub: "s", email: "dev@example.com" }, "biz", "業務システム"]]);
+    assert.deepEqual(h.records.map((r) => [r.by, r.siteId, r.site]), [[{ sub: "s", email: "dev@example.com" }, "biz", { name: "業務システム", notify: true }]]);
+    const muted = releaseHarness(undefined, [{ ...biz, notify: false }]);
+    await muted.post("/sites/biz/deployments", form({}));
+    assert.deepEqual(muted.records.map((r) => r.site), [{ name: "業務システム", notify: false }]);
   });
 
   test("導入時のフォームと、invalid_sha・malformed の戻り先には SHA を付けない", async () => {

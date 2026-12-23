@@ -53,6 +53,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `shared/src/deployments.ts` | 本番デプロイの記録の部品（SHA の正規化、迂回の投稿の本文、迂回の投稿の送り直し） | Firestore |
 | `shared/src/notifier.ts` | 通知の口。宛先の方針（人でなければ通知チャンネル、本人に届かなければ宛先を付けて通知チャンネル）と、環境変数（`VG_NOTIFY_KIND` で通知先の種類を選ぶ。無ければ Mattermost）からの組み立て。vg-ops（集計・拒否の通知）と vg-web（迂回の投稿と記録の後の DM。計画 2.5）が使う | 通信する、標準出力 |
 | `shared/src/mattermost.ts` | Mattermost の配送（通知チャンネルへの投稿、本人あての DM、本文のエスケープ） | 通信する |
+| `shared/src/webhook.ts` | `{ text }` を受ける webhook の配送（Slack と Mattermost の Incoming Webhook など。画像と本人あては無い）。PoC の投稿も、送る部分はこれを使う | 通信する |
 | `capture/src/main.ts` | v1 の Job の入口。モードの振り分け（prepare・capture・ingest・finalize・check-daily・unlock・cleanup）、引数の検証、GCP のクライアントの組み立て、`--self-check` | Firestore、GCS、Workflows・Cloud Run の API、Mattermost、ブラウザ、標準出力 |
 | `capture/src/notify.ts` | 集計・拒否・止まりましたの文の組み立て（投稿は `shared/src/notifier.ts`） | 無し |
 | `capture/src/urls.ts` | サイトマップの取得と解析、撮る URL の選び方 | 通信する |

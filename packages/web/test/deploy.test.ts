@@ -24,11 +24,12 @@ const ts = (ms: number) => Timestamp.fromMillis(ms);
 // ---- 偽物と種 ----
 
 type Post = Readonly<{ to: string; message: string }>;
-type World = { deps: DeployDeps; posts: Post[]; metas: PostMeta[]; logs: { event: string; fields: Readonly<Record<string, unknown>> }[] };
+type World = { deps: DeployDeps; posts: Post[]; metas: PostMeta[]; siteNotifies: boolean[]; logs: { event: string; fields: Readonly<Record<string, unknown>> }[] };
 
 function world(db: Firestore, over: Partial<DeployDeps> & Readonly<{ escape?: Notifier["escape"]; failChannel?: boolean; failTo?: boolean; hangTo?: boolean }> = {}): World {
   const posts: Post[] = [];
   const metas: PostMeta[] = [];
+  const siteNotifies: boolean[] = [];
   const logs: World["logs"] = [];
   const { escape = plainText, failChannel, failTo, hangTo, ...rest } = over;
   const notifier: Notifier = {
@@ -38,16 +39,18 @@ function world(db: Firestore, over: Partial<DeployDeps> & Readonly<{ escape?: No
       metas.push(meta);
       posts.push({ to: "channel", message });
     },
-    postTo: async (to, message, meta) => {
+    postTo: async (to, message, meta, siteNotify) => {
       if (hangTo === true) await new Promise(() => {});
       if (failTo === true) throw new Error("Mattermost が 503 を返しました");
       metas.push(meta);
+      siteNotifies.push(siteNotify);
       posts.push({ to, message });
     },
   };
   return {
     posts,
     metas,
+    siteNotifies,
     logs,
     deps: { db, now: () => new Date(), newAuditId: randomUUID, notifier, log: (event, fields) => void logs.push({ event, fields }), postCommitTimeoutMs: 10_000, ...rest },
   };
@@ -83,7 +86,7 @@ const approve = (db: Firestore, runId: string, over: Readonly<Record<string, unk
 const key = () => `ui-${randomUUID()}`;
 const form = (o: Readonly<Record<string, unknown>> = {}) => ({ sha: C, key: key(), expectedDeploymentId: "", bypassReason: "", ...o });
 const input = (body: Readonly<Record<string, unknown>>): DeploymentInput => Result.unwrap(parseDeploymentForm(body, SITE));
-const record = (w: World, body: Readonly<Record<string, unknown>>, by: Decider = BY): Promise<RecordOutcome> => recordDeployment(w.deps, by, SITE, "業務システム", input(body));
+const record = (w: World, body: Readonly<Record<string, unknown>>, by: Decider = BY, notify = true): Promise<RecordOutcome> => recordDeployment(w.deps, by, SITE, { name: "業務システム", notify }, input(body));
 const guardOf = async (db: Firestore) => (await db.doc(`deploymentGuards/${SITE}`).get()).get("latestDeploymentId") as string | undefined;
 const recordsOf = async (db: Firestore) => (await db.collection("deployments").where("siteId", "==", SITE).get()).docs;
 const blockersOf = async (db: Firestore, sha = C) => (await releaseView(db, SITE, sha, new Date())).status?.blockers.map((b) => b.reason);
@@ -129,8 +132,8 @@ describe("parseDeploymentForm", () => {
 describe("releasePort", () => {
   test("本文が読めなければ、Firestore に触れずに入力の誤りを返す", async () => {
     const port = releasePort(world({} as Firestore).deps);
-    assert.equal(await port.record(BY, SITE, "業務システム", { sha: "abc", key: key() }), "invalid_sha");
-    assert.equal(await port.record(BY, SITE, "業務システム", { sha: C, key: "x" }), "malformed");
+    assert.equal(await port.record(BY, SITE, { name: "業務システム", notify: true }, { sha: "abc", key: key() }), "invalid_sha");
+    assert.equal(await port.record(BY, SITE, { name: "業務システム", notify: true }, { sha: C, key: "x" }), "malformed");
   });
 });
 
@@ -536,6 +539,19 @@ emulatorTest("迂回の投稿に失敗しても記録は成功し、notifyPendin
   assert.equal((await db.doc(`deployments/${await guardOf(db)}`).get()).get("notifyPending"), true);
   const posts = failing.logs.filter((l) => l.event === "notify_post_failed").map((l) => l.fields["post"]).sort();
   assert.deepEqual(posts, ["bypass", "deploy_recorded"]);
+});
+
+emulatorTest("本人あての投稿には、サイトの通知の設定を渡す", async (db) => {
+  const first = await initial(world(db));
+  await seedAfter(db, "after-c");
+  await seedBefore(db, "before-ok");
+  const muted = world(db);
+  assert.equal(await record(muted, form({ expectedDeploymentId: first }), BY, false), "recorded");
+  assert.deepEqual(muted.metas.map((m) => m.event).sort(), ["before_invalidated", "deploy_recorded"]);
+  assert.deepEqual(muted.siteNotifies, [false, false]);
+  const on = world(db);
+  assert.equal(await record(on, form({ sha: D, expectedDeploymentId: await guardOf(db), bypassReason: "障害の修正" })), "recorded");
+  assert.deepEqual([...new Set(on.siteNotifies)], [true]);
 });
 
 emulatorTest("使えなくなった「前」の人への投稿の失敗のログは、post・deploymentId・error だけを持つ", async (db) => {

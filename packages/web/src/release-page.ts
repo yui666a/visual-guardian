@@ -97,7 +97,7 @@ ${retry
 <input type="hidden" name="expectedDeploymentId" value="${latest.id}">
 ${done
   ? ""
-  : html`<p class="warn">判定が未完了です。迂回する理由を書いてください（Mattermost の通知チャンネルに投稿されます）</p>
+  : html`<p class="warn">判定が未完了です。迂回する理由を書いてください（通知チャンネルに投稿されます）</p>
 <label>迂回の理由（必須）<br><textarea name="bypassReason" maxlength="${COMMENT_MAX_CODE_POINTS}" rows="3" required></textarea></label>`}
 <p class="buttons"><button type="submit">本番に出した</button></p>
 </form>

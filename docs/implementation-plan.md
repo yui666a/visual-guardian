@@ -40,6 +40,7 @@ visual-guardian/
 │  │  ├─ release.ts             # リリース前チェックの組み合わせと、本番デプロイの判定（純粋関数）
 │  │  ├─ notifier.ts            # 通知の口と宛先の方針。vg-ops と vg-web が投稿に使う
 │  │  ├─ mattermost.ts          # Mattermost の配送（fetch + FormData）
+│  │  ├─ webhook.ts             # `{ text }` を受ける webhook の配送（Slack の Incoming Webhook など）
 │  │  └─ deployments.ts         # 本番デプロイの記録の部品（SHA の正規化、迂回の投稿の本文と送り直し）
 │  │  test/*.test.ts
 │  ├─ capture/

@@ -1,5 +1,6 @@
 import { Result } from "@praha/byethrow";
 import { mattermostTransport, parseMattermostEnv, plainText, type MattermostDeps } from "./mattermost.ts";
+import { parseWebhookEnv, webhookTransport } from "./webhook.ts";
 
 export type Log = (event: string, fields: Readonly<Record<string, unknown>>) => void;
 
@@ -14,17 +15,20 @@ export type PersonFailure = "not_found" | "lookup_error" | "dm_failed";
 export type Transport = Readonly<{
   /** 設定や利用者の入力から来た断片の、メンションと書式を効かなくする。本文の全体に当てないのは、改行も潰すため。例外は投げない（投稿の失敗を受ける範囲の外で呼ぶ） */
   escape: Escape;
-  /** 通知チャンネルに投稿する。images は添付する PNG。上げられなければテキストだけで投稿する（spec §5.7） */
+  /** 通知チャンネルに投稿する。images は添付する PNG。上げられない・添付できない通知先ではテキストだけで投稿する（spec §5.7） */
   post(text: string, images: readonly Uint8Array[], meta: PostMeta): Promise<void>;
-  /** 本人あてに送る。例外は投げず、届かなかった理由を返す */
-  postPerson(email: string, text: string, meta: PostMeta): Result.ResultAsync<void, PersonFailure>;
+  /** 本人あてに送る。例外は投げず、届かなかった理由を返す。本人あての手段が無い通知先は持たない */
+  postPerson?: (email: string, text: string, meta: PostMeta) => Result.ResultAsync<void, PersonFailure>;
 }>;
 
 export type Notifier = Readonly<{
   escape: Escape;
   postChannel(message: string, meta: PostMeta, images?: readonly Uint8Array[]): Promise<void>;
-  /** 起動した人（runs.triggeredBy）あて。人でなければ通知チャンネルに送る */
-  postTo(triggeredBy: string, message: string, meta: PostMeta): Promise<void>;
+  /**
+   * 起動した人（runs.triggeredBy）あて。人でなければ通知チャンネルに送る。
+   * siteNotify は、対象のサイトに通知を切っていない（notify: true）ものがあるか。本人あての手段が無い通知先で、通知チャンネルに出してよいかを決める
+   */
+  postTo(triggeredBy: string, message: string, meta: PostMeta, siteNotify: boolean): Promise<void>;
 }>;
 
 // 本文に書けるメールの文字。運用チームが入れる ops: の値に括弧や角括弧があると、退避の投稿の宛先にリンクを書けるため
@@ -44,13 +48,19 @@ export function notifierOf(transport: Transport, log: Log): Notifier {
   return {
     escape: transport.escape,
     postChannel,
-    postTo: async (triggeredBy, message, meta) => {
+    postTo: async (triggeredBy, message, meta, siteNotify) => {
       const recipient = recipientOf(triggeredBy);
       if (recipient.kind === "none") return postChannel(message, meta);
       const { email, shown } = recipient;
-      const sent = await transport.postPerson(email, message, meta);
-      if (Result.isSuccess(sent)) return;
-      log("dm_unresolved", { severity: "WARNING", reason: sent.error, ...(shown ? { to: email } : {}) });
+      if (transport.postPerson !== undefined) {
+        const sent = await transport.postPerson(email, message, meta);
+        if (Result.isSuccess(sent)) return;
+        log("dm_unresolved", { severity: "WARNING", reason: sent.error, ...(shown ? { to: email } : {}) });
+      } else if (!siteNotify) {
+        // 例外にしないのは、送らないと決めたもので、送り直しても結果が変わらないため
+        const { event: post, runId, deploymentId } = meta;
+        return log("person_post_skipped", { severity: "INFO", post, ...(runId === undefined ? {} : { runId }), ...(deploymentId === undefined ? {} : { deploymentId }) });
+      }
       await postChannel(`宛先: ${shown ? transport.escape(email) : "表示できない宛先"}\n${message}`, meta);
     },
   };
@@ -64,6 +74,8 @@ function transportFromEnv(env: Readonly<Record<string, string | undefined>>, dep
   switch (env["VG_NOTIFY_KIND"] || "mattermost") {
     case "mattermost":
       return Result.pipe(parseMattermostEnv(env), Result.map((e) => mattermostTransport(e, deps)));
+    case "webhook":
+      return Result.pipe(parseWebhookEnv(env), Result.map((url) => webhookTransport(url, deps)));
     default:
       return Result.fail({ kind: "invalid_env", names: ["VG_NOTIFY_KIND"] });
   }

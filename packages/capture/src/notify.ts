@@ -31,6 +31,10 @@ const siteSettings = (run: Pick<RunView, "siteIds" | "configSnapshot">): readonl
 export const siteViews = (run: Pick<RunView, "siteIds" | "configSnapshot">, escape: Escape): readonly SiteView[] =>
   siteSettings(run).map(({ id, name, notify }) => ({ id, name: name === undefined ? id : escape(name), notify }));
 
+/** 対象のサイトに、通知を切っていないものがあるか。対象が無ければ、通知を切ったサイトも無いので真 */
+export const anyNotify = (sites: readonly Readonly<{ notify: boolean }>[]): boolean => sites.length === 0 || sites.some((s) => s.notify);
+export const runNotifies = (run: Pick<RunView, "siteIds" | "configSnapshot">): boolean => anyNotify(siteSettings(run));
+
 const countsSchema = z.object({
   captured: z.number(),
   unchanged: z.number(),

@@ -26,7 +26,7 @@ import { launch } from "./browser.ts";
 import { waitForEgress } from "./egress.ts";
 import { artifactsBucketApi, readBucketApi, runIngest, type ArtifactsGcsBucket, type IngestDeps } from "./ingest.ts";
 import {
-  audienceOf, checkUnconfirmedMessage, notifierFromEnv, notifyImages, overdueMessage, rejectedMessage, resultUrl, shardViewSchema, stoppedMessage, summaryMessage, summaryViewSchema,
+  anyNotify, audienceOf, checkUnconfirmedMessage, notifierFromEnv, notifyImages, overdueMessage, rejectedMessage, resultUrl, runNotifies, shardViewSchema, stoppedMessage, summaryMessage, summaryViewSchema,
   versionChangedMessage, webOrigin, type ChangeView, type Log, type Notifier, type PostMeta, type ReleaseBeforeView, type RunView, type ShardView,
 } from "./notify.ts";
 import { ID, runCaptureJob, taskDeadline, type JobLog } from "./shoot.ts";
@@ -204,7 +204,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
   };
 
   // 付記を読めないことで拒否の投稿そのものを落とさないよう、読み取りの失敗は付記なし（版は「読めない値」）にする
-  const postRejection = async (runId: string, kind: RunKind, reason: RejectReason, triggeredBy: string, run?: RunDoc): Promise<void> => {
+  const postRejection = async (runId: string, kind: RunKind, reason: RejectReason, triggeredBy: string, siteNotify: boolean, run?: RunDoc): Promise<void> => {
     const [only] = run?.shards ?? [];
     const observedVersion =
       reason === "version_mismatch" && only !== undefined
@@ -218,7 +218,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
       ...(observedVersion === undefined ? {} : { observedVersion }),
       ...(lock?.success === true ? { deployLock: { holder: lock.data.holder, acquiredAt: lock.data.acquiredAt.toDate() } } : {}),
     });
-    await send({ event: "rejected", runId }, (meta) => notifier.postTo(triggeredBy, message, meta));
+    await send({ event: "rejected", runId }, (meta) => notifier.postTo(triggeredBy, message, meta, siteNotify));
   };
 
   /**
@@ -235,9 +235,9 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
     if (state === "failed") log("run_failed", { severity: "ERROR", runId, failReason: run?.failReason });
     if (run?.state === "failed") {
       const message = stoppedMessage(notifier.escape, runId, viewOf(run));
-      await send({ event: "stopped", runId }, (meta) => (run.kind === "daily" ? notifier.postChannel(message, meta) : notifier.postTo(run.triggeredBy, message, meta)));
+      await send({ event: "stopped", runId }, (meta) => (run.kind === "daily" ? notifier.postChannel(message, meta) : notifier.postTo(run.triggeredBy, message, meta, runNotifies(run))));
     } else if (run?.state === "rejected" && run.rejectReason !== undefined) {
-      await postRejection(runId, run.kind, run.rejectReason, run.triggeredBy, run);
+      await postRejection(runId, run.kind, run.rejectReason, run.triggeredBy, runNotifies(run), run);
     }
     return true;
   };
@@ -321,7 +321,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
     if (message === undefined) return;
     if (ctx.webOrigin === undefined) log("web_url_unset", { severity: "WARNING", runId });
     const meta: PostMeta = { event: SUMMARY, runId, ...linkOf(runId) };
-    await (audience === "channel" ? notifier.postChannel(message, meta, await readNotifyImages(notifyImages(counted))) : notifier.postTo(run.triggeredBy, message, meta));
+    await (audience === "channel" ? notifier.postChannel(message, meta, await readNotifyImages(notifyImages(counted))) : notifier.postTo(run.triggeredBy, message, meta, runNotifies(run)));
   };
 
   try {
@@ -329,11 +329,16 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
       case "prepare": {
         const { req } = args;
         if (ctx.imageDigest === undefined) throw new Error("VG_IMAGE_DIGEST がありません");
-        const result = await prepareRun(deps, req, await loadBundle(), ctx.imageDigest);
+        const bundle = await loadBundle();
+        const result = await prepareRun(deps, req, bundle, ctx.imageDigest);
         log("prepare", { runId: result.runId, outcome: result.outcome, state: result.state, rejectReason: result.rejectReason });
         const rejected = result.outcome === "rejected" || (result.outcome === "created" && result.state === "rejected");
         if (rejected && result.rejectReason === "lock_check_failed") log("lock_check_failed", { severity: "ERROR", runId: req.runId });
-        if (rejected && result.rejectReason !== undefined) await postRejection(req.runId, req.kind, result.rejectReason, req.triggeredBy);
+        if (rejected && result.rejectReason !== undefined) {
+          // 拒否の理由で決めないのは、通知を切ったサイトでも、環境や種類が合わないときは設定に無いサイトと同じ理由になるため
+          const targets = bundle.sites.filter((s) => (req.siteId === undefined ? s.environments[req.env] !== undefined : s.id === req.siteId));
+          await postRejection(req.runId, req.kind, result.rejectReason, req.triggeredBy, anyNotify(targets));
+        }
         // 古い run の投稿に失敗しても 1 にしないのは、Workflows が新しい run を例外の経路で failed にしてしまうため（finished_post_failed は出る）
         for (const owner of result.releasedOwners) {
           const state = finishedBy(owner.outcome);
@@ -352,7 +357,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
         }
         if (run === undefined) throw new Error(`runs/${runId} がありません`);
         if (out.kind === "rejected") {
-          await postRejection(runId, run.kind, out.rejectReason, run.triggeredBy, run);
+          await postRejection(runId, run.kind, out.rejectReason, run.triggeredBy, runNotifies(run), run);
           return 0;
         }
         for (const shard of out.shardFailed) log("shard_failed", { severity: "ERROR", runId, shard });
@@ -373,7 +378,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
             ...(versionAtClose === undefined ? {} : { versionAtClose }),
             ...(ctx.webOrigin === undefined ? {} : { webOrigin: ctx.webOrigin }),
           };
-          await send({ event: "version_changed", runId, ...linkOf(runId) }, (meta) => notifier.postTo(run.triggeredBy, versionChangedMessage(notifier.escape, runId, viewOf(run), sites, at), meta));
+          await send({ event: "version_changed", runId, ...linkOf(runId) }, (meta) => notifier.postTo(run.triggeredBy, versionChangedMessage(notifier.escape, runId, viewOf(run), sites, at), meta, runNotifies(run)));
         }
         const sent = await sendSummary(runId, run).then(
           () => true,

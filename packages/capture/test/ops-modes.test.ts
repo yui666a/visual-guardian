@@ -39,11 +39,12 @@ const capture: CaptureBucket = {
   read: async () => ({ kind: "not_found" }),
 };
 
-type World = Readonly<{ ctx: ModeContext; posts: Posted[]; metas: PostMeta[]; logs: LogLine[] }>;
+type World = Readonly<{ ctx: ModeContext; posts: Posted[]; metas: PostMeta[]; siteNotifies: boolean[]; logs: LogLine[] }>;
 
 function world(db: Firestore, over: Partial<ModeContext> & Readonly<{ failPosts?: boolean; escape?: Notifier["escape"]; bundle?: SitesBundle | Error }> = {}): World {
   const posts: Posted[] = [];
   const metas: PostMeta[] = [];
+  const siteNotifies: boolean[] = [];
   const logs: LogLine[] = [];
   const { failPosts, escape = plainText, bundle, ...rest } = over;
   const record = (to: string) => async (message: string, meta: PostMeta, images: readonly Uint8Array[] = []) => {
@@ -51,10 +52,11 @@ function world(db: Firestore, over: Partial<ModeContext> & Readonly<{ failPosts?
     if (failPosts === true) throw new Error("Mattermost が 503 を返しました");
     posts.push({ to, message, ...(images.length === 0 ? {} : { images: images.length }) });
   };
-  const notifier: Notifier = { escape, postChannel: record("channel"), postTo: async (who, message, meta) => record(who)(message, meta) };
+  const notifier: Notifier = { escape, postChannel: record("channel"), postTo: async (who, message, meta, siteNotify) => (siteNotifies.push(siteNotify), record(who)(message, meta)) };
   return {
     posts,
     metas,
+    siteNotifies,
     logs,
     ctx: {
       db,
@@ -108,6 +110,82 @@ const stateOf = async (db: Firestore, runId: string) => (await db.doc(`runs/${ru
 const prepare = (over: Partial<Extract<ModeArgs, { mode: "prepare" }>["req"]> = {}): ModeArgs => ({
   mode: "prepare",
   req: { kind: "daily", runId: "daily-20261207-1", env: "prod", execId: "exec-new", triggeredBy: "ops:dev@example.com", ...over },
+});
+
+// ---- 本人あての投稿に渡す、サイトの通知の設定 ----
+
+const MUTED = site({ id: "muted", name: "試験", notify: false });
+const prepareSiteNotify: readonly Readonly<{ name: string; sites: readonly SiteConfig[]; req: Parameters<typeof prepare>[0]; expected: boolean }>[] = [
+  { name: "通知を切ったサイト", sites: [CORP, MUTED], req: { runId: "ops-muted-a", siteId: "muted" }, expected: false },
+  { name: "通知を切っていないサイト", sites: [CORP, MUTED], req: { runId: "ops-corp-a", siteId: "corp" }, expected: true },
+  { name: "通知を切ったサイトの、設定に無い環境", sites: [CORP, MUTED], req: { runId: "ops-muted-a", siteId: "muted", env: "stg" }, expected: false },
+  { name: "設定に無いサイト", sites: [MUTED], req: { runId: "ops-gone-a", siteId: "gone" }, expected: true },
+  { name: "一部だけ通知を切った全サイト", sites: [CORP, MUTED], req: {}, expected: true },
+  { name: "通知を切ったサイトだけの全サイト", sites: [MUTED], req: {}, expected: false },
+  { name: "その環境を持つサイトが無い全サイト", sites: [MUTED], req: { env: "stg" }, expected: true },
+];
+for (const c of prepareSiteNotify) {
+  emulatorTest(`prepare の拒否は、${c.name}なら siteNotify: ${c.expected} で投稿する`, async (db) => {
+    await db.doc("systemLocks/deploy").set({ holder: "deployer@example.com", token: "t", acquiredAt: Timestamp.now() });
+    const w = world(db, { bundle: { sites: [...c.sites], mattermostUsers: {} } });
+    assert.equal(await runMode(w.ctx, prepare(c.req)), 0);
+    assert.deepEqual([w.metas.map((m) => m.event), w.siteNotifies], [["rejected"], [c.expected]]);
+  });
+}
+
+for (const [name, configSnapshot, expected] of [
+  ["通知を切っていない", { corp: CORP }, true],
+  ["通知を切った", { corp: { ...CORP, notify: false } }, false],
+  ["設定の写しを読めない", { corp: { name: 1 } }, false],
+] as const) {
+  emulatorTest(`止まった run の投稿は、${name}サイトなら siteNotify: ${expected} で送る`, async (db) => {
+    await seedRun(db, "ui-a", { kind: "update-before", triggeredBy: "dev@example.com", workflowExecution: "exec-dead", configSnapshot });
+    const w = world(db, { workflows: workflows({ "exec-dead": { kind: "state", state: "FAILED" } }) });
+    await runMode(w.ctx, checkDaily);
+    assert.deepEqual([w.metas[0]?.event, w.siteNotifies], ["stopped", [expected]]);
+  });
+}
+
+for (const notify of [true, false]) {
+  emulatorTest(`後始末で拒否にした run の投稿は、run のサイトの notify: ${notify} を渡す`, async (db) => {
+    const app = site({ id: "corp", name: "会社HP", notify, kind: "app", environments: { stg: { baseUrl: "https://stg.corp.example.com", versionUrl: "/version.txt" } }, pages: { include: ["/"] } });
+    await seedRun(db, "ui-r", { kind: "release-before", env: "stg", shards: ["corp_stg"], triggeredBy: "dev@example.com", workflowExecution: "exec-dead", jobExecutions: { corp: "vg-cap-corp-a" }, configSnapshot: { corp: app } });
+    const manifest = Buffer.from(JSON.stringify({ status: "prereject", runId: "ui-r", shardId: "corp_stg", imageDigest: "sha256:0", error: "bad_version" }));
+    const w = world(db, {
+      workflows: workflows({ "exec-dead": { kind: "state", state: "FAILED" } }),
+      capture: { ...capture, read: async () => ({ kind: "found", bytes: manifest }) },
+    });
+    await runMode(w.ctx, checkDaily);
+    assert.deepEqual([w.metas[0]?.event, w.siteNotifies], ["rejected", [notify]]);
+  });
+
+  const configSnapshot = { corp: { ...CORP, notify } };
+  emulatorTest(`finalize の本人あての投稿（版の変化・「前」の集計）は、run のサイトの notify: ${notify} を渡す`, async (db) => {
+    const run = { env: "stg", shards: ["corp_stg"], ingestShards: ["corp_stg"], triggeredBy: "dev@example.com", configSnapshot };
+    await seedFinalizable(db, "ui-after", { ...run, kind: "release-after", releaseId: "c".repeat(40) });
+    await db.doc("locks/corp_stg").set({ runId: "ui-after", workflowExecution: "exec-run" });
+    await db.doc("runs/ui-after/shards/corp_stg").set({ status: "version_changed", ingest: "ok", versionAtClose: "b".repeat(40) });
+    const after = world(db);
+    assert.equal(await runMode(after.ctx, finalize("ui-after")), 0);
+    assert.deepEqual([after.metas[0]?.event, after.siteNotifies], ["version_changed", [notify]]);
+
+    await seedFinalizable(db, "ui-before", { kind: "update-before", triggeredBy: "dev@example.com", configSnapshot });
+    const before = world(db);
+    assert.equal(await runMode(before.ctx, finalize("ui-before")), 0);
+    assert.deepEqual([before.metas.map((m) => m.event), before.siteNotifies], [["summary"], [notify]]);
+  });
+}
+
+emulatorTest("本人あてを送らない通知先で、通知を切ったサイトの「前」の集計は、送らずに notified にし、送り直しの対象に残さない", async (db) => {
+  await seedFinalizable(db, "ui-before", { kind: "update-before", triggeredBy: "dev@example.com", configSnapshot: { corp: { ...CORP, notify: false } } });
+  const logs: LogLine[] = [];
+  const log = (event: string, fields: Readonly<Record<string, unknown>>) => void logs.push({ event, fields });
+  const env = { VG_NOTIFY_KIND: "webhook", VG_NOTIFY_WEBHOOK_URL: "https://hooks.example.com/x" };
+  const w = world(db, { log, notifier: notifierFromEnv(env, { log, loadUsers: async () => ({}), fetch: async () => assert.fail("送らない") }) });
+  assert.equal(await runMode(w.ctx, finalize("ui-before")), 0);
+  assert.equal(await stateOf(db, "ui-before"), "notified");
+  assert.deepEqual(logs.find((l) => l.event === "person_post_skipped")?.fields, { severity: "INFO", post: "summary", runId: "ui-before" });
+  assert.equal(logs.some((l) => l.event === "notify_post_failed"), false);
 });
 
 // ---- prepare ----
@@ -288,10 +366,11 @@ emulatorTest("finalize が版の確認の拒否（prereject）で run を reject
   assert.equal(await runMode(w.ctx, finalize("ui-r")), 0);
   assert.equal(await stateOf(db, "ui-r"), "rejected");
   assert.deepEqual(w.posts, [{ to: "dev@example.com", message: "リリース前チェック（デプロイ後）を始められませんでした：STG の版が入力した版になりませんでした（10 分待ちました。STG が返した版: 読めない値）\nrun: ui-r" }]);
+  assert.deepEqual(w.siteNotifies, [true]);
 });
 
-emulatorTest("finalize の拒否の投稿が失敗しても、run は rejected のまま 0 で終わる", async (db) => {
-  const app = site({ id: "corp", name: "会社HP", kind: "app", environments: { stg: { baseUrl: "https://stg.corp.example.com", versionUrl: "/version.txt" } }, pages: { include: ["/"] } });
+emulatorTest("finalize の拒否は、通知を切ったサイトならそれを渡して投稿し、投稿が失敗しても run は rejected のまま 0 で終わる", async (db) => {
+  const app = site({ id: "corp", name: "会社HP", notify: false, kind: "app", environments: { stg: { baseUrl: "https://stg.corp.example.com", versionUrl: "/version.txt" } }, pages: { include: ["/"] } });
   await seedRun(db, "ui-r", { kind: "release-before", env: "stg", shards: ["corp_stg"], configSnapshot: { corp: app }, workflowExecution: "exec-run", triggeredBy: "dev@example.com", ingestShards: ["corp_stg"] });
   await seedLock(db, "corp_stg", "ui-r", "exec-run");
   await db.doc("runs/ui-r/shards/corp_stg").set({ status: "prereject", ingest: "ok", error: "bad_version" });
@@ -299,6 +378,7 @@ emulatorTest("finalize の拒否の投稿が失敗しても、run は rejected �
   assert.equal(await runMode(w.ctx, finalize("ui-r")), 0);
   assert.equal(await stateOf(db, "ui-r"), "rejected");
   assert.ok(events(w).includes("notify_post_failed"));
+  assert.deepEqual(w.siteNotifies, [false]);
 });
 
 emulatorTest("finalize は、run が active でなければ何も書かず投稿もせず、finalize_discarded を出す", async (db) => {
