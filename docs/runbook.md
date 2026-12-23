@@ -480,7 +480,7 @@ users:
 
 複製で upstream の取り込み（merge）を revert で戻したときは、6 章「運用する組織の複製」の取り込みの注意（upstream で直った後の取り込みのブランチで、merge の前にその revert を revert する）に従います。
 
-P3・P4 の Terraform は戻さない: どの行から戻すときも、P3 の Terraform（`infra/audit.tf`、IAP の付与、capture の managed folder の付与と `removed`）と P4 の Terraform（`infra/monitoring.tf`、`infra/budget.tf`、`vg-check-daily` の `paused` を `check_daily_paused` に従わせる行）は revert で戻さず、直す側で進めます。P3 の分を戻すと、ロックした `vg-audit` の削除で apply が止まり続け、managed folder の付与が次の apply まで消え、IAP のポリシーが消えて画面に誰も入れなくなるためです。P4 の分を戻すと、`vg-check-daily` が止まり、途絶のポリシーも消えて、完了確認が止まったことをどのアラートも知らせなくなるためです。画面や vg-ops の不具合で戻すときは、そのコードだけを戻します。upstream の取り込みの merge に P3・P4 の Terraform が含まれるときは、merge を丸ごと revert せず、不具合のあるコードだけを戻すコミットを作ります。
+P3・P4 の Terraform は戻さない: どの行から戻すときも、P3 の Terraform（`infra/audit.tf`、IAP の付与、capture の managed folder の付与と `removed`）と P4 の Terraform（`infra/monitoring.tf`、`infra/budget.tf`、`vg-check-daily` の `paused` を `check_daily_paused` に従わせる行）は revert で戻さず、直す側で進めます。P3 の分を戻すと、ロックした `vg-audit` の削除で apply が止まり続け、managed folder の付与が次の apply まで消え、IAP のポリシーが消えて画面に誰も入れなくなるためです。P4 の分を戻すと、`vg-check-daily` が止まり、途絶のポリシーも消えて、完了確認が止まったことをどのアラートも知らせなくなるためです。`infra/run.tf` の、投稿の失敗のアラート（`google_monitoring_alert_policy.log_match`）への依存も残します。アラートは新旧どちらの event 名（`notify_post_failed`・`mattermost_post_failed`）も受けるので、コードだけを戻せば投稿の失敗は届き続けます。まとめて戻すと、アラートの作り直しのあいだ、どちらも届きません。画面や vg-ops の不具合で戻すときは、そのコードだけを戻します。upstream の取り込みの merge に P3・P4 の Terraform が含まれるときは、merge を丸ごと revert せず、不具合のあるコードだけを戻すコミットを作ります。
 
 ### P3（IAP と監査ログ）を動いている環境に入れる
 
@@ -611,7 +611,7 @@ gcloud scheduler jobs describe $J --location=asia-northeast1 --project=vg-exampl
 | vg: shard_failed | 撮影ジョブが落ちたか、出力を取り込めなかったシャードがある（finalize が出す。`busy`・`sitemap_failed`・`version_changed` では出さない） | 結果画面とそのシャードの取り込みのログ |
 | vg: lock_check_failed | ロックの持ち主の Workflows の実行の状態を確かめられなかった。check-daily では後始末をしなかった run（`runId` 付き）、prepare では拒否した要求、finalize では撮らなかったシャード（`shard` 付き）。手動の unlock はこの event を出さず、`unlock_skipped` を出す | `reason` を、下の「unlock の結果を読む」の `unknown` と同じく読む。prepare・finalize のものは、時間をおいて撮り直す（`ops-` のキー）か、続くなら Workflows API の障害を疑う |
 | vg: daily_overdue | 今日の毎日の見守りが揃っていない | その日の `vg-run` の実行と、下の「`vg-run` の失敗を見る」。実行が「デプロイ中です」で拒まれていれば、外れ損ねたデプロイのロックなので、デプロイ担当に「ロックを外す」を頼み、外れた後に、計画 9 章の撮り直し（`kind: daily`、`ops-` のキー）で撮り直します |
-| vg: mattermost_post_failed | Mattermost への投稿に失敗した（`vg-ops` と、迂回の記録と記録の後の DM を投稿する `vg-web`）。`post` が `summary`（集計）と `bypass`（迂回の記録。`deploymentId` 付き）のものは、1 時間後から完了確認が 3 回まで送り直す（`vg-check-daily` を止めている間は、手で起動した完了確認だけが送り直す）。`deploy_recorded`（記録した本人あて）と `before_invalidated`（使えなくなった「前」を撮った人あて）は vg-web が出し、送り直さない。`stopped`・`rejected` などは送り直さない（止まった run は `run_failed` でも届き、拒否は画面に出る） | Mattermost の状態と `VG_MATTERMOST_*`（3 章）。`error` に理由。`error` が「集計の文書を読めません」で始まるときは Mattermost ではなく、`runSummaries/<runId>` と `runs/<runId>/shards` の形か、`runs/<runId>/results` の問い合わせを疑う（この失敗も送り直しの回数に数えられ、3 回で諦める） |
+| vg: notify_post_failed | 通知の投稿に失敗した（`vg-ops` と、迂回の記録と記録の後の DM を投稿する `vg-web`）。`post` が `summary`（集計）と `bypass`（迂回の記録。`deploymentId` 付き）のものは、1 時間後から完了確認が 3 回まで送り直す（`vg-check-daily` を止めている間は、手で起動した完了確認だけが送り直す）。`deploy_recorded`（記録した本人あて）と `before_invalidated`（使えなくなった「前」を撮った人あて）は vg-web が出し、送り直さない。`stopped`・`rejected` などは送り直さない（止まった run は `run_failed` でも届き、拒否は画面に出る） | 通知先（Mattermost）の状態と `VG_MATTERMOST_*`（3 章）。`error` に理由。イメージが前の版のあいだは、ログの event は旧名の `mattermost_post_failed` で出る。`error` が「集計の文書を読めません」で始まるときは Mattermost ではなく、`runSummaries/<runId>` と `runs/<runId>/shards` の形か、`runs/<runId>/results` の問い合わせを疑う（この失敗も送り直しの回数に数えられ、3 回で諦める） |
 | vg: dm_unresolved | 本人あての DM を送れず、通知チャンネルに宛先を書いて送った（`vg-ops` と、「本番に出した」の記録の後に DM を送る `vg-web`） | `reason` が `not_found` なら `config/mattermost-users.yaml` にその人が無い（3 章「本人あての DM の宛先」）。`lookup_error` なら Mattermost の状態と、ボットのトークンの版（無効だと 401 になる）と、設定の世代（`sites/active`）を読めるか。`dm_failed` なら Mattermost の状態と、対応表の ID が古くないか。メールに本文に書けない文字があると、宛先は「表示できない宛先」と出る（値はログにも出さない） |
 | vg: sitemap_failed_repeated | 同じサイトのサイトマップの取得の失敗が、毎日の見守りで 3 日続いた（`siteId`） | サイトマップの URL（`pages.sitemap`。リダイレクトは追わない）と WAF。完了確認は 1 日 2 回（5:00・17:00）動くので、直るまで 1 日 2 通届きます |
 | vg: login_failed_repeated | 同じサイト・ロールで、全ページが「ログインの失敗」の毎日の見守りが 3 日続いた（`siteId`、`roleId`） | 撮影用アカウントのパスワード（期限切れなど。「サイトのシークレット（ロールのログインと Basic 認証）」）と、シークレットの `vg-origin`。直るまで 1 日 2 通届きます |
@@ -695,7 +695,7 @@ gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-1234
 | `check_daily_step_failed` | 毎朝の完了確認の手順の 1 つが失敗した（`step` の番号と `error`）。番号は計画 2.4 の手順と同じで、1 は止まった run の後始末、2 は通知の送り直し、3 は今日の結果の揃い、4 は 3 日続きの失敗、5 は監査ログの出し直し（5 は同じ時刻の `audit_resend_failed` を見る） |
 | `audit_resend_failed` | 監査ログの出し直しで、1 件を出せなかった（`collection`、`docId`、`error` は理由のコード。`query_failed` では `docId` が `*` で、`detail` に例外の文）。印（`auditPending`）は残り、次の完了確認でもう一度試す。対処は下の「監査ログの出し直しの失敗」 |
 
-次の event は WARNING で、アラートを持ちません。どちらも投稿は続け、欠けるのは画像かリンクだけです（投稿そのものが失敗したときは、別に `mattermost_post_failed` が出ます）。通知の画像やリンクが無いと言われたときに、ログの検索で探します。`image_upload_failed` が出ていないのに画像が無ければ、添付する新しい変化が無かった（変化が持ち越しだけ、または `notify: false` のサイトだけ）か、結果に通知用の画像が作られていない（その run の取り込みのログを見ます）。毎日の見守り以外の種類と、本人あての投稿には、もともと画像を付けません。
+次の event は WARNING で、アラートを持ちません。どちらも投稿は続け、欠けるのは画像かリンクだけです（投稿そのものが失敗したときは、別に `notify_post_failed` が出ます）。通知の画像やリンクが無いと言われたときに、ログの検索で探します。`image_upload_failed` が出ていないのに画像が無ければ、添付する新しい変化が無かった（変化が持ち越しだけ、または `notify: false` のサイトだけ）か、結果に通知用の画像が作られていない（その run の取り込みのログを見ます）。毎日の見守り以外の種類と、本人あての投稿には、もともと画像を付けません。
 
 | event | 意味 | 最初に見るもの |
 |---|---|---|
@@ -1166,6 +1166,7 @@ Checks に出るのは結果だけです。ログは、Checks の詳細に出る
    ```
 
 3. PR は merge commit でマージします。squash すると upstream のコミットが複製の祖先にならず、次の取り込みで同じ行が何度も競合するためです。
+   - event 名 `notify_post_failed`（前は `mattermost_post_failed`）を含む取り込みでは、マージの後に通常のデプロイ（`scripts/deploy.sh`）を行います。最初の `terraform plan` では、アラートポリシー `log_match["notify_post_failed"]` が `will be updated in-place` になり、次の行に `(moved from …log_match["mattermost_post_failed"])` が付きます。ほかに、全ての Job と vg-web に `VG_NOTIFY_KIND` の追加とイメージの更新が出ます。`log_match` の削除・作成が出たら、`yes` を押さずに止めます（投稿の失敗がどのアラートにも届かない時間ができるため）。アラートのメールのポリシー名は `vg: notify_post_failed` に変わるので、受信側で名前で振り分けていれば直します
 4. 取り込んだ変更を revert で戻したときは、upstream で直った後の取り込みのブランチで、`git merge upstream/main` の前にその revert を revert します（単独の PR で先に戻すと、直っていない変更がそのまま main に戻るため）。直る前の取り込みでは revert を残したまま merge します（戻した変更はもう祖先にあるので戻ってきません）。merge を revert したままだと、後の取り込みで同じ変更が戻ってこないためです（https://git-scm.com/docs/git-revert ）。
 
 #### 汎用の修正を upstream に出す

@@ -56,13 +56,26 @@ export function notifierOf(transport: Transport, log: Log): Notifier {
   };
 }
 
+// 値を持たないのは、投稿の認証情報（トークンなど）をエラーの文とログに出さないため
+export type EnvError = Readonly<{ kind: "missing_env" | "invalid_env"; names: readonly string[] }>;
+
+function transportFromEnv(env: Readonly<Record<string, string | undefined>>, deps: MattermostDeps): Result.Result<Transport, EnvError> {
+  // 無いのを誤りにしないのは、この変数を渡さない前の Terraform と新しいイメージが組になっても、投稿を続けるため
+  switch (env["VG_NOTIFY_KIND"] || "mattermost") {
+    case "mattermost":
+      return Result.pipe(parseMattermostEnv(env), Result.map((e) => mattermostTransport(e, deps)));
+    default:
+      return Result.fail({ kind: "invalid_env", names: ["VG_NOTIFY_KIND"] });
+  }
+}
+
 /** 環境変数に不備があれば、投稿のたびに例外を投げる notifier を返す（投稿しないモードと、投稿の失敗を記録して続けるモードを止めないため） */
 export function notifierFromEnv(env: Readonly<Record<string, string | undefined>>, deps: MattermostDeps): Notifier {
-  const parsed = parseMattermostEnv(env);
-  if (Result.isSuccess(parsed)) return notifierOf(mattermostTransport(parsed.value, deps), deps.log);
-  const { kind, names } = parsed.error;
+  const transport = transportFromEnv(env, deps);
+  if (Result.isSuccess(transport)) return notifierOf(transport.value, deps.log);
+  const { kind, names } = transport.error;
   const fail = async (): Promise<never> => {
-    throw new Error(`Mattermost の環境変数が${kind === "missing_env" ? "ありません" : "正しくありません"}: ${names.join("、")}`);
+    throw new Error(`通知の環境変数が${kind === "missing_env" ? "ありません" : "正しくありません"}: ${names.join("、")}`);
   };
   // escape を例外にしないのは、文の組み立てが投稿の失敗を受ける範囲の外にあり、撮影の準備やコミット済みの記録まで失敗に見せるため
   return { escape: plainText, postChannel: fail, postTo: fail };

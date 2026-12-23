@@ -1,16 +1,14 @@
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
-import type { Log, PersonFailure, Transport } from "./notifier.ts";
+import type { EnvError, Log, PersonFailure, Transport } from "./notifier.ts";
 
 /** 設定の値でも、誤記でメンションやコードの書式が効かないよう、全角に置き換える */
 export const plainText = (s: string): string => s.replaceAll("@", "＠").replaceAll("`", "｀").replace(/[\r\n]+/g, " ");
 
 const ENV_NAMES = ["VG_MATTERMOST_URL", "VG_MATTERMOST_CHANNEL_ID", "VG_MATTERMOST_TOKEN"] as const;
 export type MattermostEnv = Readonly<{ url: string; channelId: string; token: string }>;
-// 値を持たないのは、トークンをエラーの文とログに出さないため
-export type MattermostEnvError = Readonly<{ kind: "missing_env" | "invalid_env"; names: readonly string[] }>;
 
-export function parseMattermostEnv(env: Readonly<Record<string, string | undefined>>): Result.Result<MattermostEnv, MattermostEnvError> {
+export function parseMattermostEnv(env: Readonly<Record<string, string | undefined>>): Result.Result<MattermostEnv, EnvError> {
   const missing = ENV_NAMES.filter((n) => (env[n] ?? "") === "");
   if (missing.length > 0) return Result.fail({ kind: "missing_env", names: missing });
   const url = z.url({ protocol: /^https$/ }).safeParse(env["VG_MATTERMOST_URL"]);

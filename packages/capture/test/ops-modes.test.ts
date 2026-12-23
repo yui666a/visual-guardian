@@ -80,7 +80,7 @@ function world(db: Firestore, over: Partial<ModeContext> & Readonly<{ failPosts?
 
 const events = (w: World) => w.logs.map((l) => l.event);
 /** 投稿の失敗のログの、どの投稿かを表す欄 */
-const postFailures = (w: World) => w.logs.filter((l) => l.event === "mattermost_post_failed").map((l) => ({ post: l.fields["post"], runId: l.fields["runId"] }));
+const postFailures = (w: World) => w.logs.filter((l) => l.event === "notify_post_failed").map((l) => ({ post: l.fields["post"], runId: l.fields["runId"] }));
 const severityOf = (w: World, event: string) => w.logs.find((l) => l.event === event)?.fields["severity"];
 
 // 種を RunDoc の型で縛らないのは、形の崩れた文書も書いて、読む側の検証（runDocSchema）を通すため
@@ -159,16 +159,16 @@ emulatorTest("prepare は、ロックの持ち主を確かめられなければ 
   assert.deepEqual([events(again).includes("lock_check_failed"), again.posts], [false, []]);
 });
 
-emulatorTest("prepare の拒否の投稿が失敗しても、mattermost_post_failed を出して 0 で終わる。環境変数の欠けた notifier でも同じ", async (db) => {
+emulatorTest("prepare の拒否の投稿が失敗しても、notify_post_failed を出して 0 で終わる。環境変数の欠けた notifier でも同じ", async (db) => {
   await db.doc("systemLocks/deploy").set({ holder: "deployer@example.com", token: "t", acquiredAt: Timestamp.now() });
   const failing = world(db, { failPosts: true });
   assert.equal(await runMode(failing.ctx, prepare()), 0);
   assert.deepEqual(postFailures(failing), failing.metas.map(({ event, runId }) => ({ post: event, runId })));
   assert.equal(failing.metas[0]?.event, "rejected");
-  assert.equal(severityOf(failing, "mattermost_post_failed"), "ERROR");
+  assert.equal(severityOf(failing, "notify_post_failed"), "ERROR");
   const noEnv = world(db, { notifier: notifierFromEnv({}, { log: () => {}, loadUsers: async () => ({}) }) });
   assert.equal(await runMode(noEnv.ctx, prepare({ execId: "exec-2" })), 0);
-  assert.match(String(noEnv.logs.find((l) => l.event === "mattermost_post_failed")?.fields["error"]), /VG_MATTERMOST_URL/);
+  assert.match(String(noEnv.logs.find((l) => l.event === "notify_post_failed")?.fields["error"]), /VG_MATTERMOST_URL/);
 });
 
 emulatorTest("prepare は、VG_IMAGE_DIGEST が無いか、設定を読めないか形が崩れていれば、run を作らずに 1 で終わる", async (db) => {
@@ -254,12 +254,12 @@ emulatorTest("check-daily の送り直しでも、release-before は集計済み
   assert.match(post?.message ?? "", new RegExp(`\nこの撮影は使えません（撮った後に本番に別の版が出ました）。[^\n]+\nSTG の版: ${v}\n`));
 });
 
-emulatorTest("finalize の投稿が失敗すると、mattermost_post_failed を出し、finalized のまま 0 で終わる", async (db) => {
+emulatorTest("finalize の投稿が失敗すると、notify_post_failed を出し、finalized のまま 0 で終わる", async (db) => {
   await seedFinalizable(db, "daily-20261207-1");
   const w = world(db, { failPosts: true });
   assert.equal(await runMode(w.ctx, finalize("daily-20261207-1")), 0);
   assert.equal(await stateOf(db, "daily-20261207-1"), "finalized");
-  assert.equal(severityOf(w, "mattermost_post_failed"), "ERROR");
+  assert.equal(severityOf(w, "notify_post_failed"), "ERROR");
   assert.deepEqual([postFailures(w), w.metas], [[{ post: "summary", runId: "daily-20261207-1" }], [{ event: "summary", runId: "daily-20261207-1" }]]);
 });
 
@@ -298,7 +298,7 @@ emulatorTest("finalize の拒否の投稿が失敗しても、run は rejected �
   const w = world(db, { failPosts: true });
   assert.equal(await runMode(w.ctx, finalize("ui-r")), 0);
   assert.equal(await stateOf(db, "ui-r"), "rejected");
-  assert.ok(events(w).includes("mattermost_post_failed"));
+  assert.ok(events(w).includes("notify_post_failed"));
 });
 
 emulatorTest("finalize は、run が active でなければ何も書かず投稿もせず、finalize_discarded を出す", async (db) => {
@@ -335,7 +335,7 @@ emulatorTest("check-daily は、notify: false のサイトだけが欠けてい�
   const failing = world(db, { failPosts: true, bundle: { sites: [trial], mattermostUsers: {} } });
   assert.equal(await runMode(failing.ctx, checkDaily), 0);
   const order = events(failing);
-  assert.ok(order.indexOf("daily_overdue") < order.indexOf("mattermost_post_failed"));
+  assert.ok(order.indexOf("daily_overdue") < order.indexOf("notify_post_failed"));
 });
 
 emulatorTest("check-daily は、止まった run の後始末に失敗すれば cleanup_failed と手順の失敗を出して 1 で終わる。orphan の警告でも 1", async (db) => {
@@ -408,12 +408,12 @@ emulatorTest("check-daily は、投稿が残った迂回の記録をサイト名
   assert.equal((await db.doc("deployments/corp_uuid").get()).get("notifyPending"), false);
 });
 
-emulatorTest("check-daily は、迂回の投稿の送り直しに失敗すれば post: bypass の mattermost_post_failed を出し、読めない記録は notify_resend_error で手順 2 の失敗にする", async (db) => {
+emulatorTest("check-daily は、迂回の投稿の送り直しに失敗すれば post: bypass の notify_post_failed を出し、読めない記録は notify_resend_error で手順 2 の失敗にする", async (db) => {
   await db.doc("deployments/corp_uuid").set(bypassDoc());
   await db.doc("deployments/corp_broken").set(bypassDoc({ sha: 1 }));
   const w = world(db, { failPosts: true });
   assert.equal(await runMode(w.ctx, checkDaily), 1);
-  const failed = w.logs.find((l) => l.event === "mattermost_post_failed" && l.fields["post"] === "bypass");
+  const failed = w.logs.find((l) => l.event === "notify_post_failed" && l.fields["post"] === "bypass");
   assert.deepEqual([failed?.fields["severity"], failed?.fields["deploymentId"], failed?.fields["result"]], ["ERROR", "corp_uuid", "failed"]);
   assert.equal(w.logs.find((l) => l.event === "notify_resend_error")?.fields["deploymentId"], "corp_broken");
   assert.deepEqual(w.logs.filter((l) => l.event === "check_daily_step_failed").map((l) => l.fields["step"]), [2]);
@@ -648,7 +648,7 @@ emulatorTest("check-daily の送り直しで results を読めなければ、集
   const w = world(failChangeQuery(db));
   await runMode(w.ctx, checkDaily);
   assert.deepEqual(w.posts, []);
-  assert.match(String(w.logs.find((l) => l.event === "mattermost_post_failed")?.fields["error"]), /^集計の文書を読めません: 一時的な問い合わせの失敗/);
+  assert.match(String(w.logs.find((l) => l.event === "notify_post_failed")?.fields["error"]), /^集計の文書を読めません: 一時的な問い合わせの失敗/);
   assert.equal((await db.doc("runSummaries/daily-20261207-1").get()).get("notifyAttempts"), 1);
   assert.equal(await stateOf(db, "daily-20261207-1"), "finalized");
 });
@@ -659,7 +659,7 @@ emulatorTest("finalize で results を読めなければ、集計は記録して
   const w = world(failChangeQuery(db));
   assert.equal(await runMode(w.ctx, finalize("daily-20261207-1")), 0);
   assert.deepEqual(w.posts, []);
-  assert.match(String(w.logs.find((l) => l.event === "mattermost_post_failed")?.fields["error"]), /^集計の文書を読めません: 一時的な問い合わせの失敗/);
+  assert.match(String(w.logs.find((l) => l.event === "notify_post_failed")?.fields["error"]), /^集計の文書を読めません: 一時的な問い合わせの失敗/);
   assert.equal(await stateOf(db, "daily-20261207-1"), "finalized");
   assert.ok((await db.doc("runSummaries/daily-20261207-1").get()).exists);
 });
@@ -693,7 +693,7 @@ emulatorTest("unlock は、後始末で failed にした run に「止まりま�
   const w = world(db, { failPosts: true, workflows: workflows({ "exec-dead": { kind: "state", state: "CANCELLED" } }) });
   assert.equal(await runMode(w.ctx, unlockRun("daily-20261207-1")), 0);
   assert.equal(await stateOf(db, "daily-20261207-1"), "failed");
-  assert.deepEqual(events(w).filter((e) => e === "run_failed" || e === "mattermost_post_failed"), ["run_failed", "mattermost_post_failed"]);
+  assert.deepEqual(events(w).filter((e) => e === "run_failed" || e === "notify_post_failed"), ["run_failed", "notify_post_failed"]);
 });
 
 // runs/<runId> の n 回目の doc().get() だけを失敗させる（トランザクションの中の読み取りは通す）。後始末が run を書いた後の読み直しの失敗を作るため

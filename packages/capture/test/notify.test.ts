@@ -245,6 +245,23 @@ for (const [name, env] of [
   });
 }
 
+const fullEnv = { VG_MATTERMOST_URL: "https://mm.example.com", VG_MATTERMOST_CHANNEL_ID: "c", VG_MATTERMOST_TOKEN: TOKEN };
+for (const kind of [undefined, "", "mattermost"]) {
+  test(`VG_NOTIFY_KIND が ${JSON.stringify(kind)} なら Mattermost に投稿する`, async () => {
+    const urls: string[] = [];
+    const fake: typeof fetch = async (input) => (urls.push(String(input)), Response.json({ id: "p" }, { status: 201 }));
+    await notifierFromEnv({ ...fullEnv, VG_NOTIFY_KIND: kind }, { log: () => {}, loadUsers: async () => ({}), fetch: fake }).postChannel("本文", META);
+    assert.deepEqual(urls, ["https://mm.example.com/api/v4/posts"]);
+  });
+}
+
+test("知らない VG_NOTIFY_KIND は、Mattermost の環境変数がそろっていても、投稿のたびに、値を含まない例外になる", async () => {
+  const n = notifierFromEnv({ ...fullEnv, VG_NOTIFY_KIND: "Mattermost" }, { log: () => {}, loadUsers: async () => ({}), fetch: async () => assert.fail("投稿しない") });
+  const message = "通知の環境変数が正しくありません: VG_NOTIFY_KIND";
+  await assert.rejects(n.postChannel("本文", META), { message });
+  await assert.rejects(n.postTo("dev@example.com", "本文", META), { message });
+});
+
 // ---- 投稿の文 ----
 
 const site = (name: string, notify = true) => ({ id: "x", name, notify });

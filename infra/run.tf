@@ -10,6 +10,7 @@ locals {
   common_env = {
     VG_IMAGE_DIGEST          = var.capture_digest
     TZ                       = "Asia/Tokyo"
+    VG_NOTIFY_KIND           = "mattermost"
     VG_MATTERMOST_URL        = var.mattermost_url
     VG_MATTERMOST_CHANNEL_ID = var.mattermost_channel_id
   }
@@ -105,8 +106,9 @@ resource "google_cloud_run_v2_job" "jobs" {
   # Cloud Run は作成のときに参照するシークレットへの権限を確かめる。付与は名前で指すので、依存を書かないと並行して作られる。
   # sink に依存させないと、承認・デプロイ記録を出す新しい版が sink より先に動き、その行が監査ログのバケットに入らない。
   # NAT に依存させないと、NAT ができる前にジョブが切り替わり、外へ出られない実行ができる。
+  # アラートに依存させないと、新しい event 名を出す版が先に動き、その投稿の失敗がアラートに届かない。
   # マッピングに依存させないと、import を忘れてマッピングの作成が失敗しても、通知のリンクだけが開けない独自ドメインに切り替わる
-  depends_on = [google_secret_manager_secret_iam_member.token_ops, google_project_service.apis, google_logging_project_sink.audit, google_cloud_run_domain_mapping.web, google_compute_router_nat.egress]
+  depends_on = [google_secret_manager_secret_iam_member.token_ops, google_project_service.apis, google_logging_project_sink.audit, google_monitoring_alert_policy.log_match, google_cloud_run_domain_mapping.web, google_compute_router_nat.egress]
 }
 
 resource "google_cloud_run_v2_service" "web" {
@@ -154,8 +156,9 @@ resource "google_cloud_run_v2_service" "web" {
     }
   }
 
-  # sink に依存させないと、承認・デプロイ記録を出す新しい版が sink より先に動き、その行が監査ログのバケットに入らない
-  depends_on = [google_secret_manager_secret_iam_member.token_web, google_project_service.apis, google_logging_project_sink.audit]
+  # sink に依存させないと、承認・デプロイ記録を出す新しい版が sink より先に動き、その行が監査ログのバケットに入らない。
+  # アラートに依存させないと、新しい event 名を出す版が先に動き、その投稿の失敗がアラートに届かない
+  depends_on = [google_secret_manager_secret_iam_member.token_web, google_project_service.apis, google_logging_project_sink.audit, google_monitoring_alert_policy.log_match]
 }
 
 # Terraform で作らないのは、作れるのがドメインの確認済みの所有者だけで、vg-tf-admin を所有者にすると、借りられる人がそのドメインの

@@ -190,7 +190,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
 
   // 失敗で終了コードを変えないのは、送り直さない投稿（§5.7。拒否は画面にも出る）で、ロックを外し終えたモードを処理の誤りに見せないため
   const send = async (meta: PostMeta, f: (meta: PostMeta) => Promise<void>): Promise<void> => {
-    await f(meta).catch((e: unknown) => log("mattermost_post_failed", { severity: "ERROR", post: meta.event, runId: meta.runId, error: messageOf(e) }));
+    await f(meta).catch((e: unknown) => log("notify_post_failed", { severity: "ERROR", post: meta.event, runId: meta.runId, error: messageOf(e) }));
   };
   const linkOf = (runId: string): Pick<PostMeta, "url"> => (ctx.webOrigin === undefined ? {} : { url: resultUrl(ctx.webOrigin, runId) });
   const readRun = async (runId: string): Promise<RunDoc | undefined> => {
@@ -296,7 +296,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
   /** 集計の投稿。届かなければ例外（呼び出し側が送り直しを決める） */
   const sendSummary = async (runId: string, run: RunDoc): Promise<void> => {
     const audience = audienceOf(run.kind);
-    // 読み取りの誤りに印を付けるのは、送り直しの記録では投稿の失敗と同じ mattermost_post_failed になり、Mattermost を疑わせないため
+    // 読み取りの誤りに印を付けるのは、送り直しの記録では投稿の失敗と同じ notify_post_failed になり、通知先を疑わせないため
     const read = await (async () => {
       const summary = summaryViewSchema.parse((await db.collection("runSummaries").doc(runId).get()).data());
       // 持ち越しと通知の画像は ingest が毎日の見守りにしか作らないので、ほかの種類では読み取りの失敗で完了の投稿を遅らせないよう読まない
@@ -378,7 +378,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
         const sent = await sendSummary(runId, run).then(
           () => true,
           (e: unknown) => {
-            log("mattermost_post_failed", { severity: "ERROR", post: SUMMARY, runId, error: messageOf(e) });
+            log("notify_post_failed", { severity: "ERROR", post: SUMMARY, runId, error: messageOf(e) });
             return false;
           },
         );
@@ -428,7 +428,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
     await step(2, async () => {
       let ok = true;
       for (const r of await resendNotifications(deps, sendSummary)) {
-        if (r.result === "failed" || r.result === "gave_up") log("mattermost_post_failed", { severity: "ERROR", post: SUMMARY, runId: r.runId, result: r.result, error: r.error });
+        if (r.result === "failed" || r.result === "gave_up") log("notify_post_failed", { severity: "ERROR", post: SUMMARY, runId: r.runId, result: r.result, error: r.error });
         if (r.result === "error") {
           log("notify_resend_error", { severity: "ERROR", runId: r.runId, error: r.error });
           ok = false;
@@ -444,7 +444,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
       );
       let ok = true;
       for (const r of await resendBypassPosts(deps, (deploymentId, d) => notifier.postChannel(bypassMessage(notifier.escape, names.get(d.siteId) ?? d.siteId, d.sha, d.bypassReason), { event: BYPASS, deploymentId }))) {
-        if (r.result === "failed" || r.result === "gave_up") log("mattermost_post_failed", { severity: "ERROR", post: BYPASS, deploymentId: r.deploymentId, result: r.result, error: r.error });
+        if (r.result === "failed" || r.result === "gave_up") log("notify_post_failed", { severity: "ERROR", post: BYPASS, deploymentId: r.deploymentId, result: r.result, error: r.error });
         if (r.result === "error") {
           log("notify_resend_error", { severity: "ERROR", deploymentId: r.deploymentId, error: r.error });
           ok = false;

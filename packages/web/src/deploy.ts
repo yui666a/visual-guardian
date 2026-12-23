@@ -298,7 +298,7 @@ async function afterCommit(deps: DeployDeps, c: Committed): Promise<void> {
   }
   // Promise.resolve().then で包むのは、同期で投げる notifier でもコミット済みの記録を例外にしないため
   const send = (meta: PostMeta, f: (meta: PostMeta) => Promise<void>) =>
-    Promise.resolve(meta).then(f).catch((e: unknown) => safeLog(deps.log, "mattermost_post_failed", { severity: "ERROR", post: meta.event, deploymentId: c.id, error: messageOf(e) }));
+    Promise.resolve(meta).then(f).catch((e: unknown) => safeLog(deps.log, "notify_post_failed", { severity: "ERROR", post: meta.event, deploymentId: c.id, error: messageOf(e) }));
   const name = deps.notifier.escape(c.siteName);
   const tasks: Promise<void>[] = [
     send({ event: "deploy_recorded", deploymentId: c.id }, (meta) =>
@@ -315,7 +315,7 @@ async function afterCommit(deps: DeployDeps, c: Committed): Promise<void> {
           () => {},
           (e: unknown) => safeLog(deps.log, "bypass_mark_failed", { severity: "WARNING", deploymentId: c.id, error: messageOf(e) }),
         ),
-        (e: unknown) => safeLog(deps.log, "mattermost_post_failed", { severity: "ERROR", post: meta.event, deploymentId: c.id, error: messageOf(e) }),
+        (e: unknown) => safeLog(deps.log, "notify_post_failed", { severity: "ERROR", post: meta.event, deploymentId: c.id, error: messageOf(e) }),
       ),
     );
   }

@@ -527,14 +527,14 @@ emulatorTest("コミットの応答だけが失われて SDK がトランザク�
   assert.equal(r.posts.some((p) => p.to === "other@example.com"), false);
 });
 
-emulatorTest("迂回の投稿に失敗しても記録は成功し、notifyPending が残り mattermost_post_failed が出る。本人あての失敗も記録を変えない", async (db) => {
+emulatorTest("迂回の投稿に失敗しても記録は成功し、notifyPending が残り notify_post_failed が出る。本人あての失敗も記録を変えない", async (db) => {
   const w = world(db);
   const first = await initial(w);
   await seedAfter(db, "after-c", { visual: ["r1"] });
   const failing = world(db, { failChannel: true, failTo: true });
   assert.equal(await record(failing, form({ expectedDeploymentId: first, bypassReason: "障害の修正" })), "recorded");
   assert.equal((await db.doc(`deployments/${await guardOf(db)}`).get()).get("notifyPending"), true);
-  const posts = failing.logs.filter((l) => l.event === "mattermost_post_failed").map((l) => l.fields["post"]).sort();
+  const posts = failing.logs.filter((l) => l.event === "notify_post_failed").map((l) => l.fields["post"]).sort();
   assert.deepEqual(posts, ["bypass", "deploy_recorded"]);
 });
 
@@ -544,15 +544,15 @@ emulatorTest("使えなくなった「前」の人への投稿の失敗のログ
   await seedBefore(db, "before-ok");
   const failing = world(db, { failTo: true });
   assert.equal(await record(failing, form({ expectedDeploymentId: first })), "recorded");
-  const log = failing.logs.find((l) => l.event === "mattermost_post_failed" && l.fields["post"] === "before_invalidated");
+  const log = failing.logs.find((l) => l.event === "notify_post_failed" && l.fields["post"] === "before_invalidated");
   assert.deepEqual(log?.fields, { severity: "ERROR", post: "before_invalidated", deploymentId: await guardOf(db), error: "Mattermost が 503 を返しました" });
 });
 
 emulatorTest("通知の環境変数に不備があっても、記録は成功し、投稿の失敗だけがログに出る", async (db) => {
   const w = world(db, { notifier: notifierFromEnv({}, { log: () => {}, loadUsers: async () => ({}) }) });
   assert.equal(await record(w, form({ sha: P })), "recorded_initial");
-  assert.deepEqual(w.logs.filter((l) => l.event === "mattermost_post_failed").map((l) => l.fields), [
-    { severity: "ERROR", post: "deploy_recorded", deploymentId: await guardOf(db), error: "Mattermost の環境変数がありません: VG_MATTERMOST_URL、VG_MATTERMOST_CHANNEL_ID、VG_MATTERMOST_TOKEN" },
+  assert.deepEqual(w.logs.filter((l) => l.event === "notify_post_failed").map((l) => l.fields), [
+    { severity: "ERROR", post: "deploy_recorded", deploymentId: await guardOf(db), error: "通知の環境変数がありません: VG_MATTERMOST_URL、VG_MATTERMOST_CHANNEL_ID、VG_MATTERMOST_TOKEN" },
   ]);
 });
 
