@@ -56,7 +56,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `shared/src/approvals.ts` | 承認・差し戻し・確認不要の判定（純粋関数）と記録（基準画像の CAS、ファイルの写し）、最新の判断、監査ログの 1 行と出し直し | Firestore、`blob.ts` の口、標準出力 |
 | `shared/src/release.ts` | 本番デプロイの判定と「前」「後」の組の条件（純粋関数） | 無し |
 | `shared/src/deployments.ts` | 本番デプロイの記録の部品（SHA の正規化、迂回の投稿の本文、迂回の投稿の送り直し） | Firestore |
-| `shared/src/notifier.ts` | 通知の口。宛先の方針（人でなければ通知チャンネル、本人に届かなければ宛先を付けて通知チャンネル）と、環境変数（`VG_NOTIFY_KIND` で通知先の種類を選ぶ。無ければ Mattermost）からの組み立て。vg-ops（集計・拒否の通知）と vg-web（迂回の投稿と記録の後の DM。計画 2.5）が使う | 通信する、標準出力 |
+| `shared/src/notifier.ts` | 通知の口。宛先の方針（人でなければ通知チャンネル、本人に届かなければ宛先を付けて通知チャンネル）と、環境変数（`VG_NOTIFY_KIND` で通知先の種類を選ぶ。無ければ Mattermost。`VG_PLATFORM=local` では投稿せずにログに出す）からの組み立て。vg-ops（集計・拒否の通知）と vg-web（迂回の投稿と記録の後の DM。計画 2.5）が使う | 通信する、標準出力 |
 | `shared/src/mattermost.ts` | Mattermost の配送（通知チャンネルへの投稿、本人あての DM、本文のエスケープ） | 通信する |
 | `shared/src/webhook.ts` | `{ text }` を受ける webhook の配送（Slack と Mattermost の Incoming Webhook など。画像と本人あては無い）。PoC の投稿も、送る部分はこれを使う | 通信する |
 | `capture/src/main.ts` | v1 の Job の入口。モードの振り分け（prepare・capture・ingest・finalize・check-daily・unlock・cleanup）、引数の検証、依存の組み立て（Secret Manager のほかの GCP のクライアントは `shared/src/platform.ts`）、`--self-check` | Firestore、GCS、Workflows・Cloud Run の API、通知先、ブラウザ、標準出力 |
@@ -109,8 +109,9 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 `firestore-emulator.sh` はコマンドが終わるとエミュレーターを止め、中身も消えるが、`VG_LOCAL_DIR` のファイルは残る。
 一連のモードは、1 回の起動の中で流す（例: `packages/shared/scripts/firestore-emulator.sh "$SHELL"` で開いたシェルの中）。
 起動し直したら、フォルダの `capture/`・`artifacts/`・`baselines/` も消す（`config/` と `secrets/` は残してよい）。残すと、前の回の基準画像や config.json とぶつかって、承認や準備が失敗する。
-通知は手元用に切り替わらない。`VG_MATTERMOST_*` か `VG_NOTIFY_WEBHOOK_URL` を設定したシェルで動かすと、手元の実行も本物の通知先に投稿しうる。
-`VG_LOCAL_DIR` か `FIRESTORE_EMULATOR_HOST` があるのに `VG_PLATFORM` が無いか `gcp` のときは、本番につながないよう、上の入口は起動せずに失敗する。
+通知は投稿せず、送るはずの本文と宛先を event `notify_local` のログに出す。`VG_NOTIFY_KIND`・`VG_MATTERMOST_*`・`VG_NOTIFY_WEBHOOK_URL` がシェルに残っていても読まない。
+PoC のコマンド（`pnpm vg run`）は `VG_PLATFORM` を見ないので、`VG_MATTERMOST_WEBHOOK` があれば投稿する。
+`VG_LOCAL_DIR` か `FIRESTORE_EMULATOR_HOST` があるのに `VG_PLATFORM` が無いか `gcp` のときは、本番につながないよう、v1 の入口（vg-ops・撮影・取り込み・画面）は起動せずに失敗する。
 `vg rediff` にはこの検査が無く、エミュレーターのシェルでは、Firestore だけがエミュレーターにつながり、画像は `--project` の本物の Cloud Storage から読む。
 「run が見つからない」などの結果が本番の状態に見えるので、エミュレーターのシェルでは使わない。
 

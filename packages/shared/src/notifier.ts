@@ -67,6 +67,20 @@ export function notifierOf(transport: Transport, log: Log): Notifier {
   };
 }
 
+/** 手元用。送るはずの内容をログに出す。本人あてがあるのは、既定の通知先（Mattermost）と同じ宛先になるようにするため */
+function localTransport(log: Log): Transport {
+  const write = (text: string, { event: post, ...meta }: PostMeta, images: number, to?: string) =>
+    log("notify_local", { severity: "INFO", post, ...meta, ...(to === undefined ? {} : { to }), text, images });
+  return {
+    escape: plainText,
+    post: async (text, meta, images) => write(text, meta, images.length),
+    postPerson: async (email, text, meta) => {
+      write(text, meta, 0, email);
+      return Result.succeed();
+    },
+  };
+}
+
 // 値を持たないのは、投稿の認証情報（トークンなど）をエラーの文とログに出さないため
 export type EnvError = Readonly<{ kind: "missing_env" | "invalid_env"; names: readonly string[] }>;
 
@@ -82,8 +96,12 @@ function transportFromEnv(env: Readonly<Record<string, string | undefined>>, dep
   }
 }
 
-/** 環境変数に不備があれば、投稿のたびに例外を投げる notifier を返す（投稿しないモードと、投稿の失敗を記録して続けるモードを止めないため） */
+/**
+ * VG_PLATFORM=local では通知の環境変数を読まない（端末に残った設定で、手元の確認を本物の通知先に投稿しないため）。
+ * 環境変数に不備があれば、投稿のたびに例外を投げる notifier を返す（投稿しないモードと、投稿の失敗を記録して続けるモードを止めないため）
+ */
 export function notifierFromEnv(env: Readonly<Record<string, string | undefined>>, deps: MattermostDeps): Notifier {
+  if (env["VG_PLATFORM"] === "local") return notifierOf(localTransport(deps.log), deps.log);
   const transport = transportFromEnv(env, deps);
   if (Result.isSuccess(transport)) return notifierOf(transport.value, deps.log);
   const { kind, names } = transport.error;

@@ -44,10 +44,10 @@ test("手元のフォルダとエミュレーターだけで、準備・撮影�
   const runId = `ops-${siteId}-1`;
   const execId = `exec-${unique}`;
   const jobExecution = `vg-cap-${siteId}-a`;
-  // 通知の設定を空にするのは、端末に残った本番の設定で本物のチャンネルに投稿しないため
-  const env = { ...process.env, VG_NOTIFY_KIND: "", VG_NOTIFY_WEBHOOK_URL: "", VG_MATTERMOST_URL: "", VG_MATTERMOST_CHANNEL_ID: "", VG_MATTERMOST_TOKEN: "", VG_PLATFORM: "local", VG_LOCAL_DIR: dir, VG_IMAGE_DIGEST: "sha256:1" };
+  // 通知の設定を届かない値でそろえるのは、手元用の切り替えが壊れたときに、端末に残った本物の設定で投稿しないため
+  const env = { ...process.env, VG_NOTIFY_KIND: "mattermost", VG_NOTIFY_WEBHOOK_URL: "https://hooks.invalid/x", VG_MATTERMOST_URL: "https://mattermost.invalid", VG_MATTERMOST_CHANNEL_ID: "c", VG_MATTERMOST_TOKEN: "t", VG_PLATFORM: "local", VG_LOCAL_DIR: dir, VG_IMAGE_DIGEST: "sha256:1" };
   const run = (args: readonly string[], over: Readonly<Record<string, string>> = {}) =>
-    new Promise<void>((resolve, reject) => execFile(process.execPath, [job, ...args], { env: { ...env, ...over }, timeout: 60_000 }, (e, stdout, stderr) => (e === null ? resolve() : reject(new Error(`${args[0]}: ${stdout}${stderr}`)))));
+    new Promise<string>((resolve, reject) => execFile(process.execPath, [job, ...args], { env: { ...env, ...over }, timeout: 60_000 }, (e, stdout, stderr) => (e === null ? resolve(stdout) : reject(new Error(`${args[0]}: ${stdout}${stderr}`)))));
 
   const site = { id: siteId, name: siteId, kind: "app", dataClass: "public", environments: { prod: { baseUrl: fx.baseUrl } }, pages: { include: ["/"] }, viewports: ["desktop"] };
   const stores = platform.blobs();
@@ -62,7 +62,7 @@ test("手元のフォルダとエミュレーターだけで、準備・撮影�
   // 実行名と取り込むシャードの一覧は、本番では Workflows が書く
   await runRef.update({ [`jobExecutions.${siteId}`]: jobExecution, ingestShards: [`${siteId}_prod`], ingestExecution: "ingest-1" });
   await run(["ingest", runId, execId], { VG_TASK_INDEX: "0", VG_JOB_EXECUTION: "ingest-1" });
-  await run(["finalize", runId, execId]);
+  assert.match(await run(["finalize", runId, execId]), /"post":"summary".*"event":"notify_local"/);
 
   const results = await runRef.collection("results").get();
   assert.deepEqual(results.docs.map((d) => d.get("status")), ["new"]);
