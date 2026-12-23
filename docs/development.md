@@ -244,7 +244,7 @@ docker compose logs -f vg   # 設定の検証の結果と、画面と、画面�
 `VG_PORT` と `VG_CONFIG_DIR` は、付けた 1 回の `docker compose` にしか効かない。付けずに `up -d` を打つと、既定の値で `vg` が作り直される。続けて使うなら、ルートの `.env`（git の管理外）に書く。
 
 撮影は、画面の「更新前を撮る」「デプロイ前を撮る」か、次のコマンドで始める。
-実行役は `vg` のコンテナの中でだけ動かす。落ちた実行を pid で見分けるので、別のコンテナやホストの実行役とは、同じエミュレーターを使えない。
+実行役は `vg` のコンテナの中でだけ動かす（`docker compose exec` を使い、別のコンテナを作る `docker compose run` は使わない）。落ちた実行を pid で見分けるので、別のコンテナやホストの実行役とは、同じエミュレーターを使えない。
 
 ```sh
 docker compose exec vg node packages/capture/src/local-run.ts '{"kind":"daily","env":"prod"}'
@@ -259,7 +259,9 @@ docker compose exec vg node packages/capture/src/local-run.ts '{"kind":"daily","
 docker compose exec vg node packages/capture/src/local-run.ts '{"kind":"unlock","runId":"<runId>"}'
 ```
 
-最初の撮影は全て「新しいページ」になる。結果の画面で承認すると基準の画像になり、`local/site/` のファイルを書き換えて撮り直す（2 つ目のコマンドの `idempotencyKey` を変える）と、違いが出る。
+コマンドの `daily` では、最初の撮影は全て「新しいページ」になる。結果の画面で承認すると基準の画像になり、`local/site/` のファイルを書き換えて撮り直す（2 つ目のコマンドの `idempotencyKey` を変える）と、違いが出る。
+画面から進めるなら、「更新前を撮る」→ `local/site/` のファイルを書き換える →「更新後を撮って比べる」の順に押すと、「後」の結果の画面に「変化あり」が出て、承認できる（「前」の結果には承認の操作が無い）。
+リリース前チェックの「デプロイ後を撮って比べる」は、`local/site/version.txt` を別の 40 桁の 16 進に書き換え、その値をリリース ID に入力して押す（「前」と同じ版では組にならず、入力と違う版では 10 分待って拒否される）。
 
 自分のサイトを撮るときは、設定のフォルダを `VG_CONFIG_DIR` で指す。
 フォルダの形は `config/` と同じ（`sites/*.yaml` と `mattermost-users.yaml`。`example.yaml` は除かれる）で、読み取り専用でマウントされる。
@@ -275,15 +277,19 @@ docker compose exec -T vg sh -c 'umask 077; cat > /data/secrets/<名前>.json' <
 
 撮った結果と承認は、エミュレーターが止まるまでのものである。
 エミュレーターは止めると中身が消えるので、`down`・PC の再起動・`docker compose restart firestore` の後は、次の `vg` の起動で、撮った画像と基準の画像も消える（run の記録が無いのに画像だけが残ると、承認や準備が失敗するため）。最初の撮影からやり直しになる。
-残るのは、設定の世代と、置いたログイン情報だけである（名前付きボリューム `vg-data`）。
+残るのは、設定の世代と、置いたログイン情報だけである（名前付きボリューム `vg-local_vg-data`）。
 
 エミュレーターだけが落ちたとき（`docker compose ps -a` で `firestore` が止まっている）は、`docker compose up -d && docker compose restart vg` で戻す。`up -d` はエミュレーターを起こすだけで、`vg` を起動し直さない。
+`vg` を起動し直す前に撮ってしまうと、前の回の基準の画像が残ったままになり、承認が失敗する。そのときは `docker compose down` の後に `up -d` でやり直す。
+
+撮影の途中で `vg` を起動し直すと（`restart vg` など）、動いていた run が残る。起動し直した後は pid が振り直されるので、`unlock` が「持ち主が動いている」とみなして外さないことがある。そのときも `docker compose down` の後に `up -d` でやり直す。
+止めたコンテナを起こすときも、`docker compose start` ではなく `up -d` を使う（エミュレーターが応答するまで `vg` の起動を待つ）。
 
 片付けは次のとおりである。
 
 ```sh
 docker compose down -v                                    # コンテナと、ログイン情報を含むボリュームを消す
-docker image rm vg-local:dev vg-capture-base:local        # 手元で作ったイメージ
+docker image rm vg-local:dev vg-capture-base:local        # 手元で作ったイメージ（下の手順で vg-capture:local を作ったなら、それも）
 docker system df                                          # 残りの使用量。作り直しでタグの外れたイメージは docker image prune で消える
 ```
 
@@ -295,6 +301,7 @@ docker system df                                          # 残りの使用量�
 - `vg` は `seccomp=unconfined` で動く。撮影は、非 root で sandbox 付きの Chromium を起動し、Docker の既定の seccomp ではこれが起動しないためである。
   Chromium の sandbox は本番と同じく有効で、コンテナの権限は `cap_drop: ALL` と `no-new-privileges` で絞っている。
   Linux では、Chromium の sandbox を破られた後の守りが、既定より薄い（Docker Desktop と OrbStack では、コンテナの外は VM である）。信頼できないサイトを撮るなら、VM の中で動かす。
+- 自分だけが使う端末で動かす。画面にはログインが無く、同じ端末のほかの利用者も、承認と撮影の開始ができる。
 - `compose.override.yaml` で公開するポートを足さない。画面にはログインが無く、エミュレーターには認証が無い。`VG_LOCAL_BIND=0.0.0.0` も、コンテナの外では使わない。
 - ポートを公開していないエミュレーターにも、ホストからは、コンテナの IP アドレスや名前で届く（Linux と OrbStack）。ホストの実行役やほかの道具を、そこに向けない。
 - Ubuntu 23.10 以降のように、AppArmor が権限の無いユーザー名前空間を止める Linux では、撮影の Chromium が起動しないことがある（確かめていない）。

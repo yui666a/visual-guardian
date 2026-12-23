@@ -107,22 +107,24 @@ describe("手元用の入口の待ち受け（VG_LOCAL_BIND）", () => {
     }
   });
 
-  /** 待ち受けを始めるまでに標準エラーに出たもの。警告は待ち受けの前に出る */
+  /** 待ち受けを始めた後に止め、終わるまでに標準エラーに出たものを返す。止めてから読むのは、2 本のパイプの届く順が決まっていないため */
   const stderrUntilListening = async (bind: string | undefined): Promise<string> => {
     const child = spawn(process.execPath, [LOCAL], { env: { ...env, VG_LOCAL_BIND: bind }, stdio: ["ignore", "pipe", "pipe"] });
     let stderr = "";
     child.stderr.on("data", (chunk) => (stderr += String(chunk)));
+    const closed = once(child, "close");
     try {
-      const [line] = await Promise.race([once(child.stdout, "data"), once(child, "exit").then(() => assert.fail(`待ち受ける前に終わった: ${stderr}`))]);
+      const [line] = await Promise.race([once(child.stdout, "data"), closed.then(() => assert.fail(`待ち受ける前に終わった: ${stderr}`))]);
       assert.match(String(line), /listening on \d+/);
-      return stderr;
     } finally {
-      child.kill();
+      child.kill("SIGKILL");
     }
+    await closed;
+    return stderr;
   };
 
   test("無いか 127.0.0.1 なら、警告を出さない", async () => {
-    for (const bind of [undefined, "127.0.0.1"]) assert.equal(await stderrUntilListening(bind), "", String(bind));
+    for (const bind of [undefined, "127.0.0.1"]) assert.doesNotMatch(await stderrUntilListening(bind), /警告/, String(bind));
   });
 
   test("0.0.0.0 なら、ログインの無い画面を全てのアドレスで待ち受けていることを警告する", async () => {

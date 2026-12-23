@@ -110,7 +110,13 @@ describe("手元用のファイルは、本番のビルドに入らない", () =
     }
   });
 
-  test("デプロイのスクリプトは、手元用のファイルを使わない", () => {
-    for (const f of ["deploy.sh", "build-base.sh", "push-image.sh"]) assert.doesNotMatch(read(`scripts/${f}`), /local\/|compose/, f);
+  // BASE_IMAGE を渡すと、Dockerfile のダイジェストで固定したベースを外せる
+  test("デプロイのスクリプトは、手元用のファイルも、ベースの差し替えも使わない", () => {
+    for (const f of ["deploy.sh", "build-base.sh", "push-image.sh"]) assert.doesNotMatch(read(`scripts/${f}`), /local\/|compose|BASE_IMAGE/, f);
+  });
+
+  // 手元の実行役の起動（shared/src/platform.ts）は、実行役のファイルが無い画面のイメージでは成り立たない
+  test("画面の本番のイメージは、実行役（packages/capture/src）を持たない", () => {
+    assert.ok(!copied("packages/web/Dockerfile").some((src) => src.includes("packages/capture/src")));
   });
 });

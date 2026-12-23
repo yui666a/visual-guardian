@@ -19,7 +19,7 @@ export type ResetError = Readonly<{ kind: "unreadable" | "undeletable"; message:
 
 /** エミュレーターに run が 1 件も無ければ、dir の run のファイルを消す。消したかどうかを返す。run の有無を読めなければ、何も消さない */
 export async function resetStale(db: Firestore, dir: string, readLimitMs = READ_LIMIT_MS): Result.ResultAsync<boolean, ResetError> {
-  const limit = sleep(readLimitMs).then(() => Promise.reject(new Error(`${readLimitMs / 1000} 秒待っても応答がありません`)));
+  const limit = sleep(readLimitMs, undefined, { ref: false }).then(() => Promise.reject(new Error(`${readLimitMs / 1000} 秒待っても応答がありません`)));
   const empty = await Result.try({ try: () => Promise.race([db.collection("runs").limit(1).get().then((s) => s.empty), limit]), catch: messageOf });
   if (Result.isFailure(empty)) return Result.fail({ kind: "unreadable", message: empty.error });
   if (!empty.value) return Result.succeed(false);

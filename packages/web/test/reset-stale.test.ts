@@ -73,8 +73,12 @@ const skip = process.env["FIRESTORE_EMULATOR_HOST"] === undefined && process.env
 test("入口は、run があれば、何も消さずに 0 で終わる（次の画面の起動に進める）", { skip, timeout: 40_000 }, async (t) => {
   // 入口と同じ既定のデータベースに run を置く。ほかのテストの run が残っていても、結果は同じ
   const db = localPlatform("/unused").db();
-  t.after(() => db.terminate());
-  await db.collection("runs").doc(`reset-stale-${Date.now()}`).set({ state: "done" });
+  const run1 = db.collection("runs").doc(`reset-stale-${Date.now()}`);
+  t.after(async () => {
+    await run1.delete();
+    await db.terminate();
+  });
+  await run1.set({ state: "done" });
   const r = run(t, { VG_PLATFORM: "local", FIRESTORE_EMULATOR_HOST: process.env["FIRESTORE_EMULATOR_HOST"] });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout, "");
