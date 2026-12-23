@@ -7,10 +7,6 @@ import {
   UPDATE_BEFORE_PAIRABLE_TEXT, UPDATE_BEFORE_UNUSABLE_TEXT,
 } from "@vg/shared/release";
 
-// クライアントを capture に置かないのは、vg-web も迂回の投稿と記録の後の DM で使うため（計画 2.5）
-export { mattermostTransport, parseMattermostEnv, plainText, type MattermostDeps, type MattermostEnv, type MattermostEnvError } from "@vg/shared/mattermost";
-export { notifierFromEnv, notifierOf, recipientOf, type Escape, type Log, type Notifier, type PersonFailure, type PostMeta, type Transport } from "@vg/shared/notifier";
-
 // ---- 投稿の文 ----
 
 // run の configSnapshot は siteSchema の出力だが、スキーマが変わった後の古い run も通知できるよう、使う欄だけを読む
@@ -30,6 +26,10 @@ const siteSettings = (run: Pick<RunView, "siteIds" | "configSnapshot">): readonl
 // サイト id は書式を検証済み（英小文字と数字）なので、名前の代わりにそのまま出せる
 export const siteViews = (run: Pick<RunView, "siteIds" | "configSnapshot">, escape: Escape): readonly SiteView[] =>
   siteSettings(run).map(({ id, name, notify }) => ({ id, name: name === undefined ? id : escape(name), notify }));
+
+/** 対象のサイトに、通知を切っていないものがあるか。対象が無ければ、通知を切ったサイトも無いので真 */
+export const anyNotify = (sites: readonly Readonly<{ notify: boolean }>[]): boolean => sites.length === 0 || sites.some((s) => s.notify);
+export const runNotifies = (run: Pick<RunView, "siteIds" | "configSnapshot">): boolean => anyNotify(siteSettings(run));
 
 const countsSchema = z.object({
   captured: z.number(),

@@ -8,6 +8,10 @@ mattermost_url           = "https://mattermost.example.com"
 mattermost_channel_id    = "abcdefghijklmnopqrstuvwxyz"
 mattermost_token_version = "1"
 
+# 通知を Mattermost ではなく webhook（Slack の Incoming Webhook など）に送るときに書く。シークレットを作って確かめてから書く（docs/runbook.md 3 章「webhook に送る」）。
+# 上の mattermost_* も消さない（形の合う値が要る）。デプロイ担当 2 名とも手元の terraform.tfvars に書く。片方だけだと、もう 1 人のデプロイで Mattermost に戻る
+# notify_webhook_url_version = "1"
+
 ops_group = "group:vg-ops@example.com"
 # 画面（IAP）を使う利用者。組織のアカウントだけを、招待でしか入れないグループに入れる。デプロイ担当 2 名とも手元の terraform.tfvars に書く
 users_group = "group:vg-users@example.com"

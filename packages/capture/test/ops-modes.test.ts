@@ -6,7 +6,8 @@ import { parseSite, type SiteConfig, type SiteInput, type SitesBundle } from "@v
 import type { CaptureBucket, JobsApi, WorkflowExecutionState, WorkflowsApi } from "@vg/shared/store";
 import { emulatorTest } from "../../shared/test/emulator.ts";
 import { jsonLog, loadActiveBundle, onceOnSuccess, runMode, type ModeArgs, type ModeContext } from "../src/main.ts";
-import { notifierFromEnv, plainText, type Notifier, type PostMeta } from "../src/notify.ts";
+import { plainText } from "@vg/shared/mattermost";
+import { notifierFromEnv, type Notifier, type PostMeta } from "@vg/shared/notifier";
 
 // ---- 偽物（承認された共通の部品は emulator.ts だけなので、store-fakes.ts は使わない） ----
 
@@ -39,11 +40,12 @@ const capture: CaptureBucket = {
   read: async () => ({ kind: "not_found" }),
 };
 
-type World = Readonly<{ ctx: ModeContext; posts: Posted[]; metas: PostMeta[]; logs: LogLine[] }>;
+type World = Readonly<{ ctx: ModeContext; posts: Posted[]; metas: PostMeta[]; siteNotifies: boolean[]; logs: LogLine[] }>;
 
 function world(db: Firestore, over: Partial<ModeContext> & Readonly<{ failPosts?: boolean; escape?: Notifier["escape"]; bundle?: SitesBundle | Error }> = {}): World {
   const posts: Posted[] = [];
   const metas: PostMeta[] = [];
+  const siteNotifies: boolean[] = [];
   const logs: LogLine[] = [];
   const { failPosts, escape = plainText, bundle, ...rest } = over;
   const record = (to: string) => async (message: string, meta: PostMeta, images: readonly Uint8Array[] = []) => {
@@ -51,10 +53,11 @@ function world(db: Firestore, over: Partial<ModeContext> & Readonly<{ failPosts?
     if (failPosts === true) throw new Error("Mattermost が 503 を返しました");
     posts.push({ to, message, ...(images.length === 0 ? {} : { images: images.length }) });
   };
-  const notifier: Notifier = { escape, postChannel: record("channel"), postTo: async (who, message, meta) => record(who)(message, meta) };
+  const notifier: Notifier = { escape, postChannel: record("channel"), postTo: async (who, message, meta, siteNotify) => (siteNotifies.push(siteNotify), record(who)(message, meta)) };
   return {
     posts,
     metas,
+    siteNotifies,
     logs,
     ctx: {
       db,
@@ -80,7 +83,7 @@ function world(db: Firestore, over: Partial<ModeContext> & Readonly<{ failPosts?
 
 const events = (w: World) => w.logs.map((l) => l.event);
 /** 投稿の失敗のログの、どの投稿かを表す欄 */
-const postFailures = (w: World) => w.logs.filter((l) => l.event === "mattermost_post_failed").map((l) => ({ post: l.fields["post"], runId: l.fields["runId"] }));
+const postFailures = (w: World) => w.logs.filter((l) => l.event === "notify_post_failed").map((l) => ({ post: l.fields["post"], runId: l.fields["runId"] }));
 const severityOf = (w: World, event: string) => w.logs.find((l) => l.event === event)?.fields["severity"];
 
 // 種を RunDoc の型で縛らないのは、形の崩れた文書も書いて、読む側の検証（runDocSchema）を通すため
@@ -108,6 +111,97 @@ const stateOf = async (db: Firestore, runId: string) => (await db.doc(`runs/${ru
 const prepare = (over: Partial<Extract<ModeArgs, { mode: "prepare" }>["req"]> = {}): ModeArgs => ({
   mode: "prepare",
   req: { kind: "daily", runId: "daily-20261207-1", env: "prod", execId: "exec-new", triggeredBy: "ops:dev@example.com", ...over },
+});
+
+emulatorTest("エスケープが例外を投げても、prepare は 0 で終わり、投稿の失敗として記録する", async (db) => {
+  await db.doc("systemLocks/deploy").set({ holder: "deployer@example.com", token: "t", acquiredAt: Timestamp.now() });
+  const w = world(db, { escape: () => { throw new Error("エスケープの失敗"); } });
+  assert.equal(await runMode(w.ctx, prepare()), 0);
+  assert.deepEqual(postFailures(w), [{ post: "rejected", runId: "daily-20261207-1" }]);
+});
+
+emulatorTest("迂回の投稿の送り直しでエスケープが例外を投げても、投稿の失敗として数え、読めない記録とは扱わない", async (db) => {
+  await db.doc("deployments/corp_uuid").set(bypassDoc());
+  const w = world(db, { escape: () => { throw new Error("エスケープの失敗"); } });
+  await runMode(w.ctx, checkDaily);
+  assert.equal((await db.doc("deployments/corp_uuid").get()).get("notifyAttempts"), 1);
+  assert.equal(events(w).includes("notify_resend_error"), false);
+});
+
+// ---- 本人あての投稿に渡す、サイトの通知の設定 ----
+
+const MUTED = site({ id: "muted", name: "試験", notify: false });
+const prepareSiteNotify: readonly Readonly<{ name: string; sites: readonly SiteConfig[]; req: Parameters<typeof prepare>[0]; expected: boolean }>[] = [
+  { name: "通知を切ったサイト", sites: [CORP, MUTED], req: { runId: "ops-muted-a", siteId: "muted" }, expected: false },
+  { name: "通知を切っていないサイト", sites: [CORP, MUTED], req: { runId: "ops-corp-a", siteId: "corp" }, expected: true },
+  { name: "通知を切ったサイトの、設定に無い環境", sites: [CORP, MUTED], req: { runId: "ops-muted-a", siteId: "muted", env: "stg" }, expected: false },
+  { name: "設定に無いサイト", sites: [MUTED], req: { runId: "ops-gone-a", siteId: "gone" }, expected: true },
+  { name: "一部だけ通知を切った全サイト", sites: [CORP, MUTED], req: {}, expected: true },
+  { name: "通知を切ったサイトだけの全サイト", sites: [MUTED], req: {}, expected: false },
+  { name: "その環境を持つサイトが無い全サイト", sites: [MUTED], req: { env: "stg" }, expected: true },
+];
+for (const c of prepareSiteNotify) {
+  emulatorTest(`prepare の拒否は、${c.name}なら siteNotify: ${c.expected} で投稿する`, async (db) => {
+    await db.doc("systemLocks/deploy").set({ holder: "deployer@example.com", token: "t", acquiredAt: Timestamp.now() });
+    const w = world(db, { bundle: { sites: [...c.sites], mattermostUsers: {} } });
+    assert.equal(await runMode(w.ctx, prepare(c.req)), 0);
+    assert.deepEqual([w.metas.map((m) => m.event), w.siteNotifies], [["rejected"], [c.expected]]);
+  });
+}
+
+for (const [name, configSnapshot, expected] of [
+  ["通知を切っていない", { corp: CORP }, true],
+  ["通知を切った", { corp: { ...CORP, notify: false } }, false],
+  ["設定の写しを読めない", { corp: { name: 1 } }, false],
+] as const) {
+  emulatorTest(`止まった run の投稿は、${name}サイトなら siteNotify: ${expected} で送る`, async (db) => {
+    await seedRun(db, "ui-a", { kind: "update-before", triggeredBy: "dev@example.com", workflowExecution: "exec-dead", configSnapshot });
+    const w = world(db, { workflows: workflows({ "exec-dead": { kind: "state", state: "FAILED" } }) });
+    await runMode(w.ctx, checkDaily);
+    assert.deepEqual([w.metas[0]?.event, w.siteNotifies], ["stopped", [expected]]);
+  });
+}
+
+for (const notify of [true, false]) {
+  emulatorTest(`後始末で拒否にした run の投稿は、run のサイトの notify: ${notify} を渡す`, async (db) => {
+    const app = site({ id: "corp", name: "会社HP", notify, kind: "app", environments: { stg: { baseUrl: "https://stg.corp.example.com", versionUrl: "/version.txt" } }, pages: { include: ["/"] } });
+    await seedRun(db, "ui-r", { kind: "release-before", env: "stg", shards: ["corp_stg"], triggeredBy: "dev@example.com", workflowExecution: "exec-dead", jobExecutions: { corp: "vg-cap-corp-a" }, configSnapshot: { corp: app } });
+    const manifest = Buffer.from(JSON.stringify({ status: "prereject", runId: "ui-r", shardId: "corp_stg", imageDigest: "sha256:0", error: "bad_version" }));
+    const w = world(db, {
+      workflows: workflows({ "exec-dead": { kind: "state", state: "FAILED" } }),
+      capture: { ...capture, read: async () => ({ kind: "found", bytes: manifest }) },
+    });
+    await runMode(w.ctx, checkDaily);
+    assert.deepEqual([w.metas[0]?.event, w.siteNotifies], ["rejected", [notify]]);
+  });
+
+  const configSnapshot = { corp: { ...CORP, notify } };
+  emulatorTest(`finalize の本人あての投稿（版の変化・「前」の集計）は、run のサイトの notify: ${notify} を渡す`, async (db) => {
+    const run = { env: "stg", shards: ["corp_stg"], ingestShards: ["corp_stg"], triggeredBy: "dev@example.com", configSnapshot };
+    await seedFinalizable(db, "ui-after", { ...run, kind: "release-after", releaseId: "c".repeat(40) });
+    await db.doc("locks/corp_stg").set({ runId: "ui-after", workflowExecution: "exec-run" });
+    await db.doc("runs/ui-after/shards/corp_stg").set({ status: "version_changed", ingest: "ok", versionAtClose: "b".repeat(40) });
+    const after = world(db);
+    assert.equal(await runMode(after.ctx, finalize("ui-after")), 0);
+    assert.deepEqual([after.metas[0]?.event, after.siteNotifies], ["version_changed", [notify]]);
+
+    await seedFinalizable(db, "ui-before", { kind: "update-before", triggeredBy: "dev@example.com", configSnapshot });
+    const before = world(db);
+    assert.equal(await runMode(before.ctx, finalize("ui-before")), 0);
+    assert.deepEqual([before.metas.map((m) => m.event), before.siteNotifies], [["summary"], [notify]]);
+  });
+}
+
+emulatorTest("本人あてを送らない通知先で、通知を切ったサイトの「前」の集計は、送らずに notified にし、送り直しの対象に残さない", async (db) => {
+  await seedFinalizable(db, "ui-before", { kind: "update-before", triggeredBy: "dev@example.com", configSnapshot: { corp: { ...CORP, notify: false } } });
+  const logs: LogLine[] = [];
+  const log = (event: string, fields: Readonly<Record<string, unknown>>) => void logs.push({ event, fields });
+  const env = { VG_NOTIFY_KIND: "webhook", VG_NOTIFY_WEBHOOK_URL: "https://hooks.example.com/x" };
+  const w = world(db, { log, notifier: notifierFromEnv(env, { log, loadUsers: async () => ({}), fetch: async () => assert.fail("送らない") }) });
+  assert.equal(await runMode(w.ctx, finalize("ui-before")), 0);
+  assert.equal(await stateOf(db, "ui-before"), "notified");
+  assert.deepEqual(logs.find((l) => l.event === "person_post_skipped")?.fields, { severity: "INFO", post: "summary", runId: "ui-before" });
+  assert.equal(logs.some((l) => l.event === "notify_post_failed"), false);
 });
 
 // ---- prepare ----
@@ -159,16 +253,16 @@ emulatorTest("prepare は、ロックの持ち主を確かめられなければ 
   assert.deepEqual([events(again).includes("lock_check_failed"), again.posts], [false, []]);
 });
 
-emulatorTest("prepare の拒否の投稿が失敗しても、mattermost_post_failed を出して 0 で終わる。環境変数の欠けた notifier でも同じ", async (db) => {
+emulatorTest("prepare の拒否の投稿が失敗しても、notify_post_failed を出して 0 で終わる。環境変数の欠けた notifier でも同じ", async (db) => {
   await db.doc("systemLocks/deploy").set({ holder: "deployer@example.com", token: "t", acquiredAt: Timestamp.now() });
   const failing = world(db, { failPosts: true });
   assert.equal(await runMode(failing.ctx, prepare()), 0);
   assert.deepEqual(postFailures(failing), failing.metas.map(({ event, runId }) => ({ post: event, runId })));
   assert.equal(failing.metas[0]?.event, "rejected");
-  assert.equal(severityOf(failing, "mattermost_post_failed"), "ERROR");
+  assert.equal(severityOf(failing, "notify_post_failed"), "ERROR");
   const noEnv = world(db, { notifier: notifierFromEnv({}, { log: () => {}, loadUsers: async () => ({}) }) });
   assert.equal(await runMode(noEnv.ctx, prepare({ execId: "exec-2" })), 0);
-  assert.match(String(noEnv.logs.find((l) => l.event === "mattermost_post_failed")?.fields["error"]), /VG_MATTERMOST_URL/);
+  assert.match(String(noEnv.logs.find((l) => l.event === "notify_post_failed")?.fields["error"]), /VG_MATTERMOST_URL/);
 });
 
 emulatorTest("prepare は、VG_IMAGE_DIGEST が無いか、設定を読めないか形が崩れていれば、run を作らずに 1 で終わる", async (db) => {
@@ -254,12 +348,12 @@ emulatorTest("check-daily の送り直しでも、release-before は集計済み
   assert.match(post?.message ?? "", new RegExp(`\nこの撮影は使えません（撮った後に本番に別の版が出ました）。[^\n]+\nSTG の版: ${v}\n`));
 });
 
-emulatorTest("finalize の投稿が失敗すると、mattermost_post_failed を出し、finalized のまま 0 で終わる", async (db) => {
+emulatorTest("finalize の投稿が失敗すると、notify_post_failed を出し、finalized のまま 0 で終わる", async (db) => {
   await seedFinalizable(db, "daily-20261207-1");
   const w = world(db, { failPosts: true });
   assert.equal(await runMode(w.ctx, finalize("daily-20261207-1")), 0);
   assert.equal(await stateOf(db, "daily-20261207-1"), "finalized");
-  assert.equal(severityOf(w, "mattermost_post_failed"), "ERROR");
+  assert.equal(severityOf(w, "notify_post_failed"), "ERROR");
   assert.deepEqual([postFailures(w), w.metas], [[{ post: "summary", runId: "daily-20261207-1" }], [{ event: "summary", runId: "daily-20261207-1" }]]);
 });
 
@@ -288,17 +382,19 @@ emulatorTest("finalize が版の確認の拒否（prereject）で run を reject
   assert.equal(await runMode(w.ctx, finalize("ui-r")), 0);
   assert.equal(await stateOf(db, "ui-r"), "rejected");
   assert.deepEqual(w.posts, [{ to: "dev@example.com", message: "リリース前チェック（デプロイ後）を始められませんでした：STG の版が入力した版になりませんでした（10 分待ちました。STG が返した版: 読めない値）\nrun: ui-r" }]);
+  assert.deepEqual(w.siteNotifies, [true]);
 });
 
-emulatorTest("finalize の拒否の投稿が失敗しても、run は rejected のまま 0 で終わる", async (db) => {
-  const app = site({ id: "corp", name: "会社HP", kind: "app", environments: { stg: { baseUrl: "https://stg.corp.example.com", versionUrl: "/version.txt" } }, pages: { include: ["/"] } });
+emulatorTest("finalize の拒否は、通知を切ったサイトならそれを渡して投稿し、投稿が失敗しても run は rejected のまま 0 で終わる", async (db) => {
+  const app = site({ id: "corp", name: "会社HP", notify: false, kind: "app", environments: { stg: { baseUrl: "https://stg.corp.example.com", versionUrl: "/version.txt" } }, pages: { include: ["/"] } });
   await seedRun(db, "ui-r", { kind: "release-before", env: "stg", shards: ["corp_stg"], configSnapshot: { corp: app }, workflowExecution: "exec-run", triggeredBy: "dev@example.com", ingestShards: ["corp_stg"] });
   await seedLock(db, "corp_stg", "ui-r", "exec-run");
   await db.doc("runs/ui-r/shards/corp_stg").set({ status: "prereject", ingest: "ok", error: "bad_version" });
   const w = world(db, { failPosts: true });
   assert.equal(await runMode(w.ctx, finalize("ui-r")), 0);
   assert.equal(await stateOf(db, "ui-r"), "rejected");
-  assert.ok(events(w).includes("mattermost_post_failed"));
+  assert.ok(events(w).includes("notify_post_failed"));
+  assert.deepEqual(w.siteNotifies, [false]);
 });
 
 emulatorTest("finalize は、run が active でなければ何も書かず投稿もせず、finalize_discarded を出す", async (db) => {
@@ -335,7 +431,7 @@ emulatorTest("check-daily は、notify: false のサイトだけが欠けてい�
   const failing = world(db, { failPosts: true, bundle: { sites: [trial], mattermostUsers: {} } });
   assert.equal(await runMode(failing.ctx, checkDaily), 0);
   const order = events(failing);
-  assert.ok(order.indexOf("daily_overdue") < order.indexOf("mattermost_post_failed"));
+  assert.ok(order.indexOf("daily_overdue") < order.indexOf("notify_post_failed"));
 });
 
 emulatorTest("check-daily は、止まった run の後始末に失敗すれば cleanup_failed と手順の失敗を出して 1 で終わる。orphan の警告でも 1", async (db) => {
@@ -408,12 +504,12 @@ emulatorTest("check-daily は、投稿が残った迂回の記録をサイト名
   assert.equal((await db.doc("deployments/corp_uuid").get()).get("notifyPending"), false);
 });
 
-emulatorTest("check-daily は、迂回の投稿の送り直しに失敗すれば post: bypass の mattermost_post_failed を出し、読めない記録は notify_resend_error で手順 2 の失敗にする", async (db) => {
+emulatorTest("check-daily は、迂回の投稿の送り直しに失敗すれば post: bypass の notify_post_failed を出し、読めない記録は notify_resend_error で手順 2 の失敗にする", async (db) => {
   await db.doc("deployments/corp_uuid").set(bypassDoc());
   await db.doc("deployments/corp_broken").set(bypassDoc({ sha: 1 }));
   const w = world(db, { failPosts: true });
   assert.equal(await runMode(w.ctx, checkDaily), 1);
-  const failed = w.logs.find((l) => l.event === "mattermost_post_failed" && l.fields["post"] === "bypass");
+  const failed = w.logs.find((l) => l.event === "notify_post_failed" && l.fields["post"] === "bypass");
   assert.deepEqual([failed?.fields["severity"], failed?.fields["deploymentId"], failed?.fields["result"]], ["ERROR", "corp_uuid", "failed"]);
   assert.equal(w.logs.find((l) => l.event === "notify_resend_error")?.fields["deploymentId"], "corp_broken");
   assert.deepEqual(w.logs.filter((l) => l.event === "check_daily_step_failed").map((l) => l.fields["step"]), [2]);
@@ -648,7 +744,7 @@ emulatorTest("check-daily の送り直しで results を読めなければ、集
   const w = world(failChangeQuery(db));
   await runMode(w.ctx, checkDaily);
   assert.deepEqual(w.posts, []);
-  assert.match(String(w.logs.find((l) => l.event === "mattermost_post_failed")?.fields["error"]), /^集計の文書を読めません: 一時的な問い合わせの失敗/);
+  assert.match(String(w.logs.find((l) => l.event === "notify_post_failed")?.fields["error"]), /^集計の文書を読めません: 一時的な問い合わせの失敗/);
   assert.equal((await db.doc("runSummaries/daily-20261207-1").get()).get("notifyAttempts"), 1);
   assert.equal(await stateOf(db, "daily-20261207-1"), "finalized");
 });
@@ -659,7 +755,7 @@ emulatorTest("finalize で results を読めなければ、集計は記録して
   const w = world(failChangeQuery(db));
   assert.equal(await runMode(w.ctx, finalize("daily-20261207-1")), 0);
   assert.deepEqual(w.posts, []);
-  assert.match(String(w.logs.find((l) => l.event === "mattermost_post_failed")?.fields["error"]), /^集計の文書を読めません: 一時的な問い合わせの失敗/);
+  assert.match(String(w.logs.find((l) => l.event === "notify_post_failed")?.fields["error"]), /^集計の文書を読めません: 一時的な問い合わせの失敗/);
   assert.equal(await stateOf(db, "daily-20261207-1"), "finalized");
   assert.ok((await db.doc("runSummaries/daily-20261207-1").get()).exists);
 });
@@ -693,7 +789,7 @@ emulatorTest("unlock は、後始末で failed にした run に「止まりま�
   const w = world(db, { failPosts: true, workflows: workflows({ "exec-dead": { kind: "state", state: "CANCELLED" } }) });
   assert.equal(await runMode(w.ctx, unlockRun("daily-20261207-1")), 0);
   assert.equal(await stateOf(db, "daily-20261207-1"), "failed");
-  assert.deepEqual(events(w).filter((e) => e === "run_failed" || e === "mattermost_post_failed"), ["run_failed", "mattermost_post_failed"]);
+  assert.deepEqual(events(w).filter((e) => e === "run_failed" || e === "notify_post_failed"), ["run_failed", "notify_post_failed"]);
 });
 
 // runs/<runId> の n 回目の doc().get() だけを失敗させる（トランザクションの中の読み取りは通す）。後始末が run を書いた後の読み直しの失敗を作るため

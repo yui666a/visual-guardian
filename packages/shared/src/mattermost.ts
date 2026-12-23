@@ -1,16 +1,14 @@
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
-import type { Log, PersonFailure, Transport } from "./notifier.ts";
+import type { EnvError, Log, PersonFailure, PostMeta, Transport } from "./notifier.ts";
 
 /** 設定の値でも、誤記でメンションやコードの書式が効かないよう、全角に置き換える */
 export const plainText = (s: string): string => s.replaceAll("@", "＠").replaceAll("`", "｀").replace(/[\r\n]+/g, " ");
 
 const ENV_NAMES = ["VG_MATTERMOST_URL", "VG_MATTERMOST_CHANNEL_ID", "VG_MATTERMOST_TOKEN"] as const;
 export type MattermostEnv = Readonly<{ url: string; channelId: string; token: string }>;
-// 値を持たないのは、トークンをエラーの文とログに出さないため
-export type MattermostEnvError = Readonly<{ kind: "missing_env" | "invalid_env"; names: readonly string[] }>;
 
-export function parseMattermostEnv(env: Readonly<Record<string, string | undefined>>): Result.Result<MattermostEnv, MattermostEnvError> {
+export function parseMattermostEnv(env: Readonly<Record<string, string | undefined>>): Result.Result<MattermostEnv, EnvError> {
   const missing = ENV_NAMES.filter((n) => (env[n] ?? "") === "");
   if (missing.length > 0) return Result.fail({ kind: "missing_env", names: missing });
   const url = z.url({ protocol: /^https$/ }).safeParse(env["VG_MATTERMOST_URL"]);
@@ -80,7 +78,7 @@ export function mattermostTransport(env: MattermostEnv, deps: MattermostDeps): T
     if (!parsed.success || parsed.data.file_infos.length !== images.length) return (imageFailed("files_invalid_response", images.length), []);
     return parsed.data.file_infos.map((i) => i.id);
   };
-  const postChannel = async (message: string, images: readonly Uint8Array[]): Promise<void> => {
+  const postChannel = async (message: string, _meta: PostMeta, images: readonly Uint8Array[]): Promise<void> => {
     const fileIds = images.length === 0 ? [] : await upload(images);
     if (fileIds.length > 0) {
       const r = await call("POST", "/posts", { channel_id: env.channelId, message, file_ids: fileIds });

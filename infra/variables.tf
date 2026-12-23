@@ -76,6 +76,16 @@ variable "mattermost_token_version" {
   }
 }
 
+variable "notify_webhook_url_version" {
+  description = "notify-webhook-url の版の番号。書くと、通知を Mattermost ではなく webhook に送る。latest にしないのは、投稿先の変更を Terraform の差分として残すため"
+  type        = string
+  default     = null
+  validation {
+    condition     = var.notify_webhook_url_version == null || can(regex("^[1-9][0-9]*$", var.notify_webhook_url_version))
+    error_message = "notify_webhook_url_version は版の番号（数字）にしてください。Mattermost に送るなら書かないでください。"
+  }
+}
+
 variable "ops_group" {
   description = "運用チームのグループ（group:<メール>）"
   type        = string

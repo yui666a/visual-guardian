@@ -152,7 +152,7 @@ export function releaseCheckPage(input: ReleaseCheckInput): Html {
   const { site, now } = input;
   const action = releaseCheckPath(site.id);
   const beforeForm = html`<section class="box"><h2>デプロイ前を撮る</h2>
-<p>撮影が終わるまで（数十分）、STG にデプロイしないでください。終わったら本人あてに知らせます。</p>
+<p>撮影が終わるまで（数十分）、STG にデプロイしないでください。終わったら知らせます（サイトや通知先の設定によっては届かないので、押した後に開く画面を開き直して確かめてください）。</p>
 <form method="post" action="${action}" autocomplete="off">${hidden("kind", "release-before")}${hidden("key", input.keys.before)}
 <p class="buttons"><button type="submit">デプロイ前を撮る</button></p></form></section>`;
   const unreadable = html`<p class="warn">読めませんでした。開き直してください。</p>`;
