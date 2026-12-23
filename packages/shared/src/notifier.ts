@@ -8,7 +8,7 @@ export type PostEvent = "summary" | "stopped" | "rejected" | "version_changed" |
 /** url は、本文に載せた結果画面へのリンク */
 export type PostMeta = Readonly<{ event: PostEvent; runId?: string; deploymentId?: string; url?: string }>;
 export type Escape = (fragment: string) => string;
-export type PersonResult = "sent" | "not_found" | "lookup_error" | "dm_failed";
+export type PersonFailure = "not_found" | "lookup_error" | "dm_failed";
 
 /** 通知先ごとの配送。宛先の方針（人でなければチャンネル、DM が届かなければチャンネル）は notifierOf が持つ */
 export type Transport = Readonly<{
@@ -17,7 +17,7 @@ export type Transport = Readonly<{
   /** 通知チャンネルに投稿する。images は添付する PNG。上げられなければテキストだけで投稿する（spec §5.7） */
   post(text: string, images: readonly Uint8Array[], meta: PostMeta): Promise<void>;
   /** 本人あてに送る。例外は投げず、届かなかった理由を返す */
-  postPerson(email: string, text: string, meta: PostMeta): Promise<PersonResult>;
+  postPerson(email: string, text: string, meta: PostMeta): Result.ResultAsync<void, PersonFailure>;
 }>;
 
 export type Notifier = Readonly<{
@@ -40,7 +40,7 @@ export function recipientOf(triggeredBy: string): Readonly<{ kind: "none" } | { 
 }
 
 export function notifierOf(transport: Transport, log: Log): Notifier {
-  const postChannel: Notifier["postChannel"] = (message, meta, images = []) => transport.post(message, images, meta);
+  const postChannel: Notifier["postChannel"] = async (message, meta, images = []) => transport.post(message, images, meta);
   return {
     escape: transport.escape,
     postChannel,
@@ -48,9 +48,9 @@ export function notifierOf(transport: Transport, log: Log): Notifier {
       const recipient = recipientOf(triggeredBy);
       if (recipient.kind === "none") return postChannel(message, meta);
       const { email, shown } = recipient;
-      const reason = await transport.postPerson(email, message, meta);
-      if (reason === "sent") return;
-      log("dm_unresolved", { severity: "WARNING", reason, ...(shown ? { to: email } : {}) });
+      const sent = await transport.postPerson(email, message, meta);
+      if (Result.isSuccess(sent)) return;
+      log("dm_unresolved", { severity: "WARNING", reason: sent.error, ...(shown ? { to: email } : {}) });
       await postChannel(`宛先: ${shown ? transport.escape(email) : "表示できない宛先"}\n${message}`, meta);
     },
   };

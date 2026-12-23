@@ -9,7 +9,7 @@ import {
 
 // クライアントを capture に置かないのは、vg-web も迂回の投稿と記録の後の DM で使うため（計画 2.5）
 export { mattermostTransport, parseMattermostEnv, plainText, type MattermostDeps, type MattermostEnv, type MattermostEnvError } from "@vg/shared/mattermost";
-export { notifierFromEnv, notifierOf, recipientOf, type Escape, type Log, type Notifier, type PostMeta, type Transport } from "@vg/shared/notifier";
+export { notifierFromEnv, notifierOf, recipientOf, type Escape, type Log, type Notifier, type PersonFailure, type PostMeta, type Transport } from "@vg/shared/notifier";
 
 // ---- 投稿の文 ----
 
@@ -19,7 +19,6 @@ type SiteView = Readonly<{ id: string; name: string; notify: boolean }>;
 
 export type RunView = Readonly<{ kind: RunKind; env: Env; siteIds: readonly string[]; configSnapshot: Readonly<Record<string, unknown>>; ingestShards?: readonly string[] }>;
 
-/** 名前は読めなければ無い */
 type SiteSettings = Readonly<{ id: string; name?: string; notify: boolean }>;
 const siteSettings = (run: Pick<RunView, "siteIds" | "configSnapshot">): readonly SiteSettings[] =>
   run.siteIds.map((id) => {

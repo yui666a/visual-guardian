@@ -1,6 +1,6 @@
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
-import type { Log, PersonResult, Transport } from "./notifier.ts";
+import type { Log, PersonFailure, Transport } from "./notifier.ts";
 
 /** 設定の値でも、誤記でメンションやコードの書式が効かないよう、全角に置き換える */
 export const plainText = (s: string): string => s.replaceAll("@", "＠").replaceAll("`", "｀").replace(/[\r\n]+/g, " ");
@@ -104,15 +104,15 @@ export function mattermostTransport(env: MattermostEnv, deps: MattermostDeps): T
     }
   };
 
-  const postPerson = async (email: string, message: string): Promise<PersonResult> => {
+  const postPerson = async (email: string, message: string): Result.ResultAsync<void, PersonFailure> => {
     const target = await findUser(email);
-    if (target.kind === "unresolved") return target.reason;
+    if (target.kind === "unresolved") return Result.fail(target.reason);
     try {
       const channel = idOf(await call("POST", "/channels/direct", [target.botId, target.userId]), 201, "channels/direct");
       await post(channel, message);
-      return "sent";
+      return Result.succeed();
     } catch {
-      return "dm_failed";
+      return Result.fail("dm_failed");
     }
   };
 

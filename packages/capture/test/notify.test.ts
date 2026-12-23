@@ -5,7 +5,7 @@ import { Result } from "@praha/byethrow";
 import { RUN_KIND_NAMES } from "@vg/shared/models";
 import {
   checkUnconfirmedMessage, mattermostTransport, notifierFromEnv, notifierOf, overdueMessage, parseMattermostEnv, plainText, recipientOf, rejectedMessage, stoppedMessage, summaryMessage,
-  notifyImages, versionChangedMessage, webOrigin, type ChangeView, type MattermostDeps, type MattermostEnv, type PostMeta, type RunView, type ShardView, type SummaryView, type Transport,
+  notifyImages, versionChangedMessage, webOrigin, type ChangeView, type MattermostDeps, type MattermostEnv, type PersonFailure, type PostMeta, type RunView, type ShardView, type SummaryView, type Transport,
 } from "../src/notify.ts";
 
 // ---- 偽の Mattermost ----
@@ -186,12 +186,12 @@ test("DM が失敗し、通知チャンネルへの退避も失敗したら例�
 
 // ---- 宛先の方針とエスケープ（配送に依らない部分） ----
 
-const fakeTransport = (person: Awaited<ReturnType<Transport["postPerson"]>>) => {
+const fakeTransport = (failure?: PersonFailure) => {
   const calls: unknown[] = [];
   const transport: Transport = {
     escape: (s) => `<${s}>`,
     post: async (text, images, meta) => void calls.push({ post: text, images: images.length, meta }),
-    postPerson: async (email, text, meta) => (calls.push({ person: email, text, meta }), person),
+    postPerson: async (email, text, meta) => (calls.push({ person: email, text, meta }), failure === undefined ? Result.succeed() : Result.fail(failure)),
   };
   return { transport, calls };
 };
@@ -199,7 +199,7 @@ const fakeTransport = (person: Awaited<ReturnType<Transport["postPerson"]>>) => 
 test("本人あてに送れたら通知チャンネルには投稿せず、送れなければその理由を dm_unresolved に出し、配送のエスケープを当てた宛先を付けて投稿する", async () => {
   const meta: PostMeta = { event: "rejected", runId: "ui-x" };
   const person = { person: "dev@example.com", text: "本文", meta };
-  const sent = fakeTransport("sent");
+  const sent = fakeTransport();
   const l0 = logged();
   await notifierOf(sent.transport, l0.log).postTo("ops:dev@example.com", "本文", meta);
   assert.deepEqual([sent.calls, l0.events], [[person], []]);
