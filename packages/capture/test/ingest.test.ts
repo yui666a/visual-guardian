@@ -179,6 +179,16 @@ emulatorTest("run が無い・ingestShards が無い・シャードが run と�
   assert.equal(await shardDoc(db, "s1_prod", "r-done"), undefined);
 });
 
+emulatorTest("run が無いときと形が崩れているときは、ingest_bad_run の error で見分けられる", async (db) => {
+  const h = harness(db);
+  await db.doc("runs/r-broken").set({ kind: "daily", startedAt: "昨日" });
+  for (const id of ["missing-run", "r-broken"]) assert.equal(await runIngest(h.deps, [id, EXEC], taskEnv()), 1);
+  const errors = h.logs.filter((l) => l.event === "ingest_bad_run").map((l) => String(l.fields["error"]));
+  assert.equal(errors.length, 2);
+  assert.equal(errors[0], "run がありません");
+  assert.match(errors[1] ?? "", /expected Timestamp, received string\s+→ at startedAt/);
+});
+
 emulatorTest("run の読み取りで Firestore が例外を投げたら、構造化ログを出して 1 で終わる（reject しない）", async (db) => {
   const broken = new Proxy(db, { get: (t, p) => (p === "collection" ? () => { throw new Error("偽の Firestore の失敗"); } : Reflect.get(t, p)) });
   const h = harness(db, { db: broken });

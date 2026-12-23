@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { Timestamp } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
+import { z } from "zod";
 import {
-  artifactImagePath, artifactRequestsPath, baselineKey, baselineObjectPath, canonicalUrl, captureConfigPath, captureOutDir, DEPLOY_LOCK_PATH,
-  isCanonicalUrl, resultId, CONFIG_ACTIVE_PATH, configGenerationPath, pageKey, type PageRef,
+  artifactImagePath, artifactRequestsPath, baselineKey, baselineObjectPath, canonicalUrl, captureConfigPath, captureOutDir, dateOf, DEPLOY_LOCK_PATH,
+  isCanonicalUrl, resultId, timestampSchema, CONFIG_ACTIVE_PATH, configGenerationPath, pageKey, type PageRef,
 } from "../src/models.ts";
 
 // 期待値は shasum で別に求めた値（printf '/a?x=1' | shasum）
@@ -132,4 +134,34 @@ test("resultId と baselineKey は {siteId}_{env}_{role}_{viewport}_{pageKey}、
 // scripts/deploy.sh がこの文書でデプロイのロックを取り、prepare が読む
 test("デプロイのロックは systemLocks/deploy", () => {
   assert.equal(DEPLOY_LOCK_PATH, "systemLocks/deploy");
+});
+
+test("時刻のスキーマは、Firestore の Timestamp を写しにせず同じ実体のまま返す", () => {
+  const at = new Timestamp(1_767_225_600, 123_456_789);
+  assert.equal(timestampSchema.parse(at), at);
+  assert.equal(z.object({ at: timestampSchema.optional() }).parse({ at }).at, at);
+});
+
+test("時刻のスキーマは、時刻でない値を拒み、Firestore の Timestamp の実体を求めるスキーマと同じ誤りにする", () => {
+  const shape = (s: z.ZodType) => z.object({ at: s, later: s.optional(), bySite: z.record(z.string(), s) });
+  const [ours, firestore] = [shape(timestampSchema), shape(z.instanceof(Timestamp))];
+  const at = Timestamp.now();
+  for (const bad of [undefined, null, 1, "昨日", new Date(0), { seconds: 1, nanoseconds: 2 }, []]) {
+    for (const doc of [{ at: bad, bySite: {} }, { at, bySite: { corp: bad } }, ...(bad === undefined ? [] : [{ at, later: bad, bySite: {} }])]) {
+      const got = ours.safeParse(doc);
+      assert.equal(got.success, false, JSON.stringify(doc));
+      assert.equal(got.error?.message, firestore.safeParse(doc).error?.message);
+    }
+  }
+});
+
+test("dateOf は、ミリ秒の切り捨てと四捨五入が違う時刻でも、1970 年より前でも、Firestore の toDate と同じ時刻にする", () => {
+  for (const seconds of [1_767_225_600, 0, -1]) {
+    for (const nanoseconds of [0, 499_999, 500_000, 1_499_999, 1_500_000, 123_456_789, 999_499_999, 999_600_000, 999_999_999]) {
+      const at = new Timestamp(seconds, nanoseconds);
+      assert.equal(dateOf(at).getTime(), at.toDate().getTime(), `${seconds}.${nanoseconds}`);
+    }
+  }
+  const rounded = new Timestamp(1_767_225_600, 999_600_000);
+  assert.equal(dateOf(rounded).getTime(), rounded.toMillis() + 1);
 });

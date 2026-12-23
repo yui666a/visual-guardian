@@ -1,6 +1,6 @@
-import { FieldPath, Timestamp, type Firestore } from "@google-cloud/firestore";
+import type { Firestore } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
-import { siteSchema, viewportSchema, type Env, type SiteConfig, type Viewport } from "@vg/shared/config";
+import { siteSchema, type SiteConfig, type Viewport } from "@vg/shared/config";
 import { taskIdentity } from "@vg/shared/runtime-env";
 import { readRequired, type BlobStore } from "@vg/shared/blob";
 import { compare, decodePng, drawRegions, encodePng, type DiffResult, type Image, type Region } from "@vg/shared/diff";
@@ -9,11 +9,11 @@ import {
 } from "@vg/shared/manifest";
 import {
   artifactImagePath, artifactRequestsPath, baselineObjectPath, captureImagePath, captureManifestPath, captureOutDir, captureRequestsPath, pageKey, resultId, shardId,
-  type ApprovalScope, type ArtifactImage, type PageRef, type Decision, type ResultDoc, type RunKind, type Shard, type ShardError, type UnconfirmedReason,
+  type ArtifactImage, type PageRef, type ResultDoc, type RunKind, type Shard, type ShardError, type Timestamp, type UnconfirmedReason,
 } from "@vg/shared/models";
 import {
-  fencedCreateResult, fencedWriteShard, manifestExpect, runDocSchema, shortExecutionName, waitIngestExecution,
-  type IngestedShard, type IngestFence, type RunDoc,
+  fencedCreateResult, fencedWriteShard, findCarrySource, manifestExpect, readBaselines, readBefore, readPrevResult, readRunChecked, shortExecutionName, waitIngestExecution,
+  type BaselineEntry, type BeforeResult, type CarrySource, type IngestedShard, type IngestFence, type PageAxis, type RunDoc, type VisualDecision,
 } from "@vg/shared/store";
 import { z } from "zod";
 
@@ -55,22 +55,6 @@ export function pngSize(bytes: Uint8Array): Readonly<{ width: number; height: nu
   }
 }
 
-const ROLE_ID = /^[a-z0-9]+$/;
-const PAGE_KEY = /^[0-9a-f]{16}$/;
-
-export type PageAxis = Readonly<{ role: string; viewport: Viewport; pageKey: string }>;
-
-/** 基準画像の文書 ID `{siteId}_{env}_{role}_{viewport}_{pageKey}` を分ける。形が違えば undefined */
-export function parseBaselineId(id: string, siteId: string, env: Env): PageAxis | undefined {
-  const parts = id.split("_");
-  if (parts.length !== 5) return undefined;
-  const [site, e, role, viewport, key] = parts;
-  const vp = viewportSchema.safeParse(viewport);
-  if (site !== siteId || e !== env || role === undefined || !ROLE_ID.test(role) || !vp.success || key === undefined || !PAGE_KEY.test(key)) return undefined;
-  return { role, viewport: vp.data, pageKey: key };
-}
-
-export type BaselineEntry = PageAxis & Readonly<{ id: string; url: string; version: number; retired: boolean }>;
 /** 設定のロールと画面幅。manifestExpect の値をそのまま使う（ログインの無いサイトのロールは anon） */
 export type ConfiguredAxes = Pick<ManifestExpect, "roles" | "viewports">;
 
@@ -99,10 +83,6 @@ export function missingFromBaselines(baselines: readonly BaselineEntry[], urlKey
 
 /** 50% を超えて減ったか。分母が 0 なら確かめない */
 export const shrunk = (m: MissingBaselines): boolean => m.configuredCount > 0 && m.goneCount * 2 > m.configuredCount;
-
-type BeforeCommon = Readonly<{ id: string; url: string; role: string; viewport: Viewport; baselineVersion?: number }>;
-/** captured は取り込みが必ず shot を書くので、境界のスキーマで shot を必須にして読む */
-export type BeforeResult = BeforeCommon & Readonly<{ status: "captured"; shot: string } | { status: Exclude<ResultDoc["status"], "captured">; shot?: string }>;
 
 /** 「前」の結果のうち、今回の urls（maxPages で切る前）に無いか、ロールか画面幅が設定に無いもの */
 export const missingFromBefore = (before: readonly BeforeResult[], urlKeys: ReadonlySet<string>, axes: ConfiguredAxes): readonly BeforeResult[] =>
@@ -140,8 +120,6 @@ export function planPage(kind: RunKind, reason: UnconfirmedReason | undefined, s
   if (b.status !== "captured") return { kind: "unconfirmed", reason: "no_before" };
   return { kind: "compare_before", shot: b.shot, ...(b.baselineVersion === undefined ? {} : { baselineVersion: b.baselineVersion }) };
 }
-
-export type VisualDecision = Readonly<{ resultId: string; scope: ApprovalScope; decision: Decision; atMillis: number }>;
 
 /** 前回の結果が changed で、その結果の見た目の最新の判断が承認でなければ、持ち越しを比べる */
 export function shouldCompareCarry(prevStatus: ResultDoc["status"] | undefined, resultId: string, decisions: readonly VisualDecision[]): boolean {
@@ -293,8 +271,7 @@ async function ingestTask(deps: IngestDeps, args: readonly string[], env: Readon
     return 1;
   }
   const { runId, execId, taskIndex, execution } = input.data;
-  const snap = await deps.db.collection("runs").doc(runId).get();
-  const run = snap.exists ? runDocSchema.safeParse(snap.data()) : undefined;
+  const run = await readRunChecked(deps.db, runId);
   if (run === undefined || !run.success) {
     deps.log("ingest_bad_run", { severity: "ERROR", runId, error: run === undefined ? "run がありません" : z.prettifyError(run.error) });
     return 1;
@@ -405,71 +382,7 @@ type ShotContext = ShardContext & Readonly<{
   common: Readonly<{ ingest: "ok"; manifestPath: string; workflowExecution: string }>;
 }>;
 
-// 版の番号の始まりは基準画像を書く承認（P3）が決めるので、0 も受け付ける
-const baselineDocSchema = z.object({ url: z.string(), version: z.number().int().nonnegative(), retired: z.boolean().optional() });
-
-/** 本システムが書いた文書の崩れは、撮影の出力の不備（Result）と分けて例外にする（ingest_failed になる） */
-async function readBaselines(db: Firestore, siteId: string, env: Env): Promise<readonly BaselineEntry[]> {
-  const prefix = `${shardId(siteId, env)}_`;
-  // 文書 ID の範囲で引くのは store の readBaselineUrls と同じ（retired を != で絞ると、欄の無い文書を返さなくなる）
-  const snap = await db.collection("baselines").where(FieldPath.documentId(), ">=", prefix).where(FieldPath.documentId(), "<", `${shardId(siteId, env)}\``).get();
-  const entries: BaselineEntry[] = [];
-  for (const d of snap.docs) {
-    const axis = parseBaselineId(d.id, siteId, env);
-    const doc = baselineDocSchema.safeParse(d.data());
-    if (axis === undefined || !doc.success) throw new Error(`baselines/${d.id} の形が崩れています`);
-    entries.push({ id: d.id, ...axis, url: doc.data.url, version: doc.data.version, retired: doc.data.retired === true });
-  }
-  return entries;
-}
-
 const axisKey = (p: PageAxis): string => `${p.role} ${p.viewport} ${p.pageKey}`;
-
-const resultStatusSchema = z.enum(["captured", "unchanged", "changed", "new", "missing", "unconfirmed"] as const satisfies readonly ResultDoc["status"][]);
-const approvalScopeSchema = z.enum(["visual", "health", "unconfirmed", "run"] as const satisfies readonly ApprovalScope[]);
-const decisionSchema = z.enum(["approve", "reject", "waive"] as const satisfies readonly Decision[]);
-// satisfies は要素が型に含まれるかしか見ないので、models.ts の列挙に値が足されたときの漏れはこの向きの制約で捕まえる
-type EnumsCovered = [
-  Covers<z.output<typeof resultStatusSchema>, ResultDoc["status"]>,
-  Covers<z.output<typeof approvalScopeSchema>, ApprovalScope>,
-  Covers<z.output<typeof decisionSchema>, Decision>,
-];
-
-const prevResultSchema = z.object({
-  status: resultStatusSchema,
-  baselineVersion: z.number().int().optional(),
-  images: z.object({ shot: z.string().optional() }),
-  firstSeenAt: z.instanceof(Timestamp),
-});
-const approvalDocSchema = z.object({
-  resultId: z.string().optional(),
-  scope: approvalScopeSchema,
-  decision: decisionSchema,
-  at: z.instanceof(Timestamp),
-});
-const prevShardSchema = z.object({ status: z.string().optional(), ingest: z.string().optional() });
-const PREV_RUNS_SCAN = 10;
-
-type CarrySource = Readonly<{ runId: string; decisions: readonly VisualDecision[] }>;
-
-/** 持ち越しの比べる相手の run。今回より前に始まった、集計を終えた最新の毎日の見守り。そのシャードを取り込めていなければ、さかのぼらずに持ち越さない */
-async function findCarrySource(db: Firestore, run: RunDoc, siteId: string): Promise<CarrySource | undefined> {
-  const snap = await db.collection("runs")
-    .where("kind", "==", "daily").where("siteIds", "array-contains", siteId).where("startedAt", "<", run.startedAt)
-    .orderBy("startedAt", "desc").limit(PREV_RUNS_SCAN).get();
-  const prev = snap.docs.find((d) => d.get("state") === "finalized" || d.get("state") === "notified");
-  if (prev === undefined) return undefined;
-  const shard = await prev.ref.collection("shards").doc(shardId(siteId, run.env)).get();
-  const s = prevShardSchema.parse(shard.data() ?? {});
-  if (s.status !== "ok" || s.ingest !== "ok") return undefined;
-  // siteId でも絞るのは、別のサイトの承認の文書の崩れで、このシャードを取り込めなくしないため（等価の条件だけなので複合インデックスは要らない）
-  const approvals = await db.collection("approvals").where("runId", "==", prev.id).where("siteId", "==", siteId).get();
-  const decisions = approvals.docs.flatMap((d) => {
-    const a = approvalDocSchema.parse(d.data());
-    return a.resultId === undefined ? [] : [{ resultId: a.resultId, scope: a.scope, decision: a.decision, atMillis: a.at.toMillis() }];
-  });
-  return { runId: prev.id, decisions };
-}
 
 /** デコードできることを確かめる。デコードした画像はこの関数の中だけで持つ */
 function assertDecodes(png: Buffer, id: string): void {
@@ -676,43 +589,6 @@ async function matchesBaseline(deps: IngestDeps, before: Buffer, baselinePath: s
   return !comparePng(got.bytes, before, threshold).changed;
 }
 
-const beforeRunSchema = z.object({ state: z.string(), env: z.string() });
-const beforeResultSchema = z.object({
-  url: z.string(),
-  env: z.string(),
-  role: z.string(),
-  viewport: viewportSchema,
-  status: resultStatusSchema,
-  // select("images.shot") は、shot の無い文書では images ごと返さない
-  images: z.object({ shot: z.string().optional() }).optional(),
-  baselineVersion: z.number().int().optional(),
-});
-
-/** 「後」の比較元。prepare の組の条件を通った「前」では外れないので、外れれば例外（黙って全ページを new にしない） */
-async function readBefore(db: Firestore, run: RunDoc, siteId: string): Promise<readonly BeforeResult[]> {
-  const beforeRunId = run.beforeRunId;
-  if (beforeRunId === undefined) throw new Error("「後」の run に beforeRunId がありません");
-  const ref = db.collection("runs").doc(beforeRunId);
-  const snap = await ref.get();
-  if (!snap.exists) throw new Error(`「前」の runs/${beforeRunId} がありません`);
-  const b = beforeRunSchema.parse(snap.data());
-  if (b.state !== "finalized" && b.state !== "notified") throw new Error(`「前」の runs/${beforeRunId} は ${b.state} です`);
-  if (b.env !== run.env) throw new Error(`「前」の runs/${beforeRunId} の環境が ${b.env} です`);
-  const shard = prevShardSchema.parse((await ref.collection("shards").doc(shardId(siteId, run.env)).get()).data() ?? {});
-  if (shard.status !== "ok" || shard.ingest !== "ok") throw new Error(`「前」の runs/${beforeRunId} のシャードを取り込めていません`);
-  const results = await ref.collection("results").where("siteId", "==", siteId)
-    .select("url", "env", "role", "viewport", "status", "images.shot", "baselineVersion").get();
-  return results.docs.flatMap((d): BeforeResult[] => {
-    const r = beforeResultSchema.parse(d.data());
-    if (r.env !== run.env) return [];
-    const common = { id: d.id, url: r.url, role: r.role, viewport: r.viewport, ...(r.baselineVersion === undefined ? {} : { baselineVersion: r.baselineVersion }) };
-    const shot = r.images?.shot;
-    if (r.status !== "captured") return [{ ...common, status: r.status, ...(shot === undefined ? {} : { shot }) }];
-    if (shot === undefined) throw new Error(`「前」の結果 ${d.id} に画像がありません`);
-    return [{ ...common, status: "captured", shot }];
-  });
-}
-
 async function createResult(deps: IngestDeps, fence: IngestFence, id: string, doc: ResultDoc): Promise<"created" | "discarded"> {
   const created = await fencedCreateResult(deps, fence, id, doc);
   if (Result.isSuccess(created)) return "created";
@@ -728,8 +604,7 @@ async function carriedChange(
   deps: IngestDeps, source: CarrySource | undefined, id: string, baselineVersion: number | undefined, shot: Buffer, threshold: SiteConfig["threshold"], fits: FitsLimits,
 ): Promise<Readonly<{ runId: string; firstSeenAt: Timestamp }> | undefined> {
   if (source === undefined) return undefined;
-  const snap = await deps.db.collection("runs").doc(source.runId).collection("results").doc(id).get();
-  const prev = snap.exists ? prevResultSchema.parse(snap.data()) : undefined;
+  const prev = await readPrevResult(deps.db, source.runId, id);
   if (prev === undefined || prev.baselineVersion !== baselineVersion || !shouldCompareCarry(prev.status, id, source.decisions) || prev.images.shot === undefined) return undefined;
   // GCS の例外は「読めない」に含めず、シャードの取り込みの失敗にする（失敗の側に倒れ、変化は見逃さない）
   const got = await deps.artifacts.read(prev.images.shot, IMAGE_MAX_BYTES);

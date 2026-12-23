@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { Result } from "@praha/byethrow";
+import { z } from "zod";
 import type { Env, SiteConfig, Viewport } from "./config.ts";
 import type { Region } from "./diff.ts";
 import type { BlockedRequest, FailedResource, HealthIssue, IgnoreCandidate } from "./manifest.ts";
@@ -8,8 +9,24 @@ export type { BlockedRequest, FailedResource, HealthIssue, IgnoreCandidate } fro
 
 // ID を素の string にし、文書を状態ごとの判別共用体に分けていないのは、Firestore を読む境界のスキーマを作る P2 で、実際の読み書きに合わせて決めるため
 
-// @google-cloud/firestore の Timestamp を import しないのは、P1 ではまだ Firestore を使わず依存を足さないため。読み書きする P2 で置き換える
-export type Timestamp = Readonly<{ toMillis(): number }>;
+/**
+ * Firestore の Timestamp の、使う欄だけの形。@google-cloud/firestore の型にしないのは、判定と画面に Firestore の型を持ち込まないため。
+ * Date にしないのは、同じミリ秒の判断の順を seconds と nanoseconds で決めるため
+ */
+export type Timestamp = Readonly<{ seconds: number; nanoseconds: number; toMillis(): number }>;
+
+const isTimestamp = (v: unknown): v is Timestamp =>
+  typeof v === "object" && v !== null && "seconds" in v && typeof v.seconds === "number" && "nanoseconds" in v && typeof v.nanoseconds === "number" && "toMillis" in v && typeof v.toMillis === "function";
+/**
+ * 受け取った値をそのまま返す。z.object で写しを作らないのは、読んだ時刻を問い合わせと書き込みにも使い、Firestore が写しを時刻ではなく map として書くため。
+ * z.custom の述語にしないのは、形の崩れた文書のログの文から、何を期待したか（Timestamp）が消えるため
+ */
+export const timestampSchema = z.custom<Timestamp>().check((ctx) => {
+  if (!isTimestamp(ctx.value)) ctx.issues.push({ code: "invalid_type", expected: "Timestamp", input: ctx.value });
+});
+
+/** new Date(t.toMillis()) にしないのは、toMillis() はミリ秒未満を切り捨て、Firestore の toDate() は四捨五入するので、監査ログと通知の時刻が 1 ミリ秒ずれるため */
+export const dateOf = (t: Timestamp): Date => new Date(t.seconds * 1000 + Math.round(t.nanoseconds / 1_000_000));
 
 export type RunKind = "daily" | "release-before" | "release-after" | "update-before" | "update-after";
 export type RunState = "active" | "finalized" | "notified" | "failed" | "rejected";

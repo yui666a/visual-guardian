@@ -5,12 +5,12 @@ import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import type { BlobStore } from "./blob.ts";
 import { captureInputBytes, captureInputSchema, FIXED_TIME, runKindSchema, type CaptureInput } from "./capture-input.ts";
-import { ALL_SITES, ANON_ROLE, canonicalJson, configHash, envSchema, siteSchema, type Env, type SiteConfig, type SitesBundle } from "./config.ts";
+import { ALL_SITES, ANON_ROLE, canonicalJson, configHash, envSchema, siteSchema, viewportSchema, type Env, type SiteConfig, type SitesBundle, type Viewport } from "./config.ts";
 import { MANIFEST_MAX_BYTES, parseManifest, RELEASE_SHA, type ManifestExpect } from "./manifest.ts";
 import { beforeCondition, pairCondition } from "./release.ts";
 import {
-  baselineUrlChunkId, captureConfigPath, captureManifestPath, captureOutDir, DEPLOY_LOCK_PATH, lockId, shardId,
-  SHARD_ERRORS, type Baseline, type BaselineUrlChunk, type Deployment, type DeploymentGuard, type FailedCondition, type FailReason, type PrepareOutcome, type RejectReason, type ResultCounts, type ResultDoc, type ResultStatus, type Run, type RunKind, type RunState, type RunSummary,
+  baselineUrlChunkId, captureConfigPath, captureManifestPath, captureOutDir, dateOf, DEPLOY_LOCK_PATH, lockId, shardId, timestampSchema,
+  SHARD_ERRORS, type ApprovalScope, type Baseline, type BaselineUrlChunk, type Decision, type Deployment, type DeploymentGuard, type FailedCondition, type FailReason, type PrepareOutcome, type RejectReason, type ResultCounts, type ResultDoc, type ResultStatus, type Run, type RunKind, type RunState, type RunSummary,
   type Shard, type ShardLock, type ShardStatus,
 } from "./models.ts";
 
@@ -109,7 +109,6 @@ type Fits<Model, Read extends Model> = Read;
 // satisfies は各要素が型に含まれるかしか見ないので、models.ts の列挙に値が足されたときの漏れはこの向きの制約で捕まえる
 type Covers<Schema, Model extends Schema> = Model;
 
-const timestampSchema = z.instanceof(Timestamp);
 const runStateSchema = z.enum(["active", "finalized", "notified", "failed", "rejected"] as const satisfies readonly RunState[]);
 const rejectReasonSchema = z.enum([
   "running", "lock_check_failed", "deploying", "version_mismatch", "no_valid_before", "key_conflict", "no_version_url", "bad_version", "unknown_target",
@@ -204,7 +203,7 @@ type DeploymentFits = Fits<Pick<Deployment, "sha" | "recordedAt" | "initial">, z
 /** 組の条件に使う集計の欄。画面（web の beforeDocs）も同じスキーマで読み、画面と prepare で組にできるかを食い違わせない */
 export const failedShardsOnlySchema = z.object({ failedShards: z.array(z.string()) });
 
-// 集計の中身（perSite・needsDecision など）は finalize が書くだけで store は読まないので、通知の送り直しで読む欄だけを持つ
+// 投稿に使う中身（notifySummarySchema）と一緒に読まないのは、中身の崩れで、送り直しの回数の記録まで止めないため
 export const runSummaryNotifyDocSchema = z.object({
   notifiedAt: timestampSchema.optional(),
   notifyAttempts: z.number().int().min(0).optional(),
@@ -414,7 +413,7 @@ export async function cleanupRun(deps: Deps, input: CleanupInput): Promise<Clean
   }
   let failReason = input.failReason ?? "error";
   if (run.state === "active" && input.skipLiveness !== true && input.execId !== run.workflowExecution) {
-    const liveness = await checkWorkflowLiveness(deps.workflows, run.workflowExecution, run.startedAt.toDate(), deps.now(), input.assumeNotFoundEnded === true);
+    const liveness = await checkWorkflowLiveness(deps.workflows, run.workflowExecution, dateOf(run.startedAt), deps.now(), input.assumeNotFoundEnded === true);
     if (liveness.kind !== "ended") return liveness;
     if (liveness.state === "CANCELLED") failReason = "cancelled";
   }
@@ -641,7 +640,7 @@ async function releaseStaleOwner(
   if (run === undefined) return { kind: "released", outcome: { kind: "missing" } };
   let failReason: FailReason = "error";
   if (run.state === "active") {
-    const liveness = await checkWorkflowLiveness(deps.workflows, run.workflowExecution, run.startedAt.toDate(), deps.now(), false);
+    const liveness = await checkWorkflowLiveness(deps.workflows, run.workflowExecution, dateOf(run.startedAt), deps.now(), false);
     if (liveness.kind === "live") return { kind: "busy" };
     if (liveness.kind === "unknown") return { kind: "lock_check_failed", reason: liveness.reason };
     if (liveness.state === "CANCELLED") failReason = "cancelled";
@@ -1006,7 +1005,7 @@ export type ShardSnapshot = Readonly<Record<string, ShardDoc | undefined>>;
 export const countable = (s: ShardDoc | undefined): boolean => s?.status === "ok" && s.ingest === "ok";
 const NOT_SHARD_FAILURES: ReadonlySet<ShardStatus | undefined> = new Set(["busy", "lock_check_failed", "sitemap_failed", "version_changed"]);
 
-export type RunSummaryDoc = Omit<RunSummary, "imagesExpireAt" | "notifiedAt" | "notifyAttempts" | "notifyFailed"> & Readonly<{ imagesExpireAt: Readonly<Record<string, Timestamp>> }>;
+export type RunSummaryDoc = Omit<RunSummary, "notifiedAt" | "notifyAttempts" | "notifyFailed">;
 
 export function summarize(run: RunDoc, shards: ShardSnapshot, results: readonly ResultCount[], now: Date): RunSummaryDoc {
   const zero: Record<keyof ResultCounts, number> = { captured: 0, unchanged: 0, changed: 0, new: 0, missing: 0, unconfirmed: 0, carried: 0, attention: 0 };
@@ -1261,6 +1260,215 @@ export async function repeatedFailures(deps: Pick<Deps, "db" | "now" | "warn">, 
     for (const roleId of first ?? []) if (rest.every((roles) => roles.includes(roleId))) loginFailed.push({ siteId, roleId });
   }
   return { sitemapFailed, loginFailed };
+}
+
+// ---- 通知に使う読み取り ----
+
+export async function readRun(db: Firestore, runId: string): Promise<RunDoc | undefined> {
+  return parseDoc(runDocSchema, await runRef(db, runId).get());
+}
+
+const notifyCountsSchema = z.object({
+  captured: z.number(),
+  unchanged: z.number(),
+  changed: z.number(),
+  new: z.number(),
+  missing: z.number(),
+  unconfirmed: z.number(),
+  carried: z.number(),
+  attention: z.number(),
+});
+/** runSummaries/{runId} のうち、投稿に使う欄。画面（web の data.ts）の厳しいスキーマとまとめないのは、古い集計も投稿できるようにするため（#314） */
+const notifySummarySchema = z.object({ perSite: z.record(z.string(), notifyCountsSchema), failedShards: z.array(z.string()) });
+export type NotifySummary = z.output<typeof notifySummarySchema>;
+
+/** runs/{runId}/shards/{shardId} のうち、投稿に使う欄 */
+const notifyShardSchema = z.object({
+  status: z.string().optional(),
+  ingest: z.string().optional(),
+  error: z.string().optional(),
+  offOriginUrlCount: z.number().optional(),
+  skippedUrlCount: z.number().optional(),
+  loginFailedRoles: z.array(z.string()).optional(),
+  observedVersion: z.string().optional(),
+  versionAtClose: z.string().optional(),
+});
+export type NotifyShard = z.output<typeof notifyShardSchema>;
+
+export async function readNotifyShards(db: Firestore, runId: string, ids: readonly string[]): Promise<Readonly<Record<string, NotifyShard | undefined>>> {
+  const snaps = await Promise.all(ids.map((id) => shardRef(db, runId, id).get()));
+  return Object.fromEntries(snaps.map((s, i) => [ids[i], parseDoc(notifyShardSchema, s)]));
+}
+
+/** 形の崩れた文書なら undefined */
+export async function readObservedVersion(db: Firestore, runId: string, shard: string): Promise<string | undefined> {
+  return notifyShardSchema.safeParse((await shardRef(db, runId, shard).get()).data()).data?.observedVersion;
+}
+
+const deployLockViewSchema = z.object({ holder: z.string(), acquiredAt: timestampSchema });
+/** 無いか、形の崩れた文書なら undefined */
+export async function readDeployLock(db: Firestore): Promise<z.output<typeof deployLockViewSchema> | undefined> {
+  return deployLockViewSchema.safeParse((await db.doc(DEPLOY_LOCK_PATH).get()).data()).data;
+}
+
+/** 無いか、形の崩れた文書なら例外 */
+export async function readNotifySummary(db: Firestore, runId: string): Promise<NotifySummary> {
+  return notifySummarySchema.parse((await db.collection("runSummaries").doc(runId).get()).data());
+}
+
+// results の可変の欄は contract が決めるので、通知に使う欄だけを読む
+const resultChangeSchema = z.object({
+  siteId: z.string(),
+  env: envSchema,
+  carriedFrom: z.string().optional(),
+  firstSeenAt: timestampSchema,
+  images: z.object({ notify: z.string().optional() }).optional(),
+});
+export type ChangedResult = Readonly<{ id: string; siteId: string; env: Env; carriedFrom?: string; firstSeenAt: ResultDoc["firstSeenAt"]; notifyImage?: string }>;
+
+/** status: changed の results の、通知に使う欄。形の崩れた文書は飛ばす（1 件で集計の投稿を落とさないため） */
+export async function readChangedResults(db: Firestore, runId: string): Promise<readonly ChangedResult[]> {
+  const snap = await runRef(db, runId).collection("results").where("status", "==", "changed").select("siteId", "env", "carriedFrom", "firstSeenAt", "images.notify").get();
+  return snap.docs.flatMap((d) => {
+    const r = resultChangeSchema.safeParse(d.data());
+    if (!r.success) return [];
+    const { siteId, env, carriedFrom, firstSeenAt, images } = r.data;
+    return [{ id: d.id, siteId, env, firstSeenAt, ...(carriedFrom === undefined ? {} : { carriedFrom }), ...(images?.notify === undefined ? {} : { notifyImage: images.notify }) }];
+  });
+}
+
+// ---- 取り込みに使う読み取り ----
+
+/** 取り込みが形の崩れをログの文にするので、検証の結果のまま返す。run が無ければ undefined */
+export async function readRunChecked(db: Firestore, runId: string): Promise<z.ZodSafeParseResult<RunDoc> | undefined> {
+  const snap = await runRef(db, runId).get();
+  return snap.exists ? runDocSchema.safeParse(snap.data()) : undefined;
+}
+
+const ROLE_ID = /^[a-z0-9]+$/;
+const PAGE_KEY = /^[0-9a-f]{16}$/;
+
+export type PageAxis = Readonly<{ role: string; viewport: Viewport; pageKey: string }>;
+
+/** 基準画像の文書 ID `{siteId}_{env}_{role}_{viewport}_{pageKey}` を分ける。形が違えば undefined */
+export function parseBaselineId(id: string, siteId: string, env: Env): PageAxis | undefined {
+  const parts = id.split("_");
+  if (parts.length !== 5) return undefined;
+  const [site, e, role, viewport, key] = parts;
+  const vp = viewportSchema.safeParse(viewport);
+  if (site !== siteId || e !== env || role === undefined || !ROLE_ID.test(role) || !vp.success || key === undefined || !PAGE_KEY.test(key)) return undefined;
+  return { role, viewport: vp.data, pageKey: key };
+}
+
+export type BaselineEntry = PageAxis & Readonly<{ id: string; url: string; version: number; retired: boolean }>;
+// 版の番号の始まりは基準画像を書く承認（P3）が決めるので、0 も受け付ける
+const baselineDocSchema = z.object({ url: z.string(), version: z.number().int().nonnegative(), retired: z.boolean().optional() });
+
+/** 本システムが書いた文書の崩れは、撮影の出力の不備（Result）と分けて例外にする（ingest_failed になる） */
+export async function readBaselines(db: Firestore, siteId: string, env: Env): Promise<readonly BaselineEntry[]> {
+  const prefix = `${shardId(siteId, env)}_`;
+  // 文書 ID の範囲で引くのは readBaselineUrls と同じ（retired を != で絞ると、欄の無い文書を返さなくなる）
+  const snap = await db.collection("baselines").where(FieldPath.documentId(), ">=", prefix).where(FieldPath.documentId(), "<", `${shardId(siteId, env)}\``).get();
+  const entries: BaselineEntry[] = [];
+  for (const d of snap.docs) {
+    const axis = parseBaselineId(d.id, siteId, env);
+    const doc = baselineDocSchema.safeParse(d.data());
+    if (axis === undefined || !doc.success) throw new Error(`baselines/${d.id} の形が崩れています`);
+    entries.push({ id: d.id, ...axis, url: doc.data.url, version: doc.data.version, retired: doc.data.retired === true });
+  }
+  return entries;
+}
+
+export type VisualDecision = Readonly<{ resultId: string; scope: ApprovalScope; decision: Decision; atMillis: number }>;
+
+const approvalScopeSchema = z.enum(["visual", "health", "unconfirmed", "run"] as const satisfies readonly ApprovalScope[]);
+const decisionSchema = z.enum(["approve", "reject", "waive"] as const satisfies readonly Decision[]);
+type DecisionEnumsCovered = [
+  Covers<z.output<typeof approvalScopeSchema>, ApprovalScope>,
+  Covers<z.output<typeof decisionSchema>, Decision>,
+];
+
+const prevResultSchema = z.object({
+  status: resultStatusSchema,
+  baselineVersion: z.number().int().optional(),
+  images: z.object({ shot: z.string().optional() }),
+  firstSeenAt: timestampSchema,
+});
+const approvalDocSchema = z.object({
+  resultId: z.string().optional(),
+  scope: approvalScopeSchema,
+  decision: decisionSchema,
+  at: timestampSchema,
+});
+const prevShardSchema = z.object({ status: z.string().optional(), ingest: z.string().optional() });
+const PREV_RUNS_SCAN = 10;
+
+export type CarrySource = Readonly<{ runId: string; decisions: readonly VisualDecision[] }>;
+
+/** 持ち越しの比べる相手の run。今回より前に始まった、集計を終えた最新の毎日の見守り。そのシャードを取り込めていなければ、さかのぼらずに持ち越さない */
+export async function findCarrySource(db: Firestore, run: RunDoc, siteId: string): Promise<CarrySource | undefined> {
+  const snap = await db.collection("runs")
+    .where("kind", "==", "daily").where("siteIds", "array-contains", siteId).where("startedAt", "<", run.startedAt)
+    .orderBy("startedAt", "desc").limit(PREV_RUNS_SCAN).get();
+  const prev = snap.docs.find((d) => d.get("state") === "finalized" || d.get("state") === "notified");
+  if (prev === undefined) return undefined;
+  const shard = await prev.ref.collection("shards").doc(shardId(siteId, run.env)).get();
+  const s = prevShardSchema.parse(shard.data() ?? {});
+  if (s.status !== "ok" || s.ingest !== "ok") return undefined;
+  // siteId でも絞るのは、別のサイトの承認の文書の崩れで、このシャードを取り込めなくしないため（等価の条件だけなので複合インデックスは要らない）
+  const approvals = await db.collection("approvals").where("runId", "==", prev.id).where("siteId", "==", siteId).get();
+  const decisions = approvals.docs.flatMap((d) => {
+    const a = approvalDocSchema.parse(d.data());
+    return a.resultId === undefined ? [] : [{ resultId: a.resultId, scope: a.scope, decision: a.decision, atMillis: a.at.toMillis() }];
+  });
+  return { runId: prev.id, decisions };
+}
+
+/** 前回の run の、同じ結果の文書。無ければ undefined */
+export async function readPrevResult(db: Firestore, runId: string, resultId: string): Promise<z.output<typeof prevResultSchema> | undefined> {
+  const snap = await runRef(db, runId).collection("results").doc(resultId).get();
+  return snap.exists ? prevResultSchema.parse(snap.data()) : undefined;
+}
+
+type BeforeCommon = Readonly<{ id: string; url: string; role: string; viewport: Viewport; baselineVersion?: number }>;
+/** captured は取り込みが必ず shot を書くので、境界のスキーマで shot を必須にして読む */
+export type BeforeResult = BeforeCommon & Readonly<{ status: "captured"; shot: string } | { status: Exclude<ResultDoc["status"], "captured">; shot?: string }>;
+
+const beforeRunSchema = z.object({ state: z.string(), env: z.string() });
+const beforeResultSchema = z.object({
+  url: z.string(),
+  env: z.string(),
+  role: z.string(),
+  viewport: viewportSchema,
+  status: resultStatusSchema,
+  // select("images.shot") は、shot の無い文書では images ごと返さない
+  images: z.object({ shot: z.string().optional() }).optional(),
+  baselineVersion: z.number().int().optional(),
+});
+
+/** 「後」の比較元。prepare の組の条件を通った「前」では外れないので、外れれば例外（黙って全ページを new にしない） */
+export async function readBefore(db: Firestore, run: RunDoc, siteId: string): Promise<readonly BeforeResult[]> {
+  const beforeRunId = run.beforeRunId;
+  if (beforeRunId === undefined) throw new Error("「後」の run に beforeRunId がありません");
+  const ref = db.collection("runs").doc(beforeRunId);
+  const snap = await ref.get();
+  if (!snap.exists) throw new Error(`「前」の runs/${beforeRunId} がありません`);
+  const b = beforeRunSchema.parse(snap.data());
+  if (b.state !== "finalized" && b.state !== "notified") throw new Error(`「前」の runs/${beforeRunId} は ${b.state} です`);
+  if (b.env !== run.env) throw new Error(`「前」の runs/${beforeRunId} の環境が ${b.env} です`);
+  const shard = prevShardSchema.parse((await ref.collection("shards").doc(shardId(siteId, run.env)).get()).data() ?? {});
+  if (shard.status !== "ok" || shard.ingest !== "ok") throw new Error(`「前」の runs/${beforeRunId} のシャードを取り込めていません`);
+  const results = await ref.collection("results").where("siteId", "==", siteId)
+    .select("url", "env", "role", "viewport", "status", "images.shot", "baselineVersion").get();
+  return results.docs.flatMap((d): BeforeResult[] => {
+    const r = beforeResultSchema.parse(d.data());
+    if (r.env !== run.env) return [];
+    const common = { id: d.id, url: r.url, role: r.role, viewport: r.viewport, ...(r.baselineVersion === undefined ? {} : { baselineVersion: r.baselineVersion }) };
+    const shot = r.images?.shot;
+    if (r.status !== "captured") return [{ ...common, status: r.status, ...(shot === undefined ? {} : { shot }) }];
+    if (shot === undefined) throw new Error(`「前」の結果 ${d.id} に画像がありません`);
+    return [{ ...common, status: "captured", shot }];
+  });
 }
 
 // ---- 本物のアダプタ ----

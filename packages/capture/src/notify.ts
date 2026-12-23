@@ -6,12 +6,16 @@ import {
   BEFORE_VALID_MS, FAILED_CONDITION_TEXT, RELEASE_BEFORE_DEPLOYED_TEXT, RELEASE_BEFORE_PAIRABLE_TEXT, RELEASE_BEFORE_STOPPED_TEXT, RELEASE_BEFORE_UNUSABLE_TEXT,
   UPDATE_BEFORE_PAIRABLE_TEXT, UPDATE_BEFORE_UNUSABLE_TEXT,
 } from "@vg/shared/release";
+import type { NotifyShard, NotifySummary } from "@vg/shared/store";
 
 // ---- 投稿の文 ----
 
 // run の configSnapshot は siteSchema の出力だが、スキーマが変わった後の古い run も通知できるよう、使う欄だけを読む
 const siteViewSchema = z.object({ name: z.string(), notify: z.boolean().default(true) });
 type SiteView = Readonly<{ id: string; name: string; notify: boolean }>;
+
+export type SummaryView = NotifySummary;
+export type ShardView = NotifyShard;
 
 export type RunView = Readonly<{ kind: RunKind; env: Env; siteIds: readonly string[]; configSnapshot: Readonly<Record<string, unknown>>; ingestShards?: readonly string[] }>;
 
@@ -31,35 +35,8 @@ export const siteViews = (run: Pick<RunView, "siteIds" | "configSnapshot">, esca
 export const anyNotify = (sites: readonly Readonly<{ notify: boolean }>[]): boolean => sites.length === 0 || sites.some((s) => s.notify);
 export const runNotifies = (run: Pick<RunView, "siteIds" | "configSnapshot">): boolean => anyNotify(siteSettings(run));
 
-const countsSchema = z.object({
-  captured: z.number(),
-  unchanged: z.number(),
-  changed: z.number(),
-  new: z.number(),
-  missing: z.number(),
-  unconfirmed: z.number(),
-  carried: z.number(),
-  attention: z.number(),
-});
-type Counts = z.output<typeof countsSchema>;
+type Counts = SummaryView["perSite"][string];
 const COUNT_KEYS = ["captured", "unchanged", "changed", "new", "missing", "unconfirmed", "carried", "attention"] as const satisfies readonly (keyof Counts)[];
-
-/** runSummaries/{runId} のうち、投稿に使う欄 */
-export const summaryViewSchema = z.object({ perSite: z.record(z.string(), countsSchema), failedShards: z.array(z.string()) });
-export type SummaryView = z.output<typeof summaryViewSchema>;
-
-/** runs/{runId}/shards/{shardId} のうち、投稿に使う欄 */
-export const shardViewSchema = z.object({
-  status: z.string().optional(),
-  ingest: z.string().optional(),
-  error: z.string().optional(),
-  offOriginUrlCount: z.number().optional(),
-  skippedUrlCount: z.number().optional(),
-  loginFailedRoles: z.array(z.string()).optional(),
-  observedVersion: z.string().optional(),
-  versionAtClose: z.string().optional(),
-});
-export type ShardView = z.output<typeof shardViewSchema>;
 
 export type Audience = "channel" | "person";
 

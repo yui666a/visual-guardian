@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
-import { Timestamp, type Firestore } from "@google-cloud/firestore";
+import type { Firestore } from "@google-cloud/firestore";
 import { SecretManagerServiceClient } from "@google-cloud/secret-manager";
 import { Result } from "@praha/byethrow";
 import type { Browser } from "playwright";
@@ -18,17 +18,17 @@ import { loadPlatformConfig, openPlatform, type PlatformConfig } from "@vg/share
 import { taskIdentity } from "@vg/shared/runtime-env";
 import { notifierFromEnv, type Log, type Notifier, type PostMeta } from "@vg/shared/notifier";
 import { deployedSinceBefore } from "@vg/shared/release";
-import { captureConfigPath, CONFIG_ACTIVE_PATH, CONFIG_MAX_BYTES, configGenerationPath, DEPLOY_LOCK_PATH, shardId, type RejectReason, type RunKind, type RunState } from "@vg/shared/models";
+import { captureConfigPath, CONFIG_ACTIVE_PATH, CONFIG_MAX_BYTES, configGenerationPath, dateOf, shardId, type RejectReason, type RunKind, type RunState } from "@vg/shared/models";
 import {
   cleanupActiveRuns, cleanupRun, finalizeRun, markNotified, missingDailySites, prepareRun, repeatedFailures,
-  readLatestDeployment, resendNotifications, runDocSchema, unlockSites, type CleanupOutcome, type Deps, type PrepareRequest, type RunDoc,
+  readChangedResults, readDeployLock, readLatestDeployment, readNotifyShards, readNotifySummary, readObservedVersion, readRun, resendNotifications, unlockSites, type CleanupOutcome, type Deps, type PrepareRequest, type RunDoc,
 } from "@vg/shared/store";
 import { launch } from "./browser.ts";
 import { waitForEgress } from "./egress.ts";
 import { runIngest, type IngestDeps } from "./ingest.ts";
 import {
-  anyNotify, audienceOf, checkUnconfirmedMessage, notifyImages, overdueMessage, rejectedMessage, resultUrl, runNotifies, shardViewSchema, stoppedMessage, summaryMessage, summaryViewSchema,
-  versionChangedMessage, webOrigin, type ChangeView, type ReleaseBeforeView, type RunView, type ShardView,
+  anyNotify, audienceOf, checkUnconfirmedMessage, notifyImages, overdueMessage, rejectedMessage, resultUrl, runNotifies, stoppedMessage, summaryMessage,
+  versionChangedMessage, webOrigin, type ChangeView, type ReleaseBeforeView, type RunView,
 } from "./notify.ts";
 import { ID, runCaptureJob, taskDeadline, type JobLog } from "./shoot.ts";
 import { blobSink } from "./sink.ts";
@@ -163,15 +163,6 @@ const ORPHAN_EVENTS: ReadonlySet<string> = new Set(["orphan_capture_cancel_faile
 const SUMMARY = "summary" satisfies PostMeta["event"];
 const BYPASS = "bypass" satisfies PostMeta["event"];
 
-const deployLockViewSchema = z.object({ holder: z.string(), acquiredAt: z.instanceof(Timestamp) });
-// results の可変の欄は contract が決めるので、通知に使う欄だけを読む
-const resultChangeSchema = z.object({
-  siteId: z.string(),
-  env: envSchema,
-  carriedFrom: z.string().optional(),
-  firstSeenAt: z.instanceof(Timestamp),
-  images: z.object({ notify: z.string().optional() }).optional(),
-});
 const NOTIFY_IMAGES_MAX = 3;
 // 候補を全て試さないのは、画像が消えていると変化の数だけ GCS を順に呼び、集計の投稿を遅らせるため
 const NOTIFY_IMAGE_TRIES_MAX = 10;
@@ -195,30 +186,22 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
     await Promise.resolve(meta).then(f).catch((e: unknown) => log("notify_post_failed", { severity: "ERROR", post: meta.event, runId: meta.runId, error: messageOf(e) }));
   };
   const linkOf = (runId: string): Pick<PostMeta, "url"> => (ctx.webOrigin === undefined ? {} : { url: resultUrl(ctx.webOrigin, runId) });
-  const readRun = async (runId: string): Promise<RunDoc | undefined> => {
-    const snap = await db.collection("runs").doc(runId).get();
-    return snap.exists ? runDocSchema.parse(snap.data()) : undefined;
-  };
   const viewOf = (run: RunDoc): RunView => ({ kind: run.kind, env: run.env, siteIds: run.siteIds, configSnapshot: run.configSnapshot, ...(run.ingestShards === undefined ? {} : { ingestShards: run.ingestShards }) });
-  const readShards = async (runId: string, ids: readonly string[]): Promise<Readonly<Record<string, ShardView | undefined>>> => {
-    const snaps = await Promise.all(ids.map((id) => db.collection("runs").doc(runId).collection("shards").doc(id).get()));
-    return Object.fromEntries(snaps.map((s, i) => [ids[i], s.exists ? shardViewSchema.parse(s.data()) : undefined]));
-  };
 
   // 付記を読めないことで拒否の投稿そのものを落とさないよう、読み取りの失敗は付記なし（版は「読めない値」）にする
   const postRejection = async (runId: string, kind: RunKind, reason: RejectReason, triggeredBy: string, siteNotify: boolean, run?: RunDoc): Promise<void> => {
     const [only] = run?.shards ?? [];
     const observedVersion =
       reason === "version_mismatch" && only !== undefined
-        ? await db.collection("runs").doc(runId).collection("shards").doc(only).get().then((d) => shardViewSchema.safeParse(d.data()).data?.observedVersion, () => undefined)
+        ? await readObservedVersion(db, runId, only).catch(() => undefined)
         : undefined;
-    const lock = reason === "deploying" ? await db.doc(DEPLOY_LOCK_PATH).get().then((d) => deployLockViewSchema.safeParse(d.data()), () => undefined) : undefined;
-    const failedCondition = reason === "no_valid_before" ? (run ?? (await readRun(runId).catch(() => undefined)))?.failedCondition : undefined;
+    const lock = reason === "deploying" ? await readDeployLock(db).catch(() => undefined) : undefined;
+    const failedCondition = reason === "no_valid_before" ? (run ?? (await readRun(db, runId).catch(() => undefined)))?.failedCondition : undefined;
     const message = () => rejectedMessage(notifier.escape, {
       runId, kind, reason,
       ...(failedCondition === undefined ? {} : { failedCondition }),
       ...(observedVersion === undefined ? {} : { observedVersion }),
-      ...(lock?.success === true ? { deployLock: { holder: lock.data.holder, acquiredAt: lock.data.acquiredAt.toDate() } } : {}),
+      ...(lock === undefined ? {} : { deployLock: { holder: lock.holder, acquiredAt: dateOf(lock.acquiredAt) } }),
     });
     await send({ event: "rejected", runId }, (meta) => notifier.postTo(triggeredBy, message(), meta, siteNotify));
   };
@@ -228,7 +211,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
    * run を読めないときも run_failed（理由は読めないので runId だけ）を出し、例外にせず finished_post_failed を出して false を返し、残りの run の投稿を止めない
    */
   const postFinished = async (runId: string, state: RunState): Promise<boolean> => {
-    const run = await readRun(runId).catch((e: unknown) => {
+    const run = await readRun(db, runId).catch((e: unknown) => {
       if (state === "failed") log("run_failed", { severity: "ERROR", runId });
       log("finished_post_failed", { severity: "ERROR", runId, error: messageOf(e) });
       return null;
@@ -247,16 +230,8 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
   const finishedBy = (o: CleanupOutcome | { kind: string }): RunState | undefined =>
     o.kind === "done" && "transitioned" in o && "state" in o && o.transitioned ? o.state : undefined;
 
-  /** status: changed の results の、通知に使う欄。形の崩れた文書は飛ばす（1 件で集計の投稿を落とさないため） */
-  const readChanges = async (runId: string): Promise<readonly ChangeView[]> => {
-    const snap = await db.collection("runs").doc(runId).collection("results").where("status", "==", "changed").select("siteId", "env", "carriedFrom", "firstSeenAt", "images.notify").get();
-    return snap.docs.flatMap((d) => {
-      const r = resultChangeSchema.safeParse(d.data());
-      if (!r.success) return [];
-      const { siteId, env, carriedFrom, firstSeenAt, images } = r.data;
-      return [{ id: d.id, siteId, env, firstSeenAt: firstSeenAt.toDate(), ...(carriedFrom === undefined ? {} : { carriedFrom }), ...(images?.notify === undefined ? {} : { notifyImage: images.notify }) }];
-    });
-  };
+  const changeViews = async (runId: string): Promise<readonly ChangeView[]> =>
+    (await readChangedResults(db, runId)).map(({ firstSeenAt, ...c }) => ({ ...c, firstSeenAt: dateOf(firstSeenAt) }));
   /** 候補を順に読み、見つかったものを NOTIFY_IMAGES_MAX 枚まで返す。GCS の例外なら画像を全てやめる（テキストだけで投稿する） */
   const readNotifyImages = async (candidates: readonly string[]): Promise<readonly Uint8Array[]> => {
     const paths = candidates.slice(0, NOTIFY_IMAGE_TRIES_MAX);
@@ -300,24 +275,24 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
     const audience = audienceOf(run.kind);
     // 読み取りの誤りに印を付けるのは、送り直しの記録では投稿の失敗と同じ notify_post_failed になり、通知先を疑わせないため
     const read = await (async () => {
-      const summary = summaryViewSchema.parse((await db.collection("runSummaries").doc(runId).get()).data());
+      const summary = await readNotifySummary(db, runId);
       // 持ち越しと通知の画像は ingest が毎日の見守りにしか作らないので、ほかの種類では読み取りの失敗で完了の投稿を遅らせないよう読まない
       // 読み直しの失敗で例外にしないのは、有効期限と組にできるかが出ないだけで、完了の投稿そのものを遅らせないため
       const reread = run.completedAt === undefined && audienceOf(run.kind) === "person"
-        ? await readRun(runId).catch((e: unknown) => {
+        ? await readRun(db, runId).catch((e: unknown) => {
             log("run_reread_failed", { severity: "WARNING", runId, error: messageOf(e) });
             return undefined;
           })
         : undefined;
       const completedAt = run.completedAt ?? reread?.completedAt;
       const releaseBefore = run.kind === "release-before" ? await releaseBeforeView(runId, reread ?? run) : undefined;
-      return { summary, completedAt, releaseBefore, shards: await readShards(runId, run.shards), changes: run.kind === "daily" ? await readChanges(runId) : [] };
+      return { summary, completedAt, releaseBefore, shards: await readNotifyShards(db, runId, run.shards), changes: run.kind === "daily" ? await changeViews(runId) : [] };
     })().catch((e: unknown) => {
       throw new Error(`集計の文書を読めません: ${messageOf(e)}`);
     });
     const counted = { run: viewOf(run), shards: read.shards, audience, changes: read.changes };
     const message = summaryMessage({
-      escape: notifier.escape, runId, ...counted, summary: read.summary, startedAt: run.startedAt.toDate(), ...(read.completedAt === undefined ? {} : { completedAt: read.completedAt.toDate() }), webOrigin: ctx.webOrigin,
+      escape: notifier.escape, runId, ...counted, summary: read.summary, startedAt: dateOf(run.startedAt), ...(read.completedAt === undefined ? {} : { completedAt: dateOf(read.completedAt) }), webOrigin: ctx.webOrigin,
       ...(read.releaseBefore === undefined ? {} : { releaseBefore: read.releaseBefore }),
     });
     if (message === undefined) return;
@@ -351,7 +326,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
       case "finalize": {
         const { runId } = args;
         // 集計の前に読むのは、集計で run を片付けた後の読み取りの失敗で例外の経路に回り、拒否の投稿を落とさないため（使う欄は run の作成の後に変わらない）
-        const run = await readRun(runId);
+        const run = await readRun(db, runId);
         const out = await finalizeRun(deps, runId, args.execId);
         if (out.kind === "discarded") {
           log("finalize_discarded", { runId, state: out.state });
@@ -368,7 +343,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
           const sites = run.siteIds.filter((s) => out.versionChanged.includes(shardId(s, run.env)));
           // 版を読めないことで案内を落とさない（版は「読めない値」と出す）
           const [first] = out.versionChanged;
-          const versionAtClose = first === undefined ? undefined : await readShards(runId, [first]).then(
+          const versionAtClose = first === undefined ? undefined : await readNotifyShards(db, runId, [first]).then(
             (s) => s[first]?.versionAtClose,
             (e: unknown) => {
               log("shard_unreadable", { severity: "WARNING", runId, shard: first, error: messageOf(e) });

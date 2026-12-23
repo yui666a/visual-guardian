@@ -1,8 +1,8 @@
-import { Timestamp, type DocumentSnapshot, type Firestore, type Query } from "@google-cloud/firestore";
+import type { DocumentSnapshot, Firestore, Query } from "@google-cloud/firestore";
 import { readRequired, type BlobStore } from "@vg/shared/blob";
 import { envSchema, siteSchema, viewportSchema, type Env, type SiteConfig } from "@vg/shared/config";
 import {
-  CONFIG_ACTIVE_PATH, CONFIG_MAX_BYTES, configGenerationPath, shardId, UNCONFIRMED_REASONS, type ApprovalScope, type Decision, type ResultStatus,
+  CONFIG_ACTIVE_PATH, CONFIG_MAX_BYTES, configGenerationPath, shardId, timestampSchema, UNCONFIRMED_REASONS, type ApprovalScope, type Decision, type ResultStatus, type Timestamp,
 } from "@vg/shared/models";
 import type { LatestDeployment } from "@vg/shared/release";
 import { countable, failedShardsOnlySchema, prepareOutcomeDocSchema, readLatestDeployment, runDocSchema, shardDocSchema, type PrepareOutcomeDoc } from "@vg/shared/store";
@@ -21,7 +21,6 @@ type EnumsCovered = [
   Covers<z.output<typeof decisionSchema>, Decision>,
 ];
 
-const timestamp = z.instanceof(Timestamp);
 const count = z.number().int().nonnegative();
 
 export const runViewSchema = runDocSchema.extend({
@@ -44,7 +43,7 @@ const countsSchema = z.object({
 export const summaryViewSchema = z.object({
   perSite: z.record(z.string(), countsSchema),
   needsDecision: z.object({ visual: z.array(z.string()), health: z.array(z.string()), unconfirmed: z.array(z.string()) }),
-  imagesExpireAt: z.record(z.string(), timestamp),
+  imagesExpireAt: z.record(z.string(), timestampSchema),
   failedShards: z.array(z.string()),
 });
 export type SummaryView = z.output<typeof summaryViewSchema>;
@@ -109,7 +108,7 @@ export type ResultRow = Readonly<{ id: string; result: ResultListView }>;
 export const approvalViewSchema = z.object({
   resultId: text.optional(),
   scope: scopeSchema,
-  at: timestamp,
+  at: timestampSchema,
   baselineVersionTo: z.number().int().optional(),
   decision: decisionSchema.optional().catch(undefined),
   comment: text.catch(""),
