@@ -775,7 +775,7 @@ describe("比較の画面の帯・横の欄と前後の移動", () => {
     assert.doesNotMatch(bar(await compare(id, rows, { summary })), /期限切れ|bar-decide/, "見た目の判断が要らない結果");
   });
 
-  test("横の欄に閉じた記憶を当ててよい印は、帯のボタンだけで判断でき、基準の画像についての文も「前」の期限切れの文も種類を読めない判断も無い結果にだけ付ける", async () => {
+  test("横の欄に閉じた記憶を当ててよい印は、帯のボタンだけで判断でき、基準の画像についての文も種類を読めない判断も無い結果にだけ付ける", async () => {
     const id = rid("corp", "c000000000000006");
     const only = { ...summary, needsDecision: { visual: [id], health: [], unconfirmed: [] } };
     const restore = (out: string) => /<details class="side" open data-restore>/.test(out);
@@ -789,7 +789,7 @@ describe("比較の画面の帯・横の欄と前後の移動", () => {
     assert.equal(restore(await compare(id, rows, { summary: only, approvals: [approval({ resultId: id, decision: undefined })] })), false, "種類を読めない判断（帯に印が出ない）");
     const r = rows.find((x) => x.id === id)!;
     const beforeExpired = await render(resultPage({ page: page({ run: { siteIds: ["corp", "biz"], shards: ["corp_prod", "biz_prod"] }, summary: only, shards: { corp_prod: shardDoc(), biz_prod: shardDoc() } }), id, result: r.result, images: { after: { bucket: "artifacts", path: "a.png" } }, beforeExpired: true, approvals: [], sites: [site, biz], results: rows, now: T1.toMillis() }));
-    assert.equal(restore(beforeExpired), false, "「前」が期限切れ");
+    assert.equal(restore(beforeExpired), true, "「前」が期限切れ（理由は画像の領域に出るので、閉じても隠れない）");
     assert.match(beforeExpired, /<div class="stage"[^>]*>\s*<p class="note">「前」の画像は保存期間が過ぎています<\/p><figure class="f-after">/, "「前」が無い理由は、画像の領域の先頭に出す");
   });
 

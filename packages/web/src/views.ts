@@ -750,9 +750,9 @@ ${formOf(scope)}</section>`;
     const rows = rowsOf(scope);
     return rows.length === 0 ? [] : [html`<h3>${SCOPE_HEADING[scope]}の履歴</h3><ul class="decisions">${rows.map((a) => decisionLine(a, r.status))}</ul>`];
   });
-  // 閉じた記憶を当ててよいのは、横の欄を閉じても判断に要るものが隠れない結果だけ（帯のボタンで足り、基準の画像についての文も「前」の期限切れの文も無い）。
+  // 閉じた記憶を当ててよいのは、横の欄を閉じても判断に要るものが隠れない結果だけ（帯のボタンで足り、基準の画像についての文が無い）。
   // 種類を読めない判断は帯に印が出ないので、閉じると判断があったことが見えなくなる
-  const restorable = visualForm && scopes.length === 1 && (newestVisual === undefined || (newestVisual.decision !== undefined && effectText(newestVisual, r.status) === "")) && input.beforeExpired !== true;
+  const restorable = visualForm && scopes.length === 1 && (newestVisual === undefined || (newestVisual.decision !== undefined && effectText(newestVisual, r.status) === ""));
 
   return layout(`${STATUS_TEXT[r.status]} | ${readableUrl(r.url)}`, html`<div class="review">
 <div class="bar">
