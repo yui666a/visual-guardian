@@ -490,6 +490,7 @@ test("撮影ジョブは、Terraform が渡す VG_STATIC_EGRESS=1 のときだ�
   assert.match(main, /const egressWait = process\.env\.VG_STATIC_EGRESS === "1" \? waitForEgress : undefined;/);
   const wait = main.indexOf('await egressWait("https://storage.googleapis.com")');
   assert.ok(wait >= 0 && wait < main.indexOf("await readGcsConfig("));
+  assert.match(main, /runCaptureJob\(\{.*\begressWait\b.*\}\)/, "サイトへの待ちも runCaptureJob に渡す");
 });
 
 test("固定の IP をやめるとき、撮影ジョブを VPC から離してから出口のリソースを消す", () => {
