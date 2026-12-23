@@ -318,10 +318,9 @@ const KEY_NAV = new Map([["ArrowLeft", "prev"], ["ArrowRight", "next"]]);
 addEventListener("keydown", (e) => {
   const nav = KEY_NAV.get(e.key);
   if (nav === undefined || e.defaultPrevented || e.repeat || e.isComposing || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
-  // 入力欄・画像の表示の切り替え（ラジオ）・スライダーのつまみ（range）は、矢印キーを自分で使う。
-  // スライダーの画像の上でも移らないのは、つまみを動かして見比べている途中の ← → で、別の結果へ飛ばさないため
+  // 入力欄・画像の表示の切り替え（ラジオ）・スライダーのつまみ（range）は、矢印キーを自分で使う
   const t = e.target;
-  if (t instanceof HTMLElement && (t.isContentEditable || t.closest("input, textarea, select, .slider-frame") !== null)) return;
+  if (t instanceof HTMLElement && (t.isContentEditable || t.closest("input, textarea, select") !== null)) return;
   const link = document.querySelector('a[data-nav="' + nav + '"]');
   if (link instanceof HTMLAnchorElement) go(link);
 });

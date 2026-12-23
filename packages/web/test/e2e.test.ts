@@ -554,7 +554,7 @@ emulatorTest("比較の画面で → を押すと一覧と同じ順の次の結�
   });
 });
 
-emulatorTest("先頭の ←・修飾キー付き・押し続け・変換中・処理済みの keydown と、入力欄・スライダー・スライダーの枠の中の → では移らない", async (db) => {
+emulatorTest("先頭の ←・修飾キー付き・押し続け・変換中・処理済みの keydown と、入力欄・スライダーのつまみの中の → では移らない", async (db) => {
   await withWeb(db, async (base, browser) => {
     const page = await (await signedIn(browser)).newPage();
     const cases: readonly (readonly [string, () => Promise<unknown>])[] = [
@@ -571,7 +571,6 @@ emulatorTest("先頭の ←・修飾キー付き・押し続け・変換中・�
       })],
       ["コメント欄", async () => { await visualForm(page).getByRole("textbox").focus(); await page.keyboard.press("ArrowRight"); }],
       ["スライダー", async () => { await page.locator('[data-slider] input[type="range"]').focus(); await page.keyboard.press("ArrowRight"); }],
-      ["スライダーの枠", () => keydown(page, {}, ".slider-frame")],
     ];
     for (const [name, act] of cases) {
       await page.goto(resultUrl(base, ORDER[0]));
