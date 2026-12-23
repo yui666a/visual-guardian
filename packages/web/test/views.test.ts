@@ -9,7 +9,7 @@ import {
 import {
   isBroadSelector, pendingFor, REJECT_TEXT, resultPage, runPage, sections, shardReasonText, siteStatus, topPage, UNCONFIRMED_TEXT,
 } from "../src/views.ts";
-import { APP_JS } from "../src/static.ts";
+import { APP_CSS, APP_JS } from "../src/static.ts";
 import { approvalDoc, biz, counts, LATER, resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1 } from "./fixtures.ts";
 
 const render = async (v: unknown): Promise<string> => String(await v);
@@ -299,13 +299,14 @@ describe("resultPage", () => {
     assert.doesNotMatch(await view(row(ID.missing, { status: "missing" })), /href="https:\/\/www\.example\.com\/"/);
   });
 
-  test("前・後・違いの画像を中継の URL で出し、前と後があればスライダーを hidden で出す", async () => {
+  test("前・後・違いの画像を中継の URL で出し、前と後があればスライダーを出して、その選択肢はスクリプトが出すまで隠す", async () => {
     const out = await view(row(ID.changed, { status: "changed" }), {
       images: { before: { bucket: "baselines", path: "corp/prod/anon/desktop/p/v1.png" }, after: { bucket: "artifacts", path: "public/runs/r/e/a b.png" }, diff: { bucket: "artifacts", path: "public/x/diff.png" } },
     });
     assert.match(out, /src="\/files\/baselines\/corp\/prod\/anon\/desktop\/p\/v1\.png"/);
     assert.match(out, /src="\/files\/artifacts\/public\/runs\/r\/e\/a%20b\.png"/);
-    assert.match(out, /<div class="slider" data-slider hidden>/);
+    assert.match(out, /<div class="f-slider" data-slider><div class="slider-head"><p class="slider-ends">境目より左が「前」、右が「後」<\/p><input type="range"[^>]*><\/div>\s*<div class="slider-frame">/, "文とつまみは画像の枠より前（上端に留めるため）");
+    assert.match(out, /<label data-js hidden><input type="radio" name="view" value="slider">スライダー<\/label>/);
     assert.match(out, /<script src="\/static\/app\.js" defer><\/script>/);
   });
 
@@ -372,10 +373,18 @@ describe("resultPage", () => {
     assert.doesNotMatch(unknown, /ほか 0 件/);
   });
 
-  test("ある画像の分だけ切り替えを出し、最初にある画像を選んでおく。画像が 1 枚も無ければ保存していないことを出す", async () => {
-    const out = await view(row(ID.news, { status: "new" }), { images: { after: { bucket: "artifacts", path: "a.png" } } });
-    assert.match(out, /<input type="radio" name="view" id="v-after" checked>/);
-    assert.doesNotMatch(out, /id="v-before"|id="v-diff"/);
+  test("画像の表示の切り替えは、ある画像の分と、前と後の両方があるときの「並べる」「スライダー」を出し、単独の表示の最初を選んでおく。出す画像が 1 枚以下なら切り替えを出さない", async () => {
+    const img = (name: string) => ({ bucket: "artifacts", path: `${name}.png` }) as const;
+    const options = (out: string) => [...out.matchAll(/<input type="radio" name="view" value="(\w+)"( checked)?>([^<]+)</g)].map((m) => `${m[1]}${m[2] ?? ""}:${m[3]}`);
+    const changed = row(ID.changed, { status: "changed" });
+    assert.deepEqual(options(await view(changed, { images: { before: img("b"), after: img("a"), diff: img("d") } })), ["side:並べる", "before checked:前", "after:後", "diff:違い", "slider:スライダー"]);
+    assert.deepEqual(options(await view(changed, { images: { after: img("a"), diff: img("d") } })), ["after checked:後", "diff:違い"]);
+    const out = await view(row(ID.news, { status: "new" }), { images: { after: img("a") } });
+    assert.doesNotMatch(out, /views-switch|data-slider/);
+    assert.match(out, /<figure class="f-after">/);
+    assert.match(await view(changed, { images: { before: img("b"), after: img("a") } }), /<fieldset class="views-switch"><legend>画像の表示<\/legend>/);
+    // 期限の後は画像を文に替えるので、選ぶものが無い
+    assert.doesNotMatch(await view(changed, { images: { before: img("b"), after: img("a") }, summary: { imagesExpireAt: { corp: T1 } }, now: T1.toMillis() }), /views-switch/);
     assert.match(await view(row(ID.quiet)), /このページの画像は保存していません/);
     assert.match(await view(row(ID.quiet), { images: { after: { bucket: "artifacts", path: "a/../b.png" } } }), /画像を表示できません/);
   });
@@ -384,10 +393,10 @@ describe("resultPage", () => {
     for (const over of [{ status: "captured" }, { status: "unconfirmed", unconfirmedReason: "unstable" }]) {
       const r = row(ID.captured, over);
       const out = await render(resultPage({ results: [], page: page({ run: { kind: "release-before", env: "stg", shards: ["corp_stg"] } }), id: r.id, result: r.result, images: { after: { bucket: "artifacts", path: "a.png" } }, approvals: [], sites: [site], now: T1.toMillis() }));
-      assert.match(out, /<label for="v-after">撮影した画像<\/label>/, over.status);
+      assert.match(out, /<figcaption>撮影した画像<\/figcaption>/, over.status);
       assert.doesNotMatch(out, />後</, over.status);
     }
-    assert.match(await view(row(ID.changed, { status: "changed" }), { images: { after: { bucket: "artifacts", path: "a.png" } } }), /<label for="v-after">後<\/label>/);
+    assert.match(await view(row(ID.changed, { status: "changed" }), { images: { after: { bucket: "artifacts", path: "a.png" } } }), /<figcaption>後<\/figcaption>/);
   });
 
   test("撮影時のエラーが無ければ「ありません」と出す", async () => {
@@ -587,7 +596,7 @@ describe("判断のフォームと一括承認", () => {
     assert.doesNotMatch(await at("update-after"), /C で修正済み/);
   });
 
-  test("見た目のフォームの前に、承認で基準の画像に起きることを run の種類・環境・status で出す", async () => {
+  test("見た目の判断のボタンのそばに、承認で基準の画像に起きることを run の種類・環境・status で出す", async () => {
     const needs = { needsDecision: { visual: [ID.changed], health: [], unconfirmed: [] } };
     const at = (run: Record<string, unknown>, status: string) => {
       const r = row(ID.changed, { status, env: run["env"] ?? "prod" });
@@ -657,7 +666,7 @@ describe("判断のフォームと一括承認", () => {
   });
 });
 
-describe("比較の画面の上部と前後の移動", () => {
+describe("比較の画面の帯・横の欄と前後の移動", () => {
   const two = () => page({ run: { siteIds: ["corp", "biz"], shards: ["corp_prod", "biz_prod"] }, shards: { corp_prod: shardDoc(), biz_prod: shardDoc() } });
   const at = (siteId: string, key: string, over: Record<string, unknown> = {}) => row(rid(siteId, key), { siteId, ...(siteId === "biz" ? { url: "https://biz.example.com/dashboard" } : {}), ...over });
   // サイトと節をわざと混ぜた並び（data.results は文書 ID の順で返すので、画面の順はこれと違う）
@@ -706,25 +715,127 @@ describe("比較の画面の上部と前後の移動", () => {
     assert.doesNotMatch(failed, /data-nav="(prev|next)"|件目/);
   });
 
-  test("判断のフォームと最新の判断（コメント無し）は画面の上部で画像より前に出し、履歴（コメント付き）は下の「判断の記録」に出す", async () => {
+  test("判断の節は横の欄に最新の判断（コメント無し）とフォームを出し、履歴（コメント付き）はその下の「判断の記録」に出す", async () => {
     const id = rid("corp", "c000000000000003");
     const approvals = [approval({ auditId: "a2", resultId: id, decision: "reject", comment: "崩れている", at: T1 }), approval({ auditId: "a1", resultId: id, comment: "最初の判断", at: T0 })];
     const out = await compare(id, rows, { approvals, summary: { ...summary, needsDecision: { visual: [id], health, unconfirmed: [] } } });
-    const review = out.slice(out.indexOf('<div class="review">'), out.indexOf("このページの画像は保存していません"));
-    assert.match(review, /<h2 id="h-visual">見た目の判断<\/h2><ul class="decisions"><li><strong>差し戻し<\/strong>/);
-    assert.match(review, /aria-labelledby="h-visual"/);
-    assert.doesNotMatch(review, /崩れている|最初の判断/, "上部の最新の行にコメントを出さない");
-    assert.ok(out.indexOf('<div class="review">') < out.indexOf("このページの画像は保存していません"), "画像より前");
+    const decide = out.slice(out.indexOf('<details class="side"'), out.indexOf("撮影時のエラー"));
+    assert.match(decide, /<h2 id="h-visual">見た目の判断<\/h2><ul class="decisions"><li><strong>差し戻し<\/strong>/);
+    assert.match(decide, /aria-labelledby="h-visual"/);
+    assert.doesNotMatch(decide, /崩れている|最初の判断/, "最新の行にコメントを出さない");
     assert.match(out, /<section><h2>判断の記録<\/h2><h3>見た目の判断の履歴<\/h3><ul class="decisions">[\s\S]*?崩れている[\s\S]*?最初の判断/);
     assert.equal(out.match(/id="h-visual"/g)?.length, 1, "フォームの名前にする見出しは 1 つ");
     assert.equal(out.match(/id="h-health"/g)?.length, 1);
+  });
+
+  test("帯は移動・状態・見た目のボタン・URL・表示の切り替え・横の欄へのリンクの順で、その後は画像・横の欄の順（帯にボタンの無い判断が要る結果は横の欄が先）。見出しは状態の h1 の後に判断・撮影時のエラー・違いの場所・判断の記録の順", async () => {
+    const id = rid("corp", "c000000000000003");
+    const r = rows.find((x) => x.id === id)!;
+    const out = await render(resultPage({
+      page: page({ run: { siteIds: ["corp", "biz"], shards: ["corp_prod", "biz_prod"] }, summary: { ...summary, needsDecision: { visual: [id], health, unconfirmed: [id] } }, shards: { corp_prod: shardDoc(), biz_prod: shardDoc() } }),
+      id, result: { ...r.result, regions: [{ x: 1, y: 2, w: 3, h: 4 }] }, images: { before: { bucket: "artifacts", path: "b.png" }, after: { bucket: "artifacts", path: "a.png" } },
+      approvals: [approval({ resultId: id, decision: "reject" })], sites: [site, biz], results: rows, now: T1.toMillis(),
+    }));
+    const STAGE = '<div class="stage" id="stage" tabindex="0" role="group" aria-label="画像：変化あり・注意あり・https://www.example.com/">';
+    const SIDE = '<details class="side" id="side" open';
+    const bar = ['<nav class="pager"', "<h1 ", '<div class="bar-decide"', '<p class="bar-url"', '<fieldset class="views-switch"', '<a class="bar-jump" href="#side">判断のコメントと詳細へ</a>'];
+    const ordered = (html: string, marks: readonly string[]) => {
+      const at = marks.map((m) => html.indexOf(m));
+      assert.ok(at.every((i) => i >= 0), JSON.stringify(at));
+      assert.deepEqual(at, [...at].sort((a, b) => a - b));
+    };
+    // 注意あり・確認できなかったページの判断（帯にボタンが無い）が要る結果は、横の欄を画像より前に置く
+    // 横の欄が先の結果には、横の欄を飛ばして画像へ移るリンクも出す
+    ordered(out, [...bar, '<a class="bar-jump" href="#stage">画像へ</a>', SIDE, "<summary>判断のコメントと詳細</summary>", STAGE]);
+    const visualOnly = await compare(id, rows, { summary: { ...summary, needsDecision: { visual: [id], health: [], unconfirmed: [] } } });
+    assert.doesNotMatch(visualOnly, /href="#stage"/);
+    ordered(visualOnly, ['<nav class="pager"', "<h1 ", '<div class="bar-decide"', '<p class="bar-url"', '<div class="stage" id="stage" tabindex="0" role="group" aria-label="画像：変化あり・https://www.example.com/">', SIDE]);
+    const none = await compare(id, rows, { summary: { ...summary, needsDecision: { visual: [], health: [], unconfirmed: [] } } });
+    ordered(none, ['<div class="stage"', SIDE]);
+    for (const html of [out, visualOnly, none]) assert.deepEqual([html.match(/ id="side"/g)?.length, html.match(/ id="stage"/g)?.length], [1, 1], "横の欄と画像の領域は 1 つずつ");
+    assert.deepEqual([...out.matchAll(/<h([12])[^>]*>([^<]+)/g)].map((m) => `${m[1]}:${m[2]?.trim()}`), ["1:変化あり", "2:見た目の判断", "2:注意ありの判断", "2:確認できなかったページの判断", "2:撮影時のエラー", "2:違いの場所", "2:判断の記録"]);
+    assert.ok(out.indexOf("画像の保存期限：") > out.indexOf("判断の記録"), "保存期限の文は横の欄の末尾");
+    // 各フォームのボタンは、そのフォームの見出しとコメント欄のすぐ後に置く（別の判断のボタンを、近いからと押させない）
+    const sections = [...out.matchAll(/<section><h2 id="h-(\w+)">[\s\S]*?<\/section>/g)].map((m) => [m[1], m[0]] as const);
+    assert.deepEqual(sections.map(([scope]) => scope), ["visual", "health", "unconfirmed"]);
+    for (const [scope, html] of sections) {
+      assert.match(html, new RegExp(`aria-labelledby="h-${scope}"[\\s\\S]*<textarea[\\s\\S]*<button type="submit" name="decision"[\\s\\S]*</form>`), scope);
+      assert.equal(html.match(/<form /g)?.length, 1, scope);
+    }
+  });
+
+  test("見た目の「承認する」「差し戻す」は帯に置いて横の欄のフォームに結び付け、コメント欄の下にも同じボタンを置く。どちらも「承認する」だけが承認の効果の文を説明にする", async () => {
+    const id = rid("corp", "c000000000000003");
+    const out = await compare(id, rows, { summary: { ...summary, needsDecision: { visual: [id], health, unconfirmed: [] } } });
+    assert.match(out, /<div class="bar-decide" role="group" aria-label="見た目の判断"><p class="buttons"><button type="submit" form="f-visual" name="decision" value="approve" aria-describedby="effect-bar">承認する<\/button><button type="submit" form="f-visual" name="decision" value="reject">差し戻す<\/button><\/p><p class="note" id="effect-bar">承認すると、この画像を基準の画像にします（戻せません）<\/p><\/div>/);
+    assert.match(out, /<form method="post" action="[^"]+" class="decide" data-decide aria-labelledby="h-visual" autocomplete="off" id="f-visual">/);
+    assert.match(out, /<div class="side-decide"><p class="note" id="effect-side">承認すると、この画像を基準の画像にします（戻せません）<\/p><p class="buttons"><button type="submit" name="decision" value="approve" aria-describedby="effect-side">承認する<\/button><button type="submit" name="decision" value="reject">差し戻す<\/button><\/p><\/div>/);
+    assert.equal(out.match(/id="f-visual"/g)?.length, 1);
+    // 注意ありのボタンは横の欄のフォームの中だけ
+    assert.equal(out.match(/value="waive"/g)?.length, 1);
+    assert.equal(out.match(/form="f-visual"/g)?.length, 2);
+  });
+
+  test("帯には見た目の最新の判断を印で出し、基準にした後と期限切れではボタンを出さず、期限切れには「期限切れ」の印を出す", async () => {
+    const id = rid("corp", "c000000000000003");
+    const needs = { ...summary, needsDecision: { visual: [id], health: [], unconfirmed: [] } };
+    const bar = (out: string) => out.slice(out.indexOf('<div class="bar">'), out.indexOf('<div class="stage"'));
+    const rejected = bar(await compare(id, rows, { approvals: [approval({ resultId: id, decision: "reject" })], summary: needs }));
+    assert.match(rejected, /<span class="badge">差し戻し（dev@example\.com・[^）]+）<\/span>/);
+    assert.match(rejected, /bar-decide/);
+    const baselined = bar(await compare(id, rows, { approvals: [approval({ resultId: id, baselineVersionTo: 2 })], summary: needs }));
+    assert.match(baselined, /<span class="badge">承認済み（/);
+    assert.doesNotMatch(baselined, /bar-decide|<button|期限切れ/);
+    assert.doesNotMatch(bar(await compare(id, rows, { approvals: [approval({ resultId: id, baselineVersionTo: 2 })], summary: { ...needs, imagesExpireAt: {} } })), /期限切れ/, "基準にした後は、期限が過ぎても基準にしたことだけを出す");
+    for (const [name, imagesExpireAt] of [["期限の後", { corp: T1, biz: T1 }], ["期限の無いサイト", {}]] as const) {
+      const expired = bar(await compare(id, rows, { summary: { ...needs, imagesExpireAt } }));
+      assert.match(expired, /<span class="badge warn">期限切れ<\/span>/, name);
+      assert.doesNotMatch(expired, /bar-decide|<button/, name);
+    }
+    assert.doesNotMatch(bar(await compare(id, rows, { summary })), /期限切れ|bar-decide/, "見た目の判断が要らない結果");
+  });
+
+  test("横の欄に閉じた記憶を当ててよい印は、帯のボタンだけで判断でき、基準の画像についての文も種類を読めない判断も無い結果にだけ付ける", async () => {
+    const id = rid("corp", "c000000000000006");
+    const only = { ...summary, needsDecision: { visual: [id], health: [], unconfirmed: [] } };
+    const restore = (out: string) => /<details class="side" id="side" open data-restore>/.test(out);
+    assert.equal(restore(await compare(id, rows, { summary: only })), true);
+    assert.equal(restore(await compare(id, rows, { summary: only, approvals: [approval({ resultId: id, decision: "reject", comment: "x" })] })), true, "差し戻した後");
+    assert.equal(restore(await compare(id, rows, { summary: { ...only, needsDecision: { visual: [id], health: [id], unconfirmed: [] } } })), false, "注意ありの判断がある");
+    assert.equal(restore(await compare(id, rows, { summary: { ...only, needsDecision: { visual: [], health: [], unconfirmed: [id] } } })), false, "確認できなかっただけ");
+    assert.equal(restore(await compare(id, rows, { summary: only, approvals: [approval({ resultId: id, baselineVersionTo: 2 })] })), false, "基準にした後");
+    assert.equal(restore(await compare(id, rows, { summary: only, approvals: [approval({ resultId: id, baselineKept: "advanced" })] })), false, "承認したが基準を更新しなかった");
+    assert.equal(restore(await compare(id, rows, { summary: { ...only, imagesExpireAt: {} } })), false, "期限切れ");
+    assert.equal(restore(await compare(id, rows, { summary: only, approvals: [approval({ resultId: id, decision: undefined })] })), false, "種類を読めない判断（帯に印が出ない）");
+    const r = rows.find((x) => x.id === id)!;
+    const beforeExpired = await render(resultPage({ page: page({ run: { siteIds: ["corp", "biz"], shards: ["corp_prod", "biz_prod"] }, summary: only, shards: { corp_prod: shardDoc(), biz_prod: shardDoc() } }), id, result: r.result, images: { after: { bucket: "artifacts", path: "a.png" } }, beforeExpired: true, approvals: [], sites: [site, biz], results: rows, now: T1.toMillis() }));
+    assert.equal(restore(beforeExpired), true, "「前」が期限切れ（理由は画像の領域に出るので、閉じても隠れない）");
+    assert.match(beforeExpired, /<div class="stage"[^>]*>\s*<p class="note">「前」の画像は保存期間が過ぎています<\/p><figure class="f-after">/, "「前」が無い理由は、画像の領域の先頭に出す");
+  });
+
+  test("URL には読める URL の全文を title で添える（1 画面に収める配置では 2 行で切るため）", async () => {
+    const r = row(ID.changed, { status: "changed", url: "https://www.example.com/%E5%86%AC?a=%22" });
+    const out = await render(resultPage({ results: [], page: page(), id: r.id, result: r.result, images: {}, approvals: [], sites: [site], now: T1.toMillis() }));
+    assert.match(out, /<p class="bar-url" title="https:\/\/www\.example\.com\/冬\?a=%22"><a class="url" href="https:\/\/www\.example\.com\/%E5%86%AC\?a=%22"/);
+  });
+
+  test("画像を隠す規則と切り替えを出す規則は :has() を解するブラウザにだけ当て、解さないブラウザでは画像を全部出して切り替えを出さない", () => {
+    const supports = APP_CSS.indexOf("@supports selector(:has(*)) {");
+    const end = APP_CSS.indexOf("\n}\n", supports);
+    assert.ok(supports > 0 && end > supports);
+    const outside = APP_CSS.slice(0, supports) + APP_CSS.slice(end);
+    const inside = APP_CSS.slice(supports, end);
+    assert.match(outside, /\.views-switch \{ display: none;/);
+    assert.doesNotMatch(outside, /figure[^{]*\{[^}]*display: none/, "外では画像を隠さない");
+    assert.match(inside, /\.views-switch \{ display: flex; \}/);
+    assert.match(inside, /\.review:has\(\.views-switch\) \.stage > figure \{ display: none; \}/);
   });
 
   test("一覧が 1 件だけなら前も次も端の文で出し、判断の要らない結果では判断の欄を出さない", async () => {
     const only = rows[0]!;
     const out = await compare(only.id, [only], { summary: { ...summary, needsDecision: { visual: [], health: [], unconfirmed: [] } } });
     assert.match(out, /前の結果はありません[\s\S]*?全 1 件中 1 件目[\s\S]*?次の結果はありません/);
-    assert.doesNotMatch(out, /review-decide|<form/);
+    assert.doesNotMatch(out, /bar-decide|<form|<button/);
   });
 
   test("履歴が 1 件も無ければ「判断の記録」の節を出さない", async () => {
