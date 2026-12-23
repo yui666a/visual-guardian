@@ -1,4 +1,3 @@
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -31,8 +30,8 @@ import {
   versionChangedMessage, webOrigin, type ChangeView, type Log, type Notifier, type ReleaseBeforeView, type RunView, type ShardView,
 } from "./notify.ts";
 import { ID, runCaptureJob, taskDeadline, type JobLog } from "./shoot.ts";
-import { blobSink, localSink, type Sink } from "./sink.ts";
-import { fileSource, secretManagerSource, type SecretSource } from "./secrets.ts";
+import { blobSink } from "./sink.ts";
+import { fileSource, secretManagerSource } from "./secrets.ts";
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 /** 2 行目からを捨てるのは、Playwright の例外の文の Call log に、入力した値と送ったヘッダーが載るため（spec §6） */
@@ -647,7 +646,6 @@ async function shootBlankPage(browser: Browser): Promise<string> {
 
 /**
  * 撮影ジョブ（計画 2.1-4）。サイト id と、出力フォルダの実行名は環境変数から取る（taskIdentity）。
- * VG_CAPTURE_DIR があれば、GCS の代わりにそのフォルダを capture バケットと同じ配置で読み書きする（手元の確認用）。
  */
 async function capture([runId, execId, generation]: string[]): Promise<void> {
   const { siteId: rawSiteId, execution } = taskIdentity(process.env);
@@ -665,27 +663,17 @@ async function capture([runId, execId, generation]: string[]): Promise<void> {
   }
   const deadline = taskDeadline(Date.now(), performance.now());
   try {
-    const dir = process.env.VG_CAPTURE_DIR;
-    let config: Buffer;
-    let openSink: (outDir: string) => Sink;
-    let secrets: SecretSource;
+    const target = platformConfig();
     const egressWait = process.env.VG_STATIC_EGRESS === "1" ? waitForEgress : undefined;
-    if (dir) {
-      config = await readFile(join(dir, captureConfigPath(siteId, runId)));
-      openSink = (outDir) => localSink(join(dir, outDir));
-      secrets = fileSource(join(dir, "secrets"));
-    } else {
-      const target = platformConfig();
-      if (egressWait && !(await egressWait("https://storage.googleapis.com"))) captureLog("egress_wait_timeout", { severity: "WARNING", target: "gcs" });
-      // 1 回の要求と再試行の合計に上限を付ける。put の全体の上限は blobSink が壁時計で当てる
-      const platform = await openPlatform(target);
-      const store = platform.blobs({ bounded: true }).capture;
-      config = await readRequired(store, captureConfigPath(siteId, runId), CONFIG_MAX_BYTES, generation);
-      openSink = (outDir) => blobSink(store, outDir, GCS_PUT_LIMIT_MS);
-      secrets = secretManagerSource(new SecretManagerServiceClient(), platform.project);
-    }
+    if (target.kind === "gcp" && egressWait && !(await egressWait("https://storage.googleapis.com"))) captureLog("egress_wait_timeout", { severity: "WARNING", target: "gcs" });
+    const platform = await openPlatform(target);
+    // 1 回の要求と再試行の合計に上限を付ける。put の全体の上限は blobSink が壁時計で当てる
+    const store = platform.blobs({ bounded: true }).capture;
+    const config = await readRequired(store, captureConfigPath(siteId, runId), CONFIG_MAX_BYTES, generation);
+    const openSink = (outDir: string) => blobSink(store, outDir, GCS_PUT_LIMIT_MS);
+    const secrets = target.kind === "local" ? fileSource(join(target.dir, "secrets")) : secretManagerSource(new SecretManagerServiceClient(), platform.project);
     captureLog("capture_started", { runId, execId, siteId, execution });
-    const done = await runCaptureJob({ runId, siteId, execution, imageDigest: process.env.VG_IMAGE_DIGEST, config, openSink, secrets, deadline, log: captureLog, writeLimitMs: dir ? 0 : GCS_PUT_LIMIT_MS, egressWait });
+    const done = await runCaptureJob({ runId, siteId, execution, imageDigest: process.env.VG_IMAGE_DIGEST, config, openSink, secrets, deadline, log: captureLog, writeLimitMs: GCS_PUT_LIMIT_MS, egressWait });
     if (Result.isFailure(done)) {
       console.log(JSON.stringify({ severity: "ERROR", message: done.error.message, event: "capture_refused", reason: done.error.kind }));
       process.exitCode = 1;

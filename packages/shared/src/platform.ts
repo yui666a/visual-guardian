@@ -5,6 +5,7 @@ import { Result } from "@praha/byethrow";
 import { GoogleAuth } from "google-auth-library";
 import type { BlobPurpose, BlobStores } from "./blob.ts";
 import { GCS_PUT_LIMIT_MS, GCS_REQUEST_TIMEOUT_MS, gcsBlobStores } from "./blob-gcs.ts";
+import { localBlobStores } from "./blob-local.ts";
 import { cloudRunJobsApi, googleAuthRequest, shortExecutionName, workflowsApi, type GcpLocation, type JobsApi, type WorkflowsApi } from "./store.ts";
 
 /** Terraform が決める場所と名前（infra/main.tf の local.region と vg-run）。環境変数にしないのは、Terraform と別の値を指す設定の誤りを作らないため */
@@ -13,14 +14,27 @@ export const RUN_WORKFLOW = "vg-run";
 /** infra/main.tf のバケットの名前と同じ */
 export const bucketName = (project: string, purpose: BlobPurpose): string => `${project}-${purpose}`;
 
-export type PlatformConfig = Readonly<{ kind: "gcp" }>;
+export type PlatformConfig = Readonly<{ kind: "gcp" } | { kind: "local"; dir: string }>;
+
+/** 手元で動かすときだけの変数。VG_CAPTURE_DIR は使わないが、手元のつもりの設定が残っていることに気づくために見る */
+const LOCAL_ONLY = ["VG_LOCAL_DIR", "VG_CAPTURE_DIR", "FIRESTORE_EMULATOR_HOST"] as const;
 
 /** どの基盤で動かすか。無ければ GCP（Terraform は VG_PLATFORM を設定しない） */
 export function loadPlatformConfig(env: Readonly<Record<string, string | undefined>>): Result.Result<PlatformConfig, string> {
   const platform = env["VG_PLATFORM"] ?? "gcp";
-  // 知らない値を gcp とみなさないのは、手元のつもりの打ち間違いで本番につながないため
-  if (platform !== "gcp") return Result.fail(`VG_PLATFORM に使えるのは gcp です: ${platform}`);
-  return Result.succeed({ kind: "gcp" });
+  switch (platform) {
+    case "gcp": {
+      // 黙って GCP で動かないのは、手元のつもりの設定の漏れで本番につながないため（エミュレーターだけがあると、Firestore のほかは本物になる）
+      const local = LOCAL_ONLY.find((name) => env[name]);
+      return local === undefined ? Result.succeed({ kind: "gcp" }) : Result.fail(`${local} は手元で動かすときの設定です。手元で動かすなら VG_PLATFORM=local と VG_LOCAL_DIR を設定してください`);
+    }
+    case "local": {
+      const dir = env["VG_LOCAL_DIR"];
+      return dir ? Result.succeed({ kind: "local", dir }) : Result.fail("VG_PLATFORM=local には VG_LOCAL_DIR（手元のフォルダ）が要ります");
+    }
+    default:
+      return Result.fail(`VG_PLATFORM に使えるのは gcp と local です: ${platform}`);
+  }
 }
 
 /** vg-run の口。start は入力の JSON の文字列を受けて、作った実行の ID を返す */
@@ -73,9 +87,33 @@ export async function gcpPlatform(options: Readonly<{ project?: string }> = {}):
   };
 }
 
-export const openPlatform = (config: PlatformConfig): Promise<Platform> => {
+/** demo- で始まるプロジェクトは、エミュレーターが本物の GCP につながない */
+const LOCAL_PROJECT = "demo-vg-local";
+
+/** 手元のフォルダと Firestore のエミュレーター。Cloud Run と Workflows の操作は、口だけを返して呼んだときに失敗する（組み立ての時点で失敗すると、使わないモードも動かないため） */
+export function localPlatform(dir: string): Platform {
+  const unavailable = async (): Promise<never> => {
+    throw new Error("手元では Cloud Run のジョブと Workflows を操作できません");
+  };
+  let db: Firestore | undefined;
+  return {
+    project: LOCAL_PROJECT,
+    blobs: () => localBlobStores(dir),
+    db: () => {
+      // エミュレーターの指定が無いと、手元の認証で本物の Firestore につながる
+      if (!process.env["FIRESTORE_EMULATOR_HOST"]) throw new Error("VG_PLATFORM=local には FIRESTORE_EMULATOR_HOST（Firestore のエミュレーター）が要ります");
+      return (db ??= new Firestore({ projectId: LOCAL_PROJECT }));
+    },
+    jobs: async () => ({ get: unavailable, list: unavailable, cancel: unavailable }),
+    workflows: () => ({ executionState: unavailable, start: unavailable }),
+  };
+}
+
+export const openPlatform = async (config: PlatformConfig): Promise<Platform> => {
   switch (config.kind) {
     case "gcp":
       return gcpPlatform();
+    case "local":
+      return localPlatform(config.dir);
   }
 };

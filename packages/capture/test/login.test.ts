@@ -10,7 +10,8 @@ import type { SiteInput } from "@vg/shared/config";
 import { FIXED_TIME } from "@vg/shared/capture-input";
 import { parseManifest, type Manifest, type ManifestPage } from "@vg/shared/manifest";
 import { runCaptureJob, type CaptureJobArgs } from "../src/shoot.ts";
-import { localSink, type Sink } from "../src/sink.ts";
+import { localBlobStore } from "@vg/shared/blob-local";
+import { blobSink, type Sink } from "../src/sink.ts";
 import { launch } from "../src/browser.ts";
 import type { SecretFailure, SecretSource } from "../src/secrets.ts";
 import { startFixture } from "./fixture/server.ts";
@@ -193,7 +194,7 @@ async function run(o: Run) {
   }));
   const result = await runCaptureJob({
     runId: "daily-20260101-1", siteId: "t", execution: EXEC, imageDigest: DIGEST, config,
-    openSink: (outDir) => (o.wrapSink ?? ((s) => s))(localSink(join(dir, outDir))), deadline: Date.now() + 10 * 60_000, writeLimitMs: 0,
+    openSink: (outDir) => (o.wrapSink ?? ((s) => s))(blobSink(localBlobStore(dir), outDir, 60_000)), deadline: Date.now() + 10 * 60_000, writeLimitMs: 0,
     log: (event, fields) => events.push({ event, fields }), secrets: o.secrets ?? fakeSecrets().secrets,
     loginTimeouts: { pageMs: 10_000, stepMs: 3_000 }, limits: { loginCheckMs: 1_000 }, ...o.extra,
   });

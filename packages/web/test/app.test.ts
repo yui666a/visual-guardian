@@ -23,7 +23,7 @@ import { approvalDoc, biz, counts, PAGE_KEY, resultDoc, rid, runDoc, shardDoc, s
 
 const app = fileURLToPath(new URL("../src/app.ts", import.meta.url));
 const AUDIENCE = "/projects/123/locations/asia-northeast1/services/vg-web";
-const startEnv = { ...process.env, PORT: "0", GOOGLE_CLOUD_PROJECT: "demo-vg-test", VG_IAP_AUDIENCE: AUDIENCE, VG_IAP_PUBLIC_KEYS: undefined, K_SERVICE: undefined };
+const startEnv = { ...process.env, PORT: "0", GOOGLE_CLOUD_PROJECT: "demo-vg-test", VG_IAP_AUDIENCE: AUDIENCE, VG_IAP_PUBLIC_KEYS: undefined, K_SERVICE: undefined, FIRESTORE_EMULATOR_HOST: undefined };
 
 describe("起動", () => {
   test("--self-check は @vg/shared の定数を読み、ok を出して 0 で終わる", () => {

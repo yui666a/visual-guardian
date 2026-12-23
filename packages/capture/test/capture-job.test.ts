@@ -10,7 +10,8 @@ import { FIXED_TIME } from "@vg/shared/capture-input";
 import { pageKey, type RunKind } from "@vg/shared/models";
 import { LIST_KEYS, listItemBytes, parseManifest, type Manifest } from "@vg/shared/manifest";
 import { runCaptureJob, taskDeadline, TASK_MARGIN_MS, TASK_TIMEOUT_MS, type CaptureJobArgs } from "../src/shoot.ts";
-import { localSink, type Sink } from "../src/sink.ts";
+import { localBlobStore } from "@vg/shared/blob-local";
+import { blobSink, type Sink } from "../src/sink.ts";
 import type { SecretSource } from "../src/secrets.ts";
 import { launch } from "../src/browser.ts";
 import { startFixture } from "./fixture/server.ts";
@@ -135,7 +136,7 @@ async function run(o: Overrides = {}, extra: Partial<CaptureJobArgs> = {}, wrapS
   const events: { event: string; fields?: Readonly<Record<string, unknown>> }[] = [];
   const result = await runCaptureJob({
     runId: "daily-20260101-1", siteId: "t", execution: EXEC, imageDigest: DIGEST, config: config(o),
-    openSink: (outDir) => wrapSink(localSink(join(dir, outDir))), deadline: Date.now() + 10 * 60_000,
+    openSink: (outDir) => wrapSink(blobSink(localBlobStore(dir), outDir, 60_000)), deadline: Date.now() + 10 * 60_000,
     log: (event, fields) => events.push({ event, fields }), ...extra, writeLimitMs: extra.writeLimitMs ?? 0,
   });
   const cfg = JSON.parse(config(o).toString()) as { kind: RunKind; env: string };
@@ -376,7 +377,7 @@ test("撮影中にブラウザが落ちたら、manifest.json を書かずに例
   t.after(() => { crashOnStuck = undefined; });
   await assert.rejects(runCaptureJob({
     runId: "daily-20260101-1", siteId: "t", execution: EXEC, imageDigest: DIGEST, config: config({ site: { pages: { include: ["/a", "/stuck"] } } }),
-    openSink: (outDir) => localSink(join(dir, outDir)), deadline: Date.now() + 10 * 60_000, writeLimitMs: 0, log: () => {},
+    openSink: (outDir) => blobSink(localBlobStore(dir), outDir, 60_000), deadline: Date.now() + 10 * 60_000, writeLimitMs: 0, log: () => {},
     limits: { settleMs: 60_000 }, launchBrowser: async () => browser,
   }), /ブラウザが落ちました/);
   const out = join(dir, "t/out/runs/daily-20260101-1", EXEC, "t_prod");

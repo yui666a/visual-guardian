@@ -1,21 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { test } from "node:test";
 import { gcsBlobStore } from "@vg/shared/blob-gcs";
 import { FakeBucket, gcsError } from "../../shared/test/gcs-fake.ts";
-import { blobSink, localSink } from "../src/sink.ts";
-
-test("手元のフォルダには、下のフォルダを作って書き、同じ名前を 2 回書くと失敗する", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "vg-sink-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const sink = localSink(join(dir, "out", "a"));
-  await sink.put("manifest.json", "{}", "application/json");
-  assert.equal(await readFile(join(dir, "out", "a", "manifest.json"), "utf8"), "{}");
-  await assert.rejects(sink.put("manifest.json", "{\"x\":1}", "application/json"), { code: "EEXIST" });
-  assert.equal(await readFile(join(dir, "out", "a", "manifest.json"), "utf8"), "{}", "上書きしない");
-});
+import { blobSink } from "../src/sink.ts";
 
 test("prefix の下に、型を付けて書く。文字列は UTF-8 のバイト列にする", async () => {
   const b = new FakeBucket();

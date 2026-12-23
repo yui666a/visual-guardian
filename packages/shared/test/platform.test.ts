@@ -4,10 +4,24 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { Result } from "@praha/byethrow";
-import { bucketName, GCP_REGION, gcpPlatform, loadPlatformConfig, RUN_WORKFLOW, storageOptions, workflowStarter } from "../src/platform.ts";
+import { bucketName, GCP_REGION, gcpPlatform, loadPlatformConfig, localPlatform, RUN_WORKFLOW, storageOptions, workflowStarter } from "../src/platform.ts";
 
 const root = join(import.meta.dirname, "../../..");
 const read = (path: string) => readFileSync(join(root, path), "utf8");
+
+/** 環境変数を差し替えて f を呼び、終わったら戻す */
+async function withEnv(vars: Readonly<Record<string, string>>, f: () => Promise<void>): Promise<void> {
+  const before = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, vars);
+  try {
+    await f();
+  } finally {
+    for (const [k, v] of Object.entries(before)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
 
 describe("基盤の選択", () => {
   test("VG_PLATFORM が無いか gcp なら GCP で動く", () => {
@@ -20,6 +34,46 @@ describe("基盤の選択", () => {
 
   test("Terraform は VG_PLATFORM を設定しない（本番は変数を足さずに GCP で動く）", () => {
     for (const f of readdirSync(join(root, "infra")).filter((f) => f.endsWith(".tf"))) assert.doesNotMatch(read(`infra/${f}`), /VG_PLATFORM/, f);
+  });
+});
+
+describe("手元の選択", () => {
+  const fails = (env: Record<string, string>, why: RegExp) => {
+    const r = loadPlatformConfig(env);
+    assert.ok(Result.isFailure(r), JSON.stringify(env));
+    assert.match(r.error, why);
+  };
+
+  test("VG_PLATFORM=local は VG_LOCAL_DIR のフォルダを使い、無いか空文字なら失敗する", () => {
+    assert.deepEqual(loadPlatformConfig({ VG_PLATFORM: "local", VG_LOCAL_DIR: "data/local" }), Result.succeed({ kind: "local", dir: "data/local" }));
+    fails({ VG_PLATFORM: "local" }, /VG_LOCAL_DIR/);
+    fails({ VG_PLATFORM: "local", VG_LOCAL_DIR: "" }, /VG_LOCAL_DIR/);
+  });
+
+  test("GCP で動くのに手元用の設定（フォルダとエミュレーター）が残っていれば失敗する。空文字は無いのと同じ", () => {
+    for (const name of ["VG_LOCAL_DIR", "VG_CAPTURE_DIR", "FIRESTORE_EMULATOR_HOST"]) {
+      fails({ [name]: "/tmp/x" }, new RegExp(name));
+      fails({ VG_PLATFORM: "gcp", [name]: "/tmp/x" }, new RegExp(name));
+      assert.deepEqual(loadPlatformConfig({ [name]: "" }), Result.succeed({ kind: "gcp" }));
+    }
+  });
+
+  test("Cloud Run と Workflows の口は組み立てでは失敗せず、操作を呼ぶと失敗する", async () => {
+    const platform = localPlatform("/nonexistent");
+    const jobs = await platform.jobs();
+    const workflows = platform.workflows();
+    for (const call of [() => jobs.get("j", "e"), () => jobs.list("j"), () => jobs.cancel("j", "e"), () => workflows.executionState("e"), () => workflows.start("{}")]) await assert.rejects(call(), /手元では/);
+  });
+
+  test("Firestore は、エミュレーターの指定が無ければ本物につながずに例外にし、あれば同じインスタンスを返す", async () => {
+    await withEnv({ FIRESTORE_EMULATOR_HOST: "" }, async () => assert.throws(() => localPlatform("/x").db(), /FIRESTORE_EMULATOR_HOST/));
+    await withEnv({ FIRESTORE_EMULATOR_HOST: "127.0.0.1:1" }, async () => {
+      const platform = localPlatform("/x");
+      const db = platform.db();
+      assert.equal(platform.db(), db);
+      assert.match(platform.project, /^demo-/);
+      await db.terminate();
+    });
   });
 });
 
@@ -40,20 +94,6 @@ describe("GCP の名前", () => {
 });
 
 describe("GCP の口", () => {
-  /** 環境変数を差し替えて f を呼び、終わったら戻す */
-  async function withEnv(vars: Readonly<Record<string, string>>, f: () => Promise<void>): Promise<void> {
-    const before = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
-    Object.assign(process.env, vars);
-    try {
-      await f();
-    } finally {
-      for (const [k, v] of Object.entries(before)) {
-        if (v === undefined) delete process.env[k];
-        else process.env[k] = v;
-      }
-    }
-  }
-
   test("渡したプロジェクトを、環境から決めたものより優先する", () =>
     // google-auth-library は GCLOUD_PROJECT を GOOGLE_CLOUD_PROJECT より先に読む
     withEnv({ GCLOUD_PROJECT: "from-env", GOOGLE_CLOUD_PROJECT: "from-env" }, async () => {
