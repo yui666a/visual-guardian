@@ -172,12 +172,16 @@ test("capture は、VG_CAPTURE_DIR のフォルダから config.json を読み�
   await mkdir(join(dir, "t/in/runs/daily-20260101-1"), { recursive: true });
   await writeFile(join(dir, "t/in/runs/daily-20260101-1/config.json"), JSON.stringify(config));
   const { CLOUD_RUN_JOB: _j, CLOUD_RUN_EXECUTION: _e, ...rest } = process.env;
-  const env = { ...rest, VG_SITE_ID: "t", VG_JOB_EXECUTION: "vg-cap-t-x1", VG_IMAGE_DIGEST: "sha256:1", VG_CAPTURE_DIR: dir };
-  const code = await new Promise<number | null>((ok) => execFile(process.execPath, [main, "capture", "daily-20260101-1", "exec-1", "1"], { env, timeout: 60_000 }, (e) => ok(e ? (e.code as number) : 0)));
-  assert.equal(code, 0);
-  const manifest = JSON.parse(await readFile(join(dir, "t/out/runs/daily-20260101-1/vg-cap-t-x1/t_prod/manifest.json"), "utf8"));
-  assert.equal(manifest.status, "ok");
-  assert.equal(manifest.pages.length, 1);
+  const env = { ...rest, VG_IMAGE_DIGEST: "sha256:1", VG_CAPTURE_DIR: dir };
+  const shoot = (identity: Readonly<Record<string, string>>) => new Promise<number | null>((ok) => execFile(process.execPath, [main, "capture", "daily-20260101-1", "exec-1", "1"], { env: { ...env, ...identity }, timeout: 60_000 }, (e) => ok(e ? (e.code as number) : 0)));
+  // Cloud Run が入れる変数だけのとき（本番）と、VG_* で渡すとき（手元）
+  const identities = { "vg-cap-t-x1": { CLOUD_RUN_JOB: "vg-cap-t", CLOUD_RUN_EXECUTION: "vg-cap-t-x1" }, "local-1": { VG_SITE_ID: "t", VG_JOB_EXECUTION: "local-1" } };
+  for (const [execution, identity] of Object.entries(identities)) {
+    assert.equal(await shoot(identity), 0, execution);
+    const manifest = JSON.parse(await readFile(join(dir, `t/out/runs/daily-20260101-1/${execution}/t_prod/manifest.json`), "utf8"));
+    assert.equal(manifest.status, "ok", execution);
+    assert.equal(manifest.pages.length, 1, execution);
+  }
 });
 
 /** 1 回の呼び出しで stdout に書いた行を JSON で読む */

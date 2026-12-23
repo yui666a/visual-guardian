@@ -62,8 +62,8 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `capture/src/urls.ts` | サイトマップの取得と解析、撮る URL の選び方 | 通信する |
 | `capture/src/browser.ts` | ブラウザの起動と、書き込みの通信を止める設定。撮影の引数の型（`ShootSite`） | ブラウザ |
 | `capture/src/shoot.ts` | 1 ページずつ開いて安定するまで撮る | ブラウザ |
-| `capture/src/ingest.ts` | 撮影の出力の取り込み（vg-ingest の 1 つの task。manifest の検証、比較、results と shards の作成、artifacts への写し、通知用の切り出し画像） | Firestore、GCS |
-| `capture/src/rediff.ts` | `vg rediff`。保存済みの画像を、run を取り込んだときの閾値に上書きを重ねて比べ直し、判定が変わるページを数える（何も書き込まない） | Firestore と GCS を読む、プロセスの環境変数（`GOOGLE_CLOUD_QUOTA_PROJECT`）を書く、標準出力・標準エラー |
+| `capture/src/ingest.ts` | 撮影の出力の取り込み（vg-ingest の 1 つの task。manifest の検証、比較、results と shards の作成、artifacts への写し、通知用の切り出し画像） | Firestore、ストレージ（`blob.ts` の口） |
+| `capture/src/rediff.ts` | `vg rediff`。保存済みの画像を、run を取り込んだときの閾値に上書きを重ねて比べ直し、判定が変わるページを数える（何も書き込まない） | Firestore とストレージ（`blob.ts` の口）を読む、プロセスの環境変数（`GOOGLE_CLOUD_QUOTA_PROJECT`）を書く、標準出力・標準エラー |
 | `capture/src/poc/judge.ts` | ページの結果、見つからなくなったページ、採用で行うことの判定 | 無し |
 | `capture/src/poc/result.ts` | ページの結果と run の結果の型、結果の並び | 無し |
 | `capture/src/poc/run-id.ts` | `runId`（日本時間の `YYYYMMDD-HHmmss`）の型、組み立て、文字列の検査 | 無し |
@@ -75,9 +75,9 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `capture/src/poc/notify.ts` | 通知の文と終了コード、Mattermost への投稿 | 通信する、標準出力 |
 | `capture/src/poc/cli.ts` | コマンドの入口（`run`・`adopt`・`config check`・`config build`・`rediff`） | ファイルを読み書きする、ブラウザ、通信する、Firestore と GCS を読む、標準出力・標準エラー |
 | `stub/stub.js` | 最初の構築で Cloud Run の Job と service を作るためのスタブ（イメージだけで使う） | 通信を受ける、標準出力 |
-| `web/src/app.ts` | 画面の入口（IAP の検証の後に、トップ・チェック結果・比較・本番デプロイの判定の画面と画像の中継を返す。状態を変える要求の `Origin` の検査と、判断の記録・一括承認・「本番に出した」の受け口。`--self-check`） | 通信を受ける、Firestore、GCS、通知先、標準出力 |
+| `web/src/app.ts` | 画面の入口（IAP の検証の後に、トップ・チェック結果・比較・本番デプロイの判定の画面と画像の中継を返す。状態を変える要求の `Origin` の検査と、判断の記録・一括承認・「本番に出した」の受け口。`--self-check`） | 通信を受ける、Firestore、ストレージ（`blob.ts` の口）、通知先、標準出力 |
 | `web/src/iap.ts` | IAP の JWT の検証と、公開鍵の取得・キャッシュ | 通信する |
-| `web/src/data.ts` | 画面が読む Firestore・GCS・サイト設定の口と、読む欄のスキーマ | Firestore、GCS |
+| `web/src/data.ts` | 画面が読む Firestore・GCS・サイト設定の口と、読む欄のスキーマ | Firestore、ストレージ（`blob.ts` の口） |
 | `web/src/views.ts` | 画面の HTML と文言（`hono/html`。エスケープを外す書き方は使わない） | 無し |
 | `web/src/deploy.ts` | 本番デプロイの判定に使う文書の読み取り（読み取り専用のトランザクション）、「本番に出した」の入力の検証と記録、記録の後の監査ログ・迂回の投稿・DM | Firestore、通知先、標準出力 |
 | `web/src/release-page.ts` | 判定の画面（リリース前チェック：本番デプロイの判定）の描画 | 無し |
