@@ -120,6 +120,14 @@ emulatorTest("エスケープが例外を投げても、prepare は 0 で終わ�
   assert.deepEqual(postFailures(w), [{ post: "rejected", runId: "daily-20261207-1" }]);
 });
 
+emulatorTest("迂回の投稿の送り直しでエスケープが例外を投げても、投稿の失敗として数え、読めない記録とは扱わない", async (db) => {
+  await db.doc("deployments/corp_uuid").set(bypassDoc());
+  const w = world(db, { escape: () => { throw new Error("エスケープの失敗"); } });
+  await runMode(w.ctx, checkDaily);
+  assert.equal((await db.doc("deployments/corp_uuid").get()).get("notifyAttempts"), 1);
+  assert.equal(events(w).includes("notify_resend_error"), false);
+});
+
 // ---- 本人あての投稿に渡す、サイトの通知の設定 ----
 
 const MUTED = site({ id: "muted", name: "試験", notify: false });

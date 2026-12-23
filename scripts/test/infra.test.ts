@@ -304,6 +304,17 @@ test("通知の認証情報は、使う通知先の 1 つだけを vg-ops の Jo
   assert.deepEqual([...run.matchAll(/^\s*"?([\w$-]+(?:\{s\})?)"? = \{ sa = .*\btoken = true\b/gm)].map((m) => m[1]), ["vg-ops"]);
 });
 
+test("Terraform が渡す通知の環境変数の名前と種類の値は、コードが読むものと一致する", () => {
+  const run = tf("run.tf");
+  const src = (f: string) => readFileSync(join(import.meta.dirname, "../../packages/shared/src", f), "utf8");
+  const kinds = /^\s*VG_NOTIFY_KIND\s*=.*\? "(\w+)" : "(\w+)"$/m.exec(run)?.slice(1);
+  assert.deepEqual([...src("notifier.ts").matchAll(/^\s*case "(\w+)":$/gm)].map((m) => m[1]).sort(), kinds?.toSorted());
+  assert.match(src("notifier.ts"), /env\["VG_NOTIFY_KIND"\]/);
+  const read = new Set([...(src("notifier.ts") + src("mattermost.ts") + src("webhook.ts")).matchAll(/"(VG_[A-Z_]+)"/g)].map((m) => m[1]));
+  const given = new Set([...run.matchAll(/\bVG_(?:NOTIFY|MATTERMOST)_[A-Z_]+\b/g)].map((m) => m[0]));
+  assert.deepEqual([...given].sort(), [...read].sort());
+});
+
 test("webhook の URL への付与は、送る環境でだけ足し、Job と service より先に作って後に消す", () => {
   for (const [name, account, header] of [
     ["webhook_ops", "ops", 'resource "google_cloud_run_v2_job" "jobs"'],

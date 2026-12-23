@@ -1113,6 +1113,7 @@ describe("更新前後チェックの画面", () => {
   test("組にできる「前」が無ければフォームを出さず、更新の前と更新済みのそれぞれの次にすることを案内する", async () => {
     const { out } = await open({ runs: { b1: before(30), b2: before(1, {}, { failedShards: ["corp_prod"] }), b3: before(1, { configHashes: { corp: "old" } }) } });
     assert.deepEqual(radios(out), []);
+    assert.match(out, /更新しないでください。終わったら知らせます（サイトや通知先の設定によっては届かないので、押した後に開く画面を開き直して確かめてください）/);
     assert.match(out, /組にできる「前」がありません。更新の前なら「更新前を撮る」から撮り直してください。更新済みなら、今から「前」を撮っても比べられません。次の毎日の見守りで確認されます<\/p>/);
     assert.match(out, /組にできません（期限切れ）/);
     assert.match(out, /組にできません（撮影できなかった部分がある）/);

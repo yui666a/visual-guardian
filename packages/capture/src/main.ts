@@ -450,7 +450,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
         () => new Map<string, string>(),
       );
       let ok = true;
-      for (const r of await resendBypassPosts(deps, (deploymentId, d) => notifier.postChannel(bypassMessage(notifier.escape, names.get(d.siteId) ?? d.siteId, d.sha, d.bypassReason), { event: BYPASS, deploymentId }))) {
+      for (const r of await resendBypassPosts(deps, async (deploymentId, d) => notifier.postChannel(bypassMessage(notifier.escape, names.get(d.siteId) ?? d.siteId, d.sha, d.bypassReason), { event: BYPASS, deploymentId }))) {
         if (r.result === "failed" || r.result === "gave_up") log("notify_post_failed", { severity: "ERROR", post: BYPASS, deploymentId: r.deploymentId, result: r.result, error: r.error });
         if (r.result === "error") {
           log("notify_resend_error", { severity: "ERROR", deploymentId: r.deploymentId, error: r.error });
