@@ -375,7 +375,8 @@ const decisionButtons = (decisions: readonly Decision[], opts: Readonly<{ form?:
  * 判断を送るフォーム。expectedLatest は画面に出したこの対象の最新の判断（無ければ空）。labelledBy はフォームの名前にする見出しの id
  * （見た目と注意ありのフォームが同じボタンを持つので、読み上げで区別するため）。
  * barEffect は比較の画面の見た目のフォームにだけ渡す、承認で基準の画像に起きることの文。帯のボタンから送れるよう id を付け、
- * コメント欄の下のボタンには同じ文を添える（狭い画面では帯とコメント欄が離れるので、押す前の案内をボタンのそばに置く）
+ * コメント欄の下のボタンには同じ文を添える。帯にボタンがあってもコメント欄の下のボタンを省かないのは、省くと、見た目のコメント欄のすぐ下が
+ * 注意ありのフォームのボタンになり、見た目のつもりで注意ありの判断を記録させるため
  */
 function decisionForm(runId: string, target: Readonly<{ scope: ApprovalScope; resultId?: string }>, expected: string | undefined, decisions: readonly Decision[], labelledBy: string, barEffect?: string): Html {
   const reasonOnly = decisions.length === 1 && decisions[0] === "waive";
@@ -754,6 +755,19 @@ ${formOf(scope)}</section>`;
   // 種類を読めない判断は帯に印が出ないので、閉じると判断があったことが見えなくなる
   const restorable = visualForm && scopes.length === 1 && (newestVisual === undefined || (newestVisual.decision !== undefined && effectText(newestVisual, r.status) === ""));
 
+  const side = html`<details class="side" id="side" open${restorable ? html` data-restore` : ""}>
+<summary>判断のコメントと詳細</summary>
+${decide}
+<section><h2>撮影時のエラー</h2>${hasErrors(r) ? lists : html`<p>ありません</p>`}</section>
+${regions === "" && candidates === "" ? "" : html`<section><h2>違いの場所</h2>${regions}${candidates}</section>`}
+${history.length === 0 ? "" : html`<section><h2>判断の記録</h2>${history}</section>`}
+${imageNotes}
+</details>`;
+  // 帯にボタンの無い判断（注意あり・確認できなかったページ）が要る結果では、横の欄を画像より前に置く。
+  // 狭い画面の配置は DOM の順に縦に積むので、後ろに置くと、判断の欄が縦に長い画像の全長より下になる
+  const sideFirst = scopes.some((s) => s !== "visual");
+  // 画像の領域の名前に状態と URL を入れるのは、前後へ移った先でフォーカスを置く場所なので、何の結果に移ったかを読み上げで分かるようにするため
+
   return layout(`${STATUS_TEXT[r.status]} | ${readableUrl(r.url)}`, html`<div class="review">
 <div class="bar">
 <div class="bar-row">
@@ -768,20 +782,15 @@ ${visualForm
 <div class="bar-page"><p class="bar-url" title="${readableUrl(r.url)}">${pageUrl(r)}</p>
 <p class="note">${siteName(input.sites, r.siteId)}・${ENV_TEXT[r.env]}・${roleLabel(input.sites, r)}・${VIEWPORT_TEXT[r.viewport]}</p></div>
 ${viewSwitch}
+<a class="bar-jump" href="#side">判断のコメントと詳細へ</a>${sideFirst ? html`<a class="bar-jump" href="#stage">画像へ</a>` : ""}
 </div>
 </div>
 ${noticeBlock(input.done)}
-<div class="stage" tabindex="0" role="group" aria-label="画像">
+${sideFirst ? side : ""}
+<div class="stage" id="stage" tabindex="0" role="group" aria-label="画像：${STATUS_TEXT[r.status]}${attention ? "・注意あり" : ""}・${readableUrl(r.url)}">
 ${stage}
 </div>
-<details class="side" open${restorable ? html` data-restore` : ""}>
-<summary>判断のコメントと詳細</summary>
-${decide}
-<section><h2>撮影時のエラー</h2>${hasErrors(r) ? lists : html`<p>ありません</p>`}</section>
-${regions === "" && candidates === "" ? "" : html`<section><h2>違いの場所</h2>${regions}${candidates}</section>`}
-${history.length === 0 ? "" : html`<section><h2>判断の記録</h2>${history}</section>`}
-${imageNotes}
-</details>
+${sideFirst ? "" : side}
 </div>`, { script: true });
 }
 

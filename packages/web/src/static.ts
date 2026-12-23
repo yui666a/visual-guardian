@@ -52,6 +52,7 @@ body:has(.review) main { max-width: none; padding: 0; }
 .bar-status { flex: 1 1 auto; }
 .bar-decide .buttons { gap: 0.5rem; }
 .bar-page { flex: 1 1 16rem; min-width: 0; }
+.bar-jump { display: inline-flex; align-items: center; min-height: 44px; }
 .views-switch { display: none; flex-wrap: wrap; gap: 0.25rem; border: 0; margin: 0; padding: 0; min-width: 0; }
 .views-switch legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .views-switch label { position: relative; display: inline-flex; align-items: center; min-height: 44px; box-sizing: border-box; padding: 0 0.75rem; border: 1px solid #d0d7de; border-radius: 6px; cursor: pointer; }
@@ -82,6 +83,9 @@ body:has(.review) main { max-width: none; padding: 0; }
   .review:has([value="slider"]:checked) .f-slider { display: inline-block; }
   .views-switch label:has(:checked) { background: #0969da; border-color: #0969da; color: #fff; }
   .views-switch label:has(:focus-visible) { outline: 2px solid #0969da; outline-offset: 2px; }
+  @media (forced-colors: active) {
+    .views-switch label:has(:checked) { border: 3px solid Highlight; padding: 0 calc(0.75rem - 2px); }
+  }
   @media ${SIDE_MEDIA} {
     .review:has([value="side"]:checked) .stage { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 0.5rem; }
   }
@@ -109,7 +113,7 @@ body:has(.review) main { max-width: none; padding: 0; }
   .side { grid-row: 3; grid-column: 2; min-height: 0; overflow: auto; box-sizing: border-box; width: 22rem; margin: 0; padding: 0 1rem 1rem; border-top: 0; border-left: 1px solid #d0d7de; }
   .side:not([open]) { width: 3rem; padding: 0; }
   .side:not([open]) > summary { writing-mode: vertical-rl; width: 100%; padding: 0.75rem 0; }
-  .side-decide { display: none; }
+  .bar-jump { display: none; }
 }
 `;
 

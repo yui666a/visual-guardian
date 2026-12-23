@@ -893,7 +893,7 @@ emulatorTest("低い画面で帯と結果の文が高くても、画像の領域
   });
 });
 
-emulatorTest("スマホの幅では最初の画面に画像が見え、横の欄は画像の下に回り、コメント欄の下にも承認の効果の文と見た目のボタンを出す。押す対象は 44px 以上", async (db) => {
+emulatorTest("スマホの幅では最初の画面に画像が見え、横の欄は画像の下に回り、コメント欄の下にも承認の効果の文と見た目のボタンを出す。帯から横の欄へ移るリンクがある。押す対象は 44px 以上", async (db) => {
   await withLayout(db, async (base, browser) => {
     const page = await sized(browser, 390, 844);
     await page.goto(lUrl(base, L.short));
@@ -907,10 +907,87 @@ emulatorTest("スマホの幅では最初の画面に画像が見え、横の欄
     }
     await visualForm(page).getByRole("button", { name: "承認する" }).scrollIntoViewIfNeeded();
     assert.equal(await visualForm(page).getByRole("button", { name: "承認する" }).isVisible(), true);
+    const jump = page.getByRole("link", { name: "判断のコメントと詳細へ" });
+    assert.ok(((await jump.boundingBox())?.height ?? 0) >= 44, "横の欄へのリンクの高さ");
+    await page.evaluate(() => scrollTo(0, 0));
+    await jump.click();
+    await page.waitForFunction(() => (document.querySelector("details.side")?.getBoundingClientRect().top ?? 9999) < innerHeight);
     const pc = await sized(browser, 1280, 720);
     await pc.goto(lUrl(base, L.short));
-    assert.equal(await pc.locator(".side-decide").isVisible(), false, "1 画面の配置では帯のボタンだけ");
-    assert.equal(await pc.getByRole("button", { name: "承認する" }).count(), 1);
+    assert.equal(await pc.getByRole("link", { name: "判断のコメントと詳細へ" }).count(), 0, "1 画面の配置では横の欄が隣に見えているので、リンクを出さない");
+  });
+});
+
+emulatorTest("PC の幅でも見た目のコメント欄の下に見た目のボタンを出し、コメント欄から Tab で移る先は見た目のボタンで、注意ありのボタンではない", async (db) => {
+  await withLayout(db, async (base, browser) => {
+    const page = await sized(browser, 1440, 900);
+    await page.goto(lUrl(base, L.attention));
+    const inForm = () => page.evaluate(() => {
+      const a = document.activeElement;
+      return a instanceof HTMLButtonElement || a instanceof HTMLTextAreaElement ? [a.form?.getAttribute("aria-labelledby"), a.tagName, a instanceof HTMLButtonElement ? a.value : ""] : [a?.tagName];
+    });
+    await visualForm(page).getByRole("textbox").focus();
+    await page.keyboard.press("Tab");
+    assert.deepEqual(await inForm(), ["h-visual", "BUTTON", "approve"]);
+    assert.equal(await page.evaluate(() => document.activeElement?.closest("form")?.id), "f-visual", "コメント欄のすぐ下のボタン（帯のボタンではない）");
+    await page.keyboard.press("Tab");
+    assert.deepEqual(await inForm(), ["h-visual", "BUTTON", "reject"]);
+    await page.keyboard.press("Tab");
+    assert.deepEqual(await inForm(), ["h-health", "TEXTAREA", ""]);
+    // 読み上げでも、見た目のフォームに送信のボタンがある
+    assert.equal(await page.getByRole("form", { name: "見た目の判断" }).getByRole("button", { name: "承認する" }).count(), 1);
+    assert.equal(await page.locator("#effect-side").isVisible(), true, "押す前の案内もボタンのそばに出す");
+    // コメント欄の下のボタンで送っても、見た目の判断として記録される
+    await visualForm(page).getByRole("textbox").fill("下のボタンで送る");
+    const posted = page.waitForRequest((r) => r.method() === "POST" && r.url().endsWith("/decisions"));
+    await visualForm(page).getByRole("button", { name: "差し戻す" }).click();
+    assert.deepEqual(Object.fromEntries(new URLSearchParams((await posted).postData() ?? "")), { scope: "visual", resultId: L.attention, expectedLatest: "", comment: "下のボタンで送る", decision: "reject" });
+  });
+});
+
+emulatorTest("狭い画面では、帯にボタンの無い判断（注意あり・確認できなかったページ）が要る結果の横の欄を画像より前に出し、判断の欄が縦に長い画像の下に埋もれない", async (db) => {
+  await withLayout(db, async (base, browser) => {
+    const page = await sized(browser, 390, 844);
+    const tops = async () => [(await rect(page, "details.side")).top, (await rect(page, ".stage")).top] as const;
+    await page.goto(lUrl(base, L.attention));
+    const [side, stage] = await tops();
+    assert.ok(side < stage, "注意ありの判断がある結果は横の欄が先");
+    assert.ok((await rect(page, "#h-health")).top < stage, "注意ありの判断は画像より上");
+    // 横の欄が長くても、帯のリンクで画像へ移れる
+    await page.getByRole("link", { name: "画像へ" }).click();
+    await page.waitForFunction(() => (document.querySelector(".stage")?.getBoundingClientRect().top ?? 9999) < innerHeight);
+    await page.goto(lUrl(base, L.unconfirmed));
+    assert.ok((await rect(page, "#h-unconfirmed")).top < 844, "確認できなかっただけの結果は、唯一の判断が最初の画面にある");
+    await page.goto(lUrl(base, L.short));
+    const [sideAfter, stageFirst] = await tops();
+    assert.ok(stageFirst < sideAfter, "帯のボタンだけで判断できる結果は画像が先");
+    // 1 画面に収める配置では、順によらず画像が左、横の欄が右
+    const pc = await sized(browser, 1440, 900);
+    await pc.goto(lUrl(base, L.attention));
+    assert.ok((await pc.locator(".stage").boundingBox())!.x < (await pc.locator("details.side").boundingBox())!.x);
+    assert.ok((await rect(pc, ".stage")).height >= 900 * 0.6);
+  });
+});
+
+emulatorTest("前後へ移った先でフォーカスを置く画像の領域は、状態と URL を名前に持ち、何の結果に移ったかを読み上げられる", async (db) => {
+  await withLayout(db, async (base, browser) => {
+    const page = await sized(browser, 1280, 720);
+    await page.goto(lUrl(base, L.baselined));
+    await page.keyboard.press("ArrowRight");
+    await page.waitForURL(lUrl(base, L.single));
+    await page.waitForFunction(() => document.activeElement?.className === "stage");
+    assert.equal(await page.getByRole("group", { name: "画像：新しいページ・https://www.example.com/new" }).evaluate((e) => e === document.activeElement), true);
+  });
+});
+
+emulatorTest("強制カラー（ハイコントラスト）では、選んでいる表示を色でなく枠の太さで示す", async (db) => {
+  await withLayout(db, async (base, browser) => {
+    const page = await sized(browser, 1280, 720);
+    await page.emulateMedia({ forcedColors: "active" });
+    await page.goto(lUrl(base, L.short));
+    const borders = await page.locator(".views-switch label").evaluateAll((els) => els.map((e) => [e.querySelector("input")?.checked, getComputedStyle(e).borderTopWidth] as const));
+    assert.deepEqual(borders.filter(([checked]) => checked).map(([, w]) => w), ["3px"]);
+    assert.ok(borders.filter(([checked]) => !checked).every(([, w]) => w === "1px"), JSON.stringify(borders));
   });
 });
 

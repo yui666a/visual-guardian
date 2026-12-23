@@ -728,7 +728,7 @@ describe("比較の画面の帯・横の欄と前後の移動", () => {
     assert.equal(out.match(/id="h-health"/g)?.length, 1);
   });
 
-  test("帯・画像の領域・横の欄は、移動・状態・見た目のボタン・URL・表示の切り替え・画像・横の欄の順で、見出しは状態の h1 の後に判断・撮影時のエラー・違いの場所・判断の記録の順", async () => {
+  test("帯は移動・状態・見た目のボタン・URL・表示の切り替え・横の欄へのリンクの順で、その後は画像・横の欄の順（帯にボタンの無い判断が要る結果は横の欄が先）。見出しは状態の h1 の後に判断・撮影時のエラー・違いの場所・判断の記録の順", async () => {
     const id = rid("corp", "c000000000000003");
     const r = rows.find((x) => x.id === id)!;
     const out = await render(resultPage({
@@ -736,12 +736,30 @@ describe("比較の画面の帯・横の欄と前後の移動", () => {
       id, result: { ...r.result, regions: [{ x: 1, y: 2, w: 3, h: 4 }] }, images: { before: { bucket: "artifacts", path: "b.png" }, after: { bucket: "artifacts", path: "a.png" } },
       approvals: [approval({ resultId: id, decision: "reject" })], sites: [site, biz], results: rows, now: T1.toMillis(),
     }));
-    const marks = ['<nav class="pager"', "<h1>", '<div class="bar-decide"', '<p class="bar-url"', '<fieldset class="views-switch"', '<div class="stage" tabindex="0" role="group" aria-label="画像">', '<details class="side" open>', "<summary>判断のコメントと詳細</summary>"];
-    const at = marks.map((m) => out.indexOf(m));
-    assert.ok(at.every((i) => i >= 0), JSON.stringify(at));
-    assert.deepEqual(at, [...at].sort((a, b) => a - b));
+    const STAGE = '<div class="stage" id="stage" tabindex="0" role="group" aria-label="画像：変化あり・注意あり・https://www.example.com/">';
+    const SIDE = '<details class="side" id="side" open';
+    const bar = ['<nav class="pager"', "<h1>", '<div class="bar-decide"', '<p class="bar-url"', '<fieldset class="views-switch"', '<a class="bar-jump" href="#side">判断のコメントと詳細へ</a>'];
+    const ordered = (html: string, marks: readonly string[]) => {
+      const at = marks.map((m) => html.indexOf(m));
+      assert.ok(at.every((i) => i >= 0), JSON.stringify(at));
+      assert.deepEqual(at, [...at].sort((a, b) => a - b));
+    };
+    // 注意あり・確認できなかったページの判断（帯にボタンが無い）が要る結果は、横の欄を画像より前に置く
+    // 横の欄が先の結果には、横の欄を飛ばして画像へ移るリンクも出す
+    ordered(out, [...bar, '<a class="bar-jump" href="#stage">画像へ</a>', SIDE, "<summary>判断のコメントと詳細</summary>", STAGE]);
+    const visualOnly = await compare(id, rows, { summary: { ...summary, needsDecision: { visual: [id], health: [], unconfirmed: [] } } });
+    assert.doesNotMatch(visualOnly, /href="#stage"/);
+    ordered(visualOnly, ['<nav class="pager"', "<h1>", '<div class="bar-decide"', '<p class="bar-url"', '<div class="stage" id="stage" tabindex="0" role="group" aria-label="画像：変化あり・https://www.example.com/">', SIDE]);
+    ordered(await compare(id, rows, { summary: { ...summary, needsDecision: { visual: [], health: [], unconfirmed: [] } } }), ['<div class="stage"', SIDE]);
     assert.deepEqual([...out.matchAll(/<h([12])[^>]*>([^<]+)/g)].map((m) => `${m[1]}:${m[2]?.trim()}`), ["1:変化あり", "2:見た目の判断", "2:注意ありの判断", "2:確認できなかったページの判断", "2:撮影時のエラー", "2:違いの場所", "2:判断の記録"]);
     assert.ok(out.indexOf("画像の保存期限：") > out.indexOf("判断の記録"), "保存期限の文は横の欄の末尾");
+    // 各フォームのボタンは、そのフォームの見出しとコメント欄のすぐ後に置く（別の判断のボタンを、近いからと押させない）
+    const sections = [...out.matchAll(/<section><h2 id="h-(\w+)">[\s\S]*?<\/section>/g)].map((m) => [m[1], m[0]] as const);
+    assert.deepEqual(sections.map(([scope]) => scope), ["visual", "health", "unconfirmed"]);
+    for (const [scope, html] of sections) {
+      assert.match(html, new RegExp(`aria-labelledby="h-${scope}"[\\s\\S]*<textarea[\\s\\S]*<button type="submit" name="decision"[\\s\\S]*</form>`), scope);
+      assert.equal(html.match(/<form /g)?.length, 1, scope);
+    }
   });
 
   test("見た目の「承認する」「差し戻す」は帯に置いて横の欄のフォームに結び付け、コメント欄の下にも同じボタンを置く。どちらも「承認する」だけが承認の効果の文を説明にする", async () => {
@@ -778,7 +796,7 @@ describe("比較の画面の帯・横の欄と前後の移動", () => {
   test("横の欄に閉じた記憶を当ててよい印は、帯のボタンだけで判断でき、基準の画像についての文も種類を読めない判断も無い結果にだけ付ける", async () => {
     const id = rid("corp", "c000000000000006");
     const only = { ...summary, needsDecision: { visual: [id], health: [], unconfirmed: [] } };
-    const restore = (out: string) => /<details class="side" open data-restore>/.test(out);
+    const restore = (out: string) => /<details class="side" id="side" open data-restore>/.test(out);
     assert.equal(restore(await compare(id, rows, { summary: only })), true);
     assert.equal(restore(await compare(id, rows, { summary: only, approvals: [approval({ resultId: id, decision: "reject", comment: "x" })] })), true, "差し戻した後");
     assert.equal(restore(await compare(id, rows, { summary: { ...only, needsDecision: { visual: [id], health: [id], unconfirmed: [] } } })), false, "注意ありの判断がある");
