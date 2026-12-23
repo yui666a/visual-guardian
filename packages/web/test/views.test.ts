@@ -9,7 +9,7 @@ import {
 import {
   isBroadSelector, pendingFor, REJECT_TEXT, resultPage, runPage, sections, shardReasonText, siteStatus, topPage, UNCONFIRMED_TEXT,
 } from "../src/views.ts";
-import { APP_JS } from "../src/static.ts";
+import { APP_CSS, APP_JS } from "../src/static.ts";
 import { approvalDoc, biz, counts, LATER, resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1 } from "./fixtures.ts";
 
 const render = async (v: unknown): Promise<string> => String(await v);
@@ -786,6 +786,7 @@ describe("比較の画面の帯・横の欄と前後の移動", () => {
     assert.equal(restore(await compare(id, rows, { summary: only, approvals: [approval({ resultId: id, baselineVersionTo: 2 })] })), false, "基準にした後");
     assert.equal(restore(await compare(id, rows, { summary: only, approvals: [approval({ resultId: id, baselineKept: "advanced" })] })), false, "承認したが基準を更新しなかった");
     assert.equal(restore(await compare(id, rows, { summary: { ...only, imagesExpireAt: {} } })), false, "期限切れ");
+    assert.equal(restore(await compare(id, rows, { summary: only, approvals: [approval({ resultId: id, decision: undefined })] })), false, "種類を読めない判断（帯に印が出ない）");
     const r = rows.find((x) => x.id === id)!;
     const beforeExpired = await render(resultPage({ page: page({ run: { siteIds: ["corp", "biz"], shards: ["corp_prod", "biz_prod"] }, summary: only, shards: { corp_prod: shardDoc(), biz_prod: shardDoc() } }), id, result: r.result, images: { after: { bucket: "artifacts", path: "a.png" } }, beforeExpired: true, approvals: [], sites: [site, biz], results: rows, now: T1.toMillis() }));
     assert.equal(restore(beforeExpired), false, "「前」が期限切れ");
@@ -796,6 +797,18 @@ describe("比較の画面の帯・横の欄と前後の移動", () => {
     const r = row(ID.changed, { status: "changed", url: "https://www.example.com/%E5%86%AC?a=%22" });
     const out = await render(resultPage({ results: [], page: page(), id: r.id, result: r.result, images: {}, approvals: [], sites: [site], now: T1.toMillis() }));
     assert.match(out, /<p class="bar-url" title="https:\/\/www\.example\.com\/冬\?a=%22"><a class="url" href="https:\/\/www\.example\.com\/%E5%86%AC\?a=%22"/);
+  });
+
+  test("画像を隠す規則と切り替えを出す規則は :has() を解するブラウザにだけ当て、解さないブラウザでは画像を全部出して切り替えを出さない", () => {
+    const supports = APP_CSS.indexOf("@supports selector(:has(*)) {");
+    const end = APP_CSS.indexOf("\n}\n", supports);
+    assert.ok(supports > 0 && end > supports);
+    const outside = APP_CSS.slice(0, supports) + APP_CSS.slice(end);
+    const inside = APP_CSS.slice(supports, end);
+    assert.match(outside, /\.views-switch \{ display: none;/);
+    assert.doesNotMatch(outside, /figure[^{]*\{[^}]*display: none/, "外では画像を隠さない");
+    assert.match(inside, /\.views-switch \{ display: flex; \}/);
+    assert.match(inside, /\.review:has\(\.views-switch\) \.stage > figure \{ display: none; \}/);
   });
 
   test("一覧が 1 件だけなら前も次も端の文で出し、判断の要らない結果では判断の欄を出さない", async () => {

@@ -155,7 +155,6 @@ emulatorTest("トップ・チェック結果・比較の画面を開け、集計
     await page.waitForURL(new RegExp(`/results/${CHANGED}$`));
     assert.equal(await page.locator(".stage > figure img").count(), 3);
     assert.equal(await page.locator(".url").first().evaluate((e) => getComputedStyle(e).unicodeBidi), "isolate", "URL は周りの文から切り離して左から右に描く");
-    // 隠れた画像（loading="lazy"）は読み込まれないので、3 枚とも出る「並べる」のうちに待つ
     await page.waitForFunction(() => [...document.querySelectorAll(".stage > figure img")].every((i) => i instanceof HTMLImageElement && i.complete && i.naturalWidth > 0), undefined, { timeout: 10_000 });
     await pickView(page, "スライダー");
     await page.locator('input[type="range"]').fill("30");
@@ -783,14 +782,15 @@ emulatorTest("チェック結果の画面の「実行全体の確認不要」の
 
 const L_RUN = "daily-20261203-1";
 const key = (n: number) => `c00000000000000${n}`;
-/** 一覧の順（変化あり 4 件 → 新しいページ → 確認できなかった） */
+/** 一覧の順（変化あり 4 件 → 新しいページ → 見つからなくなったページ → 確認できなかった） */
 const L = {
   short: rid("corp", key(1)),
   attention: rid("corp", key(2)),
   narrow: rid("corp", key(3)),
   baselined: rid("corp", key(4)),
   single: rid("corp", key(5)),
-  unconfirmed: rid("corp", key(6)),
+  missing: rid("corp", key(6)),
+  unconfirmed: rid("corp", key(7)),
 } as const;
 const LONG_URL = `https://www.example.com/news/${"a".repeat(110)}?utm_source=newsletter`;
 const lUrl = (base: string, id: string, query = "") => `${base}/runs/${L_RUN}/results/${id}${query}`;
@@ -800,13 +800,14 @@ const layoutSeed = async (db: Firestore): Promise<void> => {
   const changed = (id: string, over: Record<string, unknown> = {}) => resultDoc({ status: "changed", url: "https://www.example.com/", images: tall, baselineKey: id, ...over });
   const docs: Record<string, Record<string, unknown>> = {
     [`runs/${L_RUN}`]: runDoc(),
-    [`runSummaries/${L_RUN}`]: summaryDoc({ needsDecision: { visual: [L.short, L.attention, L.narrow, L.baselined, L.single], health: [L.attention], unconfirmed: [L.unconfirmed] } }),
+    [`runSummaries/${L_RUN}`]: summaryDoc({ needsDecision: { visual: [L.short, L.attention, L.narrow, L.baselined, L.single, L.missing], health: [L.attention], unconfirmed: [L.unconfirmed] } }),
     [`runs/${L_RUN}/shards/corp_prod`]: shardDoc(),
     [`runs/${L_RUN}/results/${L.short}`]: changed(L.short),
     [`runs/${L_RUN}/results/${L.attention}`]: changed(L.attention, { url: LONG_URL, healthIssues: [{ cause: "http_status", method: "GET", url: "https://www.example.com/api", resourceType: "fetch", status: 500 }], healthIssuesTotal: 1 }),
     [`runs/${L_RUN}/results/${L.narrow}`]: changed(L.narrow, { viewport: "mobile", images: { shot: "public/runs/l/e/narrow.png", base: "public/runs/l/e/narrow.png" } }),
     [`runs/${L_RUN}/results/${L.baselined}`]: changed(L.baselined),
     [`runs/${L_RUN}/results/${L.single}`]: resultDoc({ status: "new", url: "https://www.example.com/new", images: { shot: tall.shot }, baselineKey: L.single }),
+    [`runs/${L_RUN}/results/${L.missing}`]: resultDoc({ status: "missing", url: `${LONG_URL}&${"b".repeat(300)}`, images: { base: tall.base }, baselineKey: L.missing }),
     [`runs/${L_RUN}/results/${L.unconfirmed}`]: resultDoc({ status: "unconfirmed", unconfirmedReason: "timeout", url: "https://www.example.com/slow", baselineKey: L.unconfirmed }),
     "approvals/l-base": approvalDoc({ auditId: "l-base", runId: L_RUN, resultId: L.baselined, baselineVersionFrom: 1, baselineVersionTo: 2 }),
   };
@@ -849,7 +850,7 @@ const sized = async (browser: Browser, width: number, height: number): Promise<P
   return page;
 };
 
-emulatorTest("PC の幅では 1 画面に収め、注意あり付きで URL の長い結果でも画像の領域が画面の高さの 6 割以上を占め、帯は 2 行に収まる。横の欄を閉じると細い列になり、並べた 1 列が広がる", async (db) => {
+emulatorTest("PC の幅では 1 画面に収め、注意あり付きで URL の長い結果でも画像の領域が画面の高さの 6 割以上を占める。URL の短い結果の帯は 2 行に収まり、リンクにした URL だけを 2 行で切る。横の欄を閉じると細い列になり、並べた 1 列が広がる", async (db) => {
   await withLayout(db, async (base, browser) => {
     for (const [width, height] of [[1440, 900], [1280, 720]] as const) {
       const page = await sized(browser, width, height);
@@ -862,6 +863,12 @@ emulatorTest("PC の幅では 1 画面に収め、注意あり付きで URL の�
     const note = await sized(browser, 1280, 720);
     await note.goto(lUrl(base, L.short));
     assert.ok((await rect(note, ".bar")).height <= 140, `帯の高さ ${(await rect(note, ".bar")).height}`);
+    // リンクにしない URL（見つからなくなったページ）は、切ると全文を読む手段が無いので切らない
+    const clamp = () => note.locator(".bar-url").evaluate((e) => [getComputedStyle(e).webkitLineClamp, e.scrollHeight <= e.clientHeight] as const);
+    await note.goto(lUrl(base, L.attention));
+    assert.equal((await clamp())[0], "2", "リンクの URL は 2 行までで切る");
+    await note.goto(lUrl(base, L.missing));
+    assert.deepEqual(await clamp(), ["none", true], "400 字を超える URL も全部出す");
     const pc = await sized(browser, 1440, 900);
     await pc.goto(lUrl(base, L.short));
     assert.equal(await checkedView(pc), "side");
@@ -976,6 +983,18 @@ emulatorTest("切り替えをマウスで選ぶとフォーカスが画像の領
     await page.locator('[data-nav="list"]').click();
     await page.waitForURL(`${base}/runs/${L_RUN}`);
     assert.equal(await page.evaluate(() => sessionStorage.getItem("vg-focus")), null);
+    // 遷移が確定せずに残った別の結果への印では、フォーカスを動かさずに印だけ消す
+    await page.evaluate((path) => sessionStorage.setItem("vg-focus", path), new URL(lUrl(base, L.narrow)).pathname);
+    await page.goto(lUrl(base, L.short));
+    assert.equal(await focused(page), "BODY");
+    assert.equal(await page.evaluate(() => sessionStorage.getItem("vg-focus")), null);
+    // 狭い画面の配置では、移った先でフォーカスを置いてもページを画像の位置へ動かさない
+    const phone = await sized(browser, 390, 844);
+    await phone.goto(lUrl(base, L.short));
+    await phone.keyboard.press("ArrowRight");
+    await phone.waitForURL(lUrl(base, L.attention));
+    await phone.waitForFunction(() => document.activeElement?.className === "stage");
+    assert.equal(await phone.evaluate(() => scrollY), 0);
   });
 });
 
@@ -995,6 +1014,7 @@ emulatorTest("横の欄を閉じた記憶は、閉じても判断に要るもの
     assert.equal(await next(L.narrow), false, "開いて出た結果を通っても、閉じた記憶は残る");
     assert.equal(await next(L.baselined), true, "基準にした後");
     assert.equal(await next(L.single), false);
+    assert.equal(await next(L.missing), false);
     assert.equal(await next(L.unconfirmed), true, "確認できなかった");
     // 送った後に戻した書きかけがあれば、閉じた記憶があっても開く
     await page.evaluate(([run, id]) => sessionStorage.setItem("vg-drafts", JSON.stringify({ [`/runs/${run}/decisions|visual|${id}`]: "戻した書きかけ" })), [L_RUN, L.short] as const);
@@ -1010,6 +1030,11 @@ emulatorTest("横の欄を閉じた記憶は、閉じても判断に要るもの
     await page.goto(lUrl(base, L.short, "?done=recorded"));
     await scriptRan(page);
     assert.equal(await sideOpen(page), false);
+    // 開き直すと、開いたことを覚える
+    await page.locator("details.side > summary").click();
+    assert.equal(await sideOpen(page), true);
+    await page.goto(lUrl(base, L.narrow));
+    assert.equal(await sideOpen(page), true);
   });
 });
 
@@ -1020,7 +1045,9 @@ emulatorTest("横の欄を閉じたまま帯のボタンで送ると、書いて
     // Firefox は再読み込みの後もスクリプトで変えた無効の状態を引き継ぐ。無効のまま届いた HTML で、読み込み時に有効へ戻すことを確かめる
     await page.route("**/results/*", async (route) => {
       const response = await route.fetch();
-      await route.fulfill({ response, body: (await response.text()).replaceAll('<button type="submit" form="f-visual"', '<button type="submit" form="f-visual" disabled') });
+      const body = (await response.text()).replaceAll('<button type="submit" form="f-visual"', '<button type="submit" form="f-visual" disabled');
+      assert.equal(body.match(/form="f-visual" disabled/g)?.length, 2, "帯の 2 つのボタンを無効にして返す");
+      await route.fulfill({ response, body });
     }, { times: 1 });
     await page.goto(`${base}/runs/${A_RUN}/results/${idOf(CHANGED_URL)}`);
     await page.locator(".views-switch label", { hasText: "スライダー" }).waitFor();
@@ -1057,6 +1084,10 @@ emulatorTest("スライダーは、つまみの幅を画像の枠にそろえ、
     await pc.locator(".slider-top").evaluate((i) => (i as HTMLImageElement).decode());
     const [narrowFrame, narrowRange] = [await rect(pc, ".slider-frame"), await rect(pc, '.slider-head input[type="range"]')];
     assert.equal(narrowFrame.width, 390);
+    // 画像の領域より狭い画像は、実寸のまま出す（引き伸ばさない）
+    await pickView(pc, "後");
+    await pc.locator(".f-after img").evaluate((i) => (i as HTMLImageElement).decode());
+    assert.equal((await rect(pc, ".f-after img")).width, 390);
     assert.ok(Math.abs(narrowRange.width - 390) < 1, `つまみの幅 ${narrowRange.width}`);
   });
 });

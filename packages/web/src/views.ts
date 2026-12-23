@@ -620,7 +620,7 @@ function issueLine(i: ResultView["healthIssues"][number]): Html {
 const imageUrl = (img: ImageRef | undefined): string | undefined => (img === undefined ? undefined : fileUrl(img.bucket, img.path));
 
 function figure(cls: string, label: string, url: string | undefined): Html | string {
-  return url === undefined ? "" : html`<figure class="${cls}"><figcaption>${label}</figcaption><img src="${url}" alt="${label}" loading="lazy"></figure>`;
+  return url === undefined ? "" : html`<figure class="${cls}"><figcaption>${label}</figcaption><img src="${url}" alt="${label}"></figure>`;
 }
 
 const hasErrors = (r: ResultView): boolean =>
@@ -695,7 +695,7 @@ ${options.map((o) => html`<label${o.js ? html` data-js hidden` : ""}><input type
   const stage = noImages ?? html`${shown.map((v) => figure(`f-${v.key}`, v.label, v.url))}
 ${both
   ? html`<div class="f-slider" data-slider><div class="slider-head"><p class="slider-ends">境目より左が「前」、右が「後」</p><input type="range" min="0" max="100" value="50" aria-label="「前」と「後」の境目"></div>
-<div class="slider-frame"><img src="${after}" alt="後" loading="lazy"><img class="slider-top" src="${before}" alt="前" loading="lazy"></div></div>`
+<div class="slider-frame"><img src="${after}" alt="後"><img class="slider-top" src="${before}" alt="前"></div></div>`
   : ""}`;
   const imageNotes = noImages !== undefined ? "" : html`${input.beforeExpired === true ? html`<p class="note">「前」の画像は保存期間が過ぎています</p>` : ""}
 <p class="note">画像の保存期限：${when(expiresAt)}</p>`;
@@ -750,8 +750,9 @@ ${formOf(scope)}</section>`;
     const rows = rowsOf(scope);
     return rows.length === 0 ? [] : [html`<h3>${SCOPE_HEADING[scope]}の履歴</h3><ul class="decisions">${rows.map((a) => decisionLine(a, r.status))}</ul>`];
   });
-  // 閉じた記憶を当ててよいのは、横の欄を閉じても判断に要るものが隠れない結果だけ（帯のボタンで足り、基準の画像についての文も「前」の期限切れの文も無い）
-  const restorable = visualForm && scopes.length === 1 && (newestVisual === undefined || effectText(newestVisual, r.status) === "") && input.beforeExpired !== true;
+  // 閉じた記憶を当ててよいのは、横の欄を閉じても判断に要るものが隠れない結果だけ（帯のボタンで足り、基準の画像についての文も「前」の期限切れの文も無い）。
+  // 種類を読めない判断は帯に印が出ないので、閉じると判断があったことが見えなくなる
+  const restorable = visualForm && scopes.length === 1 && (newestVisual === undefined || (newestVisual.decision !== undefined && effectText(newestVisual, r.status) === "")) && input.beforeExpired !== true;
 
   return layout(`${STATUS_TEXT[r.status]} | ${readableUrl(r.url)}`, html`<div class="review">
 <div class="bar">

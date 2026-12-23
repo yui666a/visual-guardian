@@ -6,6 +6,9 @@ import { BATCH_MAX } from "@vg/shared/approvals";
  */
 const APP_MEDIA = "(min-width: 1024px) and (min-height: 500px)";
 
+/** 比較の画面の「並べる」を左右に並べる（これより狭ければ縦に並べる）画面の幅。CSS と、最初に「並べる」を選ぶ app.js の両方で使う */
+const SIDE_MEDIA = "(min-width: 768px)";
+
 /** `/static/app.css`。Dockerfile は src だけを写すので、別のファイルにせず定数で持つ */
 export const APP_CSS = `
 :root { color-scheme: light; font-family: system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; line-height: 1.6; }
@@ -40,7 +43,9 @@ ul.results li, ul.decisions li { margin-bottom: 0.5rem; }
 .pager a, .pager-end { display: inline-flex; align-items: center; min-height: 44px; }
 .pager-end { color: #59636e; }
 .pager [data-nav-status] { flex-basis: 100%; margin: 0; }
-.bar { border-bottom: 1px solid #d0d7de; padding-bottom: 0.5rem; }
+body:has(.review) main { max-width: none; padding: 0; }
+.bar { border-bottom: 1px solid #d0d7de; padding: 0.25rem 1rem 0.5rem; }
+.review > [data-notice] { margin: 0.5rem 1rem; }
 .bar-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 1rem; }
 .bar p { margin: 0; }
 .bar h1 { display: inline; margin: 0 0.5rem 0 0; font-size: 1.2rem; }
@@ -55,6 +60,7 @@ ul.results li, ul.decisions li { margin-bottom: 0.5rem; }
 .stage figure { margin: 0; }
 .stage img { display: block; max-width: 100%; height: auto; }
 .stage figcaption, .slider-head { position: sticky; top: 0; background: #fff; }
+.stage figcaption, .slider-ends { padding: 0 0.5rem; }
 .f-slider { display: none; max-width: 100%; }
 .slider-head { z-index: 1; width: 0; min-width: 100%; }
 .slider-head input { display: block; width: 100%; margin: 0; }
@@ -62,7 +68,7 @@ ul.results li, ul.decisions li { margin-bottom: 0.5rem; }
 .slider-frame { display: inline-grid; max-width: 100%; vertical-align: top; }
 .slider-frame img { grid-area: 1 / 1; }
 .slider-frame .slider-top { width: 0; min-width: 100%; }
-.side { margin-top: 1rem; border-top: 1px solid #d0d7de; }
+.side { margin-top: 1rem; padding: 0 1rem 1rem; border-top: 1px solid #d0d7de; }
 .side > summary { min-height: 44px; box-sizing: border-box; padding: 0.6rem 0; cursor: pointer; }
 .side h2 { margin-top: 1rem; }
 @supports selector(:has(*)) {
@@ -75,16 +81,16 @@ ul.results li, ul.decisions li { margin-bottom: 0.5rem; }
   .review:has([value="slider"]:checked) .f-slider { display: inline-block; }
   .views-switch label:has(:checked) { background: #0969da; border-color: #0969da; color: #fff; }
   .views-switch label:has(:focus-visible) { outline: 2px solid #0969da; outline-offset: 2px; }
-  @media (min-width: 768px) {
+  @media ${SIDE_MEDIA} {
     .review:has([value="side"]:checked) .stage { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 0.5rem; }
   }
 }
 @media ${APP_MEDIA} {
   body:has(.review) { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
   body:has(.review) > header { padding: 0.25rem 1rem; }
-  body:has(.review) main { flex: 1; min-height: 0; max-width: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+  body:has(.review) main { flex: 1; min-height: 0; margin: 0; display: flex; flex-direction: column; }
   .review { flex: 1; min-height: 0; display: grid; grid-template-rows: auto auto minmax(20rem, 1fr); grid-template-columns: minmax(0, 1fr) auto; }
-  .bar { grid-row: 1; grid-column: 1 / -1; padding: 0.25rem 1rem; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0 1rem; align-items: center; }
+  .bar { grid-row: 1; grid-column: 1 / -1; padding-bottom: 0.25rem; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0 1rem; align-items: center; }
   .bar-row { display: contents; }
   .pager { grid-row: 1; grid-column: 1 / 3; }
   .bar-decide { grid-row: 1; grid-column: 3; display: flex; flex-direction: column; align-items: flex-end; }
@@ -95,8 +101,9 @@ ul.results li, ul.decisions li { margin-bottom: 0.5rem; }
   .bar-url:has(a) { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
   .bar-url a:focus-visible { outline-offset: -2px; }
   .views-switch { grid-row: 2; grid-column: 3; justify-self: end; flex-wrap: nowrap; }
-  .review > [data-notice] { grid-row: 2; grid-column: 1 / -1; margin: 0.25rem 1rem; }
+  .review > [data-notice] { grid-row: 2; grid-column: 1 / -1; }
   .stage { grid-row: 3; grid-column: 1; min-height: 0; overflow: auto; margin: 0; padding: 0 0.5rem; }
+  .stage figcaption, .slider-ends { padding: 0; }
   .side { grid-row: 3; grid-column: 2; min-height: 0; overflow: auto; box-sizing: border-box; width: 22rem; margin: 0; padding: 0 1rem 1rem; border-top: 0; border-left: 1px solid #d0d7de; }
   .side:not([open]) { width: 3rem; padding: 0; }
   .side:not([open]) > summary { writing-mode: vertical-rl; width: 3rem; padding: 0.75rem 0; }
@@ -107,7 +114,7 @@ ul.results li, ul.decisions li { margin-bottom: 0.5rem; }
 /**
  * `/static/app.js`。スライダー、一括承認、判断のフォームの二度押しの防止と書きかけの保存、比較の画面の前後の結果への移動・画像の表示の切り替え・横の欄の開閉の記憶。
  * DOM には textContent と createElement だけで書く（撮影から来た URL を HTML として解釈させないため）。
- * JS の中でテンプレートリテラルを使わないのは、この TS のテンプレートの中に置くため（差し込むのは 1 回に送る件数の上限だけ）
+ * JS の中でテンプレートリテラルを使わないのは、この TS のテンプレートの中に置くため（差し込むのは 1 回に送る件数の上限と、「並べる」を左右に並べる画面の幅だけ）
  */
 export const APP_JS = `
 for (const slider of document.querySelectorAll("[data-slider]")) {
@@ -234,7 +241,7 @@ if (viewSwitch !== null) {
     return radio !== undefined;
   };
   // ここで選んだ表示を覚えないのは、利用者が選んでいない既定で、次の結果の既定（幅で変わる）を上書きしないため
-  if (!pick(store.get(VIEW) ?? "") && matchMedia("(min-width: 768px)").matches) pick("side");
+  if (!pick(store.get(VIEW) ?? "") && matchMedia("${SIDE_MEDIA}").matches) pick("side");
   // マウスやタッチで選んだ後にフォーカスをラジオに残すと、次の ← → が前後の結果への移動でなく表示の切り替えになる。
   // click の detail で見分けないのは、label 経由の click の detail がブラウザごとに確かでないため
   let byPointer = false;
