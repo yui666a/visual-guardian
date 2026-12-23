@@ -15,7 +15,7 @@ const LOCAL = join(root, "packages/web/local/main.ts");
 const PROD = join(root, "packages/web/src/app.ts");
 const AUDIENCE = "/projects/123/locations/asia-northeast1/services/vg-web";
 /** 届かないエミュレーター。ここで見るのは Firestore を読む前に決まる応答だけ */
-const env = { ...process.env, PORT: "0", VG_PLATFORM: "local", VG_LOCAL_DIR: join(tmpdir(), "vg-local-entry"), FIRESTORE_EMULATOR_HOST: "127.0.0.1:1", VG_IAP_AUDIENCE: AUDIENCE, VG_IAP_PUBLIC_KEYS: undefined, K_SERVICE: undefined };
+const env = { ...process.env, PORT: "0", VG_PLATFORM: "local", VG_LOCAL_DIR: join(tmpdir(), "vg-local-entry"), FIRESTORE_EMULATOR_HOST: "127.0.0.1:1", VG_IAP_AUDIENCE: AUDIENCE, VG_IAP_PUBLIC_KEYS: undefined, K_SERVICE: undefined, VG_LOCAL_BIND: undefined };
 
 async function start(t: TestContext, entry: string, over: Readonly<Record<string, string>> = {}): Promise<number> {
   const child = spawn(process.execPath, [entry], { env: { ...env, ...over }, stdio: ["ignore", "pipe", "inherit"] });
@@ -97,11 +97,52 @@ test("本番の入口は、VG_PLATFORM=local でも IAP の JWT と https の Or
   assert.equal(await post(port, `http://127.0.0.1:${port}`, jwt), 403);
 });
 
+describe("手元用の入口の待ち受け（VG_LOCAL_BIND）", () => {
+  test("127.0.0.1 と 0.0.0.0 のほかの値なら、待ち受けずに理由を出して 1 で終わる", () => {
+    for (const bind of ["", "localhost", "::", "0.0.0.0 ", "192.168.0.1"]) {
+      const r = spawnSync(process.execPath, [LOCAL], { encoding: "utf8", timeout: 10_000, env: { ...env, VG_LOCAL_BIND: bind } });
+      assert.match(r.stderr, /^VG_LOCAL_BIND/, JSON.stringify(bind));
+      assert.equal(r.status, 1, JSON.stringify(bind));
+      assert.doesNotMatch(r.stdout, /listening/);
+    }
+  });
+
+  /** 待ち受けを始めるまでに標準エラーに出たもの。警告は待ち受けの前に出る */
+  const stderrUntilListening = async (bind: string | undefined): Promise<string> => {
+    const child = spawn(process.execPath, [LOCAL], { env: { ...env, VG_LOCAL_BIND: bind }, stdio: ["ignore", "pipe", "pipe"] });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => (stderr += String(chunk)));
+    try {
+      const [line] = await Promise.race([once(child.stdout, "data"), once(child, "exit").then(() => assert.fail(`待ち受ける前に終わった: ${stderr}`))]);
+      assert.match(String(line), /listening on \d+/);
+      return stderr;
+    } finally {
+      child.kill();
+    }
+  };
+
+  test("無いか 127.0.0.1 なら、警告を出さない", async () => {
+    for (const bind of [undefined, "127.0.0.1"]) assert.equal(await stderrUntilListening(bind), "", String(bind));
+  });
+
+  test("0.0.0.0 なら、ログインの無い画面を全てのアドレスで待ち受けていることを警告する", async () => {
+    assert.match(await stderrUntilListening("0.0.0.0"), /ログインの無い画面を、全てのアドレスで待ち受けています.*127\.0\.0\.1 にだけ公開/s);
+  });
+});
+
 const outside = Object.values(networkInterfaces()).flat().find((a) => a?.family === "IPv4" && !a.internal)?.address;
 test("端末の外からは、本番の入口には届き、手元用の入口には届かない", { skip: outside === undefined && process.env["CI"] === undefined ? "ループバックでない IPv4 が無い" : false }, async (t) => {
   assert.ok(outside, "ループバックでない IPv4 が無い");
   assert.equal(await send({ port: await start(t, PROD), address: outside }), 401);
   await assert.rejects(send({ port: await start(t, LOCAL), address: outside }), { code: "ECONNREFUSED" });
+});
+
+test("VG_LOCAL_BIND=0.0.0.0 では端末の外からも届くが、Host が localhost か 127.0.0.1 でなければ 403 のまま", { skip: outside === undefined && process.env["CI"] === undefined ? "ループバックでない IPv4 が無い" : false }, async (t) => {
+  assert.ok(outside, "ループバックでない IPv4 が無い");
+  const port = await start(t, LOCAL, { VG_LOCAL_BIND: "0.0.0.0" });
+  assert.equal(await send({ port, address: outside, host: `${outside}:${port}` }), 403);
+  assert.equal(await send({ port, address: outside, host: `localhost:${port}` }), 200);
+  assert.equal(await send({ port }), 200);
 });
 
 describe("手元用の入口は本番のイメージに入らない", () => {
