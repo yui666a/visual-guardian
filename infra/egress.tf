@@ -73,9 +73,15 @@ resource "google_compute_router_nat" "egress" {
   nat_ip_allocate_option             = "MANUAL_ONLY"
   nat_ips                            = [google_compute_address.egress[0].self_link]
   source_subnetwork_ip_ranges_to_nat = "LIST_OF_SUBNETWORKS"
-  # 既定の 64 にしないのは、撮影ジョブが同じサイトへ短い間隔で開き直す接続が、閉じた後もしばらくポートをふさぐため。
-  # 1 つの IP の 64,512 ポートで 63 インスタンスまで割り当てられ、/26 のアドレスを使い切っても足りる
-  min_ports_per_vm = 1024
+  # 固定の割り当て（既定の 64、または固定の 1024）にしないのは、Connection: close を返して接続を使い回さないサイトを撮ると、
+  # 同じ宛先への新しい接続が短時間に大量に張られ、閉じた後も TIME_WAIT のあいだポートをふさぐため、割り当てを超えた接続を NAT が落とすから。
+  # 動的な割り当ては endpoint independent mapping と併用できないので、false にする
+  enable_dynamic_port_allocation      = true
+  enable_endpoint_independent_mapping = false
+  # 最小は、動的に増える前の割り当て。1 つの IP の 64,512 ポートで 63 インスタンスまで割り当てられ、/26 のアドレスを使い切っても足りる
+  min_ports_per_vm          = 1024
+  max_ports_per_vm          = 65536
+  tcp_time_wait_timeout_sec = 30
 
   subnetwork {
     name                    = google_compute_subnetwork.egress[0].id
