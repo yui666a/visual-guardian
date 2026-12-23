@@ -168,3 +168,7 @@ test("Firestore・Cloud Storage・Workflows のライブラリを使ってクラ
   const makers = sources.filter((f) => /new (Firestore|Storage|ExecutionsClient)\(/.test(read(f)) || /from "@google-cloud\/(storage|workflows)"/.test(read(f)));
   assert.deepEqual(makers, ["packages/shared/src/platform.ts"]);
 });
+
+test("vg-ops と取り込みの入口は、Firestore を store.ts の関数越しに読み書きする", () => {
+  for (const f of ["main", "ingest"]) assert.doesNotMatch(read(`packages/capture/src/${f}.ts`), /\.(collection|doc)\(/, f);
+});

@@ -4,10 +4,10 @@ import { compare, encodePng, type Image, type Region } from "@vg/shared/diff";
 import type { Manifest, ManifestPage } from "@vg/shared/manifest";
 import { pageKey } from "@vg/shared/models";
 import {
-  capRegions, missingFromBaselines, missingFromBefore, notifyCrop, parseBaselineId, planPage, pngSize, shardCounts, shouldCompareCarry, shrunk,
+  capRegions, missingFromBaselines, missingFromBefore, notifyCrop, planPage, pngSize, shardCounts, shouldCompareCarry, shrunk,
   toResultLists, UNREADABLE_VERSION, verifiedVersion,
-  type BaselineEntry, type BeforeResult, type VisualDecision,
 } from "../src/ingest.ts";
+import { parseBaselineId, type BaselineEntry, type BeforeResult, type VisualDecision } from "@vg/shared/store";
 
 const BASE = "https://www.example.com";
 const url = (path: string) => `${BASE}${path}`;

@@ -8,8 +8,8 @@ import { compare, decodePng, type Image, type Region } from "@vg/shared/diff";
 import { fitsImageLimits, IMAGE_MAX_BYTES } from "@vg/shared/manifest";
 import { baselineObjectPath, shardId, type RunKind } from "@vg/shared/models";
 import { bucketName, gcpPlatform } from "@vg/shared/platform";
-import { countable, runDocSchema, shardDocSchema } from "@vg/shared/store";
-import { decodable, parseBaselineId } from "./ingest.ts";
+import { countable, parseBaselineId, runDocSchema, shardDocSchema } from "@vg/shared/store";
+import { decodable } from "./ingest.ts";
 
 // ---- 引数 ----
 
