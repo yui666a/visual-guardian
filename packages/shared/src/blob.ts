@@ -3,12 +3,13 @@ import type { Readable } from "node:stream";
 /** 作ったものを見分ける値。形は実装が決めるので、使う側は中身を見ずに read へ渡すか保存するだけにする */
 export type BlobVersion = string;
 
+/** too_large には、展開すると大きさが分からない Content-Encoding 付きのものも含む */
 export type BlobRead = Readonly<{ kind: "found"; bytes: Buffer } | { kind: "not_found" } | { kind: "too_large" }>;
 export type BlobCreate = Readonly<{ kind: "created"; version: BlobVersion } | { kind: "exists"; version: BlobVersion; bytes: Buffer }>;
 /** createdAt は写しを作った時刻（写し元の時刻ではない）。承認が、ほかの実行の孤児かを古さで見分けるのに使う */
 export type BlobCopy = Readonly<{ kind: "created"; version: BlobVersion; createdAt: Date } | { kind: "exists"; createdAt?: Date } | { kind: "source_missing" }>;
 
-/** 消す操作と一覧を持たないのは、どの処理も使わず、作ったファイルを消さないことを型で保つため */
+/** 消す操作と一覧を持たないのは、今はどの処理も使わないため */
 export type BlobStore = Readonly<{
   /** version を渡すと、その版だけを読む（今の版が違えば not_found） */
   read(path: string, maxBytes: number, version?: BlobVersion): Promise<BlobRead>;
@@ -31,6 +32,7 @@ export type BlobStores = Readonly<Record<BlobPurpose, BlobStore>> & Readonly<{ /
 /** 無いことや大きすぎることを、続けられない誤りとして扱う読み取り */
 export async function readRequired(store: Pick<BlobStore, "read">, path: string, maxBytes: number, version?: BlobVersion): Promise<Buffer> {
   const got = await store.read(path, maxBytes, version);
-  if (got.kind !== "found") throw new Error(`${path} を読めません（${got.kind}）`);
+  if (got.kind === "too_large") throw new Error(`${path} を読めません（${maxBytes} バイトを超えているか、Content-Encoding が付いています）`);
+  if (got.kind === "not_found") throw new Error(`${path} がありません`);
   return got.bytes;
 }
