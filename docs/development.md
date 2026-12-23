@@ -78,7 +78,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `capture/src/poc/cli.ts` | コマンドの入口（`run`・`adopt`・`config check`・`config build`・`rediff`） | ファイルを読み書きする、ブラウザ、通信する、Firestore と GCS を読む、標準出力・標準エラー |
 | `stub/stub.js` | 最初の構築で Cloud Run の Job と service を作るためのスタブ（イメージだけで使う） | 通信を受ける、標準出力 |
 | `web/src/app.ts` | 本番の画面の入口と、手元用の入口も使う組み立て（利用者を確かめた後に、トップ・チェック結果・比較・本番デプロイの判定の画面と画像の中継を返す。状態を変える要求の `Origin` の検査と、判断の記録・一括承認・「本番に出した」の受け口。`--self-check`） | 通信を受ける、Firestore、ストレージ（`blob.ts` の口）、通知先、標準出力 |
-| `web/local/main.ts` | 手元用の画面の入口。ログインが無く、固定の利用者と http で動く。本番のイメージに入れないよう `src/` の外に置き、`src/` からは import しない | `web/src/app.ts` と同じ |
+| `web/local/main.ts` | 手元用の画面の入口。ログインが無く、固定の利用者と http で動く。本番のイメージに入れないよう `src/` の外に置き、`src/` からは import しない | `web/src/app.ts` と同じ（通知先を除く） |
 | `web/src/iap.ts` | 利用者を確かめる口の型と、IAP の JWT の検証、公開鍵の取得・キャッシュ | 通信する |
 | `web/src/data.ts` | 画面が読む Firestore・GCS・サイト設定の口と、読む欄のスキーマ | Firestore、ストレージ（`blob.ts` の口） |
 | `web/src/views.ts` | 画面の HTML と文言（`hono/html`。エスケープを外す書き方は使わない） | 無し |

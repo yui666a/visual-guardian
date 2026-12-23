@@ -77,7 +77,7 @@ describe("手元用の入口", () => {
   test("Host が localhost か 127.0.0.1 の要求だけを受け、ほかは 403 にする", async (t) => {
     const port = await start(t, LOCAL);
     for (const host of [`localhost:${port}`, `127.0.0.1:${port}`, "localhost"]) assert.equal(await send({ port, host }), 200, host);
-    for (const host of ["evil.example", `evil.example:${port}`, `localhost.evil.example:${port}`, `[::1]:${port}`]) assert.equal(await send({ port, host }), 403, host);
+    for (const host of ["evil.example", `evil.example:${port}`, `evil-localhost:${port}`, `localhost.evil.example:${port}`, `[::1]:${port}`]) assert.equal(await send({ port, host }), 403, host);
     assert.equal(await post(port, `http://evil.example:${port}`, {}, `evil.example:${port}`), 403);
   });
 

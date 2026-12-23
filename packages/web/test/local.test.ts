@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -58,6 +58,8 @@ test("手元のフォルダとエミュレーターだけで、準備・撮影�
   assert.deepEqual((await db.collection("runSummaries").doc(runId).get()).get("needsDecision.visual"), [resultId]);
   const web = spawn(process.execPath, [app], { env: { ...env, PORT: "0" }, stdio: ["ignore", "pipe", "inherit"] });
   t.after(() => web.kill());
+  let output = "";
+  web.stdout.on("data", (chunk) => (output += String(chunk)));
   const [line] = await once(web.stdout, "data");
   const port = /listening on (\d+)/.exec(String(line))?.[1];
   assert.ok(port, String(line));
@@ -81,4 +83,16 @@ test("手元のフォルダとエミュレーターだけで、準備・撮影�
   assert.deepEqual(Buffer.from(await image.arrayBuffer()), Buffer.from(await (await get(`/files/artifacts/${shot}`)).arrayBuffer()));
   assert.equal((await get(`/files/baselines/${object.replace("v1", "v9")}`)).status, 404);
   assert.equal((await get(`/runs/${runId}`)).status, 200);
+
+  // 画面からの投稿も、本物の通知先でなくログに出る
+  const recorded: Response = await fetch(`http://127.0.0.1:${port}/sites/${siteId}/deployments`, {
+    method: "POST",
+    redirect: "manual",
+    headers: { origin: `http://127.0.0.1:${port}` },
+    body: new URLSearchParams({ key: `ui-${randomUUID()}`, sha: "a".repeat(40), expectedDeploymentId: "" }),
+  });
+  assert.match(recorded.headers.get("location") ?? "", /done=recorded_initial$/);
+  // 応答とログは別の経路で届くので、応答の後にログが遅れて着くことがある
+  while (!/"event":"notify_local"/.test(output)) await once(web.stdout, "data", { signal: AbortSignal.timeout(10_000) });
+  assert.match(output, /"post":"deploy_recorded".*"to":"dev@example\.com".*"event":"notify_local"/);
 });
