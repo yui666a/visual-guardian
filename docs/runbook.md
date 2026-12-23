@@ -398,7 +398,7 @@ webhook の URL は、それだけで投稿できる認証情報です。トー�
    read -rs U && printf '%s' "$U" | gcloud secrets versions add notify-webhook-url --data-file=- --project=vg-example-123456; unset U
    ```
 
-5. 版が有効（`ENABLED`）なことを確かめます。
+5. 版が有効（`ENABLED`）なことを確かめます（最初の構築の段 B では、作業する人の権限で読めるので `--impersonate-service-account` を外します）。
 
    ```sh
    gcloud secrets versions describe <版の番号> --secret=notify-webhook-url --project=vg-example-123456 --format='value(state)' \
