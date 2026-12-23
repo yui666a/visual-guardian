@@ -1005,7 +1005,8 @@ export type ShardSnapshot = Readonly<Record<string, ShardDoc | undefined>>;
 export const countable = (s: ShardDoc | undefined): boolean => s?.status === "ok" && s.ingest === "ok";
 const NOT_SHARD_FAILURES: ReadonlySet<ShardStatus | undefined> = new Set(["busy", "lock_check_failed", "sitemap_failed", "version_changed"]);
 
-export type RunSummaryDoc = Omit<RunSummary, "notifiedAt" | "notifyAttempts" | "notifyFailed">;
+// imagesExpireAt を models の時刻の形のままにしないのは、書き込む値なので、Firestore の Timestamp でないものを map として書く誤りを型検査で止めるため
+export type RunSummaryDoc = Omit<RunSummary, "imagesExpireAt" | "notifiedAt" | "notifyAttempts" | "notifyFailed"> & Readonly<{ imagesExpireAt: Readonly<Record<string, Timestamp>> }>;
 
 export function summarize(run: RunDoc, shards: ShardSnapshot, results: readonly ResultCount[], now: Date): RunSummaryDoc {
   const zero: Record<keyof ResultCounts, number> = { captured: 0, unchanged: 0, changed: 0, new: 0, missing: 0, unconfirmed: 0, carried: 0, attention: 0 };
