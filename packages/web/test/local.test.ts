@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,24 +9,12 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { localPlatform } from "@vg/shared/platform";
 import { startFixture } from "../../capture/test/fixture/server.ts";
-import { IAP_ISSUER, IAP_JWT_HEADER } from "../src/iap.ts";
+import { IAP_JWT_HEADER } from "../src/iap.ts";
 
 const pathOf = (url: string) => fileURLToPath(new URL(url, import.meta.url));
 const job = pathOf("../../capture/src/main.ts");
-const app = pathOf("../src/app.ts");
-const AUDIENCE = "/projects/123/locations/asia-northeast1/services/vg-web";
+const app = pathOf("../local/main.ts");
 const skip = process.env["FIRESTORE_EMULATOR_HOST"] === undefined && process.env["CI"] === undefined ? "FIRESTORE_EMULATOR_HOST が無い（packages/shared/scripts/firestore-emulator.sh で流す）" : false;
-
-function iapToken(): Readonly<{ token: string; keys: string }> {
-  const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
-  const b64 = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");
-  const iat = Math.floor(Date.now() / 1000);
-  const input = `${b64({ alg: "ES256", kid: "k1" })}.${b64({ iss: IAP_ISSUER, aud: AUDIENCE, iat, exp: iat + 600, sub: "accounts.google.com:1", email: "dev@example.com" })}`;
-  return {
-    token: `${input}.${sign("sha256", Buffer.from(input), { key: privateKey, dsaEncoding: "ieee-p1363" }).toString("base64url")}`,
-    keys: JSON.stringify({ k1: publicKey.export({ type: "spki", format: "pem" }).toString() }),
-  };
-}
 
 test("手元のフォルダとエミュレーターだけで、準備・撮影・取り込み・集計・承認を通し、承認した基準画像を vg-web が返す", { skip, timeout: 120_000 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "vg-local-e2e-"));
@@ -68,20 +56,22 @@ test("手元のフォルダとエミュレーターだけで、準備・撮影�
   assert.deepEqual(results.docs.map((d) => d.get("status")), ["new"]);
   const resultId = results.docs[0]?.id ?? "";
   assert.deepEqual((await db.collection("runSummaries").doc(runId).get()).get("needsDecision.visual"), [resultId]);
-  const { token, keys } = iapToken();
-  const web = spawn(process.execPath, [app], { env: { ...env, PORT: "0", VG_IAP_AUDIENCE: AUDIENCE, VG_IAP_PUBLIC_KEYS: keys, K_SERVICE: undefined }, stdio: ["ignore", "pipe", "inherit"] });
+  const web = spawn(process.execPath, [app], { env: { ...env, PORT: "0" }, stdio: ["ignore", "pipe", "inherit"] });
   t.after(() => web.kill());
   const [line] = await once(web.stdout, "data");
   const port = /listening on (\d+)/.exec(String(line))?.[1];
   assert.ok(port, String(line));
-  const get = (path: string): Promise<Response> => fetch(`http://127.0.0.1:${port}${path}`, { headers: { [IAP_JWT_HEADER]: token } });
+  const get = (path: string): Promise<Response> => fetch(`http://127.0.0.1:${port}${path}`);
   const approved: Response = await fetch(`http://127.0.0.1:${port}/runs/${runId}/decisions/batch`, {
     method: "POST",
-    headers: { [IAP_JWT_HEADER]: token, "content-type": "application/json", origin: `https://127.0.0.1:${port}` },
+    // IAP のヘッダーを付けても、利用者は変わらない
+    headers: { [IAP_JWT_HEADER]: "x", "content-type": "application/json", origin: `http://127.0.0.1:${port}` },
     body: JSON.stringify({ items: [{ resultId, expectedLatest: null }] }),
   });
   assert.equal(approved.status, 200);
   assert.equal((await approved.json() as { recorded: number }).recorded, 1);
+  const approvals = await db.collection("approvals").where("runId", "==", runId).get();
+  assert.deepEqual(approvals.docs.map((d) => [d.get("userSub"), d.get("userEmail")]), [["local:dev@example.com", "dev@example.com"]]);
   const baseline = await db.collection("baselines").doc(resultId).get();
   assert.equal(baseline.get("version"), 1);
   const object = String(baseline.get("object"));
