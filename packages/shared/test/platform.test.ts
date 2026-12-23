@@ -163,8 +163,8 @@ describe("vg-run の起動", () => {
 });
 
 test("Firestore・Cloud Storage・Workflows のライブラリを使ってクライアントを作るのは platform.ts だけ", () => {
-  const sources = ["shared", "capture", "web"].flatMap((pkg) =>
-    readdirSync(join(root, "packages", pkg, "src"), { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".ts")).map((f) => `packages/${pkg}/src/${f}`));
+  const sources = ["shared/src", "capture/src", "web/src", "web/local"].flatMap((dir) =>
+    readdirSync(join(root, "packages", dir), { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".ts")).map((f) => `packages/${dir}/${f}`));
   const makers = sources.filter((f) => /new (Firestore|Storage|ExecutionsClient)\(/.test(read(f)) || /from "@google-cloud\/(storage|workflows)"/.test(read(f)));
   assert.deepEqual(makers, ["packages/shared/src/platform.ts"]);
 });

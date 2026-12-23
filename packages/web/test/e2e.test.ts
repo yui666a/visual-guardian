@@ -12,7 +12,7 @@ import { FakeBucket } from "../../shared/test/gcs-fake.ts";
 import { createApp } from "../src/app.ts";
 import { releasePort } from "../src/deploy.ts";
 import { firestoreData, type Blobs } from "../src/data.ts";
-import { IAP_ISSUER, IAP_JWT_HEADER, keyStoreFromEnv, verifyIap } from "../src/iap.ts";
+import { IAP_ISSUER, IAP_JWT_HEADER, iapVerify, keyStoreFromEnv } from "../src/iap.ts";
 import { resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1 } from "./fixtures.ts";
 
 const AUDIENCE = "/projects/123456/locations/asia-northeast1/services/vg-web";
@@ -108,7 +108,7 @@ async function withWeb(db: Firestore, fn: (base: string, browser: Browser) => Pr
   const app = createApp({
     data: firestoreData(db, async () => [site], () => {}),
     blobs: memoryBlobs(stored),
-    verify: (token) => verifyIap(token, { audience: AUDIENCE, keys: store }),
+    verify: iapVerify({ audience: AUDIENCE, keys: store }),
     // 画像の期限（imagesExpireAt）を固定のデータに合わせる。実際の時刻にすると、期限の日を過ぎたら画像が出なくなる
     now: () => T1.toMillis(),
     warn: () => {},

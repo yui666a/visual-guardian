@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Readable } from "node:stream";
+import type { Firestore } from "@google-cloud/firestore";
 import { serve } from "@hono/node-server";
 import { Result } from "@praha/byethrow";
 import {
@@ -11,7 +12,7 @@ import { normalizeSha } from "@vg/shared/deployments";
 import { deployedSinceBefore } from "@vg/shared/release";
 import { notifierFromEnv } from "@vg/shared/notifier";
 import { baselineObjectPath, deploymentId, type ApprovalScope } from "@vg/shared/models";
-import { loadPlatformConfig, openPlatform } from "@vg/shared/platform";
+import { loadPlatformConfig, openPlatform, type PlatformConfig } from "@vg/shared/platform";
 import { BEFORE_RUN_ID_PATTERN, isEndedState } from "@vg/shared/store";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
@@ -20,7 +21,7 @@ import {
   type BeforeDocsView, type Blobs, type ResultView, type RunPage, type RunView, type SummaryView, type WebData, type Warn,
 } from "./data.ts";
 import { releasePort, returnSha, type ReleasePort } from "./deploy.ts";
-import { AUDIENCE_PATTERN, EMAIL_PATTERN, IAP_JWT_HEADER, keyStoreFromEnv, verifyIap, type IapError, type IapUser } from "./iap.ts";
+import { AUDIENCE_PATTERN, EMAIL_PATTERN, iapVerify, keyStoreFromEnv, type IapUser, type Verify } from "./iap.ts";
 import { KEY_PATTERN, runIdOf, workflowsLauncher, type ExecutionState, type Launcher, type LaunchInput } from "./launch.ts";
 import { RELEASE_AFTERS_READ, releaseCheckable, releaseCheckPage, releaseLaunchInput, type Latest } from "./release-check.ts";
 import { releasePage } from "./release-page.ts";
@@ -31,7 +32,6 @@ import {
   type ImageRef, type LatestDecisions, type NoticeCode, type RejectVersions, type SiteStatus,
 } from "./views.ts";
 
-export type Verify = (token: string | undefined) => Result.ResultAsync<IapUser, IapError>;
 export type Decide = (by: Decider, input: unknown) => Result.ResultAsync<DecisionOutcome, DecisionError>;
 export type DecideBatch = (by: Decider, inputs: readonly unknown[]) => Promise<BatchReport>;
 export type AppDeps = Readonly<{
@@ -273,7 +273,7 @@ export function createApp(deps: AppDeps): Hono<Env> {
   };
 
   app.use("*", async (c, next) => {
-    const verified = await deps.verify(c.req.header(IAP_JWT_HEADER));
+    const verified = await deps.verify(c.req.raw.headers);
     if (Result.isFailure(verified)) {
       if (verified.error.kind === "keys_unavailable") return plain(c, 503, "IAP の公開鍵を取得できません。しばらくしてから開き直してください");
       deps.warn("iap_rejected", { severity: "WARNING", cause: verified.error.cause, path: c.req.path });
@@ -455,7 +455,7 @@ export function createApp(deps: AppDeps): Hono<Env> {
     if (body === undefined) return back("malformed");
     const comment = body["comment"] ?? "";
     const expected = body["expectedLatest"];
-    // 本文の by などを入力に入れないのは、判断した人を本文から決める道を作らないため（判断した人は IAP で検証した利用者）
+    // 本文の by などを入力に入れないのは、判断した人を本文から決める道を作らないため（判断した人は verify が返す利用者。本番では IAP で検証した値、手元では local: の値）
     const input = {
       runId,
       target: scope === "run" ? { scope } : { scope, resultId },
@@ -628,27 +628,21 @@ export const jsonLog: Warn = (event, fields) => {
   process.stdout.write(`${JSON.stringify({ severity, ...rest, event })}\n`);
 };
 
-const fail = (message: string): never => {
+export const fail = (message: string): never => {
   console.error(message);
   process.exit(1);
 };
 
-async function main(): Promise<void> {
-  if (process.argv.includes("--self-check")) {
-    console.log(`ok ${Object.keys(VIEWPORTS).join(",")}`);
-    return;
-  }
+export function portFromEnv(env: Readonly<Record<string, string | undefined>>): number {
   // z.coerce を使わないのは、空の PORT が 0（空いているポート）になり、黙って別のポートで待ち受けるため
-  const port = z.string().regex(/^\d+$/).transform(Number).pipe(z.number().max(65535)).default(8080).safeParse(process.env["PORT"]);
-  if (!port.success) return fail(`PORT は 0〜65535 の整数で指定してください: ${process.env["PORT"]}`);
-  const audience = process.env["VG_IAP_AUDIENCE"] ?? "";
-  if (!AUDIENCE_PATTERN.test(audience)) return fail(`VG_IAP_AUDIENCE は /projects/<番号>/locations/<region>/services/<名前> の形で指定してください: ${audience}`);
-  const keys = keyStoreFromEnv(process.env, jsonLog);
-  if (Result.isFailure(keys)) return fail(keys.error);
-  const config = loadPlatformConfig(process.env);
-  if (Result.isFailure(config)) return fail(config.error);
+  const port = z.string().regex(/^\d+$/).transform(Number).pipe(z.number().max(65535)).default(8080).safeParse(env["PORT"]);
+  return port.success ? port.data : fail(`PORT は 0〜65535 の整数で指定してください: ${env["PORT"]}`);
+}
+
+/** 画面を、利用者の確かめ方と scheme だけを入口に選ばせて組み立てる */
+export async function openApp(config: PlatformConfig, login: Pick<AppDeps, "verify" | "scheme">): Promise<Readonly<{ app: Hono<Env>; db: Firestore }>> {
   // 待ち受けの前にプロジェクトを決めるのは、決まらないまま要求を受けて全てを 500 にしないため
-  const { platform, db } = await openPlatform(config.value)
+  const { platform, db } = await openPlatform(config)
     .then((p) => ({ platform: p, db: p.db() }))
     .catch((e: unknown) => fail(`GCP のプロジェクトか、手元のエミュレーターを決められません: ${e instanceof Error ? e.message : String(e)}`));
   const stores = platform.blobs();
@@ -665,7 +659,6 @@ async function main(): Promise<void> {
   const app = createApp({
     data: firestoreData(db, sites, jsonLog),
     blobs: stores,
-    verify: (token) => verifyIap(token, { audience, keys: keys.value }),
     now: Date.now,
     warn: jsonLog,
     decide: (by, input) => decide(approvals, by, input),
@@ -681,11 +674,32 @@ async function main(): Promise<void> {
     launch: workflowsLauncher(workflow.start),
     executionState: workflow.executionState,
     ...(process.env["VG_CAPTURE_IMAGE_DIGEST"] ? { captureDigest: process.env["VG_CAPTURE_IMAGE_DIGEST"] } : {}),
-    scheme: "https",
+    ...login,
   });
-  const server = serve({ fetch: app.fetch, port: port.data }, (info) => console.log(`listening on ${info.port}`));
+  return { app, db };
+}
+
+/** hostname を省くと全てのアドレスで待ち受ける（Cloud Run は外から届くことを求める） */
+export function listen(fetch: (req: Request) => Response | Promise<Response>, where: Readonly<{ port: number; hostname?: string }>, db: Firestore): void {
+  const server = serve({ fetch, ...where }, (info) => console.log(`listening on ${info.port}`));
   // Firestore を閉じるのは、処理中の要求が終わって待ち受けが閉じた後（途中の読み取りを 500 にしないため）
   process.once("SIGTERM", () => server.close(() => void db.terminate()));
+}
+
+async function main(): Promise<void> {
+  if (process.argv.includes("--self-check")) {
+    console.log(`ok ${Object.keys(VIEWPORTS).join(",")}`);
+    return;
+  }
+  const port = portFromEnv(process.env);
+  const audience = process.env["VG_IAP_AUDIENCE"] ?? "";
+  if (!AUDIENCE_PATTERN.test(audience)) return fail(`VG_IAP_AUDIENCE は /projects/<番号>/locations/<region>/services/<名前> の形で指定してください: ${audience}`);
+  const keys = keyStoreFromEnv(process.env, jsonLog);
+  if (Result.isFailure(keys)) return fail(keys.error);
+  const config = loadPlatformConfig(process.env);
+  if (Result.isFailure(config)) return fail(config.error);
+  const { app, db } = await openApp(config.value, { verify: iapVerify({ audience, keys: keys.value }), scheme: "https" });
+  listen(app.fetch, { port }, db);
 }
 
 if (import.meta.main) await main();

@@ -8,13 +8,13 @@ import { fileURLToPath } from "node:url";
 import { Timestamp } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { decisionInputSchema, type BatchReport, type DecisionError } from "@vg/shared/approvals";
-import { cachedUsers, createApp, jsonLog, type AppDeps, type Decide, type DecideBatch, type Verify } from "../src/app.ts";
+import { cachedUsers, createApp, jsonLog, type AppDeps, type Decide, type DecideBatch } from "../src/app.ts";
 import type { ReleasePort, ReleaseView } from "../src/deploy.ts";
 import {
   approvalViewSchema, resultViewSchema, runViewSchema, shardViewSchema, summaryViewSchema,
   type Blobs, type ResultView, type RunPage, type WebData,
 } from "../src/data.ts";
-import { IAP_ISSUER, IAP_JWT_HEADER } from "../src/iap.ts";
+import { IAP_ISSUER, IAP_JWT_HEADER, type Verify } from "../src/iap.ts";
 import type { ExecutionState, Launcher } from "../src/launch.ts";
 import { configHash, parseSite } from "@vg/shared/config";
 import type { LatestDeployment } from "@vg/shared/release";
@@ -77,6 +77,12 @@ describe("起動", () => {
       assert.match(r.stderr, /^PORT は 0〜65535 の整数で指定してください/, port);
       assert.equal(r.status, 1, port);
     }
+  });
+
+  test("PORT も VG_IAP_AUDIENCE も VG_PLATFORM も誤りなら、PORT の誤りを出す", () => {
+    const r = spawnSync(process.execPath, [app], { encoding: "utf8", env: { ...startEnv, PORT: "abc", VG_IAP_AUDIENCE: "", VG_PLATFORM: "aws" }, timeout: 10_000 });
+    assert.match(r.stderr, /^PORT は/);
+    assert.equal(r.status, 1);
   });
 
   test("VG_IAP_AUDIENCE が無い・形が違うと、待ち受けずに理由を出して 1 で終わる", () => {
@@ -217,10 +223,12 @@ function fakeBlobs(objects: Readonly<Record<string, string>>, failing: ReadonlyS
   return { opened, streams, artifacts: bucket("artifacts"), baselines: bucket("baselines") };
 }
 
-const verify: Verify = async (token) =>
-  token === "ok" ? Result.succeed({ sub: "s", email: "dev@example.com" })
+const verify: Verify = async (headers) => {
+  const token = headers.get(IAP_JWT_HEADER);
+  return token === "ok" ? Result.succeed({ sub: "s", email: "dev@example.com" })
   : token === "nokeys" ? Result.fail({ kind: "keys_unavailable" })
   : Result.fail({ kind: "unauthorized", cause: "shape" });
+};
 
 const baseDocs: Docs = {
   runs: {

@@ -2,6 +2,9 @@ import { Result } from "@praha/byethrow";
 import { OAuth2Client } from "google-auth-library";
 import { z } from "zod";
 
+/** ヘッダーから利用者を確かめる口。どのヘッダーを見るかは実装が決める */
+export type Verify = (headers: Headers) => Result.ResultAsync<IapUser, IapError>;
+
 export const IAP_JWT_HEADER = "x-goog-iap-jwt-assertion";
 export const IAP_ISSUER = "https://cloud.google.com/iap";
 export const IAP_KEYS_URL = "https://www.gstatic.com/iap/verify/public_key";
@@ -185,3 +188,5 @@ export async function verifyIap(
   }
   return Result.succeed({ sub: decoded.payload.sub, email });
 }
+
+export const iapVerify = (opts: Readonly<{ audience: string; keys: KeyStore }>): Verify => (headers) => verifyIap(headers.get(IAP_JWT_HEADER) ?? undefined, opts);
