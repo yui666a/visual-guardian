@@ -299,13 +299,13 @@ async function afterCommit(deps: DeployDeps, c: Committed): Promise<void> {
   } catch (e) {
     safeLog(deps.log, "audit_emit_failed", { severity: "WARNING", deploymentId: c.id, error: messageOf(e) });
   }
-  // Promise.resolve().then で包むのは、同期で投げる notifier でもコミット済みの記録を例外にしないため
+  // Promise.resolve().then で包み、文の組み立てもその中で行うのは、同期で投げる notifier やエスケープでもコミット済みの記録を例外にしないため
   const send = (meta: PostMeta, f: (meta: PostMeta) => Promise<void>) =>
     Promise.resolve(meta).then(f).catch((e: unknown) => safeLog(deps.log, "notify_post_failed", { severity: "ERROR", post: meta.event, deploymentId: c.id, error: messageOf(e) }));
-  const name = deps.notifier.escape(c.site.name);
+  const name = () => deps.notifier.escape(c.site.name);
   const tasks: Promise<void>[] = [
     send({ event: "deploy_recorded", deploymentId: c.id }, (meta) =>
-      deps.notifier.postTo(c.by.email, `${name}の${c.initial ? "導入時の記録を作りました" : "本番デプロイを記録しました"}（${c.sha}）。次のリリース前チェックは『デプロイ前を撮る』から`, meta, c.site.notify),
+      deps.notifier.postTo(c.by.email, `${name()}の${c.initial ? "導入時の記録を作りました" : "本番デプロイを記録しました"}（${c.sha}）。次のリリース前チェックは『デプロイ前を撮る』から`, meta, c.site.notify),
     ),
   ];
   const reason = c.bypassReason;
@@ -329,8 +329,8 @@ async function afterCommit(deps: DeployDeps, c: Committed): Promise<void> {
       lookupBefores(deps, c, at).then((targets) => {
         const text = (runId: string) =>
           c.initial
-            ? `${name}のリリース前チェックの『前』（run: ${runId}）は、導入時の記録の版と違うため使えません。本番の版を含む版で『デプロイ前を撮る』から`
-            : `${name}のリリース前チェックの『前』（run: ${runId}）は使えなくなりました（本番に別の版が出ました）。本番に出た版を含む版に戻してから『デプロイ前を撮る』から`;
+            ? `${name()}のリリース前チェックの『前』（run: ${runId}）は、導入時の記録の版と違うため使えません。本番の版を含む版で『デプロイ前を撮る』から`
+            : `${name()}のリリース前チェックの『前』（run: ${runId}）は使えなくなりました（本番に別の版が出ました）。本番に出た版を含む版に戻してから『デプロイ前を撮る』から`;
         return Promise.allSettled(targets.map((t) => send({ event: "before_invalidated", runId: t.runId, deploymentId: c.id }, (meta) => deps.notifier.postTo(t.triggeredBy, text(t.runId), meta, c.site.notify)))).then(() => {});
       }),
     );

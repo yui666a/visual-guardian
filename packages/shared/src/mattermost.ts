@@ -1,6 +1,6 @@
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
-import type { EnvError, Log, PersonFailure, Transport } from "./notifier.ts";
+import type { EnvError, Log, PersonFailure, PostMeta, Transport } from "./notifier.ts";
 
 /** 設定の値でも、誤記でメンションやコードの書式が効かないよう、全角に置き換える */
 export const plainText = (s: string): string => s.replaceAll("@", "＠").replaceAll("`", "｀").replace(/[\r\n]+/g, " ");
@@ -78,7 +78,7 @@ export function mattermostTransport(env: MattermostEnv, deps: MattermostDeps): T
     if (!parsed.success || parsed.data.file_infos.length !== images.length) return (imageFailed("files_invalid_response", images.length), []);
     return parsed.data.file_infos.map((i) => i.id);
   };
-  const postChannel = async (message: string, images: readonly Uint8Array[]): Promise<void> => {
+  const postChannel = async (message: string, _meta: PostMeta, images: readonly Uint8Array[]): Promise<void> => {
     const fileIds = images.length === 0 ? [] : await upload(images);
     if (fileIds.length > 0) {
       const r = await call("POST", "/posts", { channel_id: env.channelId, message, file_ids: fileIds });

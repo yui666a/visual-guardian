@@ -7,10 +7,6 @@ import {
   UPDATE_BEFORE_PAIRABLE_TEXT, UPDATE_BEFORE_UNUSABLE_TEXT,
 } from "@vg/shared/release";
 
-// クライアントを capture に置かないのは、vg-web も迂回の投稿と記録の後の DM で使うため（計画 2.5）
-export { mattermostTransport, parseMattermostEnv, plainText, type MattermostDeps, type MattermostEnv } from "@vg/shared/mattermost";
-export { notifierFromEnv, notifierOf, recipientOf, type Escape, type Log, type Notifier, type PersonFailure, type PostMeta, type Transport } from "@vg/shared/notifier";
-
 // ---- 投稿の文 ----
 
 // run の configSnapshot は siteSchema の出力だが、スキーマが変わった後の古い run も通知できるよう、使う欄だけを読む

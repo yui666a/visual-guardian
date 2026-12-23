@@ -6,7 +6,8 @@ import { parseSite, type SiteConfig, type SiteInput, type SitesBundle } from "@v
 import type { CaptureBucket, JobsApi, WorkflowExecutionState, WorkflowsApi } from "@vg/shared/store";
 import { emulatorTest } from "../../shared/test/emulator.ts";
 import { jsonLog, loadActiveBundle, onceOnSuccess, runMode, type ModeArgs, type ModeContext } from "../src/main.ts";
-import { notifierFromEnv, plainText, type Notifier, type PostMeta } from "../src/notify.ts";
+import { plainText } from "@vg/shared/mattermost";
+import { notifierFromEnv, type Notifier, type PostMeta } from "@vg/shared/notifier";
 
 // ---- 偽物（承認された共通の部品は emulator.ts だけなので、store-fakes.ts は使わない） ----
 
@@ -110,6 +111,13 @@ const stateOf = async (db: Firestore, runId: string) => (await db.doc(`runs/${ru
 const prepare = (over: Partial<Extract<ModeArgs, { mode: "prepare" }>["req"]> = {}): ModeArgs => ({
   mode: "prepare",
   req: { kind: "daily", runId: "daily-20261207-1", env: "prod", execId: "exec-new", triggeredBy: "ops:dev@example.com", ...over },
+});
+
+emulatorTest("エスケープが例外を投げても、prepare は 0 で終わり、投稿の失敗として記録する", async (db) => {
+  await db.doc("systemLocks/deploy").set({ holder: "deployer@example.com", token: "t", acquiredAt: Timestamp.now() });
+  const w = world(db, { escape: () => { throw new Error("エスケープの失敗"); } });
+  assert.equal(await runMode(w.ctx, prepare()), 0);
+  assert.deepEqual(postFailures(w), [{ post: "rejected", runId: "daily-20261207-1" }]);
 });
 
 // ---- 本人あての投稿に渡す、サイトの通知の設定 ----

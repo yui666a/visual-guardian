@@ -564,6 +564,12 @@ emulatorTest("使えなくなった「前」の人への投稿の失敗のログ
   assert.deepEqual(log?.fields, { severity: "ERROR", post: "before_invalidated", deploymentId: await guardOf(db), error: "Mattermost が 503 を返しました" });
 });
 
+emulatorTest("エスケープが例外を投げても、記録は成功し、投稿の失敗として記録する", async (db) => {
+  const w = world(db, { escape: () => { throw new Error("エスケープの失敗"); } });
+  assert.equal(await record(w, form({ sha: P })), "recorded_initial");
+  assert.deepEqual(w.logs.filter((l) => l.event === "notify_post_failed").map((l) => [l.fields["post"], l.fields["error"]]), [["deploy_recorded", "エスケープの失敗"]]);
+});
+
 emulatorTest("通知の環境変数に不備があっても、記録は成功し、投稿の失敗だけがログに出る", async (db) => {
   const w = world(db, { notifier: notifierFromEnv({}, { log: () => {}, loadUsers: async () => ({}) }) });
   assert.equal(await record(w, form({ sha: P })), "recorded_initial");

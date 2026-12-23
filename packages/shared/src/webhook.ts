@@ -45,7 +45,7 @@ export async function sendWebhook(url: string, body: Readonly<Record<string, unk
 export const webhookTransport = (url: string, deps: WebhookDeps): Transport => ({
   // &lt; に置き換えないのは、受け手が Slack とは限らず、ほかの受け手ではそのまま見えるため。< が無ければ Slack のメンションとリンクの書式は成り立たない
   escape: (s) => plainText(s).replaceAll("<", "＜").replaceAll(">", "＞"),
-  post: async (text, _images, { event, runId, url: link }) => {
+  post: async (text, { event, runId, url: link }) => {
     const sent = await sendWebhook(url, { text, event, runId, url: link }, deps);
     if (Result.isFailure(sent)) throw new Error(`webhook への投稿に失敗しました: ${sent.error}`);
   },

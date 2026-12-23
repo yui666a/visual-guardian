@@ -3,9 +3,11 @@ import { createServer, type IncomingMessage } from "node:http";
 import { test, type TestContext } from "node:test";
 import { Result } from "@praha/byethrow";
 import { RUN_KIND_NAMES } from "@vg/shared/models";
+import { mattermostTransport, parseMattermostEnv, plainText, type MattermostDeps, type MattermostEnv } from "@vg/shared/mattermost";
+import { notifierFromEnv, notifierOf, recipientOf, type PersonFailure, type PostMeta, type Transport } from "@vg/shared/notifier";
 import {
-  checkUnconfirmedMessage, mattermostTransport, notifierFromEnv, notifierOf, overdueMessage, parseMattermostEnv, plainText, recipientOf, rejectedMessage, stoppedMessage, summaryMessage,
-  notifyImages, versionChangedMessage, webOrigin, type ChangeView, type MattermostDeps, type MattermostEnv, type PersonFailure, type PostMeta, type RunView, type ShardView, type SummaryView, type Transport,
+  checkUnconfirmedMessage, overdueMessage, rejectedMessage, stoppedMessage, summaryMessage,
+  notifyImages, versionChangedMessage, webOrigin, type ChangeView, type RunView, type ShardView, type SummaryView,
 } from "../src/notify.ts";
 
 // ---- 偽の Mattermost ----
@@ -190,7 +192,7 @@ const fakeTransport = (failure?: PersonFailure) => {
   const calls: unknown[] = [];
   const transport: Transport = {
     escape: (s) => `<${s}>`,
-    post: async (text, images, meta) => void calls.push({ post: text, images: images.length, meta }),
+    post: async (text, meta, images) => void calls.push({ post: text, images: images.length, meta }),
     postPerson: async (email, text, meta) => (calls.push({ person: email, text, meta }), failure === undefined ? Result.succeed() : Result.fail(failure)),
   };
   return { transport, calls };
@@ -210,6 +212,14 @@ test("本人あてに送れたら通知チャンネルには投稿せず、送�
     assert.deepEqual(f.calls, [person, { post: "宛先: <dev@example.com>\n本文", images: 0, meta }]);
     assert.deepEqual(l.events, [{ event: "dm_unresolved", fields: { severity: "WARNING", reason, to: "dev@example.com" } }]);
   }
+});
+
+test("本人あての配送が約束に反して例外を投げても、dm_unresolved を出して通知チャンネルに送る", async () => {
+  const f = fakeTransport();
+  const l = logged();
+  await notifierOf({ ...f.transport, postPerson: () => Promise.reject(new Error("切断")) }, l.log).postTo("dev@example.com", "本文", META, true);
+  assert.deepEqual(f.calls, [{ post: "宛先: <dev@example.com>\n本文", images: 0, meta: META }]);
+  assert.equal(l.events[0]?.fields["reason"], "dm_failed");
 });
 
 test("設定から来た断片だけに配送のエスケープを当て、固定の文言と改行には当てない", () => {

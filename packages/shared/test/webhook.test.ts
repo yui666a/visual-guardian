@@ -27,7 +27,7 @@ const META: PostMeta = { event: "summary", runId: "daily-20261207-1", deployment
 describe("webhook の配送", () => {
   test("text・event・runId・url を JSON で POST し、画像と deploymentId は送らない", async (t) => {
     const r = await receiver(t, (res) => res.end("ok"));
-    await webhookTransport(r.url, {}).post("本文", [new Uint8Array([1])], META);
+    await webhookTransport(r.url, {}).post("本文", META, [new Uint8Array([1])]);
     assert.deepEqual(r.received.map(({ body, ...rest }) => ({ ...rest, body: JSON.parse(body) })), [{
       method: "POST", url: "/hooks/secret", type: "application/json",
       body: { text: "本文", event: "summary", runId: "daily-20261207-1", url: "https://vg.example.com/runs/daily-20261207-1" },
@@ -36,14 +36,14 @@ describe("webhook の配送", () => {
 
   test("runId と url が無い投稿では、その欄を出さない", async (t) => {
     const r = await receiver(t, (res) => res.end("ok"));
-    await webhookTransport(r.url, {}).post("本文", [], { event: "overdue" });
+    await webhookTransport(r.url, {}).post("本文", { event: "overdue" }, []);
     assert.deepEqual(JSON.parse(r.received[0]?.body ?? ""), { text: "本文", event: "overdue" });
   });
 
   for (const status of [400, 404, 429, 500]) {
     test(`${status} は、番号だけを書いた例外にし、送り直さない`, async (t) => {
       const r = await receiver(t, (res) => res.writeHead(status).end("invalid_token secret"));
-      await assert.rejects(webhookTransport(r.url, {}).post("本文", [], META), { message: `webhook への投稿に失敗しました: HTTP ${status}` });
+      await assert.rejects(webhookTransport(r.url, {}).post("本文", META, []), { message: `webhook への投稿に失敗しました: HTTP ${status}` });
       assert.equal(r.received.length, 1);
     });
   }

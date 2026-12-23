@@ -13,10 +13,10 @@ export type PersonFailure = "not_found" | "lookup_error" | "dm_failed";
 
 /** 通知先ごとの配送。宛先の方針（人でなければチャンネル、DM が届かなければチャンネル）は notifierOf が持つ */
 export type Transport = Readonly<{
-  /** 設定や利用者の入力から来た断片の、メンションと書式を効かなくする。本文の全体に当てないのは、改行も潰すため。例外は投げない（投稿の失敗を受ける範囲の外で呼ぶ） */
+  /** 設定や利用者の入力から来た断片の、メンションと書式を効かなくする。本文の全体に当てないのは、改行も潰すため。*/
   escape: Escape;
   /** 通知チャンネルに投稿する。images は添付する PNG。上げられない・添付できない通知先ではテキストだけで投稿する（spec §5.7） */
-  post(text: string, images: readonly Uint8Array[], meta: PostMeta): Promise<void>;
+  post(text: string, meta: PostMeta, images: readonly Uint8Array[]): Promise<void>;
   /** 本人あてに送る。例外は投げず、届かなかった理由を返す。本人あての手段が無い通知先は持たない */
   postPerson?: (email: string, text: string, meta: PostMeta) => Result.ResultAsync<void, PersonFailure>;
 }>;
@@ -44,7 +44,7 @@ export function recipientOf(triggeredBy: string): Readonly<{ kind: "none" } | { 
 }
 
 export function notifierOf(transport: Transport, log: Log): Notifier {
-  const postChannel: Notifier["postChannel"] = async (message, meta, images = []) => transport.post(message, images, meta);
+  const postChannel: Notifier["postChannel"] = async (message, meta, images = []) => transport.post(message, meta, images);
   return {
     escape: transport.escape,
     postChannel,
@@ -53,7 +53,8 @@ export function notifierOf(transport: Transport, log: Log): Notifier {
       if (recipient.kind === "none") return postChannel(message, meta);
       const { email, shown } = recipient;
       if (transport.postPerson !== undefined) {
-        const sent = await transport.postPerson(email, message, meta);
+        // 約束に反して例外を投げる配送でも、退避とログを抜かさないため
+        const sent = await transport.postPerson(email, message, meta).catch(() => Result.fail("dm_failed" as const));
         if (Result.isSuccess(sent)) return;
         log("dm_unresolved", { severity: "WARNING", reason: sent.error, ...(shown ? { to: email } : {}) });
       } else if (!siteNotify) {
@@ -89,6 +90,6 @@ export function notifierFromEnv(env: Readonly<Record<string, string | undefined>
   const fail = async (): Promise<never> => {
     throw new Error(`通知の環境変数が${kind === "missing_env" ? "ありません" : "正しくありません"}: ${names.join("、")}`);
   };
-  // escape を例外にしないのは、文の組み立てが投稿の失敗を受ける範囲の外にあり、撮影の準備やコミット済みの記録まで失敗に見せるため
+  // escape を例外にしないのは、投稿の失敗のログに、環境変数の不備ではなくエスケープの失敗として出るのを防ぐため
   return { escape: plainText, postChannel: fail, postTo: fail };
 }
