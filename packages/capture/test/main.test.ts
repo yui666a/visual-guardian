@@ -203,13 +203,17 @@ test("手元（VG_PLATFORM=local）の capture は、エミュレーターが無
   const { capture } = localBlobStores(dir);
   const { version } = await capture.createOnce("t/in/runs/daily-20260101-1/config.json", Buffer.from(JSON.stringify(config)), "application/json");
   const { CLOUD_RUN_JOB: _j, CLOUD_RUN_EXECUTION: _e, FIRESTORE_EMULATOR_HOST: _f, ...rest } = process.env;
-  const env = { ...rest, VG_SITE_ID: "t", VG_JOB_EXECUTION: "vg-cap-t-x1", VG_IMAGE_DIGEST: "sha256:1", VG_PLATFORM: "local", VG_LOCAL_DIR: dir };
-  const shoot = (generation: string) => new Promise<number | null>((ok) => execFile(process.execPath, [main, "capture", "daily-20260101-1", "exec-1", generation], { env, timeout: 60_000 }, (e) => ok(e ? (e.code as number) : 0)));
-  assert.equal(await shoot("0".repeat(64)), 1, "別の版なら撮らずに失敗する");
-  assert.equal(await shoot(version), 0);
-  const manifest = JSON.parse(await readFile(join(dir, "capture/t/out/runs/daily-20260101-1/vg-cap-t-x1/t_prod/manifest.json"), "utf8"));
-  assert.equal(manifest.status, "ok");
-  assert.equal(manifest.pages.length, 1);
+  const env = { ...rest, VG_IMAGE_DIGEST: "sha256:1", VG_PLATFORM: "local", VG_LOCAL_DIR: dir };
+  const shoot = (generation: string, identity: Readonly<Record<string, string>>) => new Promise<number | null>((ok) => execFile(process.execPath, [main, "capture", "daily-20260101-1", "exec-1", generation], { env: { ...env, ...identity }, timeout: 60_000 }, (e) => ok(e ? (e.code as number) : 0)));
+  // Cloud Run が入れる変数だけのとき（本番）と、VG_* で渡すとき（手元）
+  const identities = { "vg-cap-t-x1": { CLOUD_RUN_JOB: "vg-cap-t", CLOUD_RUN_EXECUTION: "vg-cap-t-x1" }, "local-1": { VG_SITE_ID: "t", VG_JOB_EXECUTION: "local-1" } };
+  assert.equal(await shoot("0".repeat(64), identities["local-1"]), 1, "別の版なら撮らずに失敗する");
+  for (const [execution, identity] of Object.entries(identities)) {
+    assert.equal(await shoot(version, identity), 0, execution);
+    const manifest = JSON.parse(await readFile(join(dir, `capture/t/out/runs/daily-20260101-1/${execution}/t_prod/manifest.json`), "utf8"));
+    assert.equal(manifest.status, "ok", execution);
+    assert.equal(manifest.pages.length, 1, execution);
+  }
 });
 
 /** 1 回の呼び出しで stdout に書いた行を JSON で読む */

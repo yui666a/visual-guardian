@@ -19,7 +19,7 @@ export function blobSink(store: Pick<BlobStore, "createOnce">, prefix: string, l
     // 打ち切っても裏の要求は止めない（ライブラリに止める口が無い）ので、打ち切った書き込みが後から成功して、ファイルが残ることはある
     async put(name, data, contentType) {
       const path = `${prefix}${name}`;
-      const work = write(path, Buffer.from(data), contentType);
+      const work = write(path, typeof data === "string" ? Buffer.from(data) : data, contentType);
       work.catch(() => {});
       let timer: NodeJS.Timeout | undefined;
       const expired = new Promise<never>((_, reject) => {
