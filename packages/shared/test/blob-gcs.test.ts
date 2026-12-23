@@ -120,8 +120,8 @@ describe("read", () => {
     b.put("a", "abc");
     const store = gcsBlobStore(b);
     assert.equal((await readRequired(store, "a", 3)).toString(), "abc");
-    await assert.rejects(readRequired(store, "a", 2), /a を読めません（too_large）/);
-    await assert.rejects(readRequired(store, "b", 2), /b を読めません（not_found）/);
+    await assert.rejects(readRequired(store, "a", 2), /a を読めません（2 バイトを超えているか、Content-Encoding が付いています）/);
+    await assert.rejects(readRequired(store, "b", 2), /b がありません/);
   });
 });
 
