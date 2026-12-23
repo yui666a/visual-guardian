@@ -3,12 +3,14 @@ import { Firestore } from "@google-cloud/firestore";
 import { Storage } from "@google-cloud/storage";
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
+import type { BlobPurpose, BlobStore } from "@vg/shared/blob";
+import { gcsBlobStores } from "@vg/shared/blob-gcs";
 import { thresholdSchema, type SiteConfig, type Viewport } from "@vg/shared/config";
 import { compare, decodePng, type Image, type Region } from "@vg/shared/diff";
 import { fitsImageLimits, IMAGE_MAX_BYTES } from "@vg/shared/manifest";
 import { baselineObjectPath, shardId, type RunKind } from "@vg/shared/models";
-import { countable, runDocSchema, shardDocSchema, type CaptureBucket } from "@vg/shared/store";
-import { decodable, parseBaselineId, readBucketApi } from "./ingest.ts";
+import { countable, runDocSchema, shardDocSchema } from "@vg/shared/store";
+import { decodable, parseBaselineId } from "./ingest.ts";
 
 // ---- 引数 ----
 
@@ -64,7 +66,7 @@ export function parseRediffArgs(argv: readonly string[]): Result.Result<RediffAr
 
 // ---- 比べ直し ----
 
-export type RediffDeps = Readonly<{ db: Firestore; artifacts: Pick<CaptureBucket, "read">; baselines: Pick<CaptureBucket, "read">; progress: (line: string) => void }>;
+export type RediffDeps = Readonly<{ db: Firestore; artifacts: Pick<BlobStore, "read">; baselines: Pick<BlobStore, "read">; progress: (line: string) => void }>;
 export type RediffError = Readonly<{ kind: "usage" | "failed"; text: string }>;
 
 type Verdict = "changed" | "unchanged";
@@ -239,7 +241,7 @@ async function load(deps: RediffDeps, src: Source, viewport: Viewport): Promise<
 
 const box = (r: Region): string => `${r.w}x${r.h}+${r.x}+${r.y}`;
 /** バケット名は main.ts の gcpClients と同じ `<プロジェクト ID>-<用途>` */
-export const bucketName = (project: string, purpose: ImageAt["bucket"]): string => `${project}-${purpose}`;
+export const bucketName = (project: string, purpose: BlobPurpose): string => `${project}-${purpose}`;
 const gsUri = (project: string, at: ImageAt): string => `gs://${bucketName(project, at.bucket)}/${at.path}`;
 
 export function formatReport(r: RediffReport): string {
@@ -282,10 +284,11 @@ function realDeps(project: string): MadeDeps {
   process.env["GOOGLE_CLOUD_QUOTA_PROJECT"] = project;
   const db = new Firestore({ projectId: project });
   const storage = new Storage({ projectId: project });
+  const { artifacts, baselines } = gcsBlobStores((purpose) => storage.bucket(bucketName(project, purpose)));
   return {
     db,
-    artifacts: readBucketApi(storage.bucket(bucketName(project, "artifacts"))),
-    baselines: readBucketApi(storage.bucket(bucketName(project, "baselines"))),
+    artifacts,
+    baselines,
     progress: (line) => process.stderr.write(`${line}\n`),
     close: () => db.terminate(),
   };

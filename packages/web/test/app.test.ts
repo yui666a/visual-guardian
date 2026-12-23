@@ -190,11 +190,9 @@ function fakeData(
 function fakeBlobs(objects: Readonly<Record<string, string>>, failing: ReadonlySet<string> = new Set()): Blobs & { opened: string[]; streams: Readable[] } {
   const opened: string[] = [];
   const streams: Readable[] = [];
-  return {
-    opened,
-    streams,
-    open: async (bucket, name) => {
-      const key = `${bucket}/${name}`;
+  const bucket = (of: "artifacts" | "baselines") => ({
+    open: async (name: string) => {
+      const key = `${of}/${name}`;
       opened.push(key);
       if (failing.has(key)) throw new Error("gcs down");
       const body = objects[key];
@@ -203,7 +201,8 @@ function fakeBlobs(objects: Readonly<Record<string, string>>, failing: ReadonlyS
       streams.push(stream);
       return stream;
     },
-  };
+  });
+  return { opened, streams, artifacts: bucket("artifacts"), baselines: bucket("baselines") };
 }
 
 const verify: Verify = async (token) =>
@@ -528,8 +527,8 @@ describe("画像の中継", () => {
   });
 
   test("中継の読み出しの例外は 502、処理の例外の 500 にも nosniff と sandbox を付ける", async () => {
-    const throwing: Blobs = { open: () => { throw new Error("sync"); } };
-    const a = createApp({ data: fakeData(baseDocs), blobs: { open: async (b, n) => throwing.open(b, n) }, verify, now: () => 0, warn: () => {}, ...noDecisions });
+    const throwing: Blobs["artifacts"] = { open: async () => { throw new Error("down"); } };
+    const a = createApp({ data: fakeData(baseDocs), blobs: { artifacts: throwing, baselines: throwing }, verify, now: () => 0, warn: () => {}, ...noDecisions });
     const res = await a.request("/files/artifacts/public/a.png", { headers: { [IAP_JWT_HEADER]: "ok" } });
     assert.equal(res.status, 502);
     const crashing = createApp({ data: { ...fakeData(baseDocs), recentRuns: async () => { throw new Error("db down"); } }, blobs: fakeBlobs({}), verify, now: () => 0, warn: () => {}, ...noDecisions });

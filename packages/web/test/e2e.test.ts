@@ -1,16 +1,17 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
-import { Readable } from "node:stream";
 import { Timestamp, type Firestore } from "@google-cloud/firestore";
 import { serve } from "@hono/node-server";
 import { Result } from "@praha/byethrow";
-import { decide, decideBatch, resendAuditLogs, type ApprovalDeps, type AuditLog, type CopyResult } from "@vg/shared/approvals";
+import { decide, decideBatch, resendAuditLogs, type ApprovalDeps, type AuditLog } from "@vg/shared/approvals";
+import { gcsBlobStore } from "@vg/shared/blob-gcs";
 import { baselineObjectPath, pageKey, resultId, type PageRef } from "@vg/shared/models";
 import { chromium, type Browser, type Page } from "playwright";
 import { emulatorTest } from "../../shared/test/emulator.ts";
+import { FakeBucket } from "../../shared/test/gcs-fake.ts";
 import { createApp } from "../src/app.ts";
 import { releasePort } from "../src/deploy.ts";
-import { firestoreData, streamBlobs, type Blobs } from "../src/data.ts";
+import { firestoreData, type Blobs } from "../src/data.ts";
 import { IAP_ISSUER, IAP_JWT_HEADER, keyStoreFromEnv, verifyIap } from "../src/iap.ts";
 import { resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1 } from "./fixtures.ts";
 
@@ -25,31 +26,16 @@ function jwt(): string {
   return `${input}.${sign("sha256", Buffer.from(input), { key: privateKey, dsaEncoding: "ieee-p1363" }).toString("base64url")}`;
 }
 
-/**
- * GCS の createReadStream と同じく、読まれてから response（オブジェクトのメタデータの content-type 付き）か 404 の error を出す偽物。
- * 本物と同じ streamBlobs を通すので、置いたときの型（text/html）が応答に漏れないことを確かめられる
- */
+/** 本物と同じ gcsBlobStore を通すので、置いたときの型（text/html）が応答に漏れないことを確かめられる。objects の鍵は `<用途>/<パス>` */
 type StoredObject = Readonly<{ body: Buffer; contentType: string }>;
-const memoryBlobs = (objects: Readonly<Record<string, StoredObject>>): Blobs =>
-  streamBlobs((bucket, name) => {
-    const o = objects[`${bucket}/${name}`];
-    let started = false;
-    return new Readable({
-      read() {
-        if (started) return;
-        started = true;
-        setImmediate(() => {
-          if (o === undefined) {
-            this.destroy(Object.assign(new Error("No such object"), { code: 404 }));
-            return;
-          }
-          this.emit("response", { headers: { "content-type": o.contentType } });
-          this.push(o.body);
-          this.push(null);
-        });
-      },
-    });
-  });
+function memoryBlobs(objects: Readonly<Record<string, StoredObject>>): Blobs {
+  const buckets = { artifacts: new FakeBucket(), baselines: new FakeBucket() };
+  for (const [key, o] of Object.entries(objects)) {
+    const purpose = key.startsWith("baselines/") ? "baselines" : "artifacts";
+    buckets[purpose].put(key.slice(purpose.length + 1), o.body, { contentType: o.contentType });
+  }
+  return { artifacts: gcsBlobStore(buckets.artifacts), baselines: gcsBlobStore(buckets.baselines) };
+}
 
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
 const RUN = "daily-20261201-1";
@@ -99,14 +85,12 @@ function approvalDeps(db: Firestore, stored: Readonly<Record<string, StoredObjec
     now: () => new Date(),
     newAuditId: randomUUID,
     artifacts: { exists: async (path) => stored[`artifacts/${path}`] !== undefined },
-    baselines: {
-      copyFromArtifacts: async (src, dst): Promise<CopyResult> => {
-        if (stored[`artifacts/${src}`] === undefined) return { kind: "source_missing" };
-        if (baselines.has(dst)) return { kind: "exists", createdAt: new Date() };
-        const g = String(generation++);
-        baselines.set(dst, g);
-        return { kind: "created", generation: g, createdAt: new Date() };
-      },
+    copyToBaselines: async (src, dst) => {
+      if (stored[`artifacts/${src}`] === undefined) return { kind: "source_missing" };
+      if (baselines.has(dst)) return { kind: "exists", createdAt: new Date() };
+      const g = String(generation++);
+      baselines.set(dst, g);
+      return { kind: "created", version: g, createdAt: new Date() };
     },
     log,
   };

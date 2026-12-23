@@ -1,6 +1,7 @@
 import { FieldValue, Timestamp as FirestoreTimestamp, type DocumentReference, type DocumentSnapshot, type Firestore, type Query, type QuerySnapshot, type Transaction } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
+import type { BlobStore, CopyOnce } from "./blob.ts";
 import { runKindSchema } from "./capture-input.ts";
 import { envSchema, viewportSchema, type Env } from "./config.ts";
 import { baselineKey, baselineObjectPath, pageKey, type Approval, type Baseline, type Deployment, type ResultDoc, type Run, type RunSummary, type Timestamp, type ApprovalScope, type Decision, type PageRef, type ResultStatus, type RunKind, type RunState } from "./models.ts";
@@ -404,19 +405,13 @@ export const unreadableAuditLine = (event: AuditLine["event"], docId: string, re
 
 // ---- 記録（Firestore と GCS） ----
 
-export type CopyResult = Readonly<{ kind: "created"; generation: string; createdAt: Date } | { kind: "exists"; createdAt?: Date } | { kind: "source_missing" }>;
-export type BaselineFiles = Readonly<{
-  /** artifacts の src を baselines の dst に、上書きしない作成（ifGenerationMatch: 0）で写す。消す口は持たない（作ったファイルはどの結果でも消さない） */
-  copyFromArtifacts(src: string, dst: string): Promise<CopyResult>;
-}>;
-export type ArtifactsExists = Readonly<{ exists(path: string): Promise<boolean> }>;
-
 export type ApprovalDeps = Readonly<{
   db: Firestore;
   now: () => Date;
   newAuditId: () => string;
-  artifacts: ArtifactsExists;
-  baselines: BaselineFiles;
+  artifacts: Pick<BlobStore, "exists">;
+  /** 消す口は持たない（作ったファイルはどの結果でも消さない） */
+  copyToBaselines: CopyOnce;
   /** 1 行の JSON.stringify を stdout に書く呼び出しをしてから返す。書き出しの完了は待たない */
   log: AuditLog;
 }>;
@@ -538,9 +533,9 @@ async function placeFile(deps: ApprovalDeps, op: Extract<BaselineOp, { kind: "cr
   let version = (op.expect.kind === "present" ? op.expect.version : 0) + 1;
   while (skipped.length < ORPHANS_MAX) {
     const path = baselineObjectPath(op.ref, version);
-    const copied = await deps.baselines.copyFromArtifacts(op.shot, path);
+    const copied = await deps.copyToBaselines(op.shot, path);
     if (copied.kind === "source_missing") return { kind: "source_missing" };
-    if (copied.kind === "created") return { kind: "placed", file: { version, generation: copied.generation, createdAt: copied.createdAt, expect: op.expect } };
+    if (copied.kind === "created") return { kind: "placed", file: { version, generation: copied.version, createdAt: copied.createdAt, expect: op.expect } };
     const cur = parseSnap(baselineReadSchema, await deps.db.collection("baselines").doc(resultId).get());
     const now = cur === undefined ? undefined : { ...cur, retired: cur.retired === true };
     if (!sameExpect(expectOf(now), op.expect)) return { kind: "restart" };
@@ -685,62 +680,6 @@ export async function decideBatch(deps: ApprovalDeps, by: Decider, inputs: reado
     items,
   };
 }
-
-// ---- GCS の本物のアダプタ ----
-
-const HTTP_PRECONDITION_FAILED = 412;
-const HTTP_NOT_FOUND = 404;
-const errorCode = (e: unknown): number | undefined => z.object({ code: z.number() }).safeParse(e).data?.code;
-
-type ObjectMeta = Readonly<{ generation?: string | number | null; timeCreated?: string | null }>;
-// 写し先を CopyFileLike にしないのは、本物の File.copy の引数（string | Bucket | File）に CopyFileLike を代入できず、本物の Bucket を渡せないため。
-// unknown にした引数に本物を代入できるのはメソッドの書き方の引数が双方向に比べられるからで、copy を関数型の欄にすると通らない
-export type CopyFileLike = Readonly<{
-  copy(dest: unknown, options: { preconditionOpts: { ifGenerationMatch: number } }): Promise<unknown>;
-  getMetadata(): Promise<readonly [ObjectMeta, ...unknown[]]>;
-  exists(): Promise<readonly [boolean, ...unknown[]]>;
-}>;
-export type CopyBucketLike = Readonly<{ file(name: string): CopyFileLike }>;
-
-const createdAtOf = (m: ObjectMeta, path: string): Date => {
-  const t = m.timeCreated === undefined || m.timeCreated === null ? Number.NaN : Date.parse(m.timeCreated);
-  if (Number.isNaN(t)) throw new Error(`${path} の作成時刻が取れません`);
-  return new Date(t);
-};
-
-// 写しの応答から generation を取らないのは、@google-cloud/storage の File.copy が写し先の metadata を埋めないため
-export function baselineFilesApi(artifacts: CopyBucketLike, baselines: CopyBucketLike): BaselineFiles {
-  return {
-    copyFromArtifacts: async (src, dst) => {
-      const target = baselines.file(dst);
-      try {
-        await artifacts.file(src).copy(target, { preconditionOpts: { ifGenerationMatch: 0 } });
-      } catch (e) {
-        const code = errorCode(e);
-        // 写し先のバケットの誤りなどの 404 を、画像の保存期間切れとして黙って返さない
-        if (code === HTTP_NOT_FOUND) {
-          if ((await artifacts.file(src).exists())[0]) throw e;
-          return { kind: "source_missing" };
-        }
-        if (code !== HTTP_PRECONDITION_FAILED) throw e;
-        // 412 の後に手作業や古い基準画像の削除で消えていても、孤児として飛ばせばよい（作成時刻はログにしか使わない）
-        const meta = await target.getMetadata().then(([m]) => m, (e2: unknown) => {
-          if (errorCode(e2) === HTTP_NOT_FOUND) return undefined;
-          throw e2;
-        });
-        return meta === undefined ? { kind: "exists" } : { kind: "exists", createdAt: createdAtOf(meta, dst) };
-      }
-      const [meta] = await target.getMetadata();
-      const g = meta.generation;
-      if (g === undefined || g === null || g === "") throw new Error(`${dst} の generation が取れません`);
-      return { kind: "created", generation: String(g), createdAt: createdAtOf(meta, dst) };
-    },
-  };
-}
-
-export const artifactsExistsApi = (bucket: CopyBucketLike): ArtifactsExists => ({
-  exists: async (path) => (await bucket.file(path).exists())[0],
-});
 
 // ---- 監査ログの出し直し（check-daily の手順 5） ----
 

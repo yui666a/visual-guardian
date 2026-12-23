@@ -1,8 +1,8 @@
-import { PassThrough, pipeline, type Readable } from "node:stream";
 import { Timestamp, type DocumentSnapshot, type Firestore, type Query } from "@google-cloud/firestore";
+import { readRequired, type BlobStore } from "@vg/shared/blob";
 import { envSchema, siteSchema, viewportSchema, type Env, type SiteConfig } from "@vg/shared/config";
 import {
-  CONFIG_ACTIVE_PATH, configGenerationPath, shardId, UNCONFIRMED_REASONS, type ApprovalScope, type Decision, type ResultStatus,
+  CONFIG_ACTIVE_PATH, CONFIG_MAX_BYTES, configGenerationPath, shardId, UNCONFIRMED_REASONS, type ApprovalScope, type Decision, type ResultStatus,
 } from "@vg/shared/models";
 import type { LatestDeployment } from "@vg/shared/release";
 import { countable, failedShardsOnlySchema, prepareOutcomeDocSchema, readLatestDeployment, runDocSchema, shardDocSchema, type PrepareOutcomeDoc } from "@vg/shared/store";
@@ -178,8 +178,6 @@ const runRows = async (q: Query, warn: Warn): Promise<readonly RunRow[]> =>
     return run === undefined ? [] : [{ id: d.id, run }];
   });
 
-export type ConfigBucket = Readonly<{ file(path: string): { download(): Promise<readonly [Buffer, ...unknown[]]> } }>;
-
 /** sites はサイト設定の読み取り（`cachedSites`）。読めなければ undefined */
 export function firestoreData(db: Firestore, sites: () => Promise<readonly SiteConfig[] | undefined>, warn: Warn): WebData {
   const runs = db.collection("runs");
@@ -258,14 +256,14 @@ const generationNameSchema = z.string().regex(/^[A-Za-z0-9_-]+$/);
 const bundleSchema = z.object({ sites: z.array(siteSchema), mattermostUsers: z.record(z.string(), z.string()) });
 
 /** 今の世代の設定（サイトと、Mattermost の対応表） */
-export async function loadActiveBundle(bucket: ConfigBucket): Promise<z.output<typeof bundleSchema>> {
-  const [active] = await bucket.file(CONFIG_ACTIVE_PATH).download();
+export async function loadActiveBundle(config: Pick<BlobStore, "read">): Promise<z.output<typeof bundleSchema>> {
+  const active = await readRequired(config, CONFIG_ACTIVE_PATH, CONFIG_MAX_BYTES);
   const name = generationNameSchema.parse(active.toString("utf8").trim());
-  const [bytes] = await bucket.file(configGenerationPath(name)).download();
+  const bytes = await readRequired(config, configGenerationPath(name), CONFIG_MAX_BYTES);
   return bundleSchema.parse(JSON.parse(bytes.toString("utf8")));
 }
 
-export const loadActiveSites = async (bucket: ConfigBucket): Promise<readonly SiteConfig[]> => (await loadActiveBundle(bucket)).sites;
+export const loadActiveSites = async (config: Pick<BlobStore, "read">): Promise<readonly SiteConfig[]> => (await loadActiveBundle(config)).sites;
 
 const SITES_TTL_MS = 60_000;
 
@@ -287,38 +285,4 @@ export function cachedSites(load: () => Promise<readonly SiteConfig[]>, warn: Wa
 // ---- 画像の中継の元 ----
 
 export type BucketName = "artifacts" | "baselines";
-export type Blobs = Readonly<{ open(bucket: BucketName, name: string): Promise<Readable | undefined> }>;
-
-export type StorageLike = Readonly<{ bucket(name: string): { file(name: string): { createReadStream(): Readable } } }>;
-
-/** バケットは `<プロジェクト ID>-artifacts` と `-baselines` だけ（infra/main.tf） */
-export const gcsBlobs = (storage: StorageLike, project: string): Blobs => streamBlobs((bucket, name) => storage.bucket(`${project}-${bucket}`).file(name).createReadStream());
-
-const isNotFound = (e: unknown): boolean => typeof e === "object" && e !== null && "code" in e && e.code === 404;
-
-/**
- * 元のストリームは読み始めるまで要求を送らず、無いことは後から error（code 404）で届くので、
- * pipeline で読み始めてから response か error を待つ。pipe でなく pipeline にするのは、
- * 本文の途中の失敗で返したストリームも壊し、返したストリームが壊されたら元の要求も止めるため
- */
-export function streamBlobs(createReadStream: (bucket: BucketName, name: string) => Readable): Blobs {
-  return {
-    open: (bucket, name) =>
-      new Promise((resolve, reject) => {
-        const src = createReadStream(bucket, name);
-        const out = new PassThrough();
-        let settled = false;
-        src.once("response", () => {
-          settled = true;
-          resolve(out);
-        });
-        pipeline(src, out, (err) => {
-          if (settled) return;
-          settled = true;
-          if (err == null) resolve(out);
-          else if (isNotFound(err)) resolve(undefined);
-          else reject(err);
-        });
-      }),
-  };
-}
+export type Blobs = Readonly<Record<BucketName, Pick<BlobStore, "open">>>;
