@@ -112,7 +112,7 @@ test("手元の画面の「チェックを始める」は実行役を起動し�
   await stores.config.write("sites/active", Buffer.from("g-1\n"), "text/plain");
 
   const { VG_LOCAL_EXEC_SUFFIX: _s, ...rest } = process.env;
-  // detached にするのは、失敗したときに、画面が起動した実行役とその子（撮影・Chromium）までプロセスグループごと止めるため
+  // detached にするのは、失敗したときに、画面が起動した実行役と撮影の子までプロセスグループごと止めるため（Chromium は別のグループで、撮影の子が終われば終わる）
   const web = spawn(process.execPath, [app], { env: { ...rest, ...UNREACHABLE_NOTIFY, VG_PLATFORM: "local", VG_LOCAL_DIR: dir, PORT: "0" }, stdio: ["ignore", "pipe", "inherit"], detached: true });
   const { pid } = web;
   assert.ok(pid !== undefined, "画面を起動できない");
