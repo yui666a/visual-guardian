@@ -445,7 +445,7 @@ emulatorTest("判断を送ったら押したボタンが無効になり、続け
     // （HTML の plan to navigate）。locator.click は遷移の確定まで待つので、DOM の click で押す
     const disabled = await page.evaluate(async () => {
       const button = (form: string, value: string) => {
-        // 見た目は帯のボタンで引く（横の欄のコメント欄の下のボタンは、この幅では出していない）
+        // 見た目は帯のボタンを押す
         const b = document.querySelector(form === "h-visual" ? `button[form="f-visual"][value="${value}"]` : `form[aria-labelledby="${form}"] button[value="${value}"]`);
         if (!(b instanceof HTMLButtonElement)) throw new Error(`${form} の ${value} のボタンがありません`);
         return b;
@@ -893,7 +893,7 @@ emulatorTest("低い画面で帯と結果の文が高くても、画像の領域
   });
 });
 
-emulatorTest("スマホの幅では最初の画面に画像が見え、横の欄は画像の下に回り、コメント欄の下にも承認の効果の文と見た目のボタンを出す。帯から横の欄へ移るリンクがある。押す対象は 44px 以上", async (db) => {
+emulatorTest("スマホの幅では、帯のボタンだけで判断できる結果は最初の画面に画像が見え、横の欄は画像の下に回り、コメント欄の下にも承認の効果の文と見た目のボタンを出す。帯から横の欄へ移るリンクがある。押す対象は 44px 以上", async (db) => {
   await withLayout(db, async (base, browser) => {
     const page = await sized(browser, 390, 844);
     await page.goto(lUrl(base, L.short));
@@ -954,8 +954,10 @@ emulatorTest("狭い画面では、帯にボタンの無い判断（注意あり
     assert.ok(side < stage, "注意ありの判断がある結果は横の欄が先");
     assert.ok((await rect(page, "#h-health")).top < stage, "注意ありの判断は画像より上");
     // 横の欄が長くても、帯のリンクで画像へ移れる
+    assert.ok(stage >= 844, "画像の領域は最初の画面の外");
     await page.getByRole("link", { name: "画像へ" }).click();
     await page.waitForFunction(() => (document.querySelector(".stage")?.getBoundingClientRect().top ?? 9999) < innerHeight);
+    assert.equal(new URL(page.url()).hash, "#stage");
     await page.goto(lUrl(base, L.unconfirmed));
     assert.ok((await rect(page, "#h-unconfirmed")).top < 844, "確認できなかっただけの結果は、唯一の判断が最初の画面にある");
     await page.goto(lUrl(base, L.short));
@@ -1066,14 +1068,28 @@ emulatorTest("切り替えをマウスで選ぶとフォーカスが画像の領
     await page.goto(lUrl(base, L.short));
     assert.equal(await focused(page), "BODY");
     assert.equal(await page.evaluate(() => sessionStorage.getItem("vg-focus")), null);
-    // 狭い画面の配置では、移った先でフォーカスを置いてもページを画像の位置へ動かさない（画像の領域が最初の画面の外にある低い画面で確かめる）
-    const phone = await sized(browser, 390, 400);
+    // 画像の領域が最初の画面の外にあるとき（狭い画面で横の欄が先）は、移った先で状態の見出しにフォーカスを置き、ページを動かさない
+    const phone = await sized(browser, 390, 844);
     await phone.goto(lUrl(base, L.short));
     await phone.keyboard.press("ArrowRight");
     await phone.waitForURL(lUrl(base, L.attention));
-    await phone.waitForFunction(() => document.activeElement?.className === "stage");
-    assert.ok((await rect(phone, ".stage")).top >= 400, "画像の領域は最初の画面の外");
+    await phone.waitForFunction(() => document.activeElement?.tagName === "H1");
+    assert.ok((await rect(phone, ".stage")).top >= 844, "画像の領域は最初の画面の外");
     assert.equal(await phone.evaluate(() => scrollY), 0);
+    // 画像の領域が最初の画面にある結果では、狭い画面でも画像の領域に置く
+    await phone.keyboard.press("ArrowRight");
+    await phone.waitForURL(lUrl(base, L.narrow));
+    await phone.waitForFunction(() => document.activeElement?.className === "stage");
+    // 表示をマウスで選んだときは、画像の領域が画面の外でもそこへフォーカスを移し、ページは動かさない
+    const low = await sized(browser, 390, 400);
+    await low.goto(lUrl(base, L.short));
+    // 押す前に切り替えを画面に入れておく（押すための移動と、フォーカスによる移動を取り違えないため）
+    await low.locator(".views-switch label", { hasText: "後" }).scrollIntoViewIfNeeded();
+    const before = await low.evaluate(() => scrollY);
+    assert.ok((await rect(low, ".stage")).top >= 400, "画像の領域は画面の外");
+    await pickView(low, "後");
+    assert.equal(await focused(low), "stage");
+    assert.equal(await low.evaluate(() => scrollY), before);
   });
 });
 

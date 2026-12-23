@@ -2,7 +2,8 @@ import { BATCH_MAX } from "@vg/shared/approvals";
 
 /**
  * 比較の画面を 1 画面に収める（ページ全体でなく、画像の領域と横の欄がそれぞれスクロールする）画面の大きさ。
- * 狭い・低い画面（スマホ、小さい窓、拡大表示）では収めず、帯・画像・横の欄を縦に積んでページ全体をスクロールさせる
+ * 狭い・低い画面（スマホ、小さい窓、拡大表示）では収めず、帯・画像・横の欄を HTML の順のまま縦に積んでページ全体をスクロールさせる
+ * （帯にボタンの無い判断が要る結果は、views.ts が横の欄を画像より前に置く）
  */
 const APP_MEDIA = "(min-width: 1024px) and (min-height: 500px)";
 
@@ -231,10 +232,16 @@ const focusStage = () => {
   if (stage instanceof HTMLElement) stage.focus({ preventScroll: true });
 };
 // 前後の結果へ移った先では、そのまま ↓ や Space で画像を送れるよう、画像の領域にフォーカスを置く。
+// 画像の領域が最初の画面に無いとき（狭い画面で、横の欄が先か帯が高い）に状態の見出しへ置くのは、
+// 画面の外にフォーカスを置くと、フォーカスが見えず、読み上げも判断の欄を飛ばした先から始まるため。
 // 一覧などから開いたときに置かないのは、読み上げの位置を先頭から動かさないため。
 // 印に移る先のパスを入れるのは、遷移が確定せずに残った印で、後から別の経路で開いた画面のフォーカスを動かさないため
 const FOCUS = "vg-focus";
-if (store.get(FOCUS) === location.pathname) focusStage();
+if (store.get(FOCUS) === location.pathname) {
+  const heading = document.querySelector(".bar h1");
+  if (stage instanceof HTMLElement && stage.getBoundingClientRect().top < innerHeight) focusStage();
+  else if (heading instanceof HTMLElement) heading.focus({ preventScroll: true });
+}
 store.remove(FOCUS);
 
 const VIEW = "vg-view";

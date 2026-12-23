@@ -766,13 +766,14 @@ ${imageNotes}
   // 帯にボタンの無い判断（注意あり・確認できなかったページ）が要る結果では、横の欄を画像より前に置く。
   // 狭い画面の配置は DOM の順に縦に積むので、後ろに置くと、判断の欄が縦に長い画像の全長より下になる
   const sideFirst = scopes.some((s) => s !== "visual");
-  // 画像の領域の名前に状態と URL を入れるのは、前後へ移った先でフォーカスを置く場所なので、何の結果に移ったかを読み上げで分かるようにするため
+  // 名前を「画像」だけにしないのは、前後へ移った先でフォーカスを置く場所なので、何の結果に移ったかを読み上げで分かるようにするため
+  const stageName = `画像：${STATUS_TEXT[r.status]}${attention ? "・注意あり" : ""}・${readableUrl(r.url)}`;
 
   return layout(`${STATUS_TEXT[r.status]} | ${readableUrl(r.url)}`, html`<div class="review">
 <div class="bar">
 <div class="bar-row">
 ${pager(page, id, input.results)}
-<div class="bar-status"><h1>${STATUS_TEXT[r.status]}${attention ? html` <span class="badge warn">注意あり</span>` : ""}</h1>
+<div class="bar-status"><h1 tabindex="-1">${STATUS_TEXT[r.status]}${attention ? html` <span class="badge warn">注意あり</span>` : ""}</h1>
 ${visualBadge(newestVisual)}${needsVisual && !baselined && visualExpired ? html`<span class="badge warn">期限切れ</span>` : ""}</div>
 ${visualForm
   ? html`<div class="bar-decide" role="group" aria-label="${SCOPE_HEADING.visual}">${decisionButtons(["approve", "reject"], { form: VISUAL_FORM_ID, describedBy: "effect-bar" })}<p class="note" id="effect-bar">${approveEffect}</p></div>`
@@ -787,7 +788,7 @@ ${viewSwitch}
 </div>
 ${noticeBlock(input.done)}
 ${sideFirst ? side : ""}
-<div class="stage" id="stage" tabindex="0" role="group" aria-label="画像：${STATUS_TEXT[r.status]}${attention ? "・注意あり" : ""}・${readableUrl(r.url)}">
+<div class="stage" id="stage" tabindex="0" role="group" aria-label="${stageName}">
 ${stage}
 </div>
 ${sideFirst ? "" : side}

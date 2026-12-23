@@ -738,7 +738,7 @@ describe("比較の画面の帯・横の欄と前後の移動", () => {
     }));
     const STAGE = '<div class="stage" id="stage" tabindex="0" role="group" aria-label="画像：変化あり・注意あり・https://www.example.com/">';
     const SIDE = '<details class="side" id="side" open';
-    const bar = ['<nav class="pager"', "<h1>", '<div class="bar-decide"', '<p class="bar-url"', '<fieldset class="views-switch"', '<a class="bar-jump" href="#side">判断のコメントと詳細へ</a>'];
+    const bar = ['<nav class="pager"', "<h1 ", '<div class="bar-decide"', '<p class="bar-url"', '<fieldset class="views-switch"', '<a class="bar-jump" href="#side">判断のコメントと詳細へ</a>'];
     const ordered = (html: string, marks: readonly string[]) => {
       const at = marks.map((m) => html.indexOf(m));
       assert.ok(at.every((i) => i >= 0), JSON.stringify(at));
@@ -749,8 +749,10 @@ describe("比較の画面の帯・横の欄と前後の移動", () => {
     ordered(out, [...bar, '<a class="bar-jump" href="#stage">画像へ</a>', SIDE, "<summary>判断のコメントと詳細</summary>", STAGE]);
     const visualOnly = await compare(id, rows, { summary: { ...summary, needsDecision: { visual: [id], health: [], unconfirmed: [] } } });
     assert.doesNotMatch(visualOnly, /href="#stage"/);
-    ordered(visualOnly, ['<nav class="pager"', "<h1>", '<div class="bar-decide"', '<p class="bar-url"', '<div class="stage" id="stage" tabindex="0" role="group" aria-label="画像：変化あり・https://www.example.com/">', SIDE]);
-    ordered(await compare(id, rows, { summary: { ...summary, needsDecision: { visual: [], health: [], unconfirmed: [] } } }), ['<div class="stage"', SIDE]);
+    ordered(visualOnly, ['<nav class="pager"', "<h1 ", '<div class="bar-decide"', '<p class="bar-url"', '<div class="stage" id="stage" tabindex="0" role="group" aria-label="画像：変化あり・https://www.example.com/">', SIDE]);
+    const none = await compare(id, rows, { summary: { ...summary, needsDecision: { visual: [], health: [], unconfirmed: [] } } });
+    ordered(none, ['<div class="stage"', SIDE]);
+    for (const html of [out, visualOnly, none]) assert.deepEqual([html.match(/ id="side"/g)?.length, html.match(/ id="stage"/g)?.length], [1, 1], "横の欄と画像の領域は 1 つずつ");
     assert.deepEqual([...out.matchAll(/<h([12])[^>]*>([^<]+)/g)].map((m) => `${m[1]}:${m[2]?.trim()}`), ["1:変化あり", "2:見た目の判断", "2:注意ありの判断", "2:確認できなかったページの判断", "2:撮影時のエラー", "2:違いの場所", "2:判断の記録"]);
     assert.ok(out.indexOf("画像の保存期限：") > out.indexOf("判断の記録"), "保存期限の文は横の欄の末尾");
     // 各フォームのボタンは、そのフォームの見出しとコメント欄のすぐ後に置く（別の判断のボタンを、近いからと押させない）
