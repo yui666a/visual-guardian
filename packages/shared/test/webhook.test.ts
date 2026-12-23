@@ -135,6 +135,8 @@ test("Terraform が渡す通知の環境変数の名前と種類の値は、コ�
   const kinds = /^\s*VG_NOTIFY_KIND\s*=.*\? "(\w+)" : "(\w+)"$/m.exec(run)?.slice(1);
   assert.deepEqual([...src("notifier.ts").matchAll(/^\s*case "(\w+)":$/gm)].map((m) => m[1]).sort(), kinds?.toSorted());
   const read = new Set([...(src("notifier.ts") + src("mattermost.ts") + src("webhook.ts")).matchAll(/"(VG_[A-Z_]+)"/g)].map((m) => m[1]));
+  // 通知の変数の名前だけに絞らないのは、別の形の名前で足した変数の渡し忘れを見逃さないため（VG_PLATFORM は手元だけの変数で、Terraform は渡さない）
+  assert.ok(read.delete("VG_PLATFORM"));
   const given = new Set([...run.matchAll(/\bVG_(?:NOTIFY|MATTERMOST)_[A-Z_]+\b/g)].map((m) => m[0]));
   assert.deepEqual([...given].sort(), [...read].sort());
 });
