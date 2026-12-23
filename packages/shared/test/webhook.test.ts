@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { join } from "node:path";
 import { describe, test, type TestContext } from "node:test";
 import { Result } from "@praha/byethrow";
 import { notifierFromEnv, type PostMeta } from "../src/notifier.ts";
@@ -124,4 +126,15 @@ describe("VG_NOTIFY_KIND=webhook", () => {
     await n.postTo("system:scheduler", "本文", META, false);
     assert.deepEqual(texts, ["本文"]);
   });
+});
+
+// scripts/test/infra.test.ts に置かないのは、コードだけを前の版に戻す PR（docs/runbook.md 4 章）で、新しいまま残る infra と前の版のコードを照合して落ちるため
+test("Terraform が渡す通知の環境変数の名前と種類の値は、コードが読むものと一致する", () => {
+  const run = readFileSync(join(import.meta.dirname, "../../../infra/run.tf"), "utf8");
+  const src = (f: string) => readFileSync(join(import.meta.dirname, "../src", f), "utf8");
+  const kinds = /^\s*VG_NOTIFY_KIND\s*=.*\? "(\w+)" : "(\w+)"$/m.exec(run)?.slice(1);
+  assert.deepEqual([...src("notifier.ts").matchAll(/^\s*case "(\w+)":$/gm)].map((m) => m[1]).sort(), kinds?.toSorted());
+  const read = new Set([...(src("notifier.ts") + src("mattermost.ts") + src("webhook.ts")).matchAll(/"(VG_[A-Z_]+)"/g)].map((m) => m[1]));
+  const given = new Set([...run.matchAll(/\bVG_(?:NOTIFY|MATTERMOST)_[A-Z_]+\b/g)].map((m) => m[0]));
+  assert.deepEqual([...given].sort(), [...read].sort());
 });
