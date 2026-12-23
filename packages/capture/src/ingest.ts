@@ -2,6 +2,7 @@ import { setTimeout } from "node:timers/promises";
 import { FieldPath, Timestamp, type Firestore } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { siteSchema, viewportSchema, type Env, type SiteConfig, type Viewport } from "@vg/shared/config";
+import { taskIdentity } from "@vg/shared/runtime-env";
 import { compare, decodePng, drawRegions, encodePng, type DiffResult, type Image, type Region } from "@vg/shared/diff";
 import {
   capList, fitsImageLimits, IMAGE_MAX_BYTES, MANIFEST_MAX_BYTES, pageHasImage, parseManifest, releaseVersion, SHARD_IMAGES_MAX_BYTES, type Manifest, type ManifestExpect, type ManifestPage,
@@ -334,7 +335,7 @@ export async function ingestWith(deps: IngestDeps, args: readonly string[], env:
 }
 
 async function ingestTask(deps: IngestDeps, args: readonly string[], env: Readonly<Record<string, string | undefined>>, limits: IngestLimits): Promise<number> {
-  const input = inputSchema.safeParse({ runId: args[0], execId: args[1], taskIndex: env["CLOUD_RUN_TASK_INDEX"], execution: env["CLOUD_RUN_EXECUTION"] });
+  const input = inputSchema.safeParse({ runId: args[0], execId: args[1], ...taskIdentity(env) });
   if (!input.success || args.length !== 2) {
     deps.log("ingest_bad_input", { severity: "ERROR", args, error: input.success ? "引数の数が 2 でない" : z.prettifyError(input.error) });
     return 1;

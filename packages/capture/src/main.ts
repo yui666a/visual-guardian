@@ -10,12 +10,13 @@ import { Result } from "@praha/byethrow";
 import { GoogleAuth } from "google-auth-library";
 import type { Browser } from "playwright";
 import { z } from "zod";
-import { envSchema, siteSchema, type SitesBundle } from "@vg/shared/config";
+import { envSchema, idSchema, siteSchema, type SitesBundle } from "@vg/shared/config";
 import { resendAuditLogs } from "@vg/shared/approvals";
 import { bypassMessage, resendBypassPosts } from "@vg/shared/deployments";
 import { decodePng } from "@vg/shared/diff";
 import { IMAGE_MAX_BYTES } from "@vg/shared/manifest";
 import { runKindSchema } from "@vg/shared/capture-input";
+import { taskIdentity } from "@vg/shared/runtime-env";
 import { deployedSinceBefore } from "@vg/shared/release";
 import { captureConfigPath, CONFIG_ACTIVE_PATH, configGenerationPath, DEPLOY_LOCK_PATH, shardId, type RejectReason, type RunKind, type RunState } from "@vg/shared/models";
 import {
@@ -581,7 +582,7 @@ async function realContext(): Promise<ModeContext & Readonly<{ close: () => Prom
 const MODES = new Set(["prepare", "capture", "ingest", "finalize", "check-daily", "unlock", "cleanup"]);
 const USAGE = `使い方: node packages/capture/src/main.ts <${[...MODES].join("|")}> [引数...]
        node packages/capture/src/main.ts capture <runId> <execId> <configGeneration>
-       node packages/capture/src/main.ts ingest <runId> <execId>   （CLOUD_RUN_TASK_INDEX・CLOUD_RUN_EXECUTION を読む）
+       node packages/capture/src/main.ts ingest <runId> <execId>   （VG_TASK_INDEX・VG_JOB_EXECUTION か、Cloud Run が入れる CLOUD_RUN_TASK_INDEX・CLOUD_RUN_EXECUTION を読む）
        node packages/capture/src/main.ts --self-check   Chromium を sandbox 付きで起動して 1 枚撮る`;
 
 // Cloud Logging が JSON の 1 行を構造化ログとして読む（severity と message）
@@ -640,14 +641,14 @@ async function shootBlankPage(browser: Browser): Promise<string> {
 }
 
 /**
- * 撮影ジョブ（計画 2.1-4）。サイト id はジョブ名（vg-cap-<siteId>）から、出力フォルダの実行名は CLOUD_RUN_EXECUTION から取る。
+ * 撮影ジョブ（計画 2.1-4）。サイト id と、出力フォルダの実行名は環境変数から取る（taskIdentity）。
  * VG_CAPTURE_DIR があれば、GCS の代わりにそのフォルダを capture バケットと同じ配置で読み書きする（手元の確認用）。
  */
 async function capture([runId, execId, generation]: string[]): Promise<void> {
-  const siteId = /^vg-cap-([a-z0-9]+)$/.exec(process.env.CLOUD_RUN_JOB ?? "")?.[1];
-  const execution = process.env.CLOUD_RUN_EXECUTION;
+  const { siteId: rawSiteId, execution } = taskIdentity(process.env);
+  const siteId = idSchema.safeParse(rawSiteId).data;
   if (runId === undefined || execId === undefined || generation === undefined || siteId === undefined || execution === undefined) {
-    console.error(`${USAGE}\ncapture は環境変数 CLOUD_RUN_JOB（vg-cap-<siteId>）と CLOUD_RUN_EXECUTION も要ります`);
+    console.error(`${USAGE}\ncapture は環境変数 VG_SITE_ID と VG_JOB_EXECUTION か、Cloud Run が入れる CLOUD_RUN_JOB（vg-cap-<siteId>）と CLOUD_RUN_EXECUTION も要ります`);
     process.exitCode = 2;
     return;
   }

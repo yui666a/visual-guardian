@@ -203,6 +203,14 @@ emulatorTest("task の番号は ingestShards で決まり、busy で撮らなか
   assert.equal(await shardDoc(db, "s2_prod"), undefined);
 });
 
+emulatorTest("Cloud Run の環境変数が無くても、VG_TASK_INDEX と VG_JOB_EXECUTION でシャードと実行名が決まる", async (db) => {
+  await seed(db);
+  const h = harness(db);
+  putJson(h.capture, manifestPathOf("s1"), { status: "sitemap_failed", runId: RUN, shardId: "s1_prod", imageDigest: DIGEST, error: "fetch_failed" });
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], { VG_TASK_INDEX: "0", VG_JOB_EXECUTION: INGEST_EXEC }), 0);
+  assert.equal((await shardDoc(db, "s1_prod"))?.["status"], "sitemap_failed");
+});
+
 emulatorTest("CLOUD_RUN_EXECUTION が runs.ingestExecution と違えば、何も読まず書かずに 0 で終わる", async (db) => {
   await seed(db);
   const h = harness(db);

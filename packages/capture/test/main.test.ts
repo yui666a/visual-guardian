@@ -156,9 +156,11 @@ test("ブラウザのプロセスには、VG_ で始まる環境変数（投稿�
 
 test("capture は、サイト id と実行名の環境変数が無ければ、使い方を出して 2 で終わる", () => {
   const { CLOUD_RUN_JOB: _j, CLOUD_RUN_EXECUTION: _e, ...env } = process.env;
-  const r = run(["capture", "daily-20260101-1", "exec-1", "1"], env);
-  assert.match(r.stderr, /^使い方:/);
-  assert.equal(r.status, 2);
+  for (const partial of [{}, { VG_SITE_ID: "t" }, { VG_JOB_EXECUTION: "x1" }, { VG_SITE_ID: "T/..", VG_JOB_EXECUTION: "x1" }, { CLOUD_RUN_JOB: `vg-cap-${"a".repeat(21)}`, CLOUD_RUN_EXECUTION: "x1" }]) {
+    const r = run(["capture", "daily-20260101-1", "exec-1", "1"], { ...env, ...partial });
+    assert.match(r.stderr, /^使い方:/, JSON.stringify(partial));
+    assert.equal(r.status, 2, JSON.stringify(partial));
+  }
 });
 
 test("capture は、VG_CAPTURE_DIR のフォルダから config.json を読み、同じ配置の出力フォルダに manifest.json を書く", async (t) => {
@@ -174,7 +176,8 @@ test("capture は、VG_CAPTURE_DIR のフォルダから config.json を読み�
   };
   await mkdir(join(dir, "t/in/runs/daily-20260101-1"), { recursive: true });
   await writeFile(join(dir, "t/in/runs/daily-20260101-1/config.json"), JSON.stringify(config));
-  const env = { ...process.env, CLOUD_RUN_JOB: "vg-cap-t", CLOUD_RUN_EXECUTION: "vg-cap-t-x1", VG_IMAGE_DIGEST: "sha256:1", VG_CAPTURE_DIR: dir };
+  const { CLOUD_RUN_JOB: _j, CLOUD_RUN_EXECUTION: _e, ...rest } = process.env;
+  const env = { ...rest, VG_SITE_ID: "t", VG_JOB_EXECUTION: "vg-cap-t-x1", VG_IMAGE_DIGEST: "sha256:1", VG_CAPTURE_DIR: dir };
   const code = await new Promise<number | null>((ok) => execFile(process.execPath, [main, "capture", "daily-20260101-1", "exec-1", "1"], { env, timeout: 60_000 }, (e) => ok(e ? (e.code as number) : 0)));
   assert.equal(code, 0);
   const manifest = JSON.parse(await readFile(join(dir, "t/out/runs/daily-20260101-1/vg-cap-t-x1/t_prod/manifest.json"), "utf8"));
