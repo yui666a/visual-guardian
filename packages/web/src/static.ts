@@ -1,10 +1,10 @@
 import { BATCH_MAX } from "@vg/shared/approvals";
 
 /**
- * 比較の画面の上部を固定する画面の大きさ。CSS と app.js の両方で使う。
- * 狭い・低い画面（スマホ、小さいノート PC、拡大表示）で固定すると、判断の欄が画像を見る場所を埋めるので固定しない
+ * 比較の画面を 1 画面に収める（ページ全体でなく、画像の領域と横の欄がそれぞれスクロールする）画面の大きさ。
+ * 狭い・低い画面（スマホ、小さい窓、拡大表示）では収めず、帯・画像・横の欄を縦に積んでページ全体をスクロールさせる
  */
-const STICKY_MEDIA = "(min-width: 1024px) and (min-height: 700px)";
+const APP_MEDIA = "(min-width: 1024px) and (min-height: 500px)";
 
 /** `/static/app.css`。Dockerfile は src だけを写すので、別のファイルにせず定数で持つ */
 export const APP_CSS = `
@@ -36,46 +36,77 @@ th, td { border-bottom: 1px solid #d0d7de; padding: 0.25rem 0.5rem; text-align: 
 dl.meta { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 1rem; }
 dl.meta dd { margin: 0; }
 ul.results li, ul.decisions li { margin-bottom: 0.5rem; }
-.review { border-bottom: 1px solid #d0d7de; padding-bottom: 0.5rem; margin-bottom: 1rem; }
-.review h1 { margin: 0.25rem 0; }
 .pager { display: flex; flex-wrap: wrap; align-items: center; gap: 0 1rem; }
 .pager a, .pager-end { display: inline-flex; align-items: center; min-height: 44px; }
 .pager-end { color: #59636e; }
 .pager [data-nav-status] { flex-basis: 100%; margin: 0; }
-.review-scope h2 { margin-top: 1rem; }
-.compare > input { position: absolute; opacity: 0; pointer-events: none; }
-.tabs { display: flex; gap: 0.5rem; margin-bottom: 0.5rem; }
-.tabs label { padding: 0.5rem 1rem; border: 1px solid #d0d7de; border-radius: 6px; cursor: pointer; }
-.views figure { margin: 0; }
-.views img, .slider-frame img { display: block; width: 100%; height: auto; }
-.views figure { display: none; }
-#v-before:checked ~ .views .f-before, #v-after:checked ~ .views .f-after, #v-diff:checked ~ .views .f-diff { display: block; }
-#v-before:checked ~ .tabs label[for="v-before"], #v-after:checked ~ .tabs label[for="v-after"], #v-diff:checked ~ .tabs label[for="v-diff"] { background: #0969da; color: #fff; }
-#v-before:focus-visible ~ .tabs label[for="v-before"], #v-after:focus-visible ~ .tabs label[for="v-after"], #v-diff:focus-visible ~ .tabs label[for="v-diff"] { outline: 2px solid #0969da; outline-offset: 2px; }
-.slider { display: none; }
-@media (min-width: 768px) {
-  .tabs, .compare > input { display: none; }
-  .views { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 0.5rem; }
-  .views figure { display: block; }
-  .slider { display: block; margin-top: 1rem; }
-  .slider-frame { position: relative; max-height: 80vh; overflow: auto; border: 1px solid #d0d7de; }
-  .slider-frame .slider-top { position: absolute; top: 0; left: 0; }
-  .slider input[type="range"] { width: 100%; }
-  .slider-ends { margin: 0.25rem 0 0; font-size: 0.9rem; }
+.bar { border-bottom: 1px solid #d0d7de; padding-bottom: 0.5rem; }
+.bar-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 1rem; }
+.bar p { margin: 0; }
+.bar h1 { display: inline; margin: 0 0.5rem 0 0; font-size: 1.2rem; }
+.bar-status { flex: 1 1 auto; }
+.bar-decide .buttons { gap: 0.5rem; }
+.bar-page { flex: 1 1 16rem; min-width: 0; }
+.views-switch { display: none; flex-wrap: wrap; gap: 0.25rem; border: 0; margin: 0; padding: 0; min-width: 0; }
+.views-switch legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.views-switch label { position: relative; display: inline-flex; align-items: center; min-height: 44px; box-sizing: border-box; padding: 0 0.75rem; border: 1px solid #d0d7de; border-radius: 6px; cursor: pointer; }
+.views-switch input { position: absolute; opacity: 0; pointer-events: none; }
+.stage { margin-top: 0.5rem; }
+.stage figure { margin: 0; }
+.stage img { display: block; max-width: 100%; height: auto; }
+.stage figcaption, .slider-head { position: sticky; top: 0; background: #fff; }
+.f-slider { display: none; max-width: 100%; }
+.slider-head { z-index: 1; width: 0; min-width: 100%; }
+.slider-head input { display: block; width: 100%; margin: 0; }
+.slider-ends { font-size: 0.9rem; }
+.slider-frame { display: inline-grid; max-width: 100%; vertical-align: top; }
+.slider-frame img { grid-area: 1 / 1; }
+.slider-frame .slider-top { width: 0; min-width: 100%; }
+.side { margin-top: 1rem; border-top: 1px solid #d0d7de; }
+.side > summary { min-height: 44px; box-sizing: border-box; padding: 0.6rem 0; cursor: pointer; }
+.side h2 { margin-top: 1rem; }
+@supports selector(:has(*)) {
+  .views-switch { display: flex; }
+  .review:has(.views-switch) .stage > figure { display: none; }
+  .review:has([value="side"]:checked) .stage > figure,
+  .review:has([value="before"]:checked) .f-before,
+  .review:has([value="after"]:checked) .f-after,
+  .review:has([value="diff"]:checked) .f-diff { display: block; }
+  .review:has([value="slider"]:checked) .f-slider { display: inline-block; }
+  .views-switch label:has(:checked) { background: #0969da; border-color: #0969da; color: #fff; }
+  .views-switch label:has(:focus-visible) { outline: 2px solid #0969da; outline-offset: 2px; }
+  @media (min-width: 768px) {
+    .review:has([value="side"]:checked) .stage { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 0.5rem; }
+  }
 }
-@media ${STICKY_MEDIA} {
-  html { scroll-padding-top: var(--review-h, 0px); }
-  .review { position: sticky; top: 0; z-index: 2; background: #fff; max-height: 50vh; overflow-y: auto; }
-  .review-decide { display: flex; gap: 1rem; align-items: flex-start; }
-  .review-scope { flex: 1 1 0; min-width: 0; }
-  .slider-frame { max-height: calc(100vh - var(--review-h, 0px) - 6rem); }
+@media ${APP_MEDIA} {
+  body:has(.review) { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
+  body:has(.review) > header { padding: 0.25rem 1rem; }
+  body:has(.review) main { flex: 1; min-height: 0; max-width: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+  .review { flex: 1; min-height: 0; display: grid; grid-template-rows: auto auto minmax(20rem, 1fr); grid-template-columns: minmax(0, 1fr) auto; }
+  .bar { grid-row: 1; grid-column: 1 / -1; padding: 0.25rem 1rem; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0 1rem; align-items: center; }
+  .bar-row { display: contents; }
+  .pager { grid-row: 1; grid-column: 1 / 3; }
+  .bar-decide { grid-row: 1; grid-column: 3; display: flex; flex-direction: column; align-items: flex-end; }
+  .bar-decide .note { font-size: 0.8rem; }
+  .bar-status { grid-row: 2; grid-column: 1; max-width: 24rem; }
+  .bar h1 { white-space: nowrap; }
+  .bar-page { grid-row: 2; grid-column: 2; }
+  .bar-url { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+  .views-switch { grid-row: 2; grid-column: 3; justify-self: end; flex-wrap: nowrap; }
+  .review > [data-notice] { grid-row: 2; grid-column: 1 / -1; margin: 0.25rem 1rem; }
+  .stage { grid-row: 3; grid-column: 1; min-height: 0; overflow: auto; margin: 0; padding: 0 0.5rem; }
+  .side { grid-row: 3; grid-column: 2; min-height: 0; overflow: auto; box-sizing: border-box; width: 22rem; margin: 0; padding: 0 1rem 1rem; border-top: 0; border-left: 1px solid #d0d7de; }
+  .side:not([open]) { width: 3rem; padding: 0; }
+  .side:not([open]) > summary { writing-mode: vertical-rl; width: 3rem; padding: 0.75rem 0; }
+  .side-decide { display: none; }
 }
 `;
 
 /**
- * `/static/app.js`。スライダー、一括承認、判断のフォームの二度押しの防止と書きかけの保存、比較の画面の前後の結果への移動。
+ * `/static/app.js`。スライダー、一括承認、判断のフォームの二度押しの防止と書きかけの保存、比較の画面の前後の結果への移動・画像の表示の切り替え・横の欄の開閉の記憶。
  * DOM には textContent と createElement だけで書く（撮影から来た URL を HTML として解釈させないため）。
- * JS の中でテンプレートリテラルを使わないのは、この TS のテンプレートの中に置くため（差し込むのは 1 回に送る件数の上限と、上部を固定する画面の大きさだけ）
+ * JS の中でテンプレートリテラルを使わないのは、この TS のテンプレートの中に置くため（差し込むのは 1 回に送る件数の上限だけ）
  */
 export const APP_JS = `
 for (const slider of document.querySelectorAll("[data-slider]")) {
@@ -85,11 +116,10 @@ for (const slider of document.querySelectorAll("[data-slider]")) {
   const apply = () => { top.style.clipPath = "inset(0 " + (100 - Number(range.value)) + "% 0 0)"; };
   range.addEventListener("input", apply);
   apply();
-  slider.hidden = false;
 }
 
 // Firefox は再読み込みの後もスクリプトで変えた無効の状態と選択を引き継ぐので、押せないボタンや選んでいない結果の選択を残さない
-for (const b of document.querySelectorAll("form[data-decide] button, [data-batch-start]")) b.disabled = false;
+for (const b of document.querySelectorAll("[data-batch-start]")) b.disabled = false;
 for (const c of document.querySelectorAll("input[data-pick], input[data-select-all]")) {
   c.disabled = false;
   c.checked = false;
@@ -133,6 +163,9 @@ const fieldOf = (form, name) => {
   const el = form.elements.namedItem(name);
   return el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el : null;
 };
+// 比較の画面の帯のボタンはフォームの外にあり、form 属性で結び付くので、子孫でなく form.elements で拾う
+const buttonsOf = (form) => [...form.elements].filter((el) => el instanceof HTMLButtonElement);
+for (const form of forms) for (const b of buttonsOf(form)) b.disabled = false;
 const textOf = (form) => fieldOf(form, "comment") ?? fieldOf(form, "bypassReason");
 const keyOf = (form) => [form.getAttribute("action"), fieldOf(form, "scope")?.value ?? "", fieldOf(form, "resultId")?.value ?? ""].join("|");
 const readDrafts = () => {
@@ -173,10 +206,62 @@ for (const form of forms) {
     store.set(SENT, keyOf(form));
     // 送信のイベントの中で無効にすると、押したボタンの decision がフォームのデータから落ちる
     setTimeout(() => {
-      for (const b of form.querySelectorAll("button")) b.disabled = true;
+      for (const b of buttonsOf(form)) b.disabled = true;
     });
   });
 }
+// ---- 比較の画面の画像の領域・表示の切り替え・横の欄 ----
+const stage = document.querySelector(".stage");
+// preventScroll を付けるのは、狭い画面でフォーカスのたびにページを画像の位置へ動かさないため
+const focusStage = () => {
+  if (stage instanceof HTMLElement) stage.focus({ preventScroll: true });
+};
+// 前後の結果へ移った先では、そのまま ↓ や Space で画像を送れるよう、画像の領域にフォーカスを置く。
+// 一覧などから開いたときに置かないのは、読み上げの位置を先頭から動かさないため。
+// 印に移る先のパスを入れるのは、遷移が確定せずに残った印で、後から別の経路で開いた画面のフォーカスを動かさないため
+const FOCUS = "vg-focus";
+if (store.get(FOCUS) === location.pathname) focusStage();
+store.remove(FOCUS);
+
+const VIEW = "vg-view";
+const views = [...document.querySelectorAll('.views-switch input[name="view"]')];
+const viewSwitch = document.querySelector(".views-switch");
+if (viewSwitch !== null) {
+  const pick = (value) => {
+    const radio = views.find((v) => v.value === value);
+    if (radio !== undefined) radio.checked = true;
+    return radio !== undefined;
+  };
+  // ここで選んだ表示を覚えないのは、利用者が選んでいない既定で、次の結果の既定（幅で変わる）を上書きしないため
+  if (!pick(store.get(VIEW) ?? "") && matchMedia("(min-width: 768px)").matches) pick("side");
+  // マウスやタッチで選んだ後にフォーカスをラジオに残すと、次の ← → が前後の結果への移動でなく表示の切り替えになる。
+  // click の detail で見分けないのは、label 経由の click の detail がブラウザごとに確かでないため
+  let byPointer = false;
+  viewSwitch.addEventListener("pointerdown", () => {
+    byPointer = true;
+  });
+  viewSwitch.addEventListener("keydown", () => {
+    byPointer = false;
+  });
+  for (const v of views) {
+    v.addEventListener("change", () => store.set(VIEW, v.value));
+    v.addEventListener("click", () => {
+      if (byPointer) focusStage();
+      byPointer = false;
+    });
+  }
+}
+
+const SIDE = "vg-side";
+const side = document.querySelector("details.side");
+if (side instanceof HTMLDetailsElement) {
+  // toggle でなく summary の click で覚えるのは、下で閉じたときや、開いて出した結果を通っただけで、利用者の選択を上書きしないため。
+  // click の時点の open は切り替わる前の値
+  side.querySelector(":scope > summary")?.addEventListener("click", () => store.set(SIDE, side.open ? "closed" : "open"));
+  // 戻した書きかけがあるときに閉じないのは、見えないコメントを帯のボタンで気づかずに送らせないため
+  if (store.get(SIDE) === "closed" && side.hasAttribute("data-restore") && forms.every((f) => (fieldOf(f, "comment")?.value ?? "") === "")) side.open = false;
+}
+
 // 前後の結果への移動は go の 1 か所で扱う。送信中に移ると、送った判断の結果（古くなった・期限切れの文）が出ないまま遷移で打ち切られる
 const navStatus = document.querySelector("[data-nav-status]");
 let leaving = false;
@@ -216,6 +301,7 @@ const go = (link) => {
   if (dirty() && !confirm("書きかけのコメントは送られていません。移りますか")) return;
   leaving = true;
   syncDraftGuard();
+  if (link.dataset.nav !== "list") store.set(FOCUS, link.pathname);
   location.assign(link.href);
 };
 for (const link of document.querySelectorAll("a[data-nav]")) {
@@ -242,7 +328,7 @@ addEventListener("pageshow", (e) => {
   sending = false;
   leaving = false;
   if (navStatus !== null) navStatus.textContent = "";
-  for (const b of document.querySelectorAll("form[data-decide] button")) b.disabled = false;
+  for (const form of forms) for (const b of buttonsOf(form)) b.disabled = false;
   syncDraftGuard();
 });
 
@@ -327,14 +413,4 @@ if (batch instanceof HTMLElement && start instanceof HTMLButtonElement && status
   });
 }
 
-// 固定した上部の高さを CSS に渡す（フォーカスと、スライダーの枠の下端を、上部の下に隠さないため）。
-// 使う CSS は固定の @media の中だけなので、固定でないときに値が残っても効かない。
-// 末尾に置くのは、古いブラウザで matchMedia の addEventListener が無く止まっても、ほかの初期化を巻き込まないため
-const review = document.querySelector(".review");
-if (review instanceof HTMLElement) {
-  const measure = () => document.documentElement.style.setProperty("--review-h", review.offsetHeight + "px");
-  measure();
-  if (typeof ResizeObserver === "function") new ResizeObserver(measure).observe(review);
-  matchMedia("${STICKY_MEDIA}").addEventListener("change", measure);
-}
 `;

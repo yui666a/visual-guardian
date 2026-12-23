@@ -13,7 +13,7 @@ import { createApp } from "../src/app.ts";
 import { releasePort } from "../src/deploy.ts";
 import { firestoreData, type Blobs } from "../src/data.ts";
 import { IAP_ISSUER, IAP_JWT_HEADER, iapVerify, keyStoreFromEnv } from "../src/iap.ts";
-import { resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1 } from "./fixtures.ts";
+import { approvalDoc, resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1 } from "./fixtures.ts";
 
 const AUDIENCE = "/projects/123456/locations/asia-northeast1/services/vg-web";
 const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
@@ -133,6 +133,9 @@ async function withWeb(db: Firestore, fn: (base: string, browser: Browser) => Pr
   }
 }
 
+/** 画像の表示の切り替えを、マウスで選ぶ */
+const pickView = (page: Page, name: string) => page.locator(".views-switch label", { hasText: name }).click();
+
 const signedIn = (browser: Browser) => browser.newContext({ extraHTTPHeaders: { [IAP_JWT_HEADER]: jwt() }, acceptDownloads: true });
 
 emulatorTest("トップ・チェック結果・比較の画面を開け、集計に数えないシャードの結果は出ない", async (db) => {
@@ -150,12 +153,13 @@ emulatorTest("トップ・チェック結果・比較の画面を開け、集計
     assert.doesNotMatch(text, /hidden/, "取り込みに失敗したシャードの結果は出さない");
     await page.getByRole("link", { name: "変化あり" }).click();
     await page.waitForURL(new RegExp(`/results/${CHANGED}$`));
-    assert.equal(await page.locator(".views img").count(), 3);
-    const slider = page.locator("[data-slider]");
-    await slider.waitFor({ state: "visible" });
+    assert.equal(await page.locator(".stage > figure img").count(), 3);
+    assert.equal(await page.locator(".url").first().evaluate((e) => getComputedStyle(e).unicodeBidi), "isolate", "URL は周りの文から切り離して左から右に描く");
+    // 隠れた画像（loading="lazy"）は読み込まれないので、3 枚とも出る「並べる」のうちに待つ
+    await page.waitForFunction(() => [...document.querySelectorAll(".stage > figure img")].every((i) => i instanceof HTMLImageElement && i.complete && i.naturalWidth > 0), undefined, { timeout: 10_000 });
+    await pickView(page, "スライダー");
     await page.locator('input[type="range"]').fill("30");
     assert.match(await page.locator(".slider-top").evaluate((e) => (e instanceof HTMLElement ? e.style.clipPath : "")), /^inset\(0(px)? 70% 0(px)? 0(px)?\)$/, "CSP の下でもスライダーのスクリプトが動く");
-    await page.waitForFunction(() => [...document.querySelectorAll(".views img")].every((i) => i instanceof HTMLImageElement && i.complete && i.naturalWidth > 0), undefined, { timeout: 10_000 });
     assert.equal((await page.request.get(`${base}/runs/${RUN}/results/${HIDDEN}`)).status(), 404);
   });
 });
@@ -269,13 +273,15 @@ const noticeOf = async (page: Page) => (await page.locator("[data-notice]").inne
 /** app.js が動き終えた（done を URL から外した）ところまで待つ */
 const scriptRan = (page: Page) => page.waitForURL((u) => !u.searchParams.has("done"));
 const visualForm = (page: Page) => page.locator('form[aria-labelledby="h-visual"]');
+/** 帯にある見た目の判断のボタン（フォームの外にあり、form 属性で結び付く） */
+const visualButton = (page: Page, name: string) => page.getByRole("group", { name: "見た目の判断" }).getByRole("button", { name });
 
 emulatorTest("変化ありを承認すると基準の版が上がり、IAP の利用者で記録され、監査ログの行が出る", async (db) => {
   const logs: { event: string; fields: Readonly<Record<string, unknown>> }[] = [];
   await withWeb(db, async (base, browser) => {
     const page = await (await signedIn(browser)).newPage();
     await page.goto(`${base}/runs/${A_RUN}/results/${idOf(CHANGED_URL)}`);
-    await visualForm(page).getByRole("button", { name: "承認する" }).click();
+    await visualButton(page, "承認する").click();
     await page.locator('[data-notice="recorded"]').waitFor();
     assert.equal(await noticeOf(page), "記録しました");
     await scriptRan(page);
@@ -292,9 +298,9 @@ emulatorTest("2 つのタブで同じ結果を開き、片方で承認した後�
     const ctx = await signedIn(browser);
     const [first, second] = [await ctx.newPage(), await ctx.newPage()];
     for (const p of [first, second]) await p.goto(`${base}/runs/${A_RUN}/results/${idOf(CHANGED_URL)}`);
-    await visualForm(first).getByRole("button", { name: "承認する" }).click();
+    await visualButton(first, "承認する").click();
     await first.locator('[data-notice="recorded"]').waitFor();
-    await visualForm(second).getByRole("button", { name: "承認する" }).click();
+    await visualButton(second, "承認する").click();
     await second.locator('[data-notice="stale_latest"]').waitFor();
     assert.match(await noticeOf(second), /この結果は古くなりました/);
     assert.equal((await approvalsOf(db)).length, 1);
@@ -339,7 +345,7 @@ emulatorTest("差し戻した結果を一括承認すると、差し戻しの判
   await withWeb(db, async (base, browser) => {
     const page = await (await signedIn(browser)).newPage();
     await page.goto(`${base}/runs/${A_RUN}/results/${idOf(NEW_URL)}`);
-    await visualForm(page).getByRole("button", { name: "差し戻す" }).click();
+    await visualButton(page, "差し戻す").click();
     await page.locator('[data-notice="recorded"]').waitFor();
     const [rejected] = await approvalsOf(db);
     const sent: unknown[] = [];
@@ -358,12 +364,12 @@ emulatorTest("新しいページの承認で基準の画像が版 1 ででき、
   await withWeb(db, async (base, browser) => {
     const page = await (await signedIn(browser)).newPage();
     await page.goto(`${base}/runs/${A_RUN}/results/${idOf(NEW_URL)}`);
-    await visualForm(page).getByRole("button", { name: "承認する" }).click();
+    await visualButton(page, "承認する").click();
     await page.locator('[data-notice="recorded"]').waitFor();
     const created = await db.doc(`baselines/${idOf(NEW_URL)}`).get();
     assert.deepEqual([created.get("version"), created.get("retired"), created.get("object")], [1, false, baselineObjectPath(refOf(NEW_URL), 1)]);
     await page.goto(`${base}/runs/${A_RUN}/results/${idOf(MISSING_URL)}`);
-    await visualForm(page).getByRole("button", { name: "承認する" }).click();
+    await visualButton(page, "承認する").click();
     await page.locator('[data-notice="recorded"]').waitFor();
     const retired = await db.doc(`baselines/${idOf(MISSING_URL)}`).get();
     assert.deepEqual([retired.get("version"), retired.get("retired")], [2, true]);
@@ -391,7 +397,7 @@ emulatorTest("監査ログの 1 行を出す前に止めた承認は auditPendin
   await withWeb(db, async (base, browser) => {
     const page = await (await signedIn(browser)).newPage();
     await page.goto(`${base}/runs/${A_RUN}/results/${idOf(CHANGED_URL)}`);
-    await visualForm(page).getByRole("button", { name: "承認する" }).click();
+    await visualButton(page, "承認する").click();
     await page.locator('[data-notice="recorded"]').waitFor();
   }, {
     seed: approvalSeed([]),
@@ -440,7 +446,8 @@ emulatorTest("判断を送ったら押したボタンが無効になり、続け
     // （HTML の plan to navigate）。locator.click は遷移の確定まで待つので、DOM の click で押す
     const disabled = await page.evaluate(async () => {
       const button = (form: string, value: string) => {
-        const b = document.querySelector(`form[aria-labelledby="${form}"] button[value="${value}"]`);
+        // 見た目は帯のボタンで引く（横の欄のコメント欄の下のボタンは、この幅では出していない）
+        const b = document.querySelector(form === "h-visual" ? `button[form="f-visual"][value="${value}"]` : `form[aria-labelledby="${form}"] button[value="${value}"]`);
         if (!(b instanceof HTMLButtonElement)) throw new Error(`${form} の ${value} のボタンがありません`);
         return b;
       };
@@ -568,7 +575,7 @@ emulatorTest("先頭の ←・修飾キー付き・押し続け・変換中・�
     ];
     for (const [name, act] of cases) {
       await page.goto(resultUrl(base, ORDER[0]));
-      await page.locator("[data-slider]").waitFor({ state: "visible" });
+      await pickView(page, "スライダー");
       await act();
       await stays(page, ORDER[0]);
       // 否定の操作で移っていれば、素の → で 2 つ先に着く
@@ -586,7 +593,7 @@ emulatorTest("狭い画面で画像の切り替え（ラジオ）にフォーカ
     const page = await (await signedIn(browser)).newPage();
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(resultUrl(base, ORDER[0]));
-    await page.locator("#v-before").focus();
+    await page.locator('input[name="view"][value="before"]').focus();
     await page.keyboard.press("ArrowRight");
     await stays(page, ORDER[0]);
     await page.locator("h1").click();
@@ -627,7 +634,7 @@ emulatorTest("判断の送信中は → でも前・次・一覧へ戻るのリ�
       // locator.click と keyboard.press は遷移の確定まで待つので使わない
       seen = await page.evaluate(async () => {
         const before = location.href;
-        (document.querySelector('form[aria-labelledby="h-visual"] button[value="reject"]') as HTMLButtonElement).click();
+        (document.querySelector('button[form="f-visual"][value="reject"]') as HTMLButtonElement).click();
         document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
         for (const n of ["prev", "next", "list"]) (document.querySelector(`[data-nav="${n}"]`) as HTMLAnchorElement).click();
         const status = () => document.querySelector("[data-nav-status]")?.textContent ?? "";
@@ -773,42 +780,266 @@ emulatorTest("チェック結果の画面の「実行全体の確認不要」の
   }, { seed: uaSeed });
 });
 
-// ---- 固定の上部 ----
+// ---- 比較の画面の配置（帯・画像の領域・横の欄） ----
 
-/** 固定のときに上部の高さと等しくなる scroll-padding-top と、スライダーの枠の上限 */
-const stickyState = (page: Page) => page.evaluate(() => {
-  const review = document.querySelector(".review") as HTMLElement;
-  const frame = document.querySelector(".slider-frame") as HTMLElement;
-  return { h: review.offsetHeight, padding: getComputedStyle(document.documentElement).scrollPaddingTop, frameMax: getComputedStyle(frame).maxHeight, inner: innerHeight };
+const L_RUN = "daily-20261203-1";
+const key = (n: number) => `c00000000000000${n}`;
+/** 一覧の順（変化あり 4 件 → 新しいページ → 確認できなかった） */
+const L = {
+  short: rid("corp", key(1)),
+  attention: rid("corp", key(2)),
+  narrow: rid("corp", key(3)),
+  baselined: rid("corp", key(4)),
+  single: rid("corp", key(5)),
+  unconfirmed: rid("corp", key(6)),
+} as const;
+const LONG_URL = `https://www.example.com/news/${"a".repeat(110)}?utm_source=newsletter`;
+const lUrl = (base: string, id: string, query = "") => `${base}/runs/${L_RUN}/results/${id}${query}`;
+const tall = { shot: "public/runs/l/e/after.png", base: "public/runs/l/e/before.png", diff: "public/runs/l/e/diff.png" };
+
+const layoutSeed = async (db: Firestore): Promise<void> => {
+  const changed = (id: string, over: Record<string, unknown> = {}) => resultDoc({ status: "changed", url: "https://www.example.com/", images: tall, baselineKey: id, ...over });
+  const docs: Record<string, Record<string, unknown>> = {
+    [`runs/${L_RUN}`]: runDoc(),
+    [`runSummaries/${L_RUN}`]: summaryDoc({ needsDecision: { visual: [L.short, L.attention, L.narrow, L.baselined, L.single], health: [L.attention], unconfirmed: [L.unconfirmed] } }),
+    [`runs/${L_RUN}/shards/corp_prod`]: shardDoc(),
+    [`runs/${L_RUN}/results/${L.short}`]: changed(L.short),
+    [`runs/${L_RUN}/results/${L.attention}`]: changed(L.attention, { url: LONG_URL, healthIssues: [{ cause: "http_status", method: "GET", url: "https://www.example.com/api", resourceType: "fetch", status: 500 }], healthIssuesTotal: 1 }),
+    [`runs/${L_RUN}/results/${L.narrow}`]: changed(L.narrow, { viewport: "mobile", images: { shot: "public/runs/l/e/narrow.png", base: "public/runs/l/e/narrow.png" } }),
+    [`runs/${L_RUN}/results/${L.baselined}`]: changed(L.baselined),
+    [`runs/${L_RUN}/results/${L.single}`]: resultDoc({ status: "new", url: "https://www.example.com/new", images: { shot: tall.shot }, baselineKey: L.single }),
+    [`runs/${L_RUN}/results/${L.unconfirmed}`]: resultDoc({ status: "unconfirmed", unconfirmedReason: "timeout", url: "https://www.example.com/slow", baselineKey: L.unconfirmed }),
+    "approvals/l-base": approvalDoc({ auditId: "l-base", runId: L_RUN, resultId: L.baselined, baselineVersionFrom: 1, baselineVersionTo: 2 }),
+  };
+  for (const [path, data] of Object.entries(docs)) await db.doc(path).set(data);
+};
+
+/** 大きさを決めた PNG。「前」（3600px）は「後」（3000px）より高い。撮る範囲は画面の大きさに切り詰められるので、先に画面をその大きさにする */
+let layoutPngs: Promise<Readonly<Record<string, StoredObject>>> | undefined;
+const layoutObjects = (): Promise<Readonly<Record<string, StoredObject>>> => (layoutPngs ??= (async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    await page.setContent('<body style="margin:0;height:100vh;background:linear-gradient(#a8dadc,#1d3557)">');
+    const png = async (width: number, height: number): Promise<StoredObject> => {
+      await page.setViewportSize({ width, height });
+      return { body: await page.screenshot(), contentType: "image/png" };
+    };
+    return {
+      "artifacts/public/runs/l/e/before.png": await png(1280, 3600),
+      "artifacts/public/runs/l/e/after.png": await png(1280, 3000),
+      "artifacts/public/runs/l/e/diff.png": await png(1280, 3000),
+      "artifacts/public/runs/l/e/narrow.png": await png(390, 2000),
+    };
+  } finally {
+    await browser.close();
+  }
+})());
+
+const withLayout = async (db: Firestore, fn: (base: string, browser: Browser) => Promise<void>) => withWeb(db, fn, { seed: layoutSeed, objects: await layoutObjects() });
+const rect = (page: Page, selector: string) => page.locator(selector).first().evaluate((e) => {
+  const r = e.getBoundingClientRect();
+  return { top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+});
+const focused = (page: Page) => page.evaluate(() => document.activeElement?.className || document.activeElement?.tagName);
+const checkedView = (page: Page) => page.locator('input[name="view"]:checked').getAttribute("value");
+const sideOpen = (page: Page) => page.locator("details.side").evaluate((e) => (e as HTMLDetailsElement).open);
+const sized = async (browser: Browser, width: number, height: number): Promise<Page> => {
+  const page = await (await signedIn(browser)).newPage();
+  await page.setViewportSize({ width, height });
+  return page;
+};
+
+emulatorTest("PC の幅では 1 画面に収め、注意あり付きで URL の長い結果でも画像の領域が画面の高さの 6 割以上を占め、帯は 2 行に収まる。横の欄を閉じると細い列になり、並べた 1 列が広がる", async (db) => {
+  await withLayout(db, async (base, browser) => {
+    for (const [width, height] of [[1440, 900], [1280, 720]] as const) {
+      const page = await sized(browser, width, height);
+      await page.goto(lUrl(base, L.attention));
+      assert.ok((await rect(page, ".stage")).height >= height * 0.6, `${width}×${height} の画像の領域`);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollHeight <= innerHeight), true, `${width}×${height} でページ全体はスクロールしない`);
+      assert.ok((await rect(page, ".side")).bottom <= height, "横の欄も画面の中でスクロールする");
+      await page.context().close();
+    }
+    const note = await sized(browser, 1280, 720);
+    await note.goto(lUrl(base, L.short));
+    assert.ok((await rect(note, ".bar")).height <= 140, `帯の高さ ${(await rect(note, ".bar")).height}`);
+    const pc = await sized(browser, 1440, 900);
+    await pc.goto(lUrl(base, L.short));
+    assert.equal(await checkedView(pc), "side");
+    await pc.locator("details.side > summary").click();
+    assert.ok((await rect(pc, ".side")).width <= 64, "閉じた横の欄の幅");
+    assert.ok((await rect(pc, ".f-before")).width >= 451, `並べた 1 列の幅 ${(await rect(pc, ".f-before")).width}`);
+  });
 });
 
-emulatorTest("幅 1024・高さ 700 以上では比較の画面の上部を固定し、その高さを scroll-padding-top とスライダーの枠の上限に使い、それより狭い・低い画面では固定しない", async (db) => {
+emulatorTest("低い画面で帯と結果の文が高くても、画像の領域は 20rem を下回らず、ページをスクロールすれば横の欄の末尾まで届く", async (db) => {
+  await withLayout(db, async (base, browser) => {
+    const page = await sized(browser, 1024, 500);
+    await page.goto(lUrl(base, L.attention, "?done=stale_baseline"));
+    await scriptRan(page);
+    assert.ok((await rect(page, ".stage")).height >= 320, `画像の領域の高さ ${(await rect(page, ".stage")).height}`);
+    assert.equal((await rect(page, ".bar")).top >= 0, true);
+    await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+    assert.ok((await rect(page, ".side")).bottom <= 500 + 1, "横の欄の下端がスクロールで画面に入る");
+  });
+});
+
+emulatorTest("スマホの幅では最初の画面に画像が見え、横の欄は画像の下に回り、コメント欄の下にも承認の効果の文と見た目のボタンを出す。押す対象は 44px 以上", async (db) => {
+  await withLayout(db, async (base, browser) => {
+    const page = await sized(browser, 390, 844);
+    await page.goto(lUrl(base, L.short));
+    assert.equal(await checkedView(page), "before", "狭い画面の既定は 1 枚");
+    assert.ok((await rect(page, ".f-before img")).top <= 844 - 200, `画像の上端 ${(await rect(page, ".f-before img")).top}`);
+    assert.ok((await rect(page, ".side")).top >= (await rect(page, ".stage")).bottom, "横の欄は画像の下");
+    assert.equal(await page.locator("#effect-side").innerText(), "承認すると、この画像を基準の画像にします（戻せません）");
+    for (const sel of [".bar-decide button", ".side-decide button", ".views-switch label", "details.side > summary"]) {
+      assert.ok((await rect(page, sel)).height >= 44, `${sel} の高さ`);
+    }
+    await visualForm(page).getByRole("button", { name: "承認する" }).scrollIntoViewIfNeeded();
+    assert.equal(await visualForm(page).getByRole("button", { name: "承認する" }).isVisible(), true);
+    const pc = await sized(browser, 1280, 720);
+    await pc.goto(lUrl(base, L.short));
+    assert.equal(await pc.locator(".side-decide").isVisible(), false, "1 画面の配置では帯のボタンだけ");
+    assert.equal(await pc.getByRole("button", { name: "承認する" }).count(), 1);
+  });
+});
+
+emulatorTest("画像の表示の切り替えはスクリプトが無くても動き、スライダーの選択肢だけはスクリプトが出す", async (db) => {
+  await withLayout(db, async (base, browser) => {
+    const context = await browser.newContext({ extraHTTPHeaders: { [IAP_JWT_HEADER]: jwt() }, javaScriptEnabled: false });
+    const page = await context.newPage();
+    await page.goto(lUrl(base, L.short));
+    const shown = () => page.locator(".stage > figure, .stage > .f-slider").evaluateAll((els) => els.filter((e) => getComputedStyle(e).display !== "none").map((e) => e.className));
+    assert.deepEqual(await shown(), ["f-before"]);
+    assert.equal(await page.locator(".views-switch label", { hasText: "スライダー" }).isVisible(), false);
+    await pickView(page, "違い");
+    assert.deepEqual(await shown(), ["f-diff"]);
+    await pickView(page, "並べる");
+    assert.deepEqual(await shown(), ["f-before", "f-after", "f-diff"]);
+    const scripted = await sized(browser, 1280, 720);
+    await scripted.goto(lUrl(base, L.short));
+    await pickView(scripted, "スライダー");
+    assert.equal(await scripted.locator(".f-slider").isVisible(), true);
+    assert.equal(await scripted.locator(".stage > figure").first().isVisible(), false);
+  });
+});
+
+emulatorTest("画像が 1 枚の結果は切り替えを出さず、画像を出す", async (db) => {
+  await withLayout(db, async (base, browser) => {
+    const page = await sized(browser, 1280, 720);
+    await page.goto(lUrl(base, L.single));
+    assert.equal(await page.locator(".views-switch").count(), 0);
+    assert.equal(await page.locator(".f-after img").isVisible(), true);
+    assert.equal(await visualButton(page, "承認する").isVisible(), true);
+  });
+});
+
+emulatorTest("幅 768px 以上の既定は「並べる」で、利用者が選んだ表示だけを覚えて次の結果でも選ぶ", async (db) => {
+  await withLayout(db, async (base, browser) => {
+    const page = await sized(browser, 1280, 720);
+    await page.goto(lUrl(base, L.short));
+    assert.equal(await checkedView(page), "side");
+    assert.equal(await page.evaluate(() => sessionStorage.getItem("vg-view")), null, "既定で選んだだけの表示は覚えない");
+    await pickView(page, "違い");
+    await page.keyboard.press("ArrowRight");
+    await page.waitForURL(lUrl(base, L.attention));
+    assert.equal(await checkedView(page), "diff");
+    // 覚えた表示が無い結果（前と後だけ）では、既定に戻る
+    await page.goto(lUrl(base, L.narrow));
+    assert.equal(await checkedView(page), "side");
+  });
+});
+
+emulatorTest("切り替えをマウスで選ぶとフォーカスが画像の領域へ移り、直後の → で次の結果へ移って、そのまま ↓ で画像を送れる。キーボードで選んだときと一覧から開いたときは移さない", async (db) => {
+  await withLayout(db, async (base, browser) => {
+    const page = await sized(browser, 1280, 720);
+    await page.goto(lUrl(base, L.short));
+    assert.equal(await focused(page), "BODY", "開いた直後はフォーカスを動かさない");
+    await pickView(page, "後");
+    assert.equal(await focused(page), "stage");
+    await page.keyboard.press("ArrowRight");
+    await page.waitForURL(lUrl(base, L.attention));
+    await page.waitForFunction(() => document.activeElement?.className === "stage");
+    await page.locator(".f-after img").evaluate((i) => (i as HTMLImageElement).decode());
+    await page.keyboard.press("ArrowDown");
+    await page.waitForFunction(() => (document.querySelector(".stage")?.scrollTop ?? 0) > 0);
+    assert.equal(await page.evaluate(() => sessionStorage.getItem("vg-focus")), null, "印は使ったら消す");
+    // キーボードでは、ラジオの中の矢印キーで続けて選べる
+    await page.locator('input[name="view"]:checked').focus();
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await checkedView(page), "diff");
+    assert.equal(await focused(page), "INPUT");
+    await stays(page, L.attention);
+    // 一覧へ戻るリンクでは印を置かない
+    await page.locator('[data-nav="list"]').click();
+    await page.waitForURL(`${base}/runs/${L_RUN}`);
+    assert.equal(await page.evaluate(() => sessionStorage.getItem("vg-focus")), null);
+  });
+});
+
+emulatorTest("横の欄を閉じた記憶は、閉じても判断に要るものが隠れない結果にだけ当て、注意ありの判断・基準にした後・確認できなかった結果と、書きかけを戻した画面は開いて出す", async (db) => {
+  await withLayout(db, async (base, browser) => {
+    const page = await sized(browser, 1280, 720);
+    await page.goto(lUrl(base, L.short));
+    assert.equal(await sideOpen(page), true);
+    await page.locator("details.side > summary").click();
+    assert.equal(await sideOpen(page), false);
+    const next = async (id: string) => {
+      await page.keyboard.press("ArrowRight");
+      await page.waitForURL(lUrl(base, id));
+      return sideOpen(page);
+    };
+    assert.equal(await next(L.attention), true, "注意ありの判断がある");
+    assert.equal(await next(L.narrow), false, "開いて出た結果を通っても、閉じた記憶は残る");
+    assert.equal(await next(L.baselined), true, "基準にした後");
+    assert.equal(await next(L.single), false);
+    assert.equal(await next(L.unconfirmed), true, "確認できなかった");
+    // 送った後に戻した書きかけがあれば、閉じた記憶があっても開く
+    await page.evaluate(([run, id]) => sessionStorage.setItem("vg-drafts", JSON.stringify({ [`/runs/${run}/decisions|visual|${id}`]: "戻した書きかけ" })), [L_RUN, L.short] as const);
+    await page.goto(lUrl(base, L.short, "?done=stale_latest"));
+    await scriptRan(page);
+    assert.equal(await visualForm(page).getByRole("textbox").inputValue(), "戻した書きかけ");
+    assert.equal(await sideOpen(page), true);
+  });
+});
+
+emulatorTest("横の欄を閉じたまま帯のボタンで送ると、書いてあったコメントも記録される。bfcache から戻った画面では帯のボタンを押せる", async (db) => {
   await withWeb(db, async (base, browser) => {
     const page = await (await signedIn(browser)).newPage();
-    await page.setViewportSize({ width: 1280, height: 600 });
-    await page.goto(resultUrl(base, ORDER[0]));
-    await page.locator("[data-slider]").waitFor({ state: "visible" });
-    assert.equal((await stickyState(page)).padding, "auto", "1280×600");
-    // 高さだけで条件をまたいでも測り直す
-    await page.setViewportSize({ width: 1280, height: 720 });
-    await page.waitForFunction(() => getComputedStyle(document.documentElement).scrollPaddingTop === (document.querySelector(".review") as HTMLElement).offsetHeight + "px");
-    const fixed = await stickyState(page);
-    assert.equal(fixed.frameMax, `${fixed.inner - fixed.h - 96}px`, "枠は画面から上部と、境目の文と range の分を引いた高さまで");
-    assert.deepEqual(await page.locator(".review").evaluate((e) => { const c = getComputedStyle(e); return [c.position, c.maxHeight, c.overflowY, c.backgroundColor, c.zIndex]; }), ["sticky", `${fixed.inner / 2}px`, "auto", "rgb(255, 255, 255)", "2"]);
-    assert.equal(await page.locator(".url").first().evaluate((e) => getComputedStyle(e).unicodeBidi), "isolate", "URL は周りの文から切り離して左から右に描く");
-    // 上部の大きさだけが変わっても測り直す（上部は 50vh の上限に当たりうるので、縮める側で確かめる）
-    await page.locator(".review-decide").evaluate((e) => { (e as HTMLElement).style.display = "none"; });
-    await page.waitForFunction((before) => {
-      const h = (document.querySelector(".review") as HTMLElement).offsetHeight;
-      return h !== before && getComputedStyle(document.documentElement).scrollPaddingTop === h + "px";
-    }, fixed.h);
-    for (const [w, h, expect] of [[1024, 700, "fixed"], [1023, 700, "auto"], [1024, 699, "auto"], [1000, 720, "auto"]] as const) {
-      await page.setViewportSize({ width: w, height: h });
-      await page.waitForFunction((fixedExpected) => {
-        const padding = getComputedStyle(document.documentElement).scrollPaddingTop;
-        return fixedExpected ? padding === (document.querySelector(".review") as HTMLElement).offsetHeight + "px" : padding === "auto";
-      }, expect === "fixed");
-      assert.equal(await page.locator(".review").evaluate((e) => getComputedStyle(e).position), expect === "fixed" ? "sticky" : "static", `${w}×${h}`);
-    }
+    await page.goto(`${base}/runs/${A_RUN}/results/${idOf(CHANGED_URL)}`);
+    const barButtons = () => page.locator('button[form="f-visual"]').evaluateAll((els) => els.map((b) => (b as HTMLButtonElement).disabled));
+    // Chromium の Playwright は bfcache を使わないので、戻ったときのイベントを合成する
+    await page.evaluate(() => {
+      for (const b of document.querySelectorAll('button[form="f-visual"]')) (b as HTMLButtonElement).disabled = true;
+      dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    });
+    assert.deepEqual(await barButtons(), [false, false]);
+    await visualForm(page).getByRole("textbox").fill("閉じたまま送る");
+    await page.locator("details.side > summary").click();
+    assert.equal(await visualForm(page).getByRole("textbox").isVisible(), false);
+    await visualButton(page, "差し戻す").click();
+    await page.locator('[data-notice="recorded"]').waitFor();
+    assert.deepEqual((await approvalsOf(db)).map((d) => [d.get("scope"), d.get("decision"), d.get("comment")]), [["visual", "reject", "閉じたまま送る"]]);
+  }, { seed: approvalSeed([]), objects: approvalObjects([CHANGED_URL]) });
+});
+
+emulatorTest("スライダーは、つまみの幅を画像の枠にそろえ、「前」のほうが高くても枠が「前」の高さに合って横の欄に重ならない", async (db) => {
+  await withLayout(db, async (base, browser) => {
+    const page = await sized(browser, 390, 844);
+    await page.goto(lUrl(base, L.short));
+    await pickView(page, "スライダー");
+    await page.locator(".slider-top").evaluate((i) => (i as HTMLImageElement).decode());
+    const [frame, top, range] = [await rect(page, ".slider-frame"), await rect(page, ".slider-top"), await rect(page, '.slider-head input[type="range"]')];
+    assert.ok(Math.abs(frame.bottom - top.bottom) < 1 && top.height > 0, "枠は高いほう（前）の下端まで");
+    assert.ok((await rect(page, ".side")).top >= frame.bottom, "横の欄は枠の下");
+    assert.ok(Math.abs(range.width - frame.width) < 1, "つまみの幅は枠の幅");
+    // 画像の領域より狭い画像でも、つまみは画像の幅
+    const pc = await sized(browser, 1280, 720);
+    await pc.goto(lUrl(base, L.narrow));
+    await pickView(pc, "スライダー");
+    await pc.locator(".slider-top").evaluate((i) => (i as HTMLImageElement).decode());
+    const [narrowFrame, narrowRange] = [await rect(pc, ".slider-frame"), await rect(pc, '.slider-head input[type="range"]')];
+    assert.equal(narrowFrame.width, 390);
+    assert.ok(Math.abs(narrowRange.width - 390) < 1, `つまみの幅 ${narrowRange.width}`);
   });
 });

@@ -349,12 +349,15 @@ ${r.carriedFrom !== undefined ? html`<span class="badge">前回から続いて�
 </li>`;
 }
 
-/** withComment が偽なら、コメントを出さない（比較の画面の上部の最新の行。長いコメントで固定のヘッダーを埋めないため） */
-function decisionLine(a: ApprovalRow, status: ResultView["status"] | undefined, withComment = true): Html {
-  // baselineVersionTo は種類を読めなくても見るのは、decide がこの欄だけで「既に基準にした」を決めるため
-  const effect = a.baselineVersionTo !== undefined
+/** 判断が基準の画像に起こしたこと（無ければ空）。baselineVersionTo は種類を読めなくても見るのは、decide がこの欄だけで「既に基準にした」を決めるため */
+const effectText = (a: ApprovalRow, status: ResultView["status"] | undefined): string =>
+  a.baselineVersionTo !== undefined
     ? status === "missing" ? "基準の画像から外しました" : `基準の画像を更新しました（版 ${a.baselineVersionTo}）`
     : a.decision === "approve" ? (keptText(a.baselineKept) ?? "") : "";
+
+/** withComment が偽なら、コメントを出さない（比較の画面の判断の節の最新の行。コメントは下の「判断の記録」に出すので重ねない） */
+function decisionLine(a: ApprovalRow, status: ResultView["status"] | undefined, withComment = true): Html {
+  const effect = effectText(a, status);
   return html`<li><strong>${a.decision === undefined ? "判断（種類を読めません）" : DECISION_TEXT[a.decision]}</strong> <span class="note">${a.userEmail === "" ? "—" : a.userEmail}・${when(a.at)}</span>
 ${effect === "" ? "" : html`<p class="note">${effect}</p>`}
 ${a.comment === "" || !withComment ? "" : html`<p class="comment">${a.comment}</p>`}</li>`;
@@ -362,21 +365,29 @@ ${a.comment === "" || !withComment ? "" : html`<p class="comment">${a.comment}</
 
 const BUTTON_TEXT = { approve: "承認する", reject: "差し戻す", waive: "確認不要にする" } as const satisfies Record<Decision, string>;
 
+const VISUAL_FORM_ID = "f-visual";
+
+/** 判断のボタン。form はフォームの外（比較の画面の帯）に置くときに結び付けるフォームの id、describedBy は「承認する」の説明にする文の id */
+const decisionButtons = (decisions: readonly Decision[], opts: Readonly<{ form?: string; describedBy?: string }> = {}): Html =>
+  html`<p class="buttons">${decisions.map((d) => html`<button type="submit"${opts.form === undefined ? "" : html` form="${opts.form}"`} name="decision" value="${d}"${d === "approve" && opts.describedBy !== undefined ? html` aria-describedby="${opts.describedBy}"` : ""}>${BUTTON_TEXT[d]}</button>`)}</p>`;
+
 /**
  * 判断を送るフォーム。expectedLatest は画面に出したこの対象の最新の判断（無ければ空）。labelledBy はフォームの名前にする見出しの id
- * （見た目と注意ありのフォームが同じボタンを持つので、読み上げで区別するため）
+ * （見た目と注意ありのフォームが同じボタンを持つので、読み上げで区別するため）。
+ * barEffect は比較の画面の見た目のフォームにだけ渡す、承認で基準の画像に起きることの文。帯のボタンから送れるよう id を付け、
+ * コメント欄の下のボタンには同じ文を添える（狭い画面では帯とコメント欄が離れるので、押す前の案内をボタンのそばに置く）
  */
-function decisionForm(runId: string, target: Readonly<{ scope: ApprovalScope; resultId?: string }>, expected: string | undefined, decisions: readonly Decision[], labelledBy: string): Html {
+function decisionForm(runId: string, target: Readonly<{ scope: ApprovalScope; resultId?: string }>, expected: string | undefined, decisions: readonly Decision[], labelledBy: string, barEffect?: string): Html {
   const reasonOnly = decisions.length === 1 && decisions[0] === "waive";
   const label = reasonOnly ? "理由（必須）" : decisions.includes("waive") ? "コメント（確認不要にするときは必須）" : "コメント";
   // autocomplete="off" にするのは、Firefox が再読み込みで hidden の scope・expectedLatest を前の画面の並びのまま戻し、別の対象や古い最新の判断で送らせないため。
   // 送る前の書きかけもブラウザが戻さなくなるが、送った後でない画面に古い理由を戻さない方針（app.js の書きかけの扱い）に沿うので許す
-  return html`<form method="post" action="${runPath(runId)}/decisions" class="decide" data-decide aria-labelledby="${labelledBy}" autocomplete="off">
+  return html`<form method="post" action="${runPath(runId)}/decisions" class="decide" data-decide aria-labelledby="${labelledBy}" autocomplete="off"${barEffect === undefined ? "" : html` id="${VISUAL_FORM_ID}"`}>
 <input type="hidden" name="scope" value="${target.scope}">
 ${target.resultId === undefined ? "" : html`<input type="hidden" name="resultId" value="${target.resultId}">`}
 <input type="hidden" name="expectedLatest" value="${expected ?? ""}">
 <label>${label}<br><textarea name="comment" maxlength="${COMMENT_MAX_CODE_POINTS}" rows="2"${reasonOnly ? html` required` : ""}></textarea></label>
-<p class="buttons">${decisions.map((d) => html`<button type="submit" name="decision" value="${d}">${BUTTON_TEXT[d]}</button>`)}</p>
+${barEffect === undefined ? decisionButtons(decisions) : html`<div class="side-decide"><p class="note" id="effect-side">${barEffect}</p>${decisionButtons(decisions, { describedBy: "effect-side" })}</div>`}
 </form>`;
 }
 
@@ -667,20 +678,26 @@ export function resultPage(input: Readonly<{
   ].filter((v) => v.url !== undefined);
   // 期限の後に消えるのは artifacts の画像だけで、基準の画像（baselines）は run の期限では消えない
   const expiredImages = expired && Object.values(input.images).some((i) => i?.bucket === "artifacts");
-  const imgs = expiredImages || (shown.length === 0 && input.beforeExpired === true)
+  const noImages = expiredImages || (shown.length === 0 && input.beforeExpired === true)
     ? html`<p class="box warn">画像の保存期間が過ぎています</p>`
-    : shown.length === 0
-      ? html`<p class="note">${stored ? "画像を表示できません" : "このページの画像は保存していません"}</p>`
-      : html`<div class="compare">
-${shown.map((v, i) => html`<input type="radio" name="view" id="v-${v.key}"${i === 0 ? html` checked` : ""}>`)}
-<div class="tabs">${shown.map((v) => html`<label for="v-${v.key}">${v.tab}</label>`)}</div>
-<div class="views">${shown.map((v) => figure(`f-${v.key}`, v.label, v.url))}</div>
-</div>
-${before !== undefined && after !== undefined
-  ? html`<div class="slider" data-slider hidden><div class="slider-frame"><img src="${after}" alt="後"><img class="slider-top" src="${before}" alt="前"></div>
-<p class="slider-ends">境目より左が「前」、右が「後」</p><input type="range" min="0" max="100" value="50" aria-label="「前」と「後」の境目"></div>`
-  : ""}
-${input.beforeExpired === true ? html`<p class="note">「前」の画像は保存期間が過ぎています</p>` : ""}
+    : shown.length === 0 ? html`<p class="note">${stored ? "画像を表示できません" : "このページの画像は保存していません"}</p>` : undefined;
+  const both = before !== undefined && after !== undefined;
+  // スライダーはスクリプトが動くときだけ選べる（data-js）
+  const options = noImages !== undefined || shown.length < 2 ? [] : [
+    ...(both ? [{ value: "side", text: "並べる", js: false }] : []),
+    ...shown.map((v) => ({ value: v.key, text: v.tab, js: false })),
+    ...(both ? [{ value: "slider", text: "スライダー", js: true }] : []),
+  ];
+  // 最初に選んでおくのは単独の表示。幅で変わる既定（並べる）と前に選んだ表示は、スクリプトが選び直す
+  const viewSwitch = options.length === 0 ? "" : html`<fieldset class="views-switch"><legend>画像の表示</legend>
+${options.map((o) => html`<label${o.js ? html` data-js hidden` : ""}><input type="radio" name="view" value="${o.value}"${o.value === shown[0]?.key ? html` checked` : ""}>${o.text}</label>`)}
+</fieldset>`;
+  const stage = noImages ?? html`${shown.map((v) => figure(`f-${v.key}`, v.label, v.url))}
+${both
+  ? html`<div class="f-slider" data-slider><div class="slider-head"><p class="slider-ends">境目より左が「前」、右が「後」</p><input type="range" min="0" max="100" value="50" aria-label="「前」と「後」の境目"></div>
+<div class="slider-frame"><img src="${after}" alt="後" loading="lazy"><img class="slider-top" src="${before}" alt="前" loading="lazy"></div></div>`
+  : ""}`;
+  const imageNotes = noImages !== undefined ? "" : html`${input.beforeExpired === true ? html`<p class="note">「前」の画像は保存期間が過ぎています</p>` : ""}
 <p class="note">画像の保存期限：${when(expiresAt)}</p>`;
 
   const lists = html`
@@ -702,44 +719,69 @@ ${r.heightDelta === undefined && r.widthDelta === undefined ? "" : html`<p>高�
 ${isBroadSelector(c.selector) ? html`<p class="warn">class も id も無いか、撮影ジョブが作らない形のセレクタです。ページの広い範囲を隠すおそれがあるので、ignore に書く前に開発者ツールで当たる範囲を確かめてください</p>` : ""}</li>`)}</ul>${more(r.ignoreCandidates.length, r.ignoreCandidatesTotal, r.truncated?.["ignoreCandidates"] === true)}`;
 
   const latest: LatestDecisions = latestDecisions(input.approvals);
-  const formOf = (scope: "visual" | "health" | "unconfirmed", rows: readonly ApprovalRow[]): Html | string => {
+  const rowsOf = (scope: ApprovalScope): readonly ApprovalRow[] => input.approvals.filter((a) => a.scope === scope && a.resultId === id);
+  const needsVisual = scopes.includes("visual");
+  // decide は baselineVersionTo の有無だけで「既に基準にした」を決めるので、表示も同じ条件にする
+  const baselined = rowsOf("visual").some((a) => a.baselineVersionTo !== undefined);
+  // 期限の無いサイトも期限切れとして扱うのは、decide がそうするため（画像はそのまま出す）
+  const visualExpired = expired || expiresAt === undefined;
+  const visualForm = needsVisual && !baselined && !visualExpired;
+  const approveEffect = approveEffectText(page.run, r.status);
+  const newestVisual = needsVisual ? latestFor(latest, "visual", id) : undefined;
+  const formOf = (scope: "visual" | "health" | "unconfirmed"): Html | string => {
     const expected = latestFor(latest, scope, id)?.auditId;
     switch (scope) {
       case "visual":
-        // decide は baselineVersionTo の有無だけで「既に基準にした」を決めるので、表示も同じ条件にする
-        if (rows.some((a) => a.baselineVersionTo !== undefined)) return html`<p class="box">${r.status === "missing" ? RETIRED_TEXT : BASELINED_TEXT}</p>`;
-        // 期限の無いサイトも期限切れとして扱うのは、decide がそうするため（画像はそのまま出す）
-        if (expired || expiresAt === undefined) return html`<p class="box warn">${EXPIRED_TEXT}</p>`;
-        return html`<p class="note">${approveEffectText(page.run, r.status)}</p>${decisionForm(page.id, { scope, resultId: id }, expected, ["approve", "reject"], `h-${scope}`)}`;
+        if (baselined) return html`<p class="box">${r.status === "missing" ? RETIRED_TEXT : BASELINED_TEXT}</p>`;
+        if (visualExpired) return html`<p class="box warn">${EXPIRED_TEXT}</p>`;
+        return decisionForm(page.id, { scope, resultId: id }, expected, ["approve", "reject"], `h-${scope}`, approveEffect);
       case "health":
         return decisionForm(page.id, { scope, resultId: id }, expected, ["approve", "reject", "waive"], `h-${scope}`);
       case "unconfirmed":
         return decisionForm(page.id, { scope, resultId: id }, expected, ["waive"], `h-${scope}`);
     }
   };
-  const rowsOf = (scope: ApprovalScope): readonly ApprovalRow[] => input.approvals.filter((a) => a.scope === scope && a.resultId === id);
   const decide = scopes.map((scope) => {
     const newest = latestFor(latest, scope, id);
-    return html`<section class="review-scope"><h2 id="h-${scope}">${SCOPE_HEADING[scope]}</h2>${newest === undefined ? html`<p>まだ判断されていません</p>` : html`<ul class="decisions">${decisionLine(newest, r.status, false)}</ul>`}
-${formOf(scope, rowsOf(scope))}</section>`;
+    return html`<section><h2 id="h-${scope}">${SCOPE_HEADING[scope]}</h2>${newest === undefined ? html`<p>まだ判断されていません</p>` : html`<ul class="decisions">${decisionLine(newest, r.status, false)}</ul>`}
+${formOf(scope)}</section>`;
   });
   const history = scopes.flatMap((scope) => {
     const rows = rowsOf(scope);
     return rows.length === 0 ? [] : [html`<h3>${SCOPE_HEADING[scope]}の履歴</h3><ul class="decisions">${rows.map((a) => decisionLine(a, r.status))}</ul>`];
   });
+  // 閉じた記憶を当ててよいのは、横の欄を閉じても判断に要るものが隠れない結果だけ（帯のボタンで足り、基準の画像についての文も「前」の期限切れの文も無い）
+  const restorable = visualForm && scopes.length === 1 && (newestVisual === undefined || effectText(newestVisual, r.status) === "") && input.beforeExpired !== true;
 
   return layout(`${STATUS_TEXT[r.status]} | ${readableUrl(r.url)}`, html`<div class="review">
+<div class="bar">
+<div class="bar-row">
 ${pager(page, id, input.results)}
-<h1>${STATUS_TEXT[r.status]}${attention ? html` <span class="badge warn">注意あり</span>` : ""}</h1>
-<p>${pageUrl(r)}</p>
-<p class="note">${siteName(input.sites, r.siteId)}・${ENV_TEXT[r.env]}・${roleLabel(input.sites, r)}・${VIEWPORT_TEXT[r.viewport]}</p>
-${noticeBlock(input.done)}
-${decide.length === 0 ? "" : html`<div class="review-decide">${decide}</div>`}
+<div class="bar-status"><h1>${STATUS_TEXT[r.status]}${attention ? html` <span class="badge warn">注意あり</span>` : ""}</h1>
+${visualBadge(newestVisual)}${needsVisual && !baselined && visualExpired ? html`<span class="badge warn">期限切れ</span>` : ""}</div>
+${visualForm
+  ? html`<div class="bar-decide" role="group" aria-label="${SCOPE_HEADING.visual}">${decisionButtons(["approve", "reject"], { form: VISUAL_FORM_ID, describedBy: "effect-bar" })}<p class="note" id="effect-bar">${approveEffect}</p></div>`
+  : ""}
 </div>
-${imgs}
+<div class="bar-row">
+<div class="bar-page"><p class="bar-url" title="${readableUrl(r.url)}">${pageUrl(r)}</p>
+<p class="note">${siteName(input.sites, r.siteId)}・${ENV_TEXT[r.env]}・${roleLabel(input.sites, r)}・${VIEWPORT_TEXT[r.viewport]}</p></div>
+${viewSwitch}
+</div>
+</div>
+${noticeBlock(input.done)}
+<div class="stage" tabindex="0" role="group" aria-label="画像">
+${stage}
+</div>
+<details class="side" open${restorable ? html` data-restore` : ""}>
+<summary>判断のコメントと詳細</summary>
+${decide}
 <section><h2>撮影時のエラー</h2>${hasErrors(r) ? lists : html`<p>ありません</p>`}</section>
 ${regions === "" && candidates === "" ? "" : html`<section><h2>違いの場所</h2>${regions}${candidates}</section>`}
-${history.length === 0 ? "" : html`<section><h2>判断の記録</h2>${history}</section>`}`, { script: true });
+${history.length === 0 ? "" : html`<section><h2>判断の記録</h2>${history}</section>`}
+${imageNotes}
+</details>
+</div>`, { script: true });
 }
 
 export const notFoundPage = (): Html => layout("見つかりません", html`<h1>見つかりません</h1><p><a href="/">トップに戻る</a></p>`);
