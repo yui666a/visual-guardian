@@ -56,9 +56,11 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `shared/src/approvals.ts` | 承認・差し戻し・確認不要の判定（純粋関数）と記録（基準画像の CAS、ファイルの写し）、最新の判断、監査ログの 1 行と出し直し | Firestore、`blob.ts` の口、標準出力 |
 | `shared/src/release.ts` | 本番デプロイの判定と「前」「後」の組の条件（純粋関数） | 無し |
 | `shared/src/deployments.ts` | 本番デプロイの記録の部品（SHA の正規化、迂回の投稿の本文、迂回の投稿の送り直し） | Firestore |
-| `shared/src/mattermost.ts` | Mattermost への投稿（通知チャンネルと本人あての DM）。vg-ops（集計・拒否の通知）と vg-web（迂回の投稿と記録の後の DM。計画 2.5）が使う | 通信する |
-| `capture/src/main.ts` | v1 の Job の入口。モードの振り分け（prepare・capture・ingest・finalize・check-daily・unlock・cleanup）、引数の検証、依存の組み立て（Secret Manager のほかの GCP のクライアントは `shared/src/platform.ts`）、`--self-check` | Firestore、GCS、Workflows・Cloud Run の API、Mattermost、ブラウザ、標準出力 |
-| `capture/src/notify.ts` | 集計・拒否・止まりましたの文の組み立て（投稿は `shared/src/mattermost.ts`） | 無し |
+| `shared/src/notifier.ts` | 通知の口。宛先の方針（人でなければ通知チャンネル、本人に届かなければ宛先を付けて通知チャンネル）と、環境変数（`VG_NOTIFY_KIND` で通知先の種類を選ぶ。無ければ Mattermost）からの組み立て。vg-ops（集計・拒否の通知）と vg-web（迂回の投稿と記録の後の DM。計画 2.5）が使う | 通信する、標準出力 |
+| `shared/src/mattermost.ts` | Mattermost の配送（通知チャンネルへの投稿、本人あての DM、本文のエスケープ） | 通信する |
+| `shared/src/webhook.ts` | `{ text }` を受ける webhook の配送（Slack と Mattermost の Incoming Webhook など。画像と本人あては無い）。PoC の投稿も、送る部分はこれを使う | 通信する |
+| `capture/src/main.ts` | v1 の Job の入口。モードの振り分け（prepare・capture・ingest・finalize・check-daily・unlock・cleanup）、引数の検証、依存の組み立て（Secret Manager のほかの GCP のクライアントは `shared/src/platform.ts`）、`--self-check` | Firestore、GCS、Workflows・Cloud Run の API、通知先、ブラウザ、標準出力 |
+| `capture/src/notify.ts` | 集計・拒否・止まりましたの文の組み立て（投稿は `shared/src/notifier.ts`） | 無し |
 | `capture/src/urls.ts` | サイトマップの取得と解析、撮る URL の選び方 | 通信する |
 | `capture/src/browser.ts` | ブラウザの起動と、書き込みの通信を止める設定。撮影の引数の型（`ShootSite`） | ブラウザ |
 | `capture/src/shoot.ts` | 1 ページずつ開いて安定するまで撮る | ブラウザ |
@@ -75,11 +77,11 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `capture/src/poc/notify.ts` | 通知の文と終了コード、Mattermost への投稿 | 通信する、標準出力 |
 | `capture/src/poc/cli.ts` | コマンドの入口（`run`・`adopt`・`config check`・`config build`・`rediff`） | ファイルを読み書きする、ブラウザ、通信する、Firestore と GCS を読む、標準出力・標準エラー |
 | `stub/stub.js` | 最初の構築で Cloud Run の Job と service を作るためのスタブ（イメージだけで使う） | 通信を受ける、標準出力 |
-| `web/src/app.ts` | 画面の入口（IAP の検証の後に、トップ・チェック結果・比較・本番デプロイの判定の画面と画像の中継を返す。状態を変える要求の `Origin` の検査と、判断の記録・一括承認・「本番に出した」の受け口。`--self-check`） | 通信を受ける、Firestore、GCS、Mattermost、標準出力 |
+| `web/src/app.ts` | 画面の入口（IAP の検証の後に、トップ・チェック結果・比較・本番デプロイの判定の画面と画像の中継を返す。状態を変える要求の `Origin` の検査と、判断の記録・一括承認・「本番に出した」の受け口。`--self-check`） | 通信を受ける、Firestore、GCS、通知先、標準出力 |
 | `web/src/iap.ts` | IAP の JWT の検証と、公開鍵の取得・キャッシュ | 通信する |
 | `web/src/data.ts` | 画面が読む Firestore・GCS・サイト設定の口と、読む欄のスキーマ | Firestore、GCS |
 | `web/src/views.ts` | 画面の HTML と文言（`hono/html`。エスケープを外す書き方は使わない） | 無し |
-| `web/src/deploy.ts` | 本番デプロイの判定に使う文書の読み取り（読み取り専用のトランザクション）、「本番に出した」の入力の検証と記録、記録の後の監査ログ・迂回の投稿・DM | Firestore、Mattermost、標準出力 |
+| `web/src/deploy.ts` | 本番デプロイの判定に使う文書の読み取り（読み取り専用のトランザクション）、「本番に出した」の入力の検証と記録、記録の後の監査ログ・迂回の投稿・DM | Firestore、通知先、標準出力 |
 | `web/src/release-page.ts` | 判定の画面（リリース前チェック：本番デプロイの判定）の描画 | 無し |
 | `web/src/readable-url.ts` | 画面に出す URL の文字を、パーセントエンコードから読める文字に戻す（リンク先には使わない） | 無し |
 | `web/src/static.ts` | 画面の CSS と、画面のスクリプト（スライダー、一括承認の送信、判断のフォームの二度押しの防止と書きかけの保存・離れるときの確認、比較の画面の前後の移動と上部の固定） | 無し |
@@ -106,7 +108,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 
 `firestore-emulator.sh` はコマンドが終わるとエミュレーターを止め、中身も消える。
 一連のモードは、1 回の起動の中で流す（例: `packages/shared/scripts/firestore-emulator.sh "$SHELL"` で開いたシェルの中）。
-`VG_MATTERMOST_*` が 3 つとも設定されていると、手元でも本物の Mattermost に投稿する。
+通知は手元用に切り替わらない。`VG_MATTERMOST_*` か `VG_NOTIFY_WEBHOOK_URL` を設定したシェルで動かすと、手元の実行も本物の通知先に投稿しうる。
 `VG_LOCAL_DIR` か `FIRESTORE_EMULATOR_HOST` があるのに `VG_PLATFORM` が無いときは、本番につながないよう、どの入口も起動せずに失敗する。
 
 フォルダの中は、Cloud Storage のバケットと同じ配置を用途ごとに分けたものになる。

@@ -108,7 +108,7 @@ terraform -chdir=infra apply -var capture_digest=$Z -var web_digest=$Z \
    gcloud beta services identity create --service=iap.googleapis.com --project=vg-example-123456
    ```
 
-2. `mattermost-bot-token` を作ります（3 章）。版の番号を `infra/terraform.tfvars` の `mattermost_token_version` に書きます。
+2. `mattermost-bot-token` を作ります（3 章）。版の番号を `infra/terraform.tfvars` の `mattermost_token_version` に書きます。最初から webhook に送る環境では、トークンの版は作らずにシークレットだけを作り（`mattermost_*` の 3 つには、例のままでよいので形の合う値を書きます）、3 章「webhook に送る」の「URL を用意する」を済ませて、`notify_webhook_url_version` も書いておきます。
 
 3. スタブのイメージを push します。1 回のビルドに 2 つのタグを付けます（2 回ビルドすると、ダイジェストが食い違うことがあるため）。
 
@@ -203,7 +203,7 @@ done
 - 組織管理者
 - `vg-tf-admin`（owner）
 - デプロイ担当（`deployers`。`vg-tf-admin` の `serviceAccountTokenCreator` で `iam.serviceAccounts.getAccessToken` に届く）
-- `infra/iam.tf` が付けたサービスアカウント（`vg-ops`・`vg-web`・`vg-launcher` の `datastore.user`、`vg-launcher` の `run.jobsExecutorWithOverrides`、`vg-cap-*` の条件付きの `secretmanager.secretAccessor`、`mattermost-bot-token` の `vg-ops`・`vg-web` の `secretmanager.secretAccessor`（結果に出ないことがあります。確かめるのは「Policy Analyzer で見えないもの」の側です）、`vg-ops` などのバケットの付与）と、`infra/ci.tf` が付けたもの（Cloud Build の CI を作ったときの、`vg-ci-build` の CI のログのバケットの付与）
+- `infra/iam.tf` が付けたサービスアカウント（`vg-ops`・`vg-web`・`vg-launcher` の `datastore.user`、`vg-launcher` の `run.jobsExecutorWithOverrides`、`vg-cap-*` の条件付きの `secretmanager.secretAccessor`、`mattermost-bot-token`（webhook に送る環境では `notify-webhook-url` も）の `vg-ops`・`vg-web` の `secretmanager.secretAccessor`（結果に出ないことがあります。確かめるのは「Policy Analyzer で見えないもの」の側です）、`vg-ops` などのバケットの付与）と、`infra/ci.tf` が付けたもの（Cloud Build の CI を作ったときの、`vg-ci-build` の CI のログのバケットの付与）
 - Google のサービスエージェント
 
 ただし、2 つ目の組の最後の 4 つの権限に届く主体は、上の一覧ではなく、権限ごとに次のものだけであることを確かめます。上の一覧には、運用チームのように、ほかの権限に届いてはならない主体を入れていないためです。
@@ -268,7 +268,7 @@ else echo '!! リージョンのシークレットの一覧を取れません'; 
 - managed folder: capture のバケットに `<サイト>/in/` と `<サイト>/out/` だけがあり、ほかのバケットには無いこと。CI のログのバケットには、PR のコードが作ったフォルダがありえます（`vg-ci-build` の `objectAdmin` で作れ、ポリシーは付けられないため）。そこでは付与が空であることだけを確かめます（どのバケットも UBLA なので、managed folder の付与が効き、Terraform も Policy Analyzer も見ないため）。ほかのフォルダがあれば、`gcloud storage managed-folders get-iam-policy gs://<バケット>/<フォルダ> $I` で付与を見て、組織管理者に確かめます（上のフォルダのポリシーは、名前の接頭辞が一致するオブジェクトに効くため）
 - ログビュー: `_AllLogs` だけであること
 - Cloud Build の接続（6 章「Cloud Build の CI」を作ったときだけ出ます。作っていない環境では、Cloud Build API が無効というエラーになるのが正常です。`--quiet` は、API を有効にするかの問いに答えず止めるためで、有効にすると旧来の SA に `cloudbuild.builds.builder` が付き、`ci` が無いと Terraform が外しません）: どの接続のポリシーにも `bindings` が無いこと（リポジトリは IAM のポリシーを持たず、接続の付与が効きます）。接続とリポジトリは Policy Analyzer の分析の対象外で、接続のポリシーは Terraform が決めていないので、付けられた付与は apply でも外れず、5 つ目の組の token に届くためです（https://docs.cloud.google.com/asset-inventory/docs/supported-asset-types ）
-- シークレット（グローバル）: `mattermost-bot-token` の付与が `vg-ops`・`vg-web` の `roles/secretmanager.secretAccessor` だけで、ほかのシークレット（サイトのシークレット `vg-<サイト id>-…` など）には付与が無いこと。サイトのシークレットは、プロジェクトの条件付きの付与（段 D の全てのロールの表）で撮影ジョブが読むためです。シークレット単体の付与は、Policy Analyzer の結果に出るかを文書から決められないので（上の Policy Analyzer の段落）、ここで見ます。`== secret mattermost-bot-token` の行が出ないときと、`!!` の行が出たときは、確かめられていません
+- シークレット（グローバル）: `mattermost-bot-token` の付与が `vg-ops`・`vg-web` の `roles/secretmanager.secretAccessor` だけで（webhook に送る環境では、`notify-webhook-url` にも同じ 2 つがあるのが正しい状態です。送っていない環境では付与が無いこと）、ほかのシークレット（サイトのシークレット `vg-<サイト id>-…` など）には付与が無いこと。サイトのシークレットは、プロジェクトの条件付きの付与（段 D の全てのロールの表）で撮影ジョブが読むためです。シークレット単体の付与は、Policy Analyzer の結果に出るかを文書から決められないので（上の Policy Analyzer の段落）、ここで見ます。`== secret mattermost-bot-token` の行が出ないときと、`!!` の行が出たときは、確かめられていません
 - リージョンのシークレット: Cloud Build の接続の token のシークレット（6 章「Cloud Build の CI」）だけで、付与が Cloud Build のサービスエージェントの `roles/secretmanager.secretAccessor` だけであること。グローバルのシークレットと同じく（https://docs.cloud.google.com/secret-manager/regional-secrets/analyze-resources-rs ）、結果に出ない付与が 5 つ目の組の token に届きうるためです。CI を作っていない環境では、`== regional secrets: 以上` の行だけが出るのが正常です（この行も出ないか、`!!` の行が出たら、確かめられていません）。調べるのは asia-northeast1 だけで、ほかのリージョンに作れないことは 2 章の前提の組織ポリシー `gcp.resourceLocations` に頼ります（前提の確認で、許されたリージョンを控えておきます。asia-northeast1 のほかにもあれば、そのリージョンも、`CLOUDSDK_API_ENDPOINT_OVERRIDES_SECRETMANAGER` の URL と `--location` の 2 か所をそのリージョンに替えた同じループで調べます）
 - 監査の設定: `iam.googleapis.com` と `secretmanager.googleapis.com` の `DATA_READ` だけで、`exemptedMembers` が無いこと。監査の設定はプロジェクト・祖先・`allServices` の和集合で決まり、Terraform が決めるのはこの 2 つのサービスだけなので、`allServices` に除外を足されても apply で戻らないためです。このコマンドで見えるのはプロジェクトの設定だけです。組織とフォルダの設定の除外は、組織管理者の信頼の範囲として扱います
 - SA の鍵と SA ごとの付与: 4 章「デプロイ担当を替える」の 3 のコマンドを流します（「デプロイ担当を替える」の 4 から流しているときは、3 で流したので飛ばします）
@@ -339,9 +339,11 @@ unset T
 - 監査ログのバケット（P3）はロックするので、プロジェクトを消すまで残ります
 - 独自ドメインのマッピング（`web_domain`）は `deletion_policy = "PREVENT"` なので、4 章「vg-web に独自ドメインを付ける」の「外す」で先に外します
 
-## 3. `mattermost-bot-token`
+## 3. 通知の認証情報（`mattermost-bot-token`・`notify-webhook-url`）
 
-Terraform はこのシークレットを作らず、IAM だけを付けます（計画 4 章）。値は標準入力から渡し、シェルの履歴に残さないでください。
+通知は Mattermost か webhook（Slack の Incoming Webhook など）のどちらか 1 つに送ります。何もしなければ Mattermost です。webhook に送る環境でも `mattermost-bot-token` のシークレットは要ります（`notify_webhook_url_version` を書いてあれば、版は無くてかまいません）。
+
+Terraform はこれらのシークレットを作らず、IAM だけを付けます（計画 4 章）。値は標準入力から渡し、シェルの履歴に残さないでください。
 
 ### 作る
 
@@ -364,7 +366,84 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
      --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
    ```
 
+### webhook に送る
+
+webhook の URL は、それだけで投稿できる認証情報です。トークンと同じく、引数やシェルの履歴に残しません。Mattermost との違いは次のとおりです（spec 5.7）。
+
+- 画像は付きません
+- 本人あての投稿（「前」の完了、拒否、途中で止まったこと、版の変化、デプロイの記録、「前」が使えなくなったこと）は、宛先のメールを付けて通知チャンネルに出ます。`notify: false` のサイトの分はどこにも届かず、vg-ops か vg-web のログに `person_post_skipped` だけが残ります。そのサイトで撮る人には、結果の画面で確かめるように伝えます（始められなかったときは「撮った『前』」の一覧に何も出ないので、押した直後に開く画面で確かめるか、押し直します）
+- `config/mattermost-users.yaml` は使いません（ファイルは要ります）
+
+#### URL を用意する
+
+使えるのは、`https://` で始まり、利用者名とパスワードを含まない URL だけです。
+
+1. 通知チャンネルの参加者を見て、本人あての投稿が見えてよいことを確かめます。
+2. シークレットが無ければ作ります。
+
+   ```sh
+   gcloud secrets create notify-webhook-url --replication-policy=user-managed --locations=asia-northeast1 --project=vg-example-123456
+   ```
+
+3. 同じ形の投稿を手で送り、`200` が返って、目的のチャンネルに「テスト」が出ることを確かめます。`text` のほかの欄（`event`・`runId`・`url`）を受け付けない受け手では使えません（Slack の文書には、知らない欄の扱いが書かれていません）。`3xx` が返る URL も使えません（転送を追わないため）。
+
+   ```sh
+   read -rs U && printf 'url = "%s"\n' "$U" | curl -sS --proto '=https' -K - -w '\n%{http_code}\n' -H 'content-type: application/json' \
+     --data '{"text":"テスト","event":"summary","runId":"test","url":"https://example.com/"}'; unset U
+   ```
+
+4. 確かめた URL の版を足し、出力された版の番号を控えます。
+
+   ```sh
+   read -rs U && printf '%s' "$U" | gcloud secrets versions add notify-webhook-url --data-file=- --project=vg-example-123456; unset U
+   ```
+
+5. 版が有効（`ENABLED`）なことを確かめます（最初の構築の段 B では、作業する人の権限で読めるので `--impersonate-service-account` を外します）。
+
+   ```sh
+   gcloud secrets versions describe <版の番号> --secret=notify-webhook-url --project=vg-example-123456 --format='value(state)' \
+     --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+   ```
+
+#### Mattermost から切り替える
+
+`VG_NOTIFY_KIND` を含む版を取り込んだ後に、通常の `scripts/deploy.sh`（`--infra-only` ではないもの）が最後まで成功していることが前提です。古いイメージのまま切り替えると、投稿が全て失敗します。
+
+1. デプロイ担当の 2 名とも、手元の `infra/terraform.tfvars` に `notify_webhook_url_version = "<版の番号>"` を書きます。片方だけだと、もう 1 人のデプロイで黙って Mattermost に戻ります。`mattermost_*` の 3 つは消しません。
+2. デプロイ担当が `scripts/deploy.sh --infra-only` で反映します。plan には、`notify-webhook-url` への付与 2 つの作成と、全ての Job と vg-web の `VG_NOTIFY_KIND`、`vg-ops` と vg-web のシークレットの環境変数の変更が出ます。
+   - 権限を理由に失敗したら、付与が行き渡るまで 10 分ほど待ってから流し直します
+   - 取りやめるときは、2 名とも `notify_webhook_url_version` を消して、もう一度反映します
+3. 次の投稿（翌朝の集計か、通知を切っていないサイトのチェック）が目的のチャンネルに届くことを確かめます。別のチャンネルの URL でも投稿は成功するので、アラートでは気づけません。
+4. 数日動かして問題が無く、Mattermost に戻す予定が無ければ、Mattermost の側でトークンを失効させ、`mattermost-bot-token` の有効な版を全て無効にします。無効にするまで、vg-ops と vg-web のサービスアカウントは両方を読めます。
+
+   ```sh
+   gcloud secrets versions list mattermost-bot-token --filter='state=ENABLED' --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+   gcloud secrets versions disable <版の番号> --secret=mattermost-bot-token --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+   ```
+
+#### URL か投稿先のチャンネルを替える
+
+URL が漏れたときは、先に受け手の側で古い URL を失効させます（替えるまで投稿は失敗し、`vg: notify_post_failed` が届きます）。
+
+1. 「URL を用意する」の 1 と 3〜5 で、新しい URL の版を足します。
+2. 2 名とも `notify_webhook_url_version` を新しい番号に替え、`scripts/deploy.sh --infra-only` で反映します。取りやめるときは、前の番号に戻します（消すと Mattermost に戻ります）。
+3. 次の投稿が目的のチャンネルに届くことを確かめます。
+4. 受け手の側で古い URL を失効させ、古い版を無効にします。
+
+   ```sh
+   gcloud secrets versions disable <古い版の番号> --secret=notify-webhook-url --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+   ```
+
+#### Mattermost に戻す
+
+1. トークンを無効にした後なら、「作る」の 2 つ目のコマンドで新しい版を足し、2 名の `mattermost_token_version` を替えます。
+2. 2 名とも `notify_webhook_url_version` を消し、`scripts/deploy.sh --infra-only` で反映します。
+3. 次の投稿が Mattermost に届くことを確かめます。
+4. 受け手の側で URL を失効させ、`notify-webhook-url` の版を上と同じコマンドで無効にします。
+
 ### 本人あての DM の宛先（`config/mattermost-users.yaml`）
+
+この節は Mattermost に送る環境だけのものです。
 
 リリース前チェックと更新前後チェックの結果は、押した本人に DM で届きます。ボットは IAP のメール（画面を開いた Google のアカウント）で Mattermost の利用者を引き（`GET /api/v4/users/email/<メール>`）、403（サーバーの設定でメールを見せない）か 404（そのメールの利用者がいない）が返ったときだけ、この対応表を読みます。引けなければ、通知チャンネルに宛先を書いて送り、`dm_unresolved` のアラートが出ます（4 章「アラートの表」）。
 
@@ -409,7 +488,7 @@ users:
 |---|---|
 | コード | `scripts/deploy.sh` |
 | サイト設定・`config/mattermost-users.yaml` だけ | `scripts/deploy.sh --config-only` |
-| IAM・Terraform・`mattermost_token_version` だけ | `scripts/deploy.sh --infra-only` |
+| IAM・Terraform・`mattermost_token_version`・`notify_webhook_url_version` だけ | `scripts/deploy.sh --infra-only` |
 | サイトの追加 | `scripts/deploy.sh --infra-only` で撮影ジョブとサービスアカウントを作ってから、`scripts/deploy.sh --config-only`（`--config-only` だけでは新しいサイトの撮影ジョブが無く、撮影が失敗します）。手順は 6 章「サイトを追加する・削除する」 |
 | サイトの削除 | 複製でそのサイトの YAML を消す PR をマージしてから、追加と逆の順に、先に `scripts/deploy.sh --config-only` で今の設定から外してから、`scripts/deploy.sh --infra-only` で撮影ジョブとサービスアカウントを消します（逆にすると、そのあいだの撮影が、撮影ジョブの無いサイトで失敗します）。コードの変更と同じデプロイに含めません（通常のデプロイは撮影ジョブを消してから設定を切り替えるので、疎通確認で止まると、設定にあるのに撮影ジョブの無いサイトが残ります）。手順は 6 章「サイトを追加する・削除する」 |
 
@@ -429,6 +508,7 @@ users:
      ```
 
      足したのが Terraform でも知っている人でもなければ、組織管理者に知らせ、段 D の確認を流します。同じ差分がデプロイのたびに出るなら、Google が自動で足す付与なので、issue にして Terraform のポリシーに取り込むかを決めます。
+   - 通知先を替えていないのに、`VG_NOTIFY_KIND` の値か、通知のシークレットの環境変数の名前（`VG_MATTERMOST_TOKEN`・`VG_NOTIFY_WEBHOOK_URL`）が変わる差分が出たら（`VG_NOTIFY_KIND` を初めて入れるデプロイでの追加は除きます）、`yes` を押さずに止めます。2 名の tfvars の `notify_webhook_url_version` が揃っていません（書き忘れか消し忘れ）。版の番号だけが変わる差分に心当たりが無いときも、2 名の `mattermost_token_version`・`notify_webhook_url_version` を照らし合わせます
    - 2 名の `infra/terraform.tfvars` の `alert_emails`・`billing_account`・`budget` が同じで、`infra/monitoring.tf`・`infra/budget.tf` を変えていない（取り込んだ upstream の変更にも無い）のに、アラートポリシー（`google_monitoring_alert_policy`）・通知チャンネル（`google_monitoring_notification_channel`）・予算（`google_billing_budget`）の更新が出たら、Terraform の外で変えられたものです（ポリシーとチャンネルは運用チームが `monitoring.editor` で変えられます。予算は請求先アカウントのリソースで、請求先アカウントの権限を持つ人と、このプロジェクトの Owner（段 D の後は `vg-tf-admin` を借りた人）が変えられます）。上と同じく `yes` で戻します。ポリシーとチャンネルを誰が変えたかは、次のコマンドで確かめます。2 名の tfvars の値が違うなら、先に替えた人の値に戻すことになるので、揃えてから進めます（予算の置き換え（destroy と create）が出たら、`billing_account` の食い違いを先に疑います。どちらの値が正しいかは、「P4（監視と予算）を動いている環境に入れる」の 2 の `gcloud billing projects describe` で決めます）
 
      ```sh
@@ -459,8 +539,8 @@ users:
 | 実行中の run と「前」を確かめられない | `--force` でも続けません。時間をおいて実行し直します。最初の構築の直後は、Firestore の複合インデックスの作成が終わるまで（数分）この表示で止まることがあります |
 | 実行中の run が終わらない（`--infra-only`） | 60 分待っても終わらない run を確かめます（運用チームの `vg-run` の `unlock`） |
 | `--config-only` で、今のイメージの `vg-ops` が `--self-check` に失敗した | イメージは変えていません。今動いている版そのものが壊れているので、直した版をマージして `scripts/deploy.sh` を実行します |
-| `terraform apply` が vg-web（`google_cloud_run_v2_service.web`）の更新で失敗し、vg-web のリビジョンのログに `VG_IAP_AUDIENCE は … の形で指定してください` | vg-web の Cloud Run に IAP の audience（`/projects/<番号>/locations/asia-northeast1/services/vg-web`）が渡っていません。Terraform の vg-web の `VG_IAP_AUDIENCE`（`infra/run.tf`）を確かめます。ログは `gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="vg-web"' --limit=20 --freshness=1d --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で見ます。全ての Job（`google_cloud_run_v2_job.jobs`）は vg-ops に渡す vg-web の URL（`VG_WEB_URL`）を参照して vg-web の後に更新されるので、前のイメージのまま残ります。vg-web は前のリビジョンが応答を続け、`sites/active` も前の世代のままです。vg-web にも Job にも依存しないリソース（`vg-run` の Workflow、IAM など）は新しくなっていることがあるので、次の毎日の見守り（3:00）までに、直した版をマージするか main でその変更を revert して、`scripts/deploy.sh` を実行し直します。P3・P4 の変更を戻すときは、表の下の「P3・P4 の Terraform は戻さない」に従います。疎通確認で Ready でないと出たとき（apply は済んでいる）は下の行に従います |
-| vg-web が Ready でない、`vg-ops --self-check` が失敗した（通常のデプロイ） | apply は済んでいて、Job と service はもう新しいイメージで動いています（`sites/active` だけが前の世代のままです）。次の毎日の見守り（3:00）までに、main でその変更を revert するか直した版をマージして（upstream の取り込みの merge を戻すときは `git revert -m 1 <merge のコミット>` か GitHub の Revert。P3・P4 の Terraform を含むときは表の下の段落に従います）、`scripts/deploy.sh` を実行し直します（`--infra-only` は今のイメージ、つまり失敗した版のまま apply するので、戻すのには使えません）。P3・P4 の変更を戻すときは、表の下の「P3・P4 の Terraform は戻さない」に従います |
+| `terraform apply` が vg-web（`google_cloud_run_v2_service.web`）の更新で失敗し、vg-web のリビジョンのログに `VG_IAP_AUDIENCE は … の形で指定してください` | vg-web の Cloud Run に IAP の audience（`/projects/<番号>/locations/asia-northeast1/services/vg-web`）が渡っていません。Terraform の vg-web の `VG_IAP_AUDIENCE`（`infra/run.tf`）を確かめます。ログは `gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="vg-web"' --limit=20 --freshness=1d --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で見ます。全ての Job（`google_cloud_run_v2_job.jobs`）は vg-ops に渡す vg-web の URL（`VG_WEB_URL`）を参照して vg-web の後に更新されるので、前のイメージのまま残ります。vg-web は前のリビジョンが応答を続け、`sites/active` も前の世代のままです。vg-web にも Job にも依存しないリソース（`vg-run` の Workflow、IAM など）は新しくなっていることがあるので、次の毎日の見守り（3:00）までに、直した版をマージするか main でその変更を revert して、`scripts/deploy.sh` を実行し直します。P3・P4 の変更か、`VG_NOTIFY_KIND` を入れた変更を戻すときは、表の下の「P3・P4 の Terraform は戻さない」に従います。疎通確認で Ready でないと出たとき（apply は済んでいる）は下の行に従います |
+| vg-web が Ready でない、`vg-ops --self-check` が失敗した（通常のデプロイ） | apply は済んでいて、Job と service はもう新しいイメージで動いています（`sites/active` だけが前の世代のままです）。次の毎日の見守り（3:00）までに、main でその変更を revert するか直した版をマージして（upstream の取り込みの merge を戻すときは `git revert -m 1 <merge のコミット>` か GitHub の Revert。P3・P4 の Terraform か `VG_NOTIFY_KIND` を入れた変更を含むときは表の下の段落に従います）、`scripts/deploy.sh` を実行し直します（`--infra-only` は今のイメージ、つまり失敗した版のまま apply するので、戻すのには使えません）。P3・P4 の変更か、`VG_NOTIFY_KIND` を入れた変更を戻すときは、表の下の「P3・P4 の Terraform は戻さない」に従います |
 | ロックが残りました | 下の「ロックを外す」 |
 | デプロイのロックが外されています・別の人が取り直しています | 誰かが `--unlock` しました。`sites/active` は前の世代のままです（通常のデプロイで apply の後なら、Job と service はもう新しいイメージです）。ロックの持ち主に確かめてから、`scripts/deploy.sh` を流し直します |
 | 切り替えは済んでいます。ロックが自分のものと確かめられないので、古い世代の削除だけを飛ばしました | デプロイは終わっています（終了コードは 0）。残った世代は次のデプロイが消します |
@@ -476,11 +556,11 @@ users:
 | `terraform apply` が予算の作成で、通貨（`currency_code`）を理由に拒まれた | `budget` の通貨が請求先アカウントの通貨と違います。2 名の `infra/terraform.tfvars` の `budget` を請求先アカウントの通貨で書き（1 章）、流し直します |
 | `Error acquiring the state lock`（Terraform） | apply の途中で端末が落ちると、Terraform の state のロックが残ります。表示された Lock ID を、ほかのデプロイ担当が動かしていないことを確かめてから、1 章「手で terraform を流すとき」の準備の後に `vg_tf force-unlock <Lock ID>` で外します（デプロイのロックとは別のものです） |
 | 古い設定の世代を消せませんでした | デプロイは終わっています。残った世代は次のデプロイが消します |
-| `terraform apply` が途中で失敗した（`Error:` の後にリソース名） | apply が済んだリソースはそのまま残り、Job と service が新しいイメージになっていることがあります（`sites/active` は前の世代のままです）。表示された理由を直してから流し直します。IAP の付与（`google_iap_web_cloud_run_service_iam_policy`）で利用者のグループが見つからないときは、グループを作り（2 章の前提）、2 名の `users_group` を確かめてから流し直します。`vg-audit` の作成が `locked` を理由に拒まれたときは、2 章の段 C のとおり PR を 2 回に分けます。P3・P4 の変更を戻すときは、表の下の「P3・P4 の Terraform は戻さない」に従います |
+| `terraform apply` が途中で失敗した（`Error:` の後にリソース名） | apply が済んだリソースはそのまま残り、Job と service が新しいイメージになっていることがあります（`sites/active` は前の世代のままです）。表示された理由を直してから流し直します。IAP の付与（`google_iap_web_cloud_run_service_iam_policy`）で利用者のグループが見つからないときは、グループを作り（2 章の前提）、2 名の `users_group` を確かめてから流し直します。`vg-audit` の作成が `locked` を理由に拒まれたときは、2 章の段 C のとおり PR を 2 回に分けます。P3・P4 の変更か、`VG_NOTIFY_KIND` を入れた変更を戻すときは、表の下の「P3・P4 の Terraform は戻さない」に従います |
 
 複製で upstream の取り込み（merge）を revert で戻したときは、6 章「運用する組織の複製」の取り込みの注意（upstream で直った後の取り込みのブランチで、merge の前にその revert を revert する）に従います。
 
-P3・P4 の Terraform は戻さない: どの行から戻すときも、P3 の Terraform（`infra/audit.tf`、IAP の付与、capture の managed folder の付与）と P4 の Terraform（`infra/monitoring.tf`、`infra/budget.tf`、`vg-check-daily` の `paused` を `check_daily_paused` に従わせる行）は revert で戻さず、直す側で進めます。P3 の分を戻すと、ロックした `vg-audit` の削除で apply が止まり続け、managed folder の付与が次の apply まで消え、IAP のポリシーが消えて画面に誰も入れなくなるためです。P4 の分を戻すと、`vg-check-daily` が止まり、途絶のポリシーも消えて、完了確認が止まったことをどのアラートも知らせなくなるためです。画面や vg-ops の不具合で戻すときは、そのコードだけを戻します。upstream の取り込みの merge に P3・P4 の Terraform が含まれるときは、merge を丸ごと revert せず、不具合のあるコードだけを戻すコミットを作ります。
+P3・P4 の Terraform は戻さない: どの行から戻すときも、P3 の Terraform（`infra/audit.tf`、IAP の付与、capture の managed folder の付与）と P4 の Terraform（`infra/monitoring.tf`、`infra/budget.tf`、`vg-check-daily` の `paused` を `check_daily_paused` に従わせる行）は revert で戻さず、直す側で進めます。P3 の分を戻すと、ロックした `vg-audit` の削除で apply が止まり続け、managed folder の付与が次の apply まで消え、IAP のポリシーが消えて画面に誰も入れなくなるためです。P4 の分を戻すと、`vg-check-daily` が止まり、途絶のポリシーも消えて、完了確認が止まったことをどのアラートも知らせなくなるためです。`infra/run.tf` の、投稿の失敗のアラート（`google_monitoring_alert_policy.log_match`）への依存も残します。アラートは新旧どちらの event 名（`notify_post_failed`・`mattermost_post_failed`）も受けるので、コードだけを戻せば投稿の失敗は届き続けます。まとめて戻すと、アラートの作り直しのあいだ、どちらも届きません。webhook に送る環境で、`VG_NOTIFY_KIND` を読まない版までコードを戻すときは、先に 3 章「Mattermost に戻す」を済ませます（古いコードは webhook に送れず、投稿が全て失敗するため）。Mattermost が無い環境では、戻さずに直した版を入れます。画面や vg-ops の不具合で戻すときは、そのコードだけを戻します。upstream の取り込みの merge に P3・P4 の Terraform が含まれるときは、merge を丸ごと revert せず、不具合のあるコードだけを戻すコミットを作ります。
 
 ### P3（IAP と監査ログ）を動いている環境に入れる
 
@@ -613,7 +693,7 @@ gcloud scheduler jobs describe $J --location=asia-northeast1 --project=vg-exampl
 | vg: shard_failed | 撮影ジョブが落ちたか、出力を取り込めなかったシャードがある（finalize が出す。`busy`・`sitemap_failed`・`version_changed` では出さない） | 結果画面とそのシャードの取り込みのログ |
 | vg: lock_check_failed | ロックの持ち主の Workflows の実行の状態を確かめられなかった。check-daily では後始末をしなかった run（`runId` 付き）、prepare では拒否した要求、finalize では撮らなかったシャード（`shard` 付き）。手動の unlock はこの event を出さず、`unlock_skipped` を出す | `reason` を、下の「unlock の結果を読む」の `unknown` と同じく読む。prepare・finalize のものは、時間をおいて撮り直す（`ops-` のキー）か、続くなら Workflows API の障害を疑う |
 | vg: daily_overdue | 今日の毎日の見守りが揃っていない | その日の `vg-run` の実行と、下の「`vg-run` の失敗を見る」。実行が「デプロイ中です」で拒まれていれば、外れ損ねたデプロイのロックなので、デプロイ担当に「ロックを外す」を頼み、外れた後に、計画 9 章の撮り直し（`kind: daily`、`ops-` のキー）で撮り直します |
-| vg: mattermost_post_failed | Mattermost への投稿に失敗した（`vg-ops` と、迂回の記録と記録の後の DM を投稿する `vg-web`）。`post` が `summary`（集計）と `bypass`（迂回の記録。`deploymentId` 付き）のものは、1 時間後から完了確認が 3 回まで送り直す（`vg-check-daily` を止めている間は、手で起動した完了確認だけが送り直す）。`deploy_recorded`（記録した本人あて）と `before_invalidated`（使えなくなった「前」を撮った人あて）は vg-web が出し、送り直さない。`stopped`・`rejected` などは送り直さない（止まった run は `run_failed` でも届き、拒否は画面に出る） | Mattermost の状態と `VG_MATTERMOST_*`（3 章）。`error` に理由。`error` が「集計の文書を読めません」で始まるときは Mattermost ではなく、`runSummaries/<runId>` と `runs/<runId>/shards` の形か、`runs/<runId>/results` の問い合わせを疑う（この失敗も送り直しの回数に数えられ、3 回で諦める） |
+| vg: notify_post_failed | 通知の投稿に失敗した（`vg-ops` と、迂回の記録と記録の後の DM を投稿する `vg-web`）。`post` が `summary`（集計）と `bypass`（迂回の記録。`deploymentId` 付き）のものは、1 時間後から完了確認が 3 回まで送り直す（`vg-check-daily` を止めている間は、手で起動した完了確認だけが送り直す）。`deploy_recorded`（記録した本人あて）と `before_invalidated`（使えなくなった「前」を撮った人あて）は vg-web が出し、送り直さない。`stopped`・`rejected` などは送り直さない（止まった run は `run_failed` でも届き、拒否は画面に出る） | 通知先の状態と、通知の環境変数・シークレット（3 章）。`error` に理由。webhook では、`HTTP 403`・`404`・`410` は URL の失効か投稿先の廃止、`HTTP 429` は短い時間の送りすぎ、`HTTP 3xx` は転送（追わない）。「通知の環境変数が…」のときは、書かれた名前で直す先が違う。`VG_NOTIFY_WEBHOOK_URL`・`VG_MATTERMOST_TOKEN` はシークレットの値の誤り（webhook の URL は `https://` で、利用者名を含まないもの）なので、正しい値の版を足して版の番号を替える。ほかは Terraform の値の誤り。どちらも当日中に直す（完了確認は 3 回で送り直しを諦める。毎日の見守りの集計なら、早ければ翌朝 5:00 の回まで）。イメージが前の版のあいだは、ログの event は旧名の `mattermost_post_failed` で出る。`error` が「集計の文書を読めません」で始まるときは通知先ではなく、`runSummaries/<runId>` と `runs/<runId>/shards` の形か、`runs/<runId>/results` の問い合わせを疑う（この失敗も送り直しの回数に数えられ、3 回で諦める） |
 | vg: dm_unresolved | 本人あての DM を送れず、通知チャンネルに宛先を書いて送った（`vg-ops` と、「本番に出した」の記録の後に DM を送る `vg-web`） | `reason` が `not_found` なら `config/mattermost-users.yaml` にその人が無い（3 章「本人あての DM の宛先」）。`lookup_error` なら Mattermost の状態と、ボットのトークンの版（無効だと 401 になる）と、設定の世代（`sites/active`）を読めるか。`dm_failed` なら Mattermost の状態と、対応表の ID が古くないか。メールに本文に書けない文字があると、宛先は「表示できない宛先」と出る（値はログにも出さない） |
 | vg: sitemap_failed_repeated | 同じサイトのサイトマップの取得の失敗が、毎日の見守りで 3 日続いた（`siteId`） | サイトマップの URL（`pages.sitemap`。リダイレクトは追わない）と WAF。完了確認は 1 日 2 回（5:00・17:00）動くので、直るまで 1 日 2 通届きます |
 | vg: login_failed_repeated | 同じサイト・ロールで、全ページが「ログインの失敗」の毎日の見守りが 3 日続いた（`siteId`、`roleId`） | 撮影用アカウントのパスワード（期限切れなど。「サイトのシークレット（ロールのログインと Basic 認証）」）と、シークレットの `vg-origin`。直るまで 1 日 2 通届きます |
@@ -697,11 +777,12 @@ gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-1234
 | `check_daily_step_failed` | 毎朝の完了確認の手順の 1 つが失敗した（`step` の番号と `error`）。番号は計画 2.4 の手順と同じで、1 は止まった run の後始末、2 は通知の送り直し、3 は今日の結果の揃い、4 は 3 日続きの失敗、5 は監査ログの出し直し（5 は同じ時刻の `audit_resend_failed` を見る） |
 | `audit_resend_failed` | 監査ログの出し直しで、1 件を出せなかった（`collection`、`docId`、`error` は理由のコード。`query_failed` では `docId` が `*` で、`detail` に例外の文）。印（`auditPending`）は残り、次の完了確認でもう一度試す。対処は下の「監査ログの出し直しの失敗」 |
 
-次の event は WARNING で、アラートを持ちません。どちらも投稿は続け、欠けるのは画像かリンクだけです（投稿そのものが失敗したときは、別に `mattermost_post_failed` が出ます）。通知の画像やリンクが無いと言われたときに、ログの検索で探します。`image_upload_failed` が出ていないのに画像が無ければ、添付する新しい変化が無かった（変化が持ち越しだけ、または `notify: false` のサイトだけ）か、結果に通知用の画像が作られていない（その run の取り込みのログを見ます）。毎日の見守り以外の種類と、本人あての投稿には、もともと画像を付けません。
+次の event はアラートを持ちません。`image_upload_failed` と `web_url_unset` は WARNING で、投稿は続け、欠けるのは画像かリンクだけです（投稿そのものが失敗したときは、別に `notify_post_failed` が出ます）。通知の画像やリンクが無いと言われたときに、ログの検索で探します。`image_upload_failed` が出ていないのに画像が無ければ、添付する新しい変化が無かった（変化が持ち越しだけ、または `notify: false` のサイトだけ）か、結果に通知用の画像が作られていない（その run の取り込みのログを見ます）。毎日の見守り以外の種類と、本人あての投稿には、もともと画像を付けません。webhook に送る環境では、どの投稿にも付きません（画像の読み取りは行うので、`image_upload_failed` の `artifacts_read_failed`・`no_image_found` は出ることがありますが、投稿には影響しません）。
 
 | event | 意味 | 最初に見るもの |
 |---|---|---|
 | `image_upload_failed` | 集計の投稿に画像を付けられず、テキストだけで投稿しようとした。`count` は添付しようとした画像の枚数（多くて 3。`artifacts_read_failed`・`no_image_found` では、画像の候補の数（多くて 3）） | `reason` で分ける。`files_403` は、Mattermost のファイルの添付が無効（`FileSettings.EnableFileAttachments`）か、bot が通知チャンネルのメンバーでない。`files_413` は要求がサーバーの `FileSettings.MaxFileSize`（または Mattermost の前段のプロキシの上限）を超えた。`files_<そのほかの番号>`・`files_invalid_response`・`request_failed` は Mattermost の状態。`posts_<4xx の番号>` は画像を付けた投稿が拒まれた（画像を外して投稿し直している）。`artifacts_read_failed` は artifacts バケットを読めなかった（待ちの上限を超えたときも含む）。`no_image_found` は、画像の候補を先頭から 10 件まで試して 1 枚も読めなかった（画像の保存期間が過ぎたか消された、または大きすぎるか gzip の印が付いている） |
+| `person_post_skipped`（INFO） | 本人あての手段が無い通知先（webhook）で、対象のサイトが全て `notify: false` なので、本人あての投稿を送らなかった（`post` は投稿の種類。`runId` と `deploymentId` は、あるものが付く。vg-web も出す） | 「通知が来ない」と言われたらこれを探す。意図した動きなので、結果の画面で確かめてもらう（3 章「webhook に送る」）。`post` が `rejected` で実行の画面が無いときは、同じ `runId` の `prepare` のログの `rejectReason` を見る |
 | `web_url_unset` | 集計の投稿に結果画面のリンクを付けなかった（`runId` 付き） | vg-ops のジョブの環境変数 `VG_WEB_URL` が無いか、`https://` の URL でない。値は Terraform（`infra/run.tf`）で渡すので、`gcloud` で足さずに Terraform を直す（手で足すと次の apply で消える） |
 
 #### 監査ログの出し直しの失敗
@@ -743,7 +824,7 @@ issue に残すのは、コレクションと理由のコードと `audit_resend
 | `deployment_failed`（ERROR） | 「本番に出した」の記録の途中で例外になった（`siteId`、`message`）。画面には「記録できたか確かめられませんでした」と出る | 記録できたかは、判定の画面 `/sites/<siteId>/release` の最新のデプロイ記録で確かめる。`message` が Firestore の一時的な失敗なら、押し直してもらう（記録できたか分からないときに戻る画面は同じ冪等キーを引き継ぐので、1 本目が記録されていても押し直しは 1 件にまとまる。1 本目が記録されていても、それが最新の記録でないか版が画面と違うときは、キーを引き継がずに「記録できていました」と出る。画面を開き直すとキーが変わり、記録済みかを画面で見分けられないので、押し直しは記録できたか分からなかった直後の画面で行う）。`message` が zod の検証エラー（`runs`・`runSummaries`・`approvals`・`deploymentGuards` の欄の名前が出る）なら、判定に使う文書の形が崩れていて、直すまで判定の画面も記録も止まる（崩れた文書を外して「大丈夫」に倒さないため）。`web_error` に同じ文書の崩れが出ていれば同じ原因。「が指す deployments/」を含むなら `deploymentGuards/<siteId>` が指す記録が無く、手で消されたものを疑う。「が別のサイトの記録」を含むなら `deploymentGuards/<siteId>` の `latestDeploymentId` が他のサイトの記録を指していて、手での書き換えを疑う（押し直しても直らない） |
 | `before_unreadable`（WARNING） | 記録の後に、使えなくなった「前」を探したとき、読めない「前」の run を飛ばした（`runId`）。その「前」を撮った人に DM は届いていない | `runs/<runId>` の形。DM は送り直さない（その「前」で「後」を押すと拒否されて気づける） |
 | `before_lookup_failed`（WARNING） | 記録の後に、使えなくなった「前」を探す問い合わせが失敗した（`deploymentId`、`error`）。「前」を撮った人に DM は届いていない | `error` が `FAILED_PRECONDITION` ならインデックス（`runs` の `kind` + `siteIds` + `env` + `startedAt`）の不足。DM は送り直さない |
-| `post_commit_timeout`（WARNING） | 記録の後の監査ログ・投稿・DM が 120 秒で終わらず、打ち切って応答した（`deploymentId`） | Mattermost の応答の遅さ。迂回の投稿と監査ログは印が残っていれば完了確認が送り直す。本人あてと「前」の DM は送り直さない |
+| `post_commit_timeout`（WARNING） | 記録の後の監査ログ・投稿・DM が 120 秒で終わらず、打ち切って応答した（`deploymentId`） | 通知先の応答の遅さ。迂回の投稿と監査ログは印が残っていれば完了確認が送り直す。本人あてと「前」の DM は送り直さない |
 | `bypass_mark_failed`（WARNING） | 迂回の投稿は送れたが、送った印（`notifyPending`）を外せなかった（`deploymentId`） | 対処は要らない。1 時間後からの完了確認が同じ投稿をもう一度送る（完了確認の送り直しで同じことが起きたときは `notify_resend_error` になる） |
 
 #### 承認したのに基準が変わらない
@@ -797,7 +878,7 @@ gcloud logging read 'protoPayload.serviceName="secretmanager.googleapis.com"' --
 
 ### 通知の先を替える
 
-- Mattermost のチャンネル: 先に bot を新しいチャンネルに入れてから、2 名とも `infra/terraform.tfvars` の `mattermost_channel_id` を替え、`scripts/deploy.sh --infra-only` で反映します（逆の順だと、そのあいだの投稿が失敗します）。試験運用のあいだは、運用チーム専用のチャンネルにします
+- 通知のチャンネル（webhook に送る環境では、3 章「URL か投稿先のチャンネルを替える」に従います）: Mattermost では、先に bot を新しいチャンネルに入れてから、2 名とも `infra/terraform.tfvars` の `mattermost_channel_id` を替え、`scripts/deploy.sh --infra-only` で反映します（逆の順だと、そのあいだの投稿が失敗します）。試験運用のあいだは、運用チーム専用のチャンネルにします
 - アラートのメールの宛先: 2 名とも `alert_emails` を替え、`scripts/deploy.sh --infra-only` で反映します。個人のアドレスか、通知の受け取り専用のグループにし、`ops_group` のアドレスは使いません（1 章）。反映した後、「毎日の見守りと完了確認を動かす・止める」のとおり `vg-check-daily` の `state` を確かめ（途絶のポリシーが変わるため）、2 章の段 C の後と同じく、未知の `kind` の Workflows の失敗で全ての宛先に届くことを確かめます
 - 運用チームのメンバーやデプロイ担当が替わったら、`alert_emails` と、運用する組織の複製のアクセス権（「運用する組織の複製」）を見直します
 
@@ -1168,6 +1249,7 @@ Checks に出るのは結果だけです。ログは、Checks の詳細に出る
    ```
 
 3. PR は merge commit でマージします。squash すると upstream のコミットが複製の祖先にならず、次の取り込みで同じ行が何度も競合するためです。
+   - event 名 `notify_post_failed`（前は `mattermost_post_failed`）を含む取り込みでは、マージの後に通常のデプロイ（`scripts/deploy.sh`）を行います。最初の `terraform plan` では、アラートポリシー `log_match["notify_post_failed"]` が `will be updated in-place` になり、次の行に `(moved from …log_match["mattermost_post_failed"])` が付きます。ほかに、全ての Job と vg-web に `VG_NOTIFY_KIND` の追加とイメージの更新が出ます。`log_match` の削除・作成が出たら、`yes` を押さずに止めます（投稿の失敗がどのアラートにも届かない時間ができるため）。アラートのメールのポリシー名は `vg: notify_post_failed` に変わるので、受信側で名前で振り分けていれば直します
 4. 取り込んだ変更を revert で戻したときは、upstream で直った後の取り込みのブランチで、`git merge upstream/main` の前にその revert を revert します（単独の PR で先に戻すと、直っていない変更がそのまま main に戻るため）。直る前の取り込みでは revert を残したまま merge します（戻した変更はもう祖先にあるので戻ってきません）。merge を revert したままだと、後の取り込みで同じ変更が戻ってこないためです（https://git-scm.com/docs/git-revert ）。
 
 #### 汎用の修正を upstream に出す
@@ -1255,7 +1337,7 @@ gcloud secrets update vg-<サイト id>-<環境>-<用途> --update-annotations=v
 #### 追加する
 
 1. ログインか Basic 認証の要るサイトなら、先に「サイトのシークレット（ロールのログインと Basic 認証）」の手順でシークレットを作ります。
-2. 複製で `config/sites/<サイト id>.yaml` を書き（`config/sites/example.yaml` が書式の見本です。spec 4.1）、`git add -f` して PR を出します。CI がスキーマを確かめ、運用チームがレビューします（設定は認証情報の送り先を決めるため）。本運用の後に足すサイトは、試験運用のあいだ `notify: false` で書き、終わる日を運用チームの非公開の予定に入れます（戻し忘れると、そのサイトの変化が通知チャンネルに出ず、何も届かないことを正常と取り違えるため）。
+2. 複製で `config/sites/<サイト id>.yaml` を書き（`config/sites/example.yaml` が書式の見本です。spec 4.1）、`git add -f` して PR を出します。CI がスキーマを確かめ、運用チームがレビューします（設定は認証情報の送り先を決めるため）。本運用の後に足すサイトは、試験運用のあいだ `notify: false` で書き、終わる日を運用チームの非公開の予定に入れます（戻し忘れると、そのサイトの変化が通知チャンネルに出ず、何も届かないことを正常と取り違えるため）。webhook に送る環境では、`notify: false` のあいだ、そのサイトで撮る人への本人あての投稿も届きません。「前」の完了や拒否を結果の画面で確かめるように、撮る人に伝えます（3 章「webhook に送る」）。
    - 業務システムは、まず `environments` に `stg` だけを書き、計画 6 章の手順 1 の一覧をこの PR に書きます。手順 3 まで進め、手順 4〜6 の代わりに下の「STG の通信確認」（計画 6 章の手順 2〜5）を行います。確かめ終わったら、本番のシークレットを作ってから（手順 1）本番を足す PR を出し、STG の確認の結果をその PR に書きます（計画 6 章の手順 6。STG だけの PR はマージ済みのため）。その PR をマージした後は `scripts/deploy.sh --config-only` で反映して（撮影ジョブとサービスアカウントは手順 3 で作ってあるため）、手順 4〜6 を行います。手順 5 では、計画 6 章の手順 4 の確認（止めたリクエスト・許可した GET・第一者ドメインの計測）を開発者と一緒に行います（計画 6 章の手順 7）。この `--config-only` にも手順 3 の時刻の注意が当てはまります。STG の「前」が 24 時間以内なら `scripts/deploy.sh` の確認の一覧に出るので、一覧を確かめて `--force` で続けます（計画 6 章の手順 3）。手順 6 の後に、計画 6 章の手順 8（導入時の記録）を行います
 3. マージしたら、デプロイ担当が `scripts/deploy.sh --infra-only` で撮影ジョブとサービスアカウントを作り、続けて `scripts/deploy.sh --config-only` で設定を切り替えます（逆の順だと、そのあいだの撮影が撮影ジョブの無いサイトで失敗します）。手順 3・4 は、手順 4 の撮影が 17:00 の完了確認までに集計まで終わる時刻に行います（間に合わないと、その日の 17:00 の回が `daily_overdue` を出すため）。17:00 を過ぎて手順 3 を終えたときは、手順 4 を省いて翌朝 3:00 の毎日の見守りに任せてもかまいません。
 4. 運用チームが、毎日の見守りの種類で、そのサイトを 1 回撮ります（別の種類で撮ると、その日の完了確認が `daily_overdue` を出すため。spec 7 章）。

@@ -116,7 +116,7 @@ async function withWeb(db: Firestore, fn: (base: string, browser: Browser) => Pr
     launch: async () => { throw new Error("e2e はチェックを起動しない"); },
     executionState: async () => { throw new Error("e2e はチェックを起動しない"); },
     decideBatch: (by, inputs) => decideBatch(approvals, by, inputs),
-    release: releasePort({ db, now: () => new Date(), newAuditId: randomUUID, notifier: { postChannel: async () => {}, postTo: async () => {} }, log: () => {}, postCommitTimeoutMs: 10_000 }),
+    release: releasePort({ db, now: () => new Date(), newAuditId: randomUUID, notifier: { escape: (s) => s, postChannel: async () => {}, postTo: async () => {} }, log: () => {}, postCommitTimeoutMs: 10_000 }),
     scheme: "http",
   });
   const server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" });

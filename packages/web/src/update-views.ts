@@ -107,7 +107,7 @@ ${pairable.map((r) => {
 
   return layout("更新前後チェック", html`<h1>更新前後チェック（${site.name}・${ENV_TEXT[env]}）</h1>
 <section class="box"><h2>更新前を撮る</h2>
-<p>撮影が終わるまで（数十分）、更新しないでください。終わったら本人あてに知らせます。</p>
+<p>撮影が終わるまで（数十分）、更新しないでください。終わったら知らせます（サイトや通知先の設定によっては届かないので、押した後に開く画面を開き直して確かめてください）。</p>
 <form method="post" action="${action}">${hidden("kind", "update-before")}${hidden("env", env)}${hidden("key", input.keys.before)}
 <p class="buttons"><button type="submit">更新前を撮る</button></p></form></section>
 <section class="box"><h2>更新後を撮って比べる</h2>

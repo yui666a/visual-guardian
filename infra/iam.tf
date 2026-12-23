@@ -139,7 +139,7 @@ resource "google_project_iam_member_remove" "compute_default_editor" {
   depends_on = [google_project_service.apis, google_project_iam_member.project, google_project_iam_member.cap_secrets, google_project_iam_audit_config.iam, google_project_iam_audit_config.secretmanager, google_project_iam_member_remove.cloudbuild_legacy, google_project_service.compute]
 }
 
-# --- シークレット単位の付与（mattermost-bot-token は runbook の手順で手で作る） ---
+# --- シークレット単位の付与（mattermost-bot-token と notify-webhook-url は runbook の手順で手で作る） ---
 
 resource "google_secret_manager_secret_iam_member" "token_ops" {
   secret_id = "mattermost-bot-token"
@@ -151,6 +151,28 @@ resource "google_secret_manager_secret_iam_member" "token_web" {
   secret_id = "mattermost-bot-token"
   member    = google_service_account.web.member
   role      = "roles/secretmanager.secretAccessor"
+}
+
+# mattermost-bot-token への付与と 1 つにして付け替えないのは、apply が途中で失敗した後に取りやめると、残った古い付与の削除と同じ付与の作成が競合し、
+# 付与が消えたまま終わりうるため。create_before_destroy が無いと、Mattermost に戻すときに Job と service より先に付与が消え、前の版の新しいインスタンスが起動できない
+resource "google_secret_manager_secret_iam_member" "webhook_ops" {
+  count     = var.notify_webhook_url_version == null ? 0 : 1
+  secret_id = "notify-webhook-url"
+  member    = google_service_account.ops.member
+  role      = "roles/secretmanager.secretAccessor"
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "google_secret_manager_secret_iam_member" "webhook_web" {
+  count     = var.notify_webhook_url_version == null ? 0 : 1
+  secret_id = "notify-webhook-url"
+  member    = google_service_account.web.member
+  role      = "roles/secretmanager.secretAccessor"
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 # --- バケット単位の付与 ---

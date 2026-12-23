@@ -84,7 +84,7 @@ pnpm adopt --site corphp   # 最新の run を基準画像にする
 
 ### 環境変数
 
-今対応している通知先は Mattermost です。
+POC が対応している通知先は Mattermost です（v1 の通知先は `docs/spec.md` の 5.7）。
 
 | 名前 | 意味 |
 |---|---|

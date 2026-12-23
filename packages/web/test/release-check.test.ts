@@ -98,7 +98,7 @@ describe("リリース前チェックの画面", () => {
     assert.match(out, /<h1>リリース前チェック（業務システム）<\/h1>/);
     assert.match(out, /<a href="\/sites\/biz\/release">本番デプロイの判定<\/a>/);
     assert.match(out, /<input type="hidden" name="kind" value="release-before"><input type="hidden" name="key" value="ui-11111111-1111-4111-8111-111111111111">/);
-    assert.match(out, /撮影が終わるまで（数十分）、STG にデプロイしないでください/);
+    assert.match(out, /撮影が終わるまで（数十分）、STG にデプロイしないでください。終わったら知らせます（サイトや通知先の設定によっては届かないので、押した後に開く画面を開き直して確かめてください）/);
   });
 
   test("候補は組にできる「前」だけで、既定は本人が撮った最新のもの（メールの大文字小文字は区別しない）。他人の「前」は既定にせず、そう添える", async () => {

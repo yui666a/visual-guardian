@@ -47,7 +47,7 @@ test("手元のフォルダとエミュレーターだけで、準備・撮影�
   const execId = `exec-${unique}`;
   const jobExecution = `vg-cap-${siteId}-a`;
   // 通知の設定を空にするのは、端末に残った本番の設定で本物のチャンネルに投稿しないため
-  const env = { ...process.env, VG_MATTERMOST_URL: "", VG_MATTERMOST_CHANNEL_ID: "", VG_MATTERMOST_TOKEN: "", VG_PLATFORM: "local", VG_LOCAL_DIR: dir, VG_IMAGE_DIGEST: "sha256:1" };
+  const env = { ...process.env, VG_NOTIFY_KIND: "", VG_NOTIFY_WEBHOOK_URL: "", VG_MATTERMOST_URL: "", VG_MATTERMOST_CHANNEL_ID: "", VG_MATTERMOST_TOKEN: "", VG_PLATFORM: "local", VG_LOCAL_DIR: dir, VG_IMAGE_DIGEST: "sha256:1" };
   const run = (args: readonly string[], over: Readonly<Record<string, string>> = {}) =>
     new Promise<void>((resolve, reject) => execFile(process.execPath, [job, ...args], { env: { ...env, ...over }, timeout: 60_000 }, (e, stdout, stderr) => (e === null ? resolve() : reject(new Error(`${args[0]}: ${stdout}${stderr}`)))));
 
