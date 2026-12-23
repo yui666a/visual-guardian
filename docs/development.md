@@ -82,6 +82,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `stub/stub.js` | 最初の構築で Cloud Run の Job と service を作るためのスタブ（イメージだけで使う） | 通信を受ける、標準出力 |
 | `web/src/app.ts` | 本番の画面の入口と、手元用の入口も使う組み立て（利用者を確かめた後に、トップ・チェック結果・比較・本番デプロイの判定の画面と画像の中継を返す。状態を変える要求の `Origin` の検査と、判断の記録・一括承認・「本番に出した」の受け口。`--self-check`） | 通信を受ける、Firestore、ストレージ（`blob.ts` の口）、通知先、標準出力 |
 | `web/local/reset-stale.ts` | docker compose の `vg` が画面より先に流す片付け。エミュレーターに run が無ければ、手元のフォルダの run のファイルを消す | Firestore を読む、ファイルを消す、標準出力・標準エラー |
+| `web/local/bind.ts` | 手元用の画面が待ち受けるアドレスの決め方（`VG_LOCAL_BIND`）と、コンテナの中かの見分け | ファイルの有無を見る |
 | `web/local/main.ts` | 手元用の画面の入口。ログインが無く、固定の利用者と http で動く。本番のイメージに入れないよう `src/` の外に置き、`src/` からは import しない | `web/src/app.ts` と同じ（通知先を除く）、子プロセス（実行役の起動） |
 | `web/src/iap.ts` | 利用者を確かめる口の型と、IAP の JWT の検証、公開鍵の取得・キャッシュ | 通信する |
 | `web/src/data.ts` | 画面が読む Firestore・GCS・サイト設定の口と、読む欄のスキーマ | Firestore、ストレージ（`blob.ts` の口） |
@@ -112,7 +113,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `VG_SITE_ID`・`VG_JOB_EXECUTION`・`VG_TASK_INDEX` | 撮影と取り込みが、自分のサイト id・実行名・task の番号として読む（Cloud Run では自動で入る値を使う） |
 | `VG_WEB_URL` | vg-ops だけ。通知の本文に付ける、結果画面へのリンクの origin（例: `http://localhost:8080`）。無ければリンクを付けない。http を受けるのは手元だけ |
 | `PORT` | 画面だけ。待ち受けるポート。無ければ 8080 |
-| `VG_LOCAL_BIND` | 手元用の画面だけ。待ち受けるアドレス。`127.0.0.1`（既定）か `0.0.0.0`。`0.0.0.0` は、コンテナの中で動かし、ホストの側で 127.0.0.1 にだけ公開するときに限る（`compose.yaml`） |
+| `VG_LOCAL_BIND` | 手元用の画面だけ。待ち受けるアドレス。`127.0.0.1`（既定）か `0.0.0.0`。`0.0.0.0` は、コンテナの中（`/.dockerenv` か `/run/.containerenv` がある）でだけ受け付け、ホストの側で 127.0.0.1 にだけ公開して使う（`compose.yaml`）。コンテナの外では起動しない |
 | `VG_LOCAL_EXEC_SUFFIX` | 画面が、起動した実行役に渡す値（実行 ID の後ろの部分）。手で設定しない |
 | `VG_IAP_AUDIENCE`・`VG_IAP_PUBLIC_KEYS` | 本番の画面の入口（`web/src/app.ts`）を手元で試すときだけ。JWT の宛先（`/projects/<番号>/locations/<region>/services/<名前>` の形）と、確かめる公開鍵の JSON（`{"<kid>": "<PEM>"}`） |
 
@@ -302,7 +303,7 @@ docker system df                                          # 残りの使用量�
   Chromium の sandbox は本番と同じく有効で、コンテナの権限は `cap_drop: ALL` と `no-new-privileges` で絞っている。
   Linux では、Chromium の sandbox を破られた後の守りが、既定より薄い（Docker Desktop と OrbStack では、コンテナの外は VM である）。信頼できないサイトを撮るなら、VM の中で動かす。
 - 自分だけが使う端末で動かす。画面にはログインが無く、同じ端末のほかの利用者も、承認と撮影の開始ができる。
-- `compose.override.yaml` で公開するポートを足さない。画面にはログインが無く、エミュレーターには認証が無い。`VG_LOCAL_BIND=0.0.0.0` も、コンテナの外では使わない。
+- `compose.override.yaml` で公開するポートを足さない。画面にはログインが無く、エミュレーターには認証が無い。`VG_LOCAL_BIND=0.0.0.0` は、コンテナの外では受け付けない。Docker と Podman の目印のファイルで見分けるので、目印を置かない基盤のコンテナでは `0.0.0.0` を使えず、ホストのブラウザからこの画面を開けない。目印は、ネットワークがホストと分かれていることまでは示さない。ホストのネットワークを共有するコンテナ（`network_mode: host` など）では `0.0.0.0` を使わない。
 - ポートを公開していないエミュレーターにも、ホストからは、コンテナの IP アドレスや名前で届く（Linux と OrbStack）。ホストの実行役やほかの道具を、そこに向けない。
 - Ubuntu 23.10 以降のように、AppArmor が権限の無いユーザー名前空間を止める Linux では、撮影の Chromium が起動しないことがある（確かめていない）。
 - `docker-container` ドライバーの builder を既定にしていると、`local/build.sh` の 2 つ目のビルドが、手元のベースのイメージを参照できないことがある。
