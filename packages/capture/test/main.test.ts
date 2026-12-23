@@ -52,6 +52,16 @@ test("取り込みの依存は、capture・artifacts・baselines をそれぞれ
   await deps.db.terminate();
 });
 
+test("VG_PLATFORM が知らない値なら、GCP につながずに、組み立ての失敗と同じ event を出して 1 で終わる", () => {
+  const env = { ...process.env, VG_PLATFORM: "aws", VG_SITE_ID: "t", VG_JOB_EXECUTION: "x1", GOOGLE_CLOUD_PROJECT: "vg-test", GOOGLE_APPLICATION_CREDENTIALS: "/nonexistent" };
+  for (const [args, event] of [[["finalize", "r", "e"], "mode_failed"], [["ingest", "r", "e"], "mode_failed"], [["capture", "r", "e", "1"], "capture_failed"]] as const) {
+    const r = run([...args], env);
+    assert.match(r.stdout, new RegExp(`"event":"${event}"`), args.join(" "));
+    assert.match(r.stdout, /VG_PLATFORM に使えるのは/, args.join(" "));
+    assert.equal(r.status, 1, args.join(" "));
+  }
+});
+
 test("引数の誤りは、GCP に触れずに理由と使い方を出して 2 で終わる", () => {
   const r = run(["unlock", "--exec=e"]);
   assert.match(r.stderr, /^--run か --sites のどちらか一方を指定してください\n使い方:/);

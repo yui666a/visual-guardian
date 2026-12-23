@@ -87,6 +87,12 @@ describe("起動", () => {
     }
   });
 
+  test("VG_PLATFORM が知らない値なら、待ち受けずに理由を出して 1 で終わる", () => {
+    const r = spawnSync(process.execPath, [app], { encoding: "utf8", env: { ...startEnv, VG_PLATFORM: "aws" }, timeout: 10_000 });
+    assert.match(r.stderr, /^VG_PLATFORM に使えるのは/);
+    assert.equal(r.status, 1);
+  });
+
   test("Cloud Run（K_SERVICE がある）で VG_IAP_PUBLIC_KEYS があると、待ち受けずに 1 で終わる", () => {
     const keys = JSON.stringify({ k: "-----BEGIN PUBLIC KEY-----\nx\n-----END PUBLIC KEY-----\n" });
     const r = spawnSync(process.execPath, [app], { encoding: "utf8", env: { ...startEnv, VG_IAP_PUBLIC_KEYS: keys, K_SERVICE: "vg-web" }, timeout: 10_000 });

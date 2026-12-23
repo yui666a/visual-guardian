@@ -12,6 +12,7 @@
     "./missing-file": "./src/missing-file.ts",
     "./blob": "./src/blob.ts",
     "./blob-gcs": "./src/blob-gcs.ts",
+    "./platform": "./src/platform.ts",
     "./runtime-env": "./src/runtime-env.ts",
     "./capture-input": "./src/capture-input.ts",
     "./store": "./src/store.ts",

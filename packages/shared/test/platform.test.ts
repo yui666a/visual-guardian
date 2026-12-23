@@ -1,0 +1,131 @@
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import { describe, test } from "node:test";
+import { Result } from "@praha/byethrow";
+import { bucketName, GCP_REGION, gcpPlatform, loadPlatformConfig, RUN_WORKFLOW, storageOptions, workflowStarter } from "../src/platform.ts";
+
+const root = join(import.meta.dirname, "../../..");
+const read = (path: string) => readFileSync(join(root, path), "utf8");
+
+describe("基盤の選択", () => {
+  test("VG_PLATFORM が無いか gcp なら GCP で動く", () => {
+    for (const env of [{}, { VG_PLATFORM: "gcp" }]) assert.deepEqual(loadPlatformConfig(env), Result.succeed({ kind: "gcp" }));
+  });
+
+  test("VG_PLATFORM が空文字か知らない値なら、GCP とみなさずに失敗する", () => {
+    for (const VG_PLATFORM of ["", "GCP", "aws", "gcp "]) assert.ok(Result.isFailure(loadPlatformConfig({ VG_PLATFORM })), JSON.stringify(VG_PLATFORM));
+  });
+
+  test("Terraform は VG_PLATFORM を設定しない（本番は変数を足さずに GCP で動く）", () => {
+    for (const f of readdirSync(join(root, "infra")).filter((f) => f.endsWith(".tf"))) assert.doesNotMatch(read(`infra/${f}`), /VG_PLATFORM/, f);
+  });
+});
+
+describe("GCP の名前", () => {
+  test("バケットは <プロジェクト ID>-<用途> で、Terraform が作るバケットと、deploy.sh が設定を置くバケットと同じ", () => {
+    assert.deepEqual((["capture", "artifacts", "baselines", "config"] as const).map((p) => bucketName("demo", p)), ["demo-capture", "demo-artifacts", "demo-baselines", "demo-config"]);
+    const tf = read("infra/main.tf");
+    for (const p of ["capture", "artifacts", "baselines", "config"] as const) assert.ok(tf.includes(`"${bucketName("${var.project_id}", p)}"`), p);
+    assert.match(read("scripts/deploy.sh"), /^config_bucket=gs:\/\/\$project-config$/m);
+  });
+
+  test("region と Workflow の名前は、Terraform と 2 つのスクリプトが使うものと同じ", () => {
+    assert.deepEqual([GCP_REGION, RUN_WORKFLOW], ["asia-northeast1", "vg-run"]);
+    assert.match(read("infra/main.tf"), new RegExp(`^\\s*region\\s*=\\s*"${GCP_REGION}"$`, "m"));
+    for (const f of ["deploy.sh", "build-base.sh"]) assert.match(read(`scripts/${f}`), new RegExp(`^region=${GCP_REGION}$`, "m"), f);
+    assert.match(read("infra/main.tf"), new RegExp(`^\\s*name\\s*=\\s*"${RUN_WORKFLOW}"$`, "m"));
+  });
+});
+
+describe("GCP の口", () => {
+  /** 環境変数を差し替えて f を呼び、終わったら戻す */
+  async function withEnv(vars: Readonly<Record<string, string>>, f: () => Promise<void>): Promise<void> {
+    const before = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
+    Object.assign(process.env, vars);
+    try {
+      await f();
+    } finally {
+      for (const [k, v] of Object.entries(before)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  }
+
+  test("渡したプロジェクトを、環境から決めたものより優先する", () =>
+    // google-auth-library は GCLOUD_PROJECT を GOOGLE_CLOUD_PROJECT より先に読む
+    withEnv({ GCLOUD_PROJECT: "from-env", GOOGLE_CLOUD_PROJECT: "from-env" }, async () => {
+      assert.equal((await gcpPlatform()).project, "from-env");
+      assert.equal((await gcpPlatform({ project: "from-arg" })).project, "from-arg");
+    }));
+
+  test("blobs は、用途ごとに <プロジェクト ID>-<用途> のバケットへ要求を送る", async (t) => {
+    const paths: string[] = [];
+    const server = createServer((req, res) => {
+      paths.push(new URL(req.url ?? "", "http://x").pathname);
+      res.writeHead(404, { "content-type": "application/json" }).end("{}");
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => server.close());
+    const address = server.address();
+    assert.ok(address !== null && typeof address === "object");
+    await withEnv({ STORAGE_EMULATOR_HOST: `http://127.0.0.1:${address.port}` }, async () => {
+      const platform = await gcpPlatform({ project: "demo" });
+      for (const stores of [platform.blobs(), platform.blobs({ bounded: true })]) {
+        paths.length = 0;
+        for (const p of ["capture", "artifacts", "baselines", "config"] as const) assert.deepEqual(await stores[p].read("x", 1), { kind: "not_found" });
+        assert.deepEqual(paths.map((p) => /\/b\/([^/]+)\/o\/x$/.exec(p)?.[1]), ["demo-capture", "demo-artifacts", "demo-baselines", "demo-config"]);
+      }
+    });
+  });
+
+  test("blobs の bounded は Storage の設定に、region と vg-run は Workflows と Cloud Run の口に渡る", () => {
+    // クライアントの中の設定は外から見えないので、組み立ての書き方で確かめる
+    const src = read("packages/shared/src/platform.ts");
+    assert.match(src, /new Storage\(storageOptions\(project, bounded\)\)/);
+    assert.match(src, /const where = \{ project, location: GCP_REGION \};/);
+    assert.match(src, /const workflow = \{ \.\.\.where, workflow: RUN_WORKFLOW \};/);
+    assert.match(src, /cloudRunJobsApi\(where, /);
+  });
+
+  test("db は何度呼んでも同じインスタンスを返す", async () => {
+    const p = await gcpPlatform({ project: "demo-vg-test" });
+    const db = p.db();
+    assert.equal(p.db(), db);
+    await db.terminate();
+  });
+
+  test("待ちの上限を付けた Storage は 1 回の要求を 60 秒で打ち切り、3 回まで再試行する。付けなければライブラリの既定に任せる", () => {
+    assert.deepEqual(storageOptions("demo", true), { projectId: "demo", timeout: 60_000, retryOptions: { maxRetries: 3, totalTimeout: 240 } });
+    assert.deepEqual(storageOptions("demo", false), { projectId: "demo" });
+  });
+});
+
+describe("vg-run の起動", () => {
+  const where = { project: "p", location: "asia-northeast1", workflow: "vg-run" };
+
+  test("渡した文字列を入力にして実行を作り、実行の名前の最後の区切りを返す", async () => {
+    const calls: unknown[] = [];
+    const start = workflowStarter(where, {
+      createExecution: async (request) => {
+        calls.push(request);
+        return [{ name: "projects/p/locations/asia-northeast1/workflows/vg-run/executions/exec-123" }];
+      },
+    });
+    assert.equal(await start('{"a":1}'), "exec-123");
+    assert.deepEqual(calls, [{ parent: "projects/p/locations/asia-northeast1/workflows/vg-run", execution: { argument: '{"a":1}' } }]);
+  });
+
+  test("実行の名前が返らなければ例外にする", async () => {
+    for (const name of [null, undefined, ""]) await assert.rejects(workflowStarter(where, { createExecution: async () => [{ name }] })("{}"), /名前/);
+  });
+});
+
+test("Firestore・Cloud Storage・Workflows のライブラリを使ってクライアントを作るのは platform.ts だけ", () => {
+  const sources = ["shared", "capture", "web"].flatMap((pkg) =>
+    readdirSync(join(root, "packages", pkg, "src"), { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".ts")).map((f) => `packages/${pkg}/src/${f}`));
+  const makers = sources.filter((f) => /new (Firestore|Storage|ExecutionsClient)\(/.test(read(f)) || /from "@google-cloud\/(storage|workflows)"/.test(read(f)));
+  assert.deepEqual(makers, ["packages/shared/src/platform.ts"]);
+});

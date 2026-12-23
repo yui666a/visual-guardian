@@ -1,14 +1,13 @@
 import { parseArgs } from "node:util";
-import { Firestore } from "@google-cloud/firestore";
-import { Storage } from "@google-cloud/storage";
+import type { Firestore } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
-import type { BlobPurpose, BlobStore } from "@vg/shared/blob";
-import { gcsBlobStores } from "@vg/shared/blob-gcs";
+import type { BlobStore } from "@vg/shared/blob";
 import { thresholdSchema, type SiteConfig, type Viewport } from "@vg/shared/config";
 import { compare, decodePng, type Image, type Region } from "@vg/shared/diff";
 import { fitsImageLimits, IMAGE_MAX_BYTES } from "@vg/shared/manifest";
 import { baselineObjectPath, shardId, type RunKind } from "@vg/shared/models";
+import { bucketName, gcpPlatform } from "@vg/shared/platform";
 import { countable, runDocSchema, shardDocSchema } from "@vg/shared/store";
 import { decodable, parseBaselineId } from "./ingest.ts";
 
@@ -240,8 +239,6 @@ async function load(deps: RediffDeps, src: Source, viewport: Viewport): Promise<
 // ---- 出力 ----
 
 const box = (r: Region): string => `${r.w}x${r.h}+${r.x}+${r.y}`;
-/** バケット名は main.ts の gcpClients と同じ `<プロジェクト ID>-<用途>` */
-export const bucketName = (project: string, purpose: BlobPurpose): string => `${project}-${purpose}`;
 const gsUri = (project: string, at: ImageAt): string => `gs://${bucketName(project, at.bucket)}/${at.path}`;
 
 export function formatReport(r: RediffReport): string {
@@ -278,13 +275,13 @@ export type MadeDeps = RediffDeps & Readonly<{ close: () => Promise<void> }>;
 type Io = Readonly<{ out: (text: string) => void; err: (text: string) => void }>;
 
 /** 認証は手元の ADC */
-function realDeps(project: string): MadeDeps {
+async function realDeps(project: string): Promise<MadeDeps> {
   // ADC や手元のシェルのクォータプロジェクト（無関係なプロジェクトが入りうる）ではなく、常に本システムのプロジェクトに付ける。
   // set-quota-project で ADC を書き換えないのは、ADC を共有するほかの道具の要求まで付け替わるため
   process.env["GOOGLE_CLOUD_QUOTA_PROJECT"] = project;
-  const db = new Firestore({ projectId: project });
-  const storage = new Storage({ projectId: project });
-  const { artifacts, baselines } = gcsBlobStores((purpose) => storage.bucket(bucketName(project, purpose)));
+  const platform = await gcpPlatform({ project });
+  const db = platform.db();
+  const { artifacts, baselines } = platform.blobs();
   return {
     db,
     artifacts,
@@ -297,13 +294,13 @@ function realDeps(project: string): MadeDeps {
 const stdio: Io = { out: (t) => process.stdout.write(t), err: (t) => process.stderr.write(t) };
 
 /** 終了コード: 0 は比べ直し終えた（判定が変わったかによらない）、1 は止まった、2 は使い方の誤り */
-export async function rediffCommand(argv: readonly string[], makeDeps: (project: string) => MadeDeps = realDeps, io: Io = stdio): Promise<number> {
+export async function rediffCommand(argv: readonly string[], makeDeps: (project: string) => MadeDeps | Promise<MadeDeps> = realDeps, io: Io = stdio): Promise<number> {
   const args = parseRediffArgs(argv);
   if (Result.isFailure(args)) {
     io.err(`${args.error}\n${REDIFF_USAGE}\n`);
     return 2;
   }
-  const deps = makeDeps(args.value.project);
+  const deps = await makeDeps(args.value.project);
   try {
     const report = await rediff(deps, args.value);
     if (Result.isFailure(report)) {

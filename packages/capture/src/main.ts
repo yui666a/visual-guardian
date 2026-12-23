@@ -2,28 +2,26 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
-import { Firestore, Timestamp } from "@google-cloud/firestore";
-import { Storage } from "@google-cloud/storage";
+import { Timestamp, type Firestore } from "@google-cloud/firestore";
 import { SecretManagerServiceClient } from "@google-cloud/secret-manager";
-import { ExecutionsClient } from "@google-cloud/workflows";
 import { Result } from "@praha/byethrow";
-import { GoogleAuth } from "google-auth-library";
 import type { Browser } from "playwright";
 import { z } from "zod";
-import { readRequired, type BlobPurpose, type BlobStore, type BlobStores } from "@vg/shared/blob";
-import { GCS_PUT_LIMIT_MS, GCS_REQUEST_TIMEOUT_MS, gcsBlobStores } from "@vg/shared/blob-gcs";
+import { readRequired, type BlobStore, type BlobStores } from "@vg/shared/blob";
+import { GCS_PUT_LIMIT_MS } from "@vg/shared/blob-gcs";
 import { envSchema, idSchema, siteSchema, type SitesBundle } from "@vg/shared/config";
 import { resendAuditLogs } from "@vg/shared/approvals";
 import { bypassMessage, resendBypassPosts } from "@vg/shared/deployments";
 import { decodePng } from "@vg/shared/diff";
 import { IMAGE_MAX_BYTES } from "@vg/shared/manifest";
 import { runKindSchema } from "@vg/shared/capture-input";
+import { loadPlatformConfig, openPlatform, type PlatformConfig } from "@vg/shared/platform";
 import { taskIdentity } from "@vg/shared/runtime-env";
 import { deployedSinceBefore } from "@vg/shared/release";
 import { captureConfigPath, CONFIG_ACTIVE_PATH, CONFIG_MAX_BYTES, configGenerationPath, DEPLOY_LOCK_PATH, shardId, type RejectReason, type RunKind, type RunState } from "@vg/shared/models";
 import {
-  GCP_REGION, RUN_WORKFLOW, cleanupActiveRuns, cleanupRun, cloudRunJobsApi, finalizeRun, googleAuthRequest, markNotified, missingDailySites, prepareRun, repeatedFailures,
-  readLatestDeployment, resendNotifications, runDocSchema, unlockSites, workflowsApi, type CleanupOutcome, type Deps, type PrepareRequest, type RunDoc,
+  cleanupActiveRuns, cleanupRun, finalizeRun, markNotified, missingDailySites, prepareRun, repeatedFailures,
+  readLatestDeployment, resendNotifications, runDocSchema, unlockSites, type CleanupOutcome, type Deps, type PrepareRequest, type RunDoc,
 } from "@vg/shared/store";
 import { launch } from "./browser.ts";
 import { waitForEgress } from "./egress.ts";
@@ -549,32 +547,30 @@ export async function loadActiveBundle(config: Pick<BlobStore, "read">): Promise
   return JSON.parse(bytes.toString("utf8"));
 }
 
-/** バケット名は `<プロジェクト ID>-<用途>`（infra/main.tf） */
-const storesOf = (storage: Storage, project: string): BlobStores => gcsBlobStores((purpose: BlobPurpose) => storage.bucket(`${project}-${purpose}`));
-
-/** vg-ops と vg-ingest が共通に使う GCP のクライアント */
-async function gcpClients() {
-  const auth = new GoogleAuth({ scopes: ["https://www.googleapis.com/auth/cloud-platform"] });
-  const project = await auth.getProjectId();
-  return { auth, project, db: new Firestore({ projectId: project }), stores: storesOf(new Storage({ projectId: project }), project) };
+/** 設定の誤りも、クライアントを作る失敗と同じ event と終了コードで出すために投げる */
+function platformConfig(): PlatformConfig {
+  const config = loadPlatformConfig(process.env);
+  if (Result.isFailure(config)) throw new Error(config.error);
+  return config.value;
 }
 
 async function realContext(): Promise<ModeContext & Readonly<{ close: () => Promise<void> }>> {
-  const { auth, project, db, stores } = await gcpClients();
-  const where = { project, location: GCP_REGION };
+  const platform = await openPlatform(platformConfig());
+  const db = platform.db();
+  const stores = platform.blobs();
   const loadBundle = onceOnSuccess(() => loadActiveBundle(stores.config));
   return {
     db,
-    workflows: workflowsApi({ ...where, workflow: RUN_WORKFLOW }, new ExecutionsClient()),
-    jobs: cloudRunJobsApi(where, googleAuthRequest(await auth.getClient())),
+    workflows: platform.workflows(),
+    jobs: await platform.jobs(),
     capture: stores.capture,
     now: () => new Date(),
     sleep: (ms) => sleep(ms),
     log: jsonLog,
     loadBundle,
     notifier: notifierFromEnv(process.env, { log: jsonLog, loadUsers: async () => parseBundle(await loadBundle()).mattermostUsers }),
-    // 要求ごとの待ちの上限（撮影ジョブと同じ値）を付けた別の Storage で読むのは、応答の無い読み取りで集計の投稿と check-daily の残りの手順を止めないため
-    artifacts: storesOf(new Storage({ projectId: project, timeout: GCS_REQUEST_TIMEOUT_MS, retryOptions: { maxRetries: 3, totalTimeout: GCS_PUT_LIMIT_MS / 1000 } }), project).artifacts,
+    // 要求ごとの待ちの上限（撮影ジョブと同じ値）を付けて読むのは、応答の無い読み取りで集計の投稿と check-daily の残りの手順を止めないため
+    artifacts: platform.blobs({ bounded: true }).artifacts,
     webOrigin: webOrigin(process.env),
     imageDigest: process.env["VG_IMAGE_DIGEST"] || undefined,
     close: () => db.terminate(),
@@ -605,6 +601,11 @@ export const ingestDeps = (db: Firestore, stores: BlobStores): IngestDeps => ({
   log: jsonLog,
 });
 
+async function ingestClients() {
+  const platform = await openPlatform(platformConfig());
+  return { db: platform.db(), stores: platform.blobs() };
+}
+
 /** vg-ingest の 1 つの task。引数の数をクライアントを作る前に確かめ（runIngest と同じく 1 で終える。q の取り決め）、中身の検証は runIngest に任せる */
 async function ingest(args: readonly string[]): Promise<number> {
   if (args.length !== 2) {
@@ -612,7 +613,7 @@ async function ingest(args: readonly string[]): Promise<number> {
     console.error(USAGE);
     return 1;
   }
-  const clients = await gcpClients().catch((e: unknown) => {
+  const clients = await ingestClients().catch((e: unknown) => {
     jsonLog("mode_failed", { severity: "ERROR", mode: "ingest", error: messageOf(e) });
     return undefined;
   });
@@ -674,14 +675,14 @@ async function capture([runId, execId, generation]: string[]): Promise<void> {
       openSink = (outDir) => localSink(join(dir, outDir));
       secrets = fileSource(join(dir, "secrets"));
     } else {
+      const target = platformConfig();
       if (egressWait && !(await egressWait("https://storage.googleapis.com"))) captureLog("egress_wait_timeout", { severity: "WARNING", target: "gcs" });
       // 1 回の要求と再試行の合計に上限を付ける。put の全体の上限は blobSink が壁時計で当てる
-      const storage = new Storage({ timeout: GCS_REQUEST_TIMEOUT_MS, retryOptions: { maxRetries: 3, totalTimeout: GCS_PUT_LIMIT_MS / 1000 } });
-      const project = await storage.storageTransport.authClient.getProjectId();
-      const store = storesOf(storage, project).capture;
+      const platform = await openPlatform(target);
+      const store = platform.blobs({ bounded: true }).capture;
       config = await readRequired(store, captureConfigPath(siteId, runId), CONFIG_MAX_BYTES, generation);
       openSink = (outDir) => blobSink(store, outDir, GCS_PUT_LIMIT_MS);
-      secrets = secretManagerSource(new SecretManagerServiceClient(), project);
+      secrets = secretManagerSource(new SecretManagerServiceClient(), platform.project);
     }
     captureLog("capture_started", { runId, execId, siteId, execution });
     const done = await runCaptureJob({ runId, siteId, execution, imageDigest: process.env.VG_IMAGE_DIGEST, config, openSink, secrets, deadline, log: captureLog, writeLimitMs: dir ? 0 : GCS_PUT_LIMIT_MS, egressWait });

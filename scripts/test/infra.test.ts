@@ -481,9 +481,17 @@ test("撮影ジョブは、Terraform が渡す VG_STATIC_EGRESS=1 のときだ�
   // ファイル全体で探さないのは、設定の世代を読む処理にも同じ呼び出しがあり、撮影の読み取りの順を確かめたことにならないため
   const capture = main.slice(main.indexOf("async function capture("));
   const wait = capture.indexOf('await egressWait("https://storage.googleapis.com")');
-  assert.ok(wait >= 0 && wait < capture.indexOf("await readRequired("));
+  const order = [capture.indexOf("= platformConfig()"), wait, capture.indexOf("await openPlatform("), capture.indexOf("await readRequired(")];
+  assert.ok(order.every((at, i) => at > (order[i - 1] ?? -1)), `設定の検査・待ち・プロジェクトの取得・読み取りの順: ${order.join(", ")}`);
   assert.match(capture, /await readRequired\(store, captureConfigPath\(siteId, runId\), CONFIG_MAX_BYTES, generation\)/, "prepare が記録した世代だけを読む");
   assert.match(main, /runCaptureJob\(\{.*\begressWait\b.*\}\)/, "サイトへの待ちも runCaptureJob に渡す");
+});
+
+test("待ちの上限を付けて Cloud Storage を使うのは、撮影ジョブの読み書きと、通知に添付する画像の読み取りだけ", () => {
+  const main = readFileSync(join(import.meta.dirname, "../../packages/capture/src/main.ts"), "utf8");
+  assert.deepEqual([...main.matchAll(/platform\.blobs\(\{ bounded: true \}\)\.(\w+)/g)].map((m) => m[1]), ["artifacts", "capture"]);
+  assert.match(main, /^    artifacts: platform\.blobs\(\{ bounded: true \}\)\.artifacts,$/m);
+  for (const f of ["web/src/app.ts", "capture/src/rediff.ts"]) assert.doesNotMatch(readFileSync(join(import.meta.dirname, "../../packages", f), "utf8"), /bounded/, f);
 });
 
 test("固定の IP をやめるとき、撮影ジョブを VPC から離してから出口のリソースを消す", () => {
