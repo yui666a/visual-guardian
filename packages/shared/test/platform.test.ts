@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { describe, test } from "node:test";
 import { Storage } from "@google-cloud/storage";
 import { Result } from "@praha/byethrow";
-import { bucketName, GCP_REGION, gcpPlatform, loadPlatformConfig, localPlatform, RUN_WORKFLOW, storageOptions, workflowStarter } from "../src/platform.ts";
+import { bucketName, GCP_REGION, gcpPlatform, loadPlatformConfig, localExecutionAlive, localPlatform, localRunStarter, RUN_WORKFLOW, storageOptions, workflowStarter } from "../src/platform.ts";
 import { FakeBucket } from "./gcs-fake.ts";
 
 const root = join(import.meta.dirname, "../../..");
@@ -59,11 +62,15 @@ describe("手元の選択", () => {
     }
   });
 
-  test("Cloud Run と Workflows の口は組み立てでは失敗せず、操作を呼ぶと失敗する", async () => {
-    const platform = localPlatform("/nonexistent");
-    const jobs = await platform.jobs();
-    const workflows = platform.workflows();
-    for (const call of [() => jobs.get("j", "e"), () => jobs.list("j"), () => jobs.cancel("j", "e"), () => workflows.executionState("e"), () => workflows.start("{}")]) await assert.rejects(call(), /手元では/);
+  test("Cloud Run の口は組み立てでは失敗せず、操作を呼ぶと失敗する", async () => {
+    const jobs = await localPlatform("/nonexistent").jobs();
+    for (const call of [() => jobs.get("j", "e"), () => jobs.list("j"), () => jobs.cancel("j", "e")]) await assert.rejects(call(), /手元では/);
+  });
+
+  test("Workflows の口の実行の状態は、実行 ID の pid が動いているかで決まる", async () => {
+    const { executionState } = localPlatform("/nonexistent").workflows();
+    assert.deepEqual(await executionState(`local-${process.pid}-0`), { kind: "state", state: "ACTIVE" });
+    assert.deepEqual(await executionState(`local-${deadPid()}-0`), { kind: "state", state: "FAILED" });
   });
 
   test("Firestore は、エミュレーターの指定が無ければ本物につながずに例外にし、あれば同じインスタンスを返す", async () => {
@@ -75,6 +82,84 @@ describe("手元の選択", () => {
       assert.match(platform.project, /^demo-/);
       await db.terminate();
     });
+  });
+});
+
+/** 終わったプロセスの pid。すぐには使い回されない */
+const deadPid = (): number => {
+  const { pid } = spawnSync(process.execPath, ["-e", ""]);
+  assert.ok(pid > 0);
+  return pid;
+};
+
+describe("手元の実行の状態", () => {
+  test("pid が動いていれば ACTIVE、いなければ FAILED", () => {
+    assert.deepEqual(localExecutionAlive(`local-${process.pid}-0123456789ab`), { kind: "state", state: "ACTIVE" });
+    assert.deepEqual(localExecutionAlive(`local-${deadPid()}-0123456789ab`), { kind: "state", state: "FAILED" });
+  });
+
+  test("手元の形でない ID は、無いとみなさずに例外にする（確かめられない実行を unlock が外さないため）", () => {
+    for (const id of ["exec-1", "local-x-0", "local-1", "local--1-0", "", "abcd1234-0000-0000-0000-000000000000"]) assert.throws(() => localExecutionAlive(id), /手元の実行役が作った実行ではない/, id);
+  });
+
+  test("確かめられない pid（0 と、pid に収まらない値）は動作中とみなす", () => {
+    for (const pid of ["0", String(2 ** 31), "9".repeat(30)]) assert.deepEqual(localExecutionAlive(`local-${pid}-0`), { kind: "state", state: "ACTIVE" }, pid);
+  });
+});
+
+const isActive = (execId: string): boolean => { const s = localExecutionAlive(execId); return s.kind === "state" && s.state === "ACTIVE"; };
+
+describe("手元の実行役の起動", () => {
+  /** 受けた引数・渡された後ろの部分・自分の pid を out に書いて、止められるまで動き続けるスクリプト */
+  const SCRIPT = `const { writeFileSync, renameSync } = require("node:fs");
+const out = process.env.VG_TEST_OUT;
+writeFileSync(out + ".tmp", JSON.stringify({ argv: process.argv.slice(2), suffix: process.env.VG_LOCAL_EXEC_SUFFIX, pid: process.pid }));
+renameSync(out + ".tmp", out);
+setTimeout(() => {}, 60_000);`;
+
+  test("入力を 1 つの引数のまま渡して起動し、local-<子の pid>-<渡した後ろの部分> を返す", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "vg-starter-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const script = join(dir, "child.cjs");
+    const out = join(dir, "out.json");
+    writeFileSync(script, SCRIPT);
+    // シェルを通していれば、引用符と $() で引数が割れるか、コマンドとして動く
+    const argument = JSON.stringify({ kind: "daily", note: `a b "c" 'd' $(touch ${join(dir, "pwned")}) ; echo x` });
+    await withEnv({ VG_TEST_OUT: out }, async () => {
+      const execId = await localRunStarter({ exec: process.execPath, script })(argument);
+      let text: string | undefined;
+      for (let i = 0; i < 100 && text === undefined; i++) {
+        try { text = readFileSync(out, "utf8"); } catch { await sleep(50); }
+      }
+      assert.ok(text !== undefined, "子が起動しなかった");
+      const got = JSON.parse(text) as { argv: string[]; suffix: string; pid: number };
+      assert.deepEqual(got.argv, [argument]);
+      assert.match(got.suffix, /^[0-9a-f]{12}$/);
+      assert.equal(execId, `local-${got.pid}-${got.suffix}`);
+      t.after(() => { try { process.kill(got.pid, "SIGKILL"); } catch { /* 既に終わっている */ } });
+      assert.deepEqual(localExecutionAlive(execId), { kind: "state", state: "ACTIVE" });
+      // 終わった子がゾンビで残ると、画面が終わった実行を動作中とみなし続ける
+      process.kill(got.pid, "SIGKILL");
+      for (let i = 0; i < 100 && isActive(execId); i++) await sleep(50);
+      assert.deepEqual(localExecutionAlive(execId), { kind: "state", state: "FAILED" });
+      assert.deepEqual(readdirSync(dir).sort(), ["child.cjs", "out.json"]);
+    });
+  });
+
+  test("起動できなければ例外にする", async () => {
+    await assert.rejects(localRunStarter({ exec: "/nonexistent/node", script: "x" })("{}"), { code: "ENOENT" });
+  });
+
+  test("子プロセスを起動するのは手元の口だけで、GCP の口は Workflows の実行を作る", () => {
+    const src = read("packages/shared/src/platform.ts");
+    assert.deepEqual([...src.matchAll(/localRunStarter\(/g)].length, 1, "呼び出しは 1 か所（定義は = で始まる）");
+    const local = src.slice(src.indexOf("export function localPlatform("), src.indexOf("export const openPlatform"));
+    assert.match(local, /start: localRunStarter\(\)/);
+    const gcp = src.slice(src.indexOf("export async function gcpPlatform("), src.indexOf("// ---- 手元の Workflows の代わり"));
+    assert.match(gcp, /start: workflowStarter\(workflow, client\)/);
+    assert.doesNotMatch(gcp, /spawn|localRunStarter/);
+    // 起動に使う関数は、この 1 か所でしか呼ばない
+    assert.deepEqual([...src.matchAll(/\bspawn\(/g)].length, 1);
   });
 });
 
