@@ -438,6 +438,7 @@ users:
      ```
    - `vg-daily`・`vg-check-daily` の `paused` の変更が出たら、tfvars の `daily_paused`・`check_daily_paused` を変えたときか、誰かが `gcloud` で止めた・動かしたままのときです。tfvars を変えていないのに出たら、向きにかかわらず `yes` を押さずに止め、2 名の tfvars が揃っているか（片方の書き忘れが無いか）と、誰がなぜ止めた・動かしたかを確かめます（下の「Scheduler を止めて試し、再開する」）
    - `google_project_iam_member_remove.compute_default_editor` の作成が出たら、Compute Engine の既定の SA に自動で付いた `roles/editor` を外す差分です。このリソースを含む最初のデプロイと、API を新たに有効にして付与が付け直されたときに出ます。知らない変更ではないので `yes` で外します（2 章の段 D）
+   - tfvars の `static_egress_sites` を変えていないのに、撮影ジョブの `vpc_access` の追加・削除が出たら、`yes` を押さずに止め、2 名の値をそろえます（下の「撮影ジョブの出口の IP を固定する」）
    - `google_cloud_run_domain_mapping.web` の置き換え（`-/+`）・削除・作成が出たら、`yes` を押さずに止めます（下の「vg-web に独自ドメインを付ける」）。マッピングについて出てよいのは、取り込んだ直後の `deletion_policy` の変更だけです
 4. 終わったら、ブラウザで `vg-web` の URL（`gcloud run services describe vg-web --region=asia-northeast1 --project=vg-example-123456 --format='value(uri)'`）を開き、一覧が出ること（401・503 でないこと）を確かめます。独自ドメインを付けていれば、その URL（`https://<web_domain>`）も開きます。Cloud Run の Ready の確認では、IAP の JWT の検証の誤り（`VG_IAP_AUDIENCE` の取り違えなど）で全員が 401 になることに気づけないためです。デプロイ担当は `ops_group` にいる前提です。
    - 401（「ログインを確かめられませんでした」）: vg-web のログの `iap_rejected` の `cause` を見ます（「アラートの表」の「vg: iap_rejected」）
@@ -881,7 +882,7 @@ plan にマッピングの置き換え（`-/+`）・削除・作成が出たら:
 - 費用は 1 サイトで月 $6〜9 の見込みです（spec 8 章）。固定の IP の月 $3.65 は、撮影をしなくてもかかります。サイトを増やすときは、`budget` を見直します
 - Direct VPC egress は Cloud Run Jobs の gen2 で使えます。サブネットは `/26` 以上が要り、`10.0.0.0/26` を専用の VPC に作ります。`vg-tf-admin` は `owner` を持ち、Cloud Run のサービスエージェントは既定の `roles/run.serviceAgent` で足りるので、付ける権限はありません（https://docs.cloud.google.com/run/docs/configuring/vpc-direct-vpc ）
 - 使うのは、つながらないか、IP の許可が要ると確かめたサイトだけにします。同じ IP から出るサイトは、互いに相手の許可を通れるためです
-- `run.app` など、Google の API と同じアドレスで受けるサイトには、固定の IP では届きません（NAT を通らないため）
+- `run.app` など Google の上で受けるサイトへの通信は、固定の IP にならないことがあります（NAT は Google の API のアドレスへの通信を変換しないため）
 - この VPC（`vg-egress`）に、ほかのリソース、受信を許すファイアウォールの規則、ピアリングや VPN を足しません。撮影ジョブから届く内部の宛先になるためです（spec 5.3）
 
 有効にする（デプロイ担当）:
@@ -904,9 +905,9 @@ plan にマッピングの置き換え（`-/+`）・削除・作成が出たら:
    gcloud compute networks delete default --project=vg-example-123456 $I
    ```
 
-3. 2 名とも、手元の `infra/terraform.tfvars` に `static_egress_sites = ["<サイト id>"]` を書きます。片方だけだと、もう 1 人のデプロイの plan が `Instance cannot be destroyed` で止まります（IP を守るため）
+3. 2 名とも、手元の `infra/terraform.tfvars` に `static_egress_sites = ["<サイト id>"]` を書きます。もう 1 人の値が空のままだと、そのデプロイの plan が `Instance cannot be destroyed` で止まります（IP を守るため）。空でなくても中身が違うと、plan は止まらず、そのデプロイで対象のサイトが変わります。サイトを足す・外すときも、2 名の値をそろえてから流します
 4. `scripts/deploy.sh --infra-only` を流します。plan に出てよいのは、`vg-egress` の作成（VPC・サブネット・IP・Router・NAT）、`google_project_service.compute` の作成、対象の `vg-cap-<サイト id>` の変更（`vpc_access` と `VG_STATIC_EGRESS`）、`compute_default_editor` の作成（既定の SA の `roles/editor` を外す）、output の追加です
-5. 2 章の段 D の全てのロールの表で、既定の SA に `roles/editor` が無いことを確かめます。付与が遅れて後から付くことがあるので、残っていれば `scripts/deploy.sh --infra-only` をもう一度流します
+5. 2 章の段 D の全てのロールの表で、既定の SA に `roles/editor` が無いことを確かめます。付与が遅れて後から付くことがあるので、残っていれば `scripts/deploy.sh --infra-only` をもう一度流します。Google が管理する `<プロジェクト番号>@cloudservices.gserviceaccount.com` の `roles/editor` と、`service-<プロジェクト番号>@compute-system.iam.gserviceaccount.com` の `roles/compute.serviceAgent` は、出てかまいません。2 の `gcloud compute networks list` ももう一度流し、`vg-egress` だけであることを確かめます
 6. 1 章「手で terraform を流すとき」の準備をして、IP を読みます
 
    ```sh
@@ -914,6 +915,7 @@ plan にマッピングの置き換え（`-/+`）・削除・作成が出たら:
    ```
 
 7. 許可が要るサイトなら、下のとおり IP を伝えて許可してもらいます。その後、運用チームがそのサイトを 1 回撮り（下の「サイトを追加する」の 4 と同じコマンド。キーは新しくします）、サイトマップの取得とページの撮影が済むことを確かめます
+8. 最初に有効にしたときは、このサイトの撮影ジョブでも、ブラウザからメタデータサーバーのトークンを読めないことを確かめます（計画 P5 の完了条件と同じ確かめ方。spec 5.3）
 
 撮るサイトの側への伝え方:
 
@@ -946,7 +948,7 @@ plan にマッピングの置き換え（`-/+`）・削除・作成が出たら:
    vg_tf state rm 'google_compute_address.egress[0]'
    ```
 
-5. `scripts/deploy.sh --infra-only` を流します。plan に出てよいのは、撮影ジョブの `vpc_access` と `VG_STATIC_EGRESS` の削除と、`vg-egress` の削除、`google_project_service.compute` の削除（API は有効のまま残ります）です。サブネットの削除は、Cloud Run がアドレスを離すまで失敗するので、失敗したら 1〜2 時間後に流し直します
+5. `scripts/deploy.sh --infra-only` を流します。plan に出てよいのは、撮影ジョブの `vpc_access` と `VG_STATIC_EGRESS` の削除と、`vg-egress` の削除、`google_project_service.compute` の削除（API は有効のまま残ります）、output の削除です。撮影ジョブが先に VPC から離れ、その後に削除が走ります。サブネットの削除は、Cloud Run がアドレスを離すまで失敗するので、失敗したら 1〜2 時間後に流し直します
 6. IP を解放します。使っていない固定の IP は $0.01/時と、使用中の 2 倍かかるので、NAT が消えたらすぐ行います
 
    ```sh

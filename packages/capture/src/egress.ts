@@ -17,7 +17,7 @@ export function tcpReachable(url: string, timeoutMs = ATTEMPT_MS): Promise<boole
     };
     socket.once("connect", () => done(true));
     // once にしないのは、destroy の後に遅れて届く error を受ける相手がいないと、プロセスごと落ちるため
-    socket.on("error", (e: NodeJS.ErrnoException) => done(e.code === "ECONNREFUSED"));
+    socket.on("error", (e: NodeJS.ErrnoException) => done((e instanceof AggregateError ? e.errors : [e]).some((x: NodeJS.ErrnoException) => x.code === "ECONNREFUSED")));
   });
 }
 

@@ -27,10 +27,13 @@ test("名前を解決できないホストには届かない", async () => {
   assert.equal(await tcpReachable("https://vg.invalid/"), false);
 });
 
-test("時間内に応答が無ければ、届かないとして終わる", async () => {
-  // 0ms にするのは、応答しないアドレスを使うと、テストがネットワークの状態に左右されるため
+test("時間内に応答が無ければ、届かないとして終わる", async (t) => {
+  // 応答しないアドレスにつながないのは、テストがネットワークの状態に左右されるため
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const s = await listen("127.0.0.1");
-  assert.equal(await tcpReachable(`http://localhost:${s.port}/`, 0), false);
+  const reached = tcpReachable(`http://127.0.0.1:${s.port}/`, 5_000);
+  t.mock.timers.tick(5_000);
+  assert.equal(await reached, false);
   await s.close();
 });
 

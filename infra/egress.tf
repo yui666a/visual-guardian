@@ -1,6 +1,8 @@
 # 撮影ジョブの出口の IP の固定（spec 7 章、docs/runbook.md 4 章「撮影ジョブの出口の IP を固定する」）。static_egress_sites が空なら何も作らない。
 # この VPC にほかのリソース・受信を許すファイアウォールの規則・ピアリングを足さないのは、撮影ジョブの Node の要求には
-# ブラウザの Local Network Access が効かず、届く内部の宛先がそのまま攻撃の対象になるため（spec 5.3）
+# ブラウザの Local Network Access が効かず、届く内部の宛先がそのまま攻撃の対象になるため（spec 5.3）。
+# create_before_destroy を外せないのは、外すと、やめるときに撮影ジョブを VPC から離すより先に NAT とサブネットを消し、
+# 使用中のサブネットの削除が失敗して、外へ出られないジョブが残るため
 locals {
   egress_count = length(var.static_egress_sites) == 0 ? 0 : 1
 }
@@ -18,6 +20,10 @@ resource "google_compute_network" "egress" {
   name                    = "vg-egress"
   auto_create_subnetworks = false
   depends_on              = [google_project_service.compute]
+
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 resource "google_compute_subnetwork" "egress" {
@@ -29,6 +35,10 @@ resource "google_compute_subnetwork" "egress" {
   # クラス E（240.0.0.0/4）にしないのは、Local Network Access がこの範囲を公開のアドレスと見なすため
   ip_cidr_range            = "10.0.0.0/26"
   private_ip_google_access = true
+
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 resource "google_compute_address" "egress" {
@@ -48,6 +58,10 @@ resource "google_compute_router" "egress" {
   name    = "vg-egress"
   region  = local.region
   network = google_compute_network.egress[0].id
+
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 resource "google_compute_router_nat" "egress" {
@@ -70,6 +84,10 @@ resource "google_compute_router_nat" "egress" {
   log_config {
     enable = true
     filter = "ERRORS_ONLY"
+  }
+
+  lifecycle {
+    create_before_destroy = true
   }
 }
 

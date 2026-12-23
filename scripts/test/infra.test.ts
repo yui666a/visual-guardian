@@ -482,7 +482,20 @@ test("固定の IP から出るのは static_egress_sites に書いたサイト�
   );
   assert.match(jobs, /for_each = each\.value\.egress \? \[1\] : \[\]\s*content \{\s*name\s*=\s*"VG_STATIC_EGRESS"\s*value\s*=\s*"1"/);
   assert.match(jobs, /^\s*depends_on\s*=\s*\[[^\]]*\bgoogle_compute_router_nat\.egress\b[^\]]*\]$/m);
-  assert.equal([...allTf().matchAll(/vpc_access/g)].length, 1);
+  assert.equal([...allTf().matchAll(/dynamic "vpc_access"|^\s*vpc_access \{/gm)].length, 1);
+});
+
+test("撮影ジョブは、Terraform が渡す VG_STATIC_EGRESS=1 のときだけ、config.json を読む前に GCS へつながるのを待つ", () => {
+  const main = readFileSync(join(import.meta.dirname, "../../packages/capture/src/main.ts"), "utf8");
+  assert.match(main, /const egressWait = process\.env\.VG_STATIC_EGRESS === "1" \? waitForEgress : undefined;/);
+  const wait = main.indexOf('await egressWait("https://storage.googleapis.com")');
+  assert.ok(wait >= 0 && wait < main.indexOf("await readGcsConfig("));
+});
+
+test("固定の IP をやめるとき、撮影ジョブを VPC から離してから出口のリソースを消す", () => {
+  for (const t of ["network", "subnetwork", "router", "router_nat"]) {
+    assert.match(block(tf("egress.tf"), `resource "google_compute_${t}" "egress"`), /^\s*create_before_destroy\s*=\s*true$/m, t);
+  }
 });
 
 test("出口の VPC には、撮影ジョブが届く内部の宛先も、受信を許す規則も置かない", () => {
@@ -490,7 +503,9 @@ test("出口の VPC には、撮影ジョブが届く内部の宛先も、受信
   assert.deepEqual([...all.matchAll(/resource "(google_compute_[^"]+)"/g)].map((m) => m[1]).sort(), [
     "google_compute_address", "google_compute_network", "google_compute_router", "google_compute_router_nat", "google_compute_subnetwork",
   ]);
-  assert.doesNotMatch(all, /google_vpc_access_connector|google_service_networking_connection/);
+  assert.doesNotMatch(all, /google_vpc_access_connector|google_service_networking_connection|google_network_connectivity_|^module "/m);
+  // 同じプロジェクトの VPC からの要求は内部扱いになるので、ingress の制限を守りに使わない
+  assert.deepEqual([...all.matchAll(/^\s*ingress\s*=\s*"([^"]+)"$/gm)].map((m) => m[1]), ["INGRESS_TRAFFIC_ALL"]);
   assert.match(block(tf("egress.tf"), 'resource "google_compute_network" "egress"'), /^\s*auto_create_subnetworks\s*=\s*false$/m);
 });
 
