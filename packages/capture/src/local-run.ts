@@ -165,7 +165,7 @@ const USAGE = `使い方: node packages/capture/src/local-run.ts '<vg-run と同
        例: '{"kind":"daily","env":"prod"}'
        VG_PLATFORM=local と VG_LOCAL_DIR、FIRESTORE_EMULATOR_HOST が要ります（docs/development.md）`;
 
-const launchMain = (imageDigest: string): LocalDeps["launch"] => (args, env) =>
+export const launchMain = (imageDigest: string): LocalDeps["launch"] => (args, env) =>
   new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [MAIN, ...args], { env: { ...process.env, VG_IMAGE_DIGEST: imageDigest, ...env }, stdio: "inherit" });
     child.on("error", reject);

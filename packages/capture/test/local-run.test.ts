@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import type { Firestore } from "@google-cloud/firestore";
+import { DocumentReference, type Firestore } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { parseSite } from "@vg/shared/config";
 import { plainText } from "@vg/shared/mattermost";
@@ -15,7 +15,7 @@ import { localPlatform } from "@vg/shared/platform";
 import type { CaptureRunInput, RunInput } from "@vg/shared/run-input";
 import { emulatorTest } from "../../shared/test/emulator.ts";
 import { fakeCapture, seedLock, seedRun } from "../../shared/test/store-fakes.ts";
-import { finishedJobs, localExecutionState, newExecId, runInput, type LocalDeps } from "../src/local-run.ts";
+import { finishedJobs, launchMain, localExecutionState, newExecId, runInput, type LocalDeps } from "../src/local-run.ts";
 import { runMode, type ModeArgs, type ModeContext } from "../src/main.ts";
 import { ID } from "../src/shoot.ts";
 import { startFixture } from "./fixture/server.ts";
@@ -200,20 +200,16 @@ emulatorTest("1 つ目のシャードの取り込みを起動できなくても�
 
 emulatorTest("取り込みの実行名を記録できなければ、取り込みの子を起動せずに集計へ進む", async (db) => {
   const w = world(db);
-  const broken = new Proxy(db, { get: (t, p) => {
-    const v: unknown = Reflect.get(t, p);
-    if (p !== "collection") return typeof v === "function" ? v.bind(t) : v;
-    return (name: string) => {
-      const c = t.collection(name);
-      return name !== "runs" ? c : { doc: (id: string) => {
-        const ref = c.doc(id);
-        return Object.assign(Object.create(ref), { get: () => ref.get(), update: (data: object) => ("ingestExecution" in data ? Promise.reject(new Error("14 UNAVAILABLE")) : ref.update({ ...data })) });
-      } };
-    };
-  } });
-  // 撮影の実行名の記録はトランザクションで本物の参照が要るので、撮影の後の書き込みだけを偽物に通す
-  const deps: LocalDeps = { ...w.deps, get db() { return launched(w, "capture").length === 2 ? broken : db; } };
-  assert.equal(await runInput(deps, daily, EXEC), 0);
+  // 撮影の実行名はトランザクションで書くので、この差し替えに当たらない
+  const update = DocumentReference.prototype.update;
+  DocumentReference.prototype.update = function (this: DocumentReference, ...args: Parameters<typeof update>) {
+    return "ingestExecution" in Object(args[0]) ? Promise.reject(new Error("14 UNAVAILABLE")) : update.apply(this, args);
+  };
+  try {
+    assert.equal(await runInput(w.deps, daily, EXEC), 0);
+  } finally {
+    DocumentReference.prototype.update = update;
+  }
   assert.deepEqual(launched(w, "ingest"), []);
   assert.ok(eventsOf(w).includes("ingest_job_failed"));
   assert.deepEqual(w.modes, ["prepare", "cleanup", "finalize"]);
@@ -327,8 +323,12 @@ test("入力か設定が誤っていれば、何も書かずに理由と使い�
   }
 });
 
+test("子プロセスが失敗で終わっても例外にせず、終わりを待って次へ進む", async () => {
+  await launchMain("local")(["知らないモード"], {});
+});
+
 const skip = process.env["FIRESTORE_EMULATOR_HOST"] === undefined && process.env["CI"] === undefined ? "FIRESTORE_EMULATOR_HOST が無い（packages/shared/scripts/firestore-emulator.sh で流す）" : false;
-test("入口から 1 つのサイトを撮って集計まで進み、同じ入力でもう一度動かしても run を変えない", { skip, timeout: 120_000 }, async (t) => {
+test("入口から 1 つのサイトを撮って集計まで進み、同じ入力でもう一度動かしても run を変えない。VG_IMAGE_DIGEST は、あってもなくても準備と撮影で同じ値になる", { skip, timeout: 120_000 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "vg-local-run-"));
   const fx = await startFixture({ "/": (_q, r) => { r.writeHead(200, { "content-type": "text/html" }); r.end("<h1>top</h1>"); } });
   const platform = localPlatform(dir);
@@ -348,10 +348,10 @@ test("入口から 1 つのサイトを撮って集計まで進み、同じ入�
   const { VG_IMAGE_DIGEST: _i, ...rest } = process.env;
   // 通知の設定を空にするのは、端末に残った本番の設定で本物のチャンネルに投稿しないため
   const env = { ...rest, VG_NOTIFY_KIND: "", VG_NOTIFY_WEBHOOK_URL: "", VG_MATTERMOST_URL: "", VG_MATTERMOST_CHANNEL_ID: "", VG_MATTERMOST_TOKEN: "", VG_PLATFORM: "local", VG_LOCAL_DIR: dir };
-  const input = JSON.stringify({ kind: "daily", siteId, env: "prod", idempotencyKey: `ops-${key}`, triggeredBy: "ops:dev@example.com" });
   // 固定サイトがこのプロセスで応えるので、同期で待たない
-  const run = async () => {
-    const child = spawn(process.execPath, [entry, input], { env, stdio: ["ignore", "pipe", "inherit"] });
+  const run = async (opsKey: string, over: Readonly<Record<string, string>> = {}) => {
+    const input = JSON.stringify({ kind: "daily", siteId, env: "prod", idempotencyKey: `ops-${opsKey}`, triggeredBy: "ops:dev@example.com" });
+    const child = spawn(process.execPath, [entry, input], { env: { ...env, ...over }, stdio: ["ignore", "pipe", "inherit"] });
     let out = "";
     child.stdout.on("data", (d: Buffer) => { out += d.toString(); });
     const [code] = await once(child, "close");
@@ -359,7 +359,7 @@ test("入口から 1 つのサイトを撮って集計まで進み、同じ入�
   };
   const runRef = db.doc(`runs/ops-${siteId}-${key}`);
 
-  const first = await run();
+  const first = await run(key);
   assert.equal(first.code, 0, first.out);
   const after = await runRef.get();
   assert.ok(["finalized", "notified"].includes(after.get("state")), first.out);
@@ -371,8 +371,15 @@ test("入口から 1 つのサイトを撮って集計まで進み、同じ入�
   assert.deepEqual((await db.doc(`runSummaries/${runRef.id}`).get()).get("failedShards"), []);
   assert.equal((await db.doc(`locks/${siteId}_prod`).get()).exists, false);
 
-  const second = await run();
+  const second = await run(key);
   assert.equal(second.code, 0, second.out);
   assert.match(second.out, /"outcome":"existing"/);
   assert.deepEqual((await runRef.get()).data(), after.data());
+
+  // 撮影は、run に記録された値と自分の値が違えば撮らない
+  const third = await run(`${key}-2`, { VG_IMAGE_DIGEST: "sha256:1" });
+  assert.equal(third.code, 0, third.out);
+  const given = db.doc(`runs/ops-${siteId}-${key}-2`);
+  assert.equal((await given.get()).get("imageDigest"), "sha256:1");
+  assert.deepEqual((await given.collection("results").get()).docs.map((d) => d.get("status")), ["new"], third.out);
 });

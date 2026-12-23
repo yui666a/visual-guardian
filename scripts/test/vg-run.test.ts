@@ -476,8 +476,7 @@ test("起動を拒まれたとみなすのは 408・429 を除く 4xx だけで�
   );
 });
 
-// 手元の実行役は、同じ条件を store.ts の recordJobExecution（owner）と ownedShards（ownLock）、local-run.ts の prepareAndCapture（outcomeCheck・runCheck）に持つ。式を変えたら、そちらも同じ条件に直す
-
+// 手元の実行役は、owner と同じ条件を store.ts の recordJobExecution に持つ。式を変えたら、そちらも同じ条件に直す
 test("実行名は、ロックの runId・workflowExecution が自分のもので run が active のときだけ書き、409・429・500 系と接続のエラーで 5 回までやり直し、失敗したトランザクションは rollback してから例外を戻す", () => {
   assert.deepEqual(conditionsOf("record_execution", "owner").map((c) => [c.condition, c.next]), [
     ['${map.get(lock, ["fields", "runId", "stringValue"]) == runId and map.get(lock, ["fields", "workflowExecution", "stringValue"]) == execId and map.get(run, ["fields", "state", "stringValue"]) == "active"}', "commit"],
@@ -501,6 +500,7 @@ test("実行名は、ロックの runId・workflowExecution が自分のもの�
   assert.deepEqual(calls("is_connection_error").map(({ sub }) => sub).sort(), ["is_retryable_get", "is_retryable_transaction"]);
 });
 
+// 手元の実行役は、outcomeCheck・runCheck と同じ条件を local-run.ts の prepareAndCapture に、ownLock と同じ条件を store.ts の ownedShards に持つ。式を変えたら、そちらも同じ条件に直す
 test("既にある run は撮らずに返し、撮るシャード・取り込む一覧・取り込みの task の数は自分のロックのシャードだけから作る", () => {
   const branches = (step: string) => conditionsOf("run_capture", step).map((c) => [c.condition, isObj(c.raise) ? c.raise.code : asObj(c.return).outcome]);
   assert.deepEqual(branches("outcomeCheck"), [
