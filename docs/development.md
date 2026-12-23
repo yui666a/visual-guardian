@@ -212,7 +212,7 @@ GCP のプロジェクトが無くても、撮影から承認の画面までを�
 前提は次のとおりである。
 
 - macOS の、コンテナを VM の中で動かす Docker（Docker Desktop・OrbStack）。Linux では Docker Engine 28.3.3 以上。
-  それより前の Linux の Engine では、同じ LAN の隣の端末が、127.0.0.1 に公開したポートに届く。この画面にはログインが無い。
+  28.0.0 より前の Linux の Engine では、同じ LAN の隣の端末が、127.0.0.1 に公開したポートに届く。28.3.3 より前では、firewalld の再読み込みの後に、同じことが起きることがある（CVE-2025-54388）。この画面にはログインが無い。
 - ディスクの空き。イメージは合わせて 4 GB ほどになる（ベースのイメージ（OS・ブラウザ・フォント）が 2.6 GB、エミュレーターが 1.0 GB、残りが 0.2 GB）。
 - TLS を中継する CA の下の端末では、`NODE_EXTRA_CA_CERTS` にその CA のファイルを設定しておく（無いと、ビルドの中の依存の取得が証明書のエラーになる）。
   撮影の Chromium は、その CA を信頼しない。中継される https のサイトは撮れない。
@@ -263,7 +263,7 @@ docker compose exec vg node packages/capture/src/local-run.ts '{"kind":"unlock",
 画面から進めるなら、「更新前を撮る」→ `local/site/` のファイルを書き換える →「更新後を撮って比べる」の順に押すと、「後」の結果の画面に「変化あり」が出て、承認できる（「前」の結果には承認の操作が無い）。
 リリース前チェックの「デプロイ後を撮って比べる」は、`local/site/version.txt` を別の 40 桁の 16 進に書き換え、その値をリリース ID に入力して押す（「前」と同じ版では組にならず、入力と違う版では 10 分待って拒否される）。
 
-自分のサイトを撮るときは、設定のフォルダを `VG_CONFIG_DIR` で指す。
+自分のサイトを撮るときは、設定のフォルダを `VG_CONFIG_DIR` で指す（`local/config` は git の管理下なので、自分のサイトの設定を置かない）。
 フォルダの形は `config/` と同じ（`sites/*.yaml` と `mattermost-users.yaml`。`example.yaml` は除かれる）で、読み取り専用でマウントされる。
 `mattermost-users.yaml` は clone に無いので、無ければ `users: {}` の 1 行で作る。
 PC で動かしている開発中のサイトを撮るときは、`baseUrl` に `localhost` を書かない（コンテナの中では、コンテナ自身を指す）。Docker Desktop と OrbStack では `host.docker.internal` を使う。
