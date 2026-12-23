@@ -971,6 +971,34 @@ emulatorTest("狭い画面では、帯にボタンの無い判断（注意あり
   });
 });
 
+emulatorTest("狭い画面で画像の領域が画面の外にあるとき、表示をタップで切り替えると切り替えた画像を画面に入れる。キーボードで切り替えたときは、フォーカスのある切り替えを画面に残す", async (db) => {
+  await withLayout(db, async (base, browser) => {
+    for (const [width, height] of [[390, 844], [800, 1000]] as const) {
+      const page = await sized(browser, width, height);
+      // 注意ありの結果は横の欄が先で、画像の領域は最初の画面の外にある
+      await page.goto(lUrl(base, L.attention));
+      assert.ok((await rect(page, ".stage")).top >= height, `${width}×${height}: 画像の領域は最初の画面の外`);
+      await pickView(page, "違い");
+      // 上端は小数の位置になりうるので、1px の幅を見る
+      await page.waitForFunction(() => {
+        const top = document.querySelector(".f-diff")?.getBoundingClientRect().top ?? 9999;
+        return top > -1 && top < innerHeight / 2;
+      });
+      assert.equal(await focused(page), "stage");
+      assert.equal(await page.locator(".f-diff").isVisible(), true, `${width}×${height}`);
+      // キーボードでは、続けて選べるようフォーカスを切り替えに残し、画面を動かさない
+      await page.evaluate(() => scrollTo(0, 0));
+      await page.locator('input[name="view"]:checked').focus();
+      await page.keyboard.press("ArrowLeft");
+      assert.equal(await checkedView(page), "after");
+      assert.equal(await focused(page), "INPUT");
+      const radio = await rect(page, ".views-switch label:has(:checked)");
+      assert.ok(radio.top >= 0 && radio.bottom <= height, `${width}×${height}: フォーカスのある切り替えは画面の中`);
+      await page.context().close();
+    }
+  });
+});
+
 emulatorTest("前後へ移った先でフォーカスを置く画像の領域は、状態と URL を名前に持ち、何の結果に移ったかを読み上げられる", async (db) => {
   await withLayout(db, async (base, browser) => {
     const page = await sized(browser, 1280, 720);
@@ -1080,16 +1108,12 @@ emulatorTest("切り替えをマウスで選ぶとフォーカスが画像の領
     await phone.keyboard.press("ArrowRight");
     await phone.waitForURL(lUrl(base, L.narrow));
     await phone.waitForFunction(() => document.activeElement?.className === "stage");
-    // 表示をマウスで選んだときは、画像の領域が画面の外でもそこへフォーカスを移し、ページは動かさない
-    const low = await sized(browser, 390, 400);
-    await low.goto(lUrl(base, L.short));
-    // 押す前に切り替えを画面に入れておく（押すための移動と、フォーカスによる移動を取り違えないため）
-    await low.locator(".views-switch label", { hasText: "後" }).scrollIntoViewIfNeeded();
-    const before = await low.evaluate(() => scrollY);
-    assert.ok((await rect(low, ".stage")).top >= 400, "画像の領域は画面の外");
-    await pickView(low, "後");
-    assert.equal(await focused(low), "stage");
-    assert.equal(await low.evaluate(() => scrollY), before);
+    // 表示をマウスで選んだとき、画像の領域が見えていれば、フォーカスを移してもページを動かさない（見比べている位置を保つ）
+    await phone.goto(lUrl(base, L.short));
+    await phone.evaluate(() => scrollTo(0, 100));
+    await pickView(phone, "後");
+    assert.equal(await focused(phone), "stage");
+    assert.equal(await phone.evaluate(() => scrollY), 100);
   });
 });
 

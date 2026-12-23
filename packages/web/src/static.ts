@@ -267,7 +267,15 @@ if (viewSwitch !== null) {
   for (const v of views) {
     v.addEventListener("change", () => store.set(VIEW, v.value));
     v.addEventListener("click", () => {
-      if (byPointer) focusStage();
+      if (byPointer) {
+        focusStage();
+        // 画像の領域が画面の外にあると（狭い画面で、横の欄が先か帯が高い）、切り替えても画面の中で何も変わらないので、画面に入れる。
+        // 滑らかに動かさないのは、動きを減らす設定（prefers-reduced-motion）の利用者にも同じ動きで済ませるため。
+        // 見えているときに動かさないのは、見比べている位置を保つため。
+        // キーボードで選んだとき（byPointer が偽）に動かさないのは、切り替えと画像が同じ画面に入らない配置では、
+        // フォーカスのある切り替えが画面の外へ出て、次の矢印キーでまた切り替えへ戻る、を繰り返すため（画像へは帯のリンクで移れる）
+        if (stage instanceof HTMLElement && (stage.getBoundingClientRect().top >= innerHeight || stage.getBoundingClientRect().bottom <= 0)) stage.scrollIntoView();
+      }
       byPointer = false;
     });
   }
