@@ -1,14 +1,12 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
+import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { Result } from "@praha/byethrow";
-import { decide } from "@vg/shared/approvals";
 import { localPlatform } from "@vg/shared/platform";
 import { startFixture } from "../../capture/test/fixture/server.ts";
 import { IAP_ISSUER, IAP_JWT_HEADER } from "../src/iap.ts";
@@ -70,15 +68,6 @@ test("手元のフォルダとエミュレーターだけで、準備・撮影�
   assert.deepEqual(results.docs.map((d) => d.get("status")), ["new"]);
   const resultId = results.docs[0]?.id ?? "";
   assert.deepEqual((await db.collection("runSummaries").doc(runId).get()).get("needsDecision.visual"), [resultId]);
-  const decided = await decide(
-    { db, now: () => new Date(), newAuditId: randomUUID, artifacts: stores.artifacts, copyToBaselines: stores.copyToBaselines, log: () => {} },
-    { sub: "u-1", email: "dev@example.com" },
-    { runId, target: { scope: "visual", resultId }, decision: "approve", comment: "", expectedLatest: null },
-  );
-  assert.ok(Result.isSuccess(decided), JSON.stringify(decided));
-  assert.deepEqual(decided.value.baseline, { kind: "updated", to: 1 });
-  const object = String((await db.collection("baselines").doc(resultId).get()).get("object"));
-
   const { token, keys } = iapToken();
   const web = spawn(process.execPath, [app], { env: { ...env, PORT: "0", VG_IAP_AUDIENCE: AUDIENCE, VG_IAP_PUBLIC_KEYS: keys, K_SERVICE: undefined }, stdio: ["ignore", "pipe", "inherit"] });
   t.after(() => web.kill());
@@ -86,6 +75,16 @@ test("手元のフォルダとエミュレーターだけで、準備・撮影�
   const port = /listening on (\d+)/.exec(String(line))?.[1];
   assert.ok(port, String(line));
   const get = (path: string): Promise<Response> => fetch(`http://127.0.0.1:${port}${path}`, { headers: { [IAP_JWT_HEADER]: token } });
+  const approved: Response = await fetch(`http://127.0.0.1:${port}/runs/${runId}/decisions/batch`, {
+    method: "POST",
+    headers: { [IAP_JWT_HEADER]: token, "content-type": "application/json", origin: `https://127.0.0.1:${port}` },
+    body: JSON.stringify({ items: [{ resultId, expectedLatest: null }] }),
+  });
+  assert.equal(approved.status, 200);
+  assert.equal((await approved.json() as { recorded: number }).recorded, 1);
+  const baseline = await db.collection("baselines").doc(resultId).get();
+  assert.equal(baseline.get("version"), 1);
+  const object = String(baseline.get("object"));
   const image = await get(`/files/baselines/${object}`);
   assert.equal(image.status, 200);
   const shot = String(results.docs[0]?.get("images.shot"));

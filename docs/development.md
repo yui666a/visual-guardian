@@ -106,10 +106,12 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `VG_SITE_ID`・`VG_JOB_EXECUTION`・`VG_TASK_INDEX` | 撮影と取り込みが、自分のサイト id・実行名・task の番号として読む（Cloud Run では自動で入る値を使う） |
 | `VG_IAP_AUDIENCE`・`VG_IAP_PUBLIC_KEYS` | 画面だけ。JWT の宛先（`/projects/<番号>/locations/<region>/services/<名前>` の形）と、確かめる公開鍵の JSON（`{"<kid>": "<PEM>"}`） |
 
-`firestore-emulator.sh` はコマンドが終わるとエミュレーターを止め、中身も消える。
+`firestore-emulator.sh` はコマンドが終わるとエミュレーターを止め、中身も消えるが、`VG_LOCAL_DIR` のファイルは残る。
 一連のモードは、1 回の起動の中で流す（例: `packages/shared/scripts/firestore-emulator.sh "$SHELL"` で開いたシェルの中）。
+起動し直したら、フォルダの `capture/`・`artifacts/`・`baselines/` も消す（`config/` と `secrets/` は残してよい）。残すと、前の回の基準画像や config.json とぶつかって、承認や準備が失敗する。
 通知は手元用に切り替わらない。`VG_MATTERMOST_*` か `VG_NOTIFY_WEBHOOK_URL` を設定したシェルで動かすと、手元の実行も本物の通知先に投稿しうる。
-`VG_LOCAL_DIR` か `FIRESTORE_EMULATOR_HOST` があるのに `VG_PLATFORM` が無いときは、本番につながないよう、どの入口も起動せずに失敗する。
+`VG_LOCAL_DIR` か `FIRESTORE_EMULATOR_HOST` があるのに `VG_PLATFORM` が無いか `gcp` のときは、本番につながないよう、上の入口は起動せずに失敗する。
+`vg rediff` はこれらの変数を見ず、常に `--project` の GCP を読むので、エミュレーターのシェルでは使わない。
 
 フォルダの中は、Cloud Storage のバケットと同じ配置を用途ごとに分けたものになる。
 
@@ -122,6 +124,7 @@ data/local/
 ```
 
 Cloud Run と Workflows の代わりはまだ無い。
+途中で落ちた run のロックは、`unlock` でも外せない（持ち主が動いているかを Workflows に聞くため）。エミュレーターを起動し直し、上のフォルダを消す。
 モードを順に呼ぶことと、Workflows が Firestore に書く欄（`jobExecutions`・`ingestShards`・`ingestExecution`）を書くことは、呼ぶ側で行う。
 準備から承認と画像の表示までを通す例は `packages/web/test/local.test.ts` にある。
 画面のログインは手元でも IAP の JWT を求めるので、ブラウザで開くことはできない。

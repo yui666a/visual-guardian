@@ -32,8 +32,8 @@ describe("基盤の選択", () => {
     for (const VG_PLATFORM of ["", "GCP", "aws", "gcp "]) assert.ok(Result.isFailure(loadPlatformConfig({ VG_PLATFORM })), JSON.stringify(VG_PLATFORM));
   });
 
-  test("Terraform は VG_PLATFORM を設定しない（本番は変数を足さずに GCP で動く）", () => {
-    for (const f of readdirSync(join(root, "infra")).filter((f) => f.endsWith(".tf"))) assert.doesNotMatch(read(`infra/${f}`), /VG_PLATFORM/, f);
+  test("Terraform は VG_PLATFORM も手元用の変数も設定しない（本番は変数を足さずに GCP で動き、手元用の変数があると起動に失敗する）", () => {
+    for (const f of readdirSync(join(root, "infra")).filter((f) => f.endsWith(".tf"))) assert.doesNotMatch(read(`infra/${f}`), /VG_PLATFORM|VG_LOCAL_DIR|VG_CAPTURE_DIR|FIRESTORE_EMULATOR_HOST/, f);
   });
 });
 
