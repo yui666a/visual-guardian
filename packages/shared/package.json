@@ -16,6 +16,7 @@
     "./platform": "./src/platform.ts",
     "./runtime-env": "./src/runtime-env.ts",
     "./capture-input": "./src/capture-input.ts",
+    "./run-input": "./src/run-input.ts",
     "./store": "./src/store.ts",
     "./approvals": "./src/approvals.ts",
     "./release": "./src/release.ts",
