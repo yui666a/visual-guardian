@@ -2,8 +2,8 @@ import type { Firestore } from "@google-cloud/firestore";
 import { z } from "zod";
 import { deploymentDocSchema } from "./approvals.ts";
 import { releaseVersion } from "./manifest.ts";
-import { plainText } from "./mattermost.ts";
 import type { Deployment } from "./models.ts";
+import type { Escape } from "./notifier.ts";
 import { NOTIFY_MAX_ATTEMPTS, NOTIFY_RESEND_AFTER_MS } from "./store.ts";
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
@@ -12,8 +12,8 @@ const messageOf = (e: unknown): string => (e instanceof Error ? e.message : Stri
 export const normalizeSha = (raw: string): string | undefined => releaseVersion(raw.toLowerCase());
 
 /** 迂回の投稿の本文。理由は利用者の入力なので、メンション・コードの書式・改行を効かせない（リンクや太字を止めないのは、メンションと違ってほかの人に通知が飛ばないため） */
-export const bypassMessage = (siteName: string, sha: string, reason: string): string =>
-  `判定を見ずに本番に出しました：${plainText(siteName)} ${sha}（理由: ${plainText(reason)}）`;
+export const bypassMessage = (escape: Escape, siteName: string, sha: string, reason: string): string =>
+  `判定を見ずに本番に出しました：${escape(siteName)} ${sha}（理由: ${escape(reason)}）`;
 
 export const deploymentNotifySchema = deploymentDocSchema.extend({
   notifyPending: z.boolean(),

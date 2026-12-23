@@ -38,7 +38,8 @@ visual-guardian/
 │  │  ├─ store.ts               # ロックと共通の後始末、冪等な run の作成、finalize
 │  │  ├─ approvals.ts           # 承認・差し戻し・確認不要の記録と基準画像の CAS、監査ログの 1 行と出し直し
 │  │  ├─ release.ts             # リリース前チェックの組み合わせと、本番デプロイの判定（純粋関数）
-│  │  ├─ mattermost.ts          # Mattermost（fetch + FormData）。vg-ops と vg-web が投稿に使う
+│  │  ├─ notifier.ts            # 通知の口と宛先の方針。vg-ops と vg-web が投稿に使う
+│  │  ├─ mattermost.ts          # Mattermost の配送（fetch + FormData）
 │  │  └─ deployments.ts         # 本番デプロイの記録の部品（SHA の正規化、迂回の投稿の本文と送り直し）
 │  │  test/*.test.ts
 │  ├─ capture/
@@ -49,7 +50,7 @@ visual-guardian/
 │  │  ├─ src/browser.ts         # コンテキストの生成（§5.2-3 と §5.3 の制約一式）
 │  │  ├─ src/secrets.ts         # シークレットの読み込みと vg-origin の検証（§6）
 │  │  ├─ src/shoot.ts           # URL 収集、ログイン、安定化、撮影、記録（capture バケットにだけ書く。Firestore には触れない）
-│  │  ├─ src/notify.ts          # 通知の文の組み立て（投稿は shared/src/mattermost.ts）
+│  │  ├─ src/notify.ts          # 通知の文の組み立て（投稿は shared/src/notifier.ts）
 │  │  ├─ src/rediff.ts          # 保存済みの画像を別の閾値で比べ直す（vg rediff。運用チームが手元で使う）
 │  │  ├─ src/poc/cli.ts         # pnpm vg の入口（PoC の run・adopt と、運用チームが手元で使う config・rediff）
 │  │  └─ test/fixture/*, test/*.test.ts

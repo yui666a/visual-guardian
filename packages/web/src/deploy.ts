@@ -4,8 +4,8 @@ import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import { COMMENT_MAX_CODE_POINTS, decisionTargetKey, deploymentAuditLine, deploymentDocSchema, latestDecisions, type Decider } from "@vg/shared/approvals";
 import { bypassMessage, normalizeSha } from "@vg/shared/deployments";
-import { plainText, recipientOf, type Notifier } from "@vg/shared/mattermost";
 import { deploymentId, type Deployment, type RunState } from "@vg/shared/models";
+import { recipientOf, type Notifier, type PostMeta } from "@vg/shared/notifier";
 import {
   BEFORE_VALID_MS, deployedSinceBefore, releaseStatus, resultState,
   type LatestDeployment, type ReleaseApproval, type ReleaseDocs, type ReleaseRun, type ReleaseStatus, type ReleaseSummary,
@@ -297,24 +297,25 @@ async function afterCommit(deps: DeployDeps, c: Committed): Promise<void> {
     safeLog(deps.log, "audit_emit_failed", { severity: "WARNING", deploymentId: c.id, error: messageOf(e) });
   }
   // Promise.resolve().then で包むのは、同期で投げる notifier でもコミット済みの記録を例外にしないため
-  const send = (post: string, f: () => Promise<void>) =>
-    Promise.resolve().then(f).catch((e: unknown) => safeLog(deps.log, "mattermost_post_failed", { severity: "ERROR", post, deploymentId: c.id, error: messageOf(e) }));
-  const name = plainText(c.siteName);
+  const send = (meta: PostMeta, f: (meta: PostMeta) => Promise<void>) =>
+    Promise.resolve(meta).then(f).catch((e: unknown) => safeLog(deps.log, "mattermost_post_failed", { severity: "ERROR", post: meta.event, deploymentId: c.id, error: messageOf(e) }));
+  const name = deps.notifier.escape(c.siteName);
   const tasks: Promise<void>[] = [
-    send("deploy_recorded", () =>
-      deps.notifier.postTo(c.by.email, `${name}の${c.initial ? "導入時の記録を作りました" : "本番デプロイを記録しました"}（${c.sha}）。次のリリース前チェックは『デプロイ前を撮る』から`),
+    send({ event: "deploy_recorded", deploymentId: c.id }, (meta) =>
+      deps.notifier.postTo(c.by.email, `${name}の${c.initial ? "導入時の記録を作りました" : "本番デプロイを記録しました"}（${c.sha}）。次のリリース前チェックは『デプロイ前を撮る』から`, meta),
     ),
   ];
   const reason = c.bypassReason;
   if (reason !== undefined) {
+    const meta: PostMeta = { event: "bypass", deploymentId: c.id };
     tasks.push(
-      Promise.resolve().then(() => deps.notifier.postChannel(bypassMessage(c.siteName, c.sha, reason))).then(
+      Promise.resolve().then(() => deps.notifier.postChannel(bypassMessage(deps.notifier.escape, c.siteName, c.sha, reason), meta)).then(
         // 送れた後の印の失敗は投稿の失敗ではないので分ける。印が残れば check-daily がもう一度送る（少なくとも 1 回）
         () => ref.update({ notifyPending: false }).then(
           () => {},
           (e: unknown) => safeLog(deps.log, "bypass_mark_failed", { severity: "WARNING", deploymentId: c.id, error: messageOf(e) }),
         ),
-        (e: unknown) => safeLog(deps.log, "mattermost_post_failed", { severity: "ERROR", post: "bypass", deploymentId: c.id, error: messageOf(e) }),
+        (e: unknown) => safeLog(deps.log, "mattermost_post_failed", { severity: "ERROR", post: meta.event, deploymentId: c.id, error: messageOf(e) }),
       ),
     );
   }
@@ -327,7 +328,7 @@ async function afterCommit(deps: DeployDeps, c: Committed): Promise<void> {
           c.initial
             ? `${name}のリリース前チェックの『前』（run: ${runId}）は、導入時の記録の版と違うため使えません。本番の版を含む版で『デプロイ前を撮る』から`
             : `${name}のリリース前チェックの『前』（run: ${runId}）は使えなくなりました（本番に別の版が出ました）。本番に出た版を含む版に戻してから『デプロイ前を撮る』から`;
-        return Promise.allSettled(targets.map((t) => send("before_invalidated", () => deps.notifier.postTo(t.triggeredBy, text(t.runId))))).then(() => {});
+        return Promise.allSettled(targets.map((t) => send({ event: "before_invalidated", runId: t.runId, deploymentId: c.id }, (meta) => deps.notifier.postTo(t.triggeredBy, text(t.runId), meta)))).then(() => {});
       }),
     );
   }

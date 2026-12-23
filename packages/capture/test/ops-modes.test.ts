@@ -6,7 +6,7 @@ import { parseSite, type SiteConfig, type SiteInput, type SitesBundle } from "@v
 import type { CaptureBucket, JobsApi, WorkflowExecutionState, WorkflowsApi } from "@vg/shared/store";
 import { emulatorTest } from "../../shared/test/emulator.ts";
 import { jsonLog, loadActiveBundle, onceOnSuccess, runMode, type ModeArgs, type ModeContext } from "../src/main.ts";
-import { notifierFromEnv, type Notifier } from "../src/notify.ts";
+import { notifierFromEnv, plainText, type Notifier, type PostMeta } from "../src/notify.ts";
 
 // ---- 偽物（承認された共通の部品は emulator.ts だけなので、store-fakes.ts は使わない） ----
 
@@ -39,19 +39,22 @@ const capture: CaptureBucket = {
   read: async () => ({ kind: "not_found" }),
 };
 
-type World = Readonly<{ ctx: ModeContext; posts: Posted[]; logs: LogLine[] }>;
+type World = Readonly<{ ctx: ModeContext; posts: Posted[]; metas: PostMeta[]; logs: LogLine[] }>;
 
-function world(db: Firestore, over: Partial<ModeContext> & Readonly<{ failPosts?: boolean; bundle?: SitesBundle | Error }> = {}): World {
+function world(db: Firestore, over: Partial<ModeContext> & Readonly<{ failPosts?: boolean; escape?: Notifier["escape"]; bundle?: SitesBundle | Error }> = {}): World {
   const posts: Posted[] = [];
+  const metas: PostMeta[] = [];
   const logs: LogLine[] = [];
-  const { failPosts, bundle, ...rest } = over;
-  const record = (to: string) => async (message: string, images: readonly Uint8Array[] = []) => {
+  const { failPosts, escape = plainText, bundle, ...rest } = over;
+  const record = (to: string) => async (message: string, meta: PostMeta, images: readonly Uint8Array[] = []) => {
+    metas.push(meta);
     if (failPosts === true) throw new Error("Mattermost が 503 を返しました");
     posts.push({ to, message, ...(images.length === 0 ? {} : { images: images.length }) });
   };
-  const notifier: Notifier = { postChannel: record("channel"), postTo: async (who, message) => record(who)(message) };
+  const notifier: Notifier = { escape, postChannel: record("channel"), postTo: async (who, message, meta) => record(who)(message, meta) };
   return {
     posts,
+    metas,
     logs,
     ctx: {
       db,
@@ -76,6 +79,8 @@ function world(db: Firestore, over: Partial<ModeContext> & Readonly<{ failPosts?
 }
 
 const events = (w: World) => w.logs.map((l) => l.event);
+/** 投稿の失敗のログの、どの投稿かを表す欄 */
+const postFailures = (w: World) => w.logs.filter((l) => l.event === "mattermost_post_failed").map((l) => ({ post: l.fields["post"], runId: l.fields["runId"] }));
 const severityOf = (w: World, event: string) => w.logs.find((l) => l.event === event)?.fields["severity"];
 
 // 種を RunDoc の型で縛らないのは、形の崩れた文書も書いて、読む側の検証（runDocSchema）を通すため
@@ -142,11 +147,12 @@ emulatorTest("prepare が後始末で終わらせた古い run にだけ「止�
 emulatorTest("prepare は、ロックの持ち主を確かめられなければ lock_check_failed を出し、拒否を本人に投稿する。同じ要求の 2 回目（existing）では出さない", async (db) => {
   await seedRun(db, "ops-corp-a", { workflowExecution: "exec-old" });
   await seedLock(db, "corp_prod", "ops-corp-a");
-  const w = world(db, { workflows: workflows({ "exec-old": { kind: "state", state: "UNAVAILABLE" } }) });
+  const w = world(db, { webOrigin: "https://vg.example.com", workflows: workflows({ "exec-old": { kind: "state", state: "UNAVAILABLE" } }) });
   const req = { kind: "update-before", runId: "ui-00000000-0000-0000-0000-000000000000", siteId: "corp", triggeredBy: "dev@example.com" } as const;
   assert.equal(await runMode(w.ctx, prepare(req)), 0);
   assert.equal(severityOf(w, "lock_check_failed"), "ERROR");
   assert.equal(w.posts[0]?.to, "dev@example.com");
+  assert.deepEqual(w.metas, [{ event: "rejected", runId: req.runId }]);
   assert.match(w.posts[0]?.message ?? "", /^更新前後チェック（更新前）を始められませんでした：実行中のチェックの状態を確かめられませんでした/);
   const again = world(db, { workflows: workflows({ "exec-old": { kind: "state", state: "UNAVAILABLE" } }) });
   assert.equal(await runMode(again.ctx, prepare({ ...req, execId: "exec-again" })), 0);
@@ -157,6 +163,8 @@ emulatorTest("prepare の拒否の投稿が失敗しても、mattermost_post_fai
   await db.doc("systemLocks/deploy").set({ holder: "deployer@example.com", token: "t", acquiredAt: Timestamp.now() });
   const failing = world(db, { failPosts: true });
   assert.equal(await runMode(failing.ctx, prepare()), 0);
+  assert.deepEqual(postFailures(failing), failing.metas.map(({ event, runId }) => ({ post: event, runId })));
+  assert.equal(failing.metas[0]?.event, "rejected");
   assert.equal(severityOf(failing, "mattermost_post_failed"), "ERROR");
   const noEnv = world(db, { notifier: notifierFromEnv({}, { log: () => {}, loadUsers: async () => ({}) }) });
   assert.equal(await runMode(noEnv.ctx, prepare({ execId: "exec-2" })), 0);
@@ -188,6 +196,7 @@ emulatorTest("finalize は集計を通知チャンネルに投稿してから no
   const w = world(db);
   assert.equal(await runMode(w.ctx, finalize("daily-20261207-1")), 0);
   assert.deepEqual(w.posts, [{ to: "channel", message: "昨夜のチェック：会社HP、全 0 件異常なし ✅\nrun: daily-20261207-1" }]);
+  assert.deepEqual(w.metas, [{ event: "summary", runId: "daily-20261207-1" }], "結果画面の origin が無ければ url を付けない");
   assert.equal(await stateOf(db, "daily-20261207-1"), "notified");
 });
 
@@ -195,9 +204,11 @@ emulatorTest("finalize は、版が変わったシャードがあり集計がチ
   await seedFinalizable(db, "ui-a", { kind: "release-after", env: "stg", shards: ["corp_stg"], ingestShards: ["corp_stg"], triggeredBy: "dev@example.com", releaseId: "c".repeat(40) });
   await db.doc("locks/corp_stg").set({ runId: "ui-a", workflowExecution: "exec-run" });
   await db.doc("runs/ui-a/shards/corp_stg").set({ status: "version_changed", ingest: "ok", versionAtClose: "b".repeat(40) });
-  const w = world(db);
+  const w = world(db, { webOrigin: "https://vg.example.com" });
   assert.equal(await runMode(w.ctx, finalize("ui-a")), 0);
   assert.deepEqual(w.posts.map((p) => p.to), ["dev@example.com", "channel"]);
+  const link = { runId: "ui-a", url: "https://vg.example.com/runs/ui-a" };
+  assert.deepEqual(w.metas, [{ event: "version_changed", ...link }, { event: "summary", ...link }]);
   assert.match(w.posts[0]?.message ?? "", new RegExp(`^リリース前チェック（デプロイ後）：撮影中に STG の版が変わりました（会社HP）\n入力した SHA: ${"c".repeat(40)}\nSTG が今返している版: ${"b".repeat(40)}\nまず結果の画面で`));
 });
 
@@ -249,6 +260,7 @@ emulatorTest("finalize の投稿が失敗すると、mattermost_post_failed を�
   assert.equal(await runMode(w.ctx, finalize("daily-20261207-1")), 0);
   assert.equal(await stateOf(db, "daily-20261207-1"), "finalized");
   assert.equal(severityOf(w, "mattermost_post_failed"), "ERROR");
+  assert.deepEqual([postFailures(w), w.metas], [[{ post: "summary", runId: "daily-20261207-1" }], [{ event: "summary", runId: "daily-20261207-1" }]]);
 });
 
 emulatorTest("finalize は、全てのサイトが notify: false で失敗も無ければ、投稿せずに notified にする", async (db) => {
@@ -319,6 +331,7 @@ emulatorTest("check-daily は、notify: false のサイトだけが欠けてい�
   assert.equal(await runMode(w.ctx, checkDaily), 0);
   assert.equal(severityOf(w, "daily_overdue"), "ERROR");
   assert.deepEqual(w.posts, [{ to: "channel", message: "今朝のチェックが完了していません（試験）" }]);
+  assert.deepEqual(w.metas, [{ event: "overdue" }]);
   const failing = world(db, { failPosts: true, bundle: { sites: [trial], mattermostUsers: {} } });
   assert.equal(await runMode(failing.ctx, checkDaily), 0);
   const order = events(failing);
@@ -341,10 +354,11 @@ emulatorTest("check-daily は、止まった run の後始末に失敗すれば 
 
 emulatorTest("check-daily は、設定を読めなければ確かめられないことを投稿し、残りの手順と check_daily_alive を行って 1 で終わる", async (db) => {
   await seedRun(db, "daily-20261206-1", { workflowExecution: "exec-dead" });
-  const w = world(db, { bundle: new Error("sites/active を読めません"), workflows: workflows({ "exec-dead": { kind: "state", state: "FAILED" } }) });
+  const w = world(db, { webOrigin: "https://vg.example.com", bundle: new Error("sites/active を読めません"), workflows: workflows({ "exec-dead": { kind: "state", state: "FAILED" } }) });
   assert.equal(await runMode(w.ctx, checkDaily), 1);
   assert.equal(await stateOf(db, "daily-20261206-1"), "failed");
   assert.deepEqual(w.posts.map((p) => p.message.split("\n")[0]), ["毎日の見守り：撮影が途中で止まりました（会社HP）", "今朝のチェックの完了を確かめられませんでした（設定を読めません）"]);
+  assert.deepEqual(w.metas, [{ event: "stopped", runId: "daily-20261206-1" }, { event: "check_unconfirmed" }]);
   assert.deepEqual(w.logs.filter((l) => l.event === "check_daily_step_failed").map((l) => l.fields["step"]), [3, 4]);
   assert.equal(events(w).at(-1), "check_daily_alive");
 });
@@ -373,11 +387,24 @@ const bypassDoc = (over: Readonly<Record<string, unknown>> = {}) => ({
   recordedAt: Timestamp.fromDate(new Date("2026-12-07T04:00:00Z")), recordedBy: { sub: "u", email: "dev@example.com" }, bypassReason: "障害の修正", ...over,
 });
 
+emulatorTest("投稿の本文の、設定と利用者の入力から来た断片には、通知先のエスケープを当てる", async (db) => {
+  await seedRun(db, "daily-20261206-1", { workflowExecution: "exec-dead" });
+  await db.doc("deployments/corp_uuid").set(bypassDoc());
+  const w = world(db, { escape: (s) => `<${s}>`, workflows: workflows({ "exec-dead": { kind: "state", state: "FAILED" } }) });
+  await runMode(w.ctx, checkDaily);
+  assert.deepEqual(w.posts.map((p) => p.message), [
+    "毎日の見守り：撮影が途中で止まりました（<会社HP>）\nrun: daily-20261206-1",
+    `判定を見ずに本番に出しました：<会社HP> ${"a".repeat(40)}（理由: <障害の修正>）`,
+    "今朝のチェックが完了していません（<会社HP>）",
+  ]);
+});
+
 emulatorTest("check-daily は、投稿が残った迂回の記録をサイト名付きで通知チャンネルに送り直し、notifyPending を外す", async (db) => {
   await db.doc("deployments/corp_uuid").set(bypassDoc());
   const w = world(db);
   assert.equal(await runMode(w.ctx, checkDaily), 0);
   assert.deepEqual(w.posts[0], { to: "channel", message: `判定を見ずに本番に出しました：会社HP ${"a".repeat(40)}（理由: 障害の修正）` });
+  assert.deepEqual(w.metas[0], { event: "bypass", deploymentId: "corp_uuid" });
   assert.equal((await db.doc("deployments/corp_uuid").get()).get("notifyPending"), false);
 });
 
@@ -486,6 +513,7 @@ emulatorTest("finalize は、新しい変化の画像を候補の順（1 サイ�
     message: "昨夜のチェック：6 件で見た目が変わりました\n確認待ち 1 件（2 日前から）\n結果: https://vg.example.com/runs/daily-20261207-1\nrun: daily-20261207-1",
     images: 3,
   }]);
+  assert.deepEqual(w.metas, [{ event: "summary", runId: "daily-20261207-1", url: "https://vg.example.com/runs/daily-20261207-1" }]);
   assert.ok(!events(w).includes("web_url_unset"));
   assert.ok(!events(w).includes("image_upload_failed"), "1 枚でも読めれば no_image_found を出さない");
 });

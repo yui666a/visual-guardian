@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { Env } from "@vg/shared/config";
-import { plainText } from "@vg/shared/mattermost";
+import type { Escape } from "@vg/shared/notifier";
 import { RUN_KIND_NAMES, shardId, type FailedCondition, type RejectReason, type RunKind } from "@vg/shared/models";
 import {
   BEFORE_VALID_MS, FAILED_CONDITION_TEXT, RELEASE_BEFORE_DEPLOYED_TEXT, RELEASE_BEFORE_PAIRABLE_TEXT, RELEASE_BEFORE_STOPPED_TEXT, RELEASE_BEFORE_UNUSABLE_TEXT,
@@ -8,10 +8,8 @@ import {
 } from "@vg/shared/release";
 
 // クライアントを capture に置かないのは、vg-web も迂回の投稿と記録の後の DM で使うため（計画 2.5）
-export {
-  mattermost, notifierFromEnv, parseMattermostEnv, plainText, recipientOf,
-  type Log, type MattermostDeps, type MattermostEnv, type MattermostEnvError, type Notifier,
-} from "@vg/shared/mattermost";
+export { mattermostTransport, parseMattermostEnv, plainText, type MattermostDeps, type MattermostEnv, type MattermostEnvError } from "@vg/shared/mattermost";
+export { notifierFromEnv, notifierOf, recipientOf, type Escape, type Log, type Notifier, type PersonFailure, type PostMeta, type Transport } from "@vg/shared/notifier";
 
 // ---- 投稿の文 ----
 
@@ -21,14 +19,17 @@ type SiteView = Readonly<{ id: string; name: string; notify: boolean }>;
 
 export type RunView = Readonly<{ kind: RunKind; env: Env; siteIds: readonly string[]; configSnapshot: Readonly<Record<string, unknown>>; ingestShards?: readonly string[] }>;
 
-export function siteViews(run: Pick<RunView, "siteIds" | "configSnapshot">): readonly SiteView[] {
-  return run.siteIds.map((id) => {
+type SiteSettings = Readonly<{ id: string; name?: string; notify: boolean }>;
+const siteSettings = (run: Pick<RunView, "siteIds" | "configSnapshot">): readonly SiteSettings[] =>
+  run.siteIds.map((id) => {
     const parsed = siteViewSchema.safeParse(run.configSnapshot[id]);
-    // 読めないサイトを notify: true にしないのは、notify: false のサイトの件数をチャンネルに出しうるため（撮影ジョブの失敗の行は notify にかかわらず出る）。
-    // サイト id は書式を検証済み（英小文字と数字）なので、名前の代わりにそのまま出せる
-    return parsed.success ? { id, name: plainText(parsed.data.name), notify: parsed.data.notify } : { id, name: id, notify: false };
+    // 読めないサイトを notify: true にしないのは、notify: false のサイトの件数をチャンネルに出しうるため（撮影ジョブの失敗の行は notify にかかわらず出る）
+    return parsed.success ? { id, ...parsed.data } : { id, notify: false };
   });
-}
+
+// サイト id は書式を検証済み（英小文字と数字）なので、名前の代わりにそのまま出せる
+export const siteViews = (run: Pick<RunView, "siteIds" | "configSnapshot">, escape: Escape): readonly SiteView[] =>
+  siteSettings(run).map(({ id, name, notify }) => ({ id, name: name === undefined ? id : escape(name), notify }));
 
 const countsSchema = z.object({
   captured: z.number(),
@@ -101,14 +102,14 @@ export type ChangeView = Readonly<{ id: string; siteId: string; env: Env; carrie
 
 type ChangeInput = Readonly<{ run: RunView; shards: Readonly<Record<string, ShardView | undefined>>; audience: Audience; changes: readonly ChangeView[] }>;
 
-const countedSites = (run: RunView, audience: Audience): readonly SiteView[] => (audience === "channel" ? siteViews(run).filter((s) => s.notify) : siteViews(run));
+const countedSites = <S extends SiteSettings>(sites: readonly S[], audience: Audience): readonly S[] => (audience === "channel" ? sites.filter((s) => s.notify) : sites);
 // finalize の readCountableResults と同じ条件。落ちたシャードにも results は残るが、件数に入らないので画像にも日数にも使わない
 const countable = (s: ShardView | undefined): boolean => s?.status === "ok" && s.ingest === "ok";
 
 /** 件数に数えた results（件数に数えるサイト、集計に数えたシャード、run の環境）。持ち越しの日数と画像の候補の両方がここを通る */
 export function countedChanges(input: ChangeInput): readonly ChangeView[] {
   const { run, shards, audience, changes } = input;
-  const sites = new Set(countedSites(run, audience).map((s) => s.id));
+  const sites = new Set(countedSites(siteSettings(run), audience).map((s) => s.id));
   return changes.filter((c) => c.env === run.env && sites.has(c.siteId) && countable(shards[shardId(c.siteId, run.env)]));
 }
 
@@ -143,6 +144,8 @@ export function webOrigin(env: Readonly<Record<string, string | undefined>>): st
   return url.success ? new URL(url.data).origin : undefined;
 }
 
+export const resultUrl = (origin: string, runId: string): string => `${origin}/runs/${runId}`;
+
 const total = (c: Counts): number => c.captured + c.unchanged + c.changed + c.new + c.missing + c.unconfirmed;
 const countLine = (label: string, n: number, suffix = ""): readonly string[] => (n > 0 ? [`${label} ${n} 件${suffix}`] : []);
 
@@ -160,10 +163,11 @@ export function summaryMessage(input: Readonly<{
   webOrigin: string | undefined;
   /** release-before だけ。集計済みの run の版と、最新の本番デプロイの記録と比べた結果（run か記録を読めなければ unreadable） */
   releaseBefore?: ReleaseBeforeView;
+  escape: Escape;
 }>): string | undefined {
-  const { runId, run, summary, shards, audience } = input;
-  const sites = siteViews(run);
-  const counted = countedSites(run, audience);
+  const { runId, run, summary, shards, audience, escape } = input;
+  const sites = siteViews(run, escape);
+  const counted = countedSites(sites, audience);
   const sum: Counts = { captured: 0, unchanged: 0, changed: 0, new: 0, missing: 0, unconfirmed: 0, carried: 0, attention: 0 };
   for (const s of counted) {
     const c = summary.perSite[s.id];
@@ -187,7 +191,7 @@ export function summaryMessage(input: Readonly<{
     ...countLine("origin が違うため除外した URL", sumShards((s) => s.offOriginUrlCount)),
   ];
   const heading = headingOf(runId, run.kind);
-  const footer = [...(input.webOrigin === undefined ? [] : [`結果: ${input.webOrigin}/runs/${runId}`]), `run: ${runId}`].join("\n");
+  const footer = [...(input.webOrigin === undefined ? [] : [`結果: ${resultUrl(input.webOrigin, runId)}`]), `run: ${runId}`].join("\n");
 
   if (BEFORE_KINDS.has(run.kind)) {
     // 期限を「まで」で添えるのは、送り直しの投稿が期限の後に届いても、今も組にできると読まれないため
@@ -196,7 +200,7 @@ export function summaryMessage(input: Readonly<{
       ? [summary.failedShards.length === 0 ? `${UPDATE_BEFORE_PAIRABLE_TEXT}${expiry}` : UPDATE_BEFORE_UNUSABLE_TEXT]
       : releaseBeforeLines(summary.failedShards.length > 0, input.releaseBefore, expiry);
     // サイト名を出すのは、続けて 2 つのサイトの「前」を撮った人が、撮影中のもう一方のサイトを先にデプロイしないため
-    return [`${heading}：撮り終えました（${siteList(run)}）`, ...pairLine, ...countLine("確認できなかったページ", sum.unconfirmed), ...loginLines, ...failureLines, ...infoLines, footer].join("\n");
+    return [`${heading}：撮り終えました（${siteList(run, escape)}）`, ...pairLine, ...countLine("確認できなかったページ", sum.unconfirmed), ...loginLines, ...failureLines, ...infoLines, footer].join("\n");
   }
   const decisionLines = [
     ...countLine("新しいページ", sum.new),
@@ -236,27 +240,27 @@ function releaseBeforeLines(failed: boolean, view: ReleaseBeforeView | undefined
 // 取り込みが検証した値でも、40 桁の 16 進でなければ出さない（侵害されたサイトの文字列を投稿に入れないため）
 const shaOrUnreadable = (v: string | undefined): string => (v !== undefined && VERSION_RE.test(v) ? v : "読めない値");
 
-const siteList = (run: Pick<RunView, "siteIds" | "configSnapshot">): string => siteViews(run).map((s) => s.name).join("、");
+const siteList = (run: Pick<RunView, "siteIds" | "configSnapshot">, escape: Escape): string => siteViews(run, escape).map((s) => s.name).join("、");
 
-export const stoppedMessage = (runId: string, run: RunView): string =>
-  `${RUN_KIND_NAMES[run.kind]}：撮影が途中で止まりました（${siteList(run)}）\n${run.kind === "release-before" ? `${RELEASE_BEFORE_STOPPED_TEXT}\n` : ""}run: ${runId}`;
+export const stoppedMessage = (escape: Escape, runId: string, run: RunView): string =>
+  `${RUN_KIND_NAMES[run.kind]}：撮影が途中で止まりました（${siteList(run, escape)}）\n${run.kind === "release-before" ? `${RELEASE_BEFORE_STOPPED_TEXT}\n` : ""}run: ${runId}`;
 
 /** at は release-after のときの、入力したリリース ID、閉じる直前に読んだ版（shards.versionAtClose）、結果の画面の origin */
 export const versionChangedMessage = (
-  runId: string, run: RunView, siteIds: readonly string[], at?: Readonly<{ releaseId?: string; versionAtClose?: string; webOrigin?: string }>,
+  escape: Escape, runId: string, run: RunView, siteIds: readonly string[], at?: Readonly<{ releaseId?: string; versionAtClose?: string; webOrigin?: string }>,
 ): string => [
-  `${RUN_KIND_NAMES[run.kind]}：撮影中に STG の版が変わりました（${siteList({ siteIds, configSnapshot: run.configSnapshot })}）`,
+  `${RUN_KIND_NAMES[run.kind]}：撮影中に STG の版が変わりました（${siteList({ siteIds, configSnapshot: run.configSnapshot }, escape)}）`,
   ...(at === undefined ? [] : [
     // 入力した SHA を並べるのは、DM だけを見て STG が返した他人の版を押し直しに入れないため
     `入力した SHA: ${shaOrUnreadable(at.releaseId)}`,
     `STG が今返している版: ${shaOrUnreadable(at.versionAtClose)}`,
     "まず結果の画面で「同じ『前』で撮り直す」が出ていることを確かめてください（出ていなければ、画面の理由に従ってください）。出ていれば、自分の版を STG に入れ直してから（デプロイした人と調整して）、そこから同じ SHA を入れて押してください",
-    ...(at.webOrigin === undefined ? [] : [`結果: ${at.webOrigin}/runs/${runId}`]),
+    ...(at.webOrigin === undefined ? [] : [`結果: ${resultUrl(at.webOrigin, runId)}`]),
   ]),
   `run: ${runId}`,
 ].join("\n");
 
-export const overdueMessage = (siteNames: readonly string[]): string => `今朝のチェックが完了していません（${siteNames.map(plainText).join("、")}）`;
+export const overdueMessage = (escape: Escape, siteNames: readonly string[]): string => `今朝のチェックが完了していません（${siteNames.map(escape).join("、")}）`;
 
 export const checkUnconfirmedMessage = (): string => "今朝のチェックの完了を確かめられませんでした（設定を読めません）";
 
@@ -265,14 +269,14 @@ const jstMinute = (d: Date): string => new Date(d.getTime() + 9 * 60 * 60 * 1000
 
 export type DeployLockView = Readonly<{ holder: string; acquiredAt: Date }>;
 
-function rejectText(reason: RejectReason, observedVersion: string | undefined, deployLock: DeployLockView | undefined, failedCondition: FailedCondition | undefined): string {
+function rejectText(escape: Escape, reason: RejectReason, observedVersion: string | undefined, deployLock: DeployLockView | undefined, failedCondition: FailedCondition | undefined): string {
   switch (reason) {
     case "running":
       return "別のチェックが実行中です";
     case "lock_check_failed":
       return "実行中のチェックの状態を確かめられませんでした";
     case "deploying":
-      return `本システムのデプロイ中です${deployLock === undefined ? "" : `（デプロイ担当: ${plainText(deployLock.holder)}、${jstMinute(deployLock.acquiredAt)} から）`}`;
+      return `本システムのデプロイ中です${deployLock === undefined ? "" : `（デプロイ担当: ${escape(deployLock.holder)}、${jstMinute(deployLock.acquiredAt)} から）`}`;
     case "version_mismatch":
       return `STG の版が入力した版になりませんでした（10 分待ちました。STG が返した版: ${shaOrUnreadable(observedVersion)}）`;
     case "bad_version":
@@ -288,5 +292,5 @@ function rejectText(reason: RejectReason, observedVersion: string | undefined, d
   }
 }
 
-export const rejectedMessage = (input: Readonly<{ runId: string; kind: RunKind; reason: RejectReason; observedVersion?: string; deployLock?: DeployLockView; failedCondition?: FailedCondition }>): string =>
-  `${RUN_KIND_NAMES[input.kind]}を始められませんでした：${rejectText(input.reason, input.observedVersion, input.deployLock, input.failedCondition)}\nrun: ${input.runId}`;
+export const rejectedMessage = (escape: Escape, input: Readonly<{ runId: string; kind: RunKind; reason: RejectReason; observedVersion?: string; deployLock?: DeployLockView; failedCondition?: FailedCondition }>): string =>
+  `${RUN_KIND_NAMES[input.kind]}を始められませんでした：${rejectText(escape, input.reason, input.observedVersion, input.deployLock, input.failedCondition)}\nrun: ${input.runId}`;

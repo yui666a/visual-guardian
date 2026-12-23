@@ -11,7 +11,7 @@ import {
 import { idSchema, VIEWPORTS } from "@vg/shared/config";
 import { normalizeSha } from "@vg/shared/deployments";
 import { deployedSinceBefore } from "@vg/shared/release";
-import { notifierFromEnv } from "@vg/shared/mattermost";
+import { notifierFromEnv } from "@vg/shared/notifier";
 import { baselineObjectPath, deploymentId, type ApprovalScope } from "@vg/shared/models";
 import { BEFORE_RUN_ID_PATTERN, GCP_REGION, isEndedState, RUN_WORKFLOW, workflowsApi } from "@vg/shared/store";
 import { ExecutionsClient } from "@google-cloud/workflows";
