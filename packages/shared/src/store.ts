@@ -708,9 +708,6 @@ export async function prepareRun(
 
 /** vg-run の入力検証（runIdPattern）と同じ「前」の runId の形。画面も起動の前に同じ形を確かめる */
 export const BEFORE_RUN_ID_PATTERN = /^[A-Za-z0-9-]{1,100}$/;
-/** vg-run を動かす Workflows の場所と名前（Terraform が決める値。vg-ops と vg-web が使う）。環境変数にしないのは、Terraform と別の値を指す設定の誤りを作らないため */
-export const GCP_REGION = "asia-northeast1";
-export const RUN_WORKFLOW = "vg-run";
 const isAfterKind = (kind: RunKind): kind is "release-after" | "update-after" => kind === "release-after" || kind === "update-after";
 
 const failureOf = (r: Result.Result<void, FailedCondition>): FailedCondition | undefined => (Result.isFailure(r) ? r.error : undefined);

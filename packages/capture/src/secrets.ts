@@ -76,7 +76,7 @@ export function secretManagerSource(api: SecretManagerApi, project: string): Sec
 }
 
 /**
- * 手元の確認用（VG_CAPTURE_DIR）。dir/<name>.json に {"vg-origin": "...", "value": {"username", "password"}} を置く。
+ * 手元用（VG_PLATFORM=local のとき、dir は <VG_LOCAL_DIR>/secrets）。dir/<name>.json に {"vg-origin": "...", "value": {"username", "password"}} を置く。
  * annotation と値が同じファイルなので「一致するまで値を読まない」は成り立たないが、手元には権限の境界が無いので、確かめる順だけをそろえる
  */
 export function fileSource(dir: string): SecretSource {

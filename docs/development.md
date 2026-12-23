@@ -50,6 +50,8 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `shared/src/store.ts` | 実行の記録とロック（prepare・後始末・取り込みのフェンシング・finalize・完了確認）、Workflows・Cloud Run の差し替え口と本物の実装 | Firestore、Workflows・Cloud Run の API、`blob.ts` の口 |
 | `shared/src/blob.ts` | ストレージの口（読む・上書きしない作成・上書き・有無・中継・写し）の型。版の形は実装が決める | 無し |
 | `shared/src/blob-gcs.ts` | ストレージの口の Cloud Storage の実装。世代・412・404・再試行の扱いはここだけに置く | GCS |
+| `shared/src/blob-local.ts` | ストレージの口の手元のフォルダの実装（開発用） | ファイルを読み書きする |
+| `shared/src/platform.ts` | 基盤の選択（`VG_PLATFORM`）と、GCP のクライアントと手元の代わりの組み立て。プロジェクト ID・バケット名・region・Workflow の名前はここで決める | Firestore、GCS、Workflows・Cloud Run の API（クライアントを作る） |
 | `shared/src/runtime-env.ts` | 撮影と取り込みが自分を見分ける値（サイト id・実行名・task の番号）を環境変数から取る関数 | 無し |
 | `shared/src/approvals.ts` | 承認・差し戻し・確認不要の判定（純粋関数）と記録（基準画像の CAS、ファイルの写し）、最新の判断、監査ログの 1 行と出し直し | Firestore、`blob.ts` の口、標準出力 |
 | `shared/src/release.ts` | 本番デプロイの判定と「前」「後」の組の条件（純粋関数） | 無し |
@@ -57,7 +59,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `shared/src/notifier.ts` | 通知の口。宛先の方針（人でなければ通知チャンネル、本人に届かなければ宛先を付けて通知チャンネル）と、環境変数（`VG_NOTIFY_KIND` で通知先の種類を選ぶ。無ければ Mattermost）からの組み立て。vg-ops（集計・拒否の通知）と vg-web（迂回の投稿と記録の後の DM。計画 2.5）が使う | 通信する、標準出力 |
 | `shared/src/mattermost.ts` | Mattermost の配送（通知チャンネルへの投稿、本人あての DM、本文のエスケープ） | 通信する |
 | `shared/src/webhook.ts` | `{ text }` を受ける webhook の配送（Slack と Mattermost の Incoming Webhook など。画像と本人あては無い）。PoC の投稿も、送る部分はこれを使う | 通信する |
-| `capture/src/main.ts` | v1 の Job の入口。モードの振り分け（prepare・capture・ingest・finalize・check-daily・unlock・cleanup）、引数の検証、GCP のクライアントの組み立て、`--self-check` | Firestore、GCS、Workflows・Cloud Run の API、通知先、ブラウザ、標準出力 |
+| `capture/src/main.ts` | v1 の Job の入口。モードの振り分け（prepare・capture・ingest・finalize・check-daily・unlock・cleanup）、引数の検証、依存の組み立て（Secret Manager のほかの GCP のクライアントは `shared/src/platform.ts`）、`--self-check` | Firestore、GCS、Workflows・Cloud Run の API、通知先、ブラウザ、標準出力 |
 | `capture/src/notify.ts` | 集計・拒否・止まりましたの文の組み立て（投稿は `shared/src/notifier.ts`） | 無し |
 | `capture/src/urls.ts` | サイトマップの取得と解析、撮る URL の選び方 | 通信する |
 | `capture/src/browser.ts` | ブラウザの起動と、書き込みの通信を止める設定。撮影の引数の型（`ShootSite`） | ブラウザ |
@@ -89,6 +91,53 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 サイト設定は `config/sites/`、撮った画像と結果は `data/` に置く。
 どちらも顧客の名前や URL を含むので、git の管理から外している（`config/sites/example.yaml` だけを管理する）。
 社員のメールを含む Mattermost の対応表（`config/mattermost-users.yaml`）と、`vg config build` の出力をルートに置いたとき（`sites.json`）も外している。
+
+## 手元のフォルダで v1 のジョブを動かす
+
+`VG_PLATFORM=local` にすると、vg-ops・撮影・取り込み（`capture/src/main.ts`）と画面（`web/src/app.ts`）が、Cloud Storage の代わりに手元のフォルダを、Firestore の代わりにエミュレーターを使う。
+`VG_PLATFORM` が無ければ GCP で動く。
+
+| 環境変数 | 値 |
+|---|---|
+| `VG_PLATFORM` | `local` |
+| `VG_LOCAL_DIR` | 手元のフォルダ。ログイン情報と撮影画像が入るので、git が無視する `data/local` を使う |
+| `FIRESTORE_EMULATOR_HOST` | Firestore のエミュレーター。`packages/shared/scripts/firestore-emulator.sh <コマンド>` が設定する |
+| `VG_IMAGE_DIGEST` | 撮影のイメージの識別子。手元では何でもよいが、準備と撮影で同じ値にする（違うと撮らない） |
+| `VG_SITE_ID`・`VG_JOB_EXECUTION`・`VG_TASK_INDEX` | 撮影と取り込みが、自分のサイト id・実行名・task の番号として読む（Cloud Run では自動で入る値を使う） |
+| `VG_IAP_AUDIENCE`・`VG_IAP_PUBLIC_KEYS` | 画面だけ。JWT の宛先（`/projects/<番号>/locations/<region>/services/<名前>` の形）と、確かめる公開鍵の JSON（`{"<kid>": "<PEM>"}`） |
+
+`firestore-emulator.sh` はコマンドが終わるとエミュレーターを止め、中身も消えるが、`VG_LOCAL_DIR` のファイルは残る。
+一連のモードは、1 回の起動の中で流す（例: `packages/shared/scripts/firestore-emulator.sh "$SHELL"` で開いたシェルの中）。
+起動し直したら、フォルダの `capture/`・`artifacts/`・`baselines/` も消す（`config/` と `secrets/` は残してよい）。残すと、前の回の基準画像や config.json とぶつかって、承認や準備が失敗する。
+通知は手元用に切り替わらない。`VG_MATTERMOST_*` か `VG_NOTIFY_WEBHOOK_URL` を設定したシェルで動かすと、手元の実行も本物の通知先に投稿しうる。
+`VG_LOCAL_DIR` か `FIRESTORE_EMULATOR_HOST` があるのに `VG_PLATFORM` が無いか `gcp` のときは、本番につながないよう、上の入口は起動せずに失敗する。
+`vg rediff` にはこの検査が無く、エミュレーターのシェルでは、Firestore だけがエミュレーターにつながり、画像は `--project` の本物の Cloud Storage から読む。
+「run が見つからない」などの結果が本番の状態に見えるので、エミュレーターのシェルでは使わない。
+
+フォルダの中は、Cloud Storage のバケットと同じ配置を用途ごとに分けたものになる。
+
+```
+data/local/
+  config/sites/active        今の設定の世代の名前
+  config/sites/<世代>.json   設定（pnpm vg config build の出力）
+  capture/ artifacts/ baselines/
+  secrets/<名前>.json        撮るサイトのログイン情報（形は capture/src/secrets.ts の fileSource）
+```
+
+設定は次のように置く。
+`config build` には、自分のサイト設定（`config/sites/` の `example.yaml` のほかのファイル）と、対応表（`config/mattermost-users.yaml`。空なら `users: {}`）が要る。
+
+```sh
+mkdir -p data/local/config/sites data/local/secrets
+pnpm vg config build --out data/local/config/sites/g1.json
+echo g1 > data/local/config/sites/active
+```
+
+Cloud Run と Workflows の代わりはまだ無い。
+途中で落ちた run のロックは、`unlock` でも外せない（持ち主が動いているかを Workflows に聞くため）。エミュレーターを起動し直し、`capture/`・`artifacts/`・`baselines/` を消す。
+モードを順に呼ぶことと、Workflows が Firestore に書く欄（`jobExecutions`・`ingestShards`・`ingestExecution`）を書くことは、呼ぶ側で行う。
+準備から承認と画像の表示までを通す例は `packages/web/test/local.test.ts` にある。
+画面のログインは手元でも IAP の JWT を求めるので、ブラウザで開くことはできない。
 
 ## 設計の規範
 

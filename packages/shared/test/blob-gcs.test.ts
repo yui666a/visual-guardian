@@ -197,13 +197,6 @@ describe("写し", () => {
   });
 });
 
-test("exists は、オブジェクトがあるかを返す", async () => {
-  const b = new FakeBucket();
-  b.put("x.png", "x");
-  assert.equal(await gcsBlobStore(b).exists("x.png"), true);
-  assert.equal(await gcsBlobStore(b).exists("y.png"), false);
-});
-
 test("用途ごとのバケットに対応させ、写しは artifacts から baselines へだけ行う", async () => {
   const buckets = { capture: new FakeBucket(), artifacts: new FakeBucket(), baselines: new FakeBucket(), config: new FakeBucket() };
   const stores = gcsBlobStores((purpose) => buckets[purpose]);

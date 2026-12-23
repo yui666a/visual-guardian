@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Result } from "@praha/byethrow";
-import { bucketName, formatReport, parseRediffArgs, rediffCommand, type RediffReport } from "../src/rediff.ts";
+import { formatReport, parseRediffArgs, rediffCommand, type RediffReport } from "../src/rediff.ts";
 
 const BASE = ["--project", "vg-example-123456", "--run", "daily-20261201-1"];
 
@@ -55,9 +56,10 @@ for (const [name, argv] of [
   });
 }
 
-test("バケット名は infra/main.tf と同じ <プロジェクト ID>-<用途>", () => {
-  assert.equal(bucketName("vg-example-123456", "artifacts"), "vg-example-123456-artifacts");
-  assert.equal(bucketName("vg-example-123456", "baselines"), "vg-example-123456-baselines");
+test("本物の依存は、VG_PLATFORM を見ずに --project のプロジェクトの GCP から読み、クライアントを作る前にクォータのプロジェクトを決める", () => {
+  const src = readFileSync(new URL("../src/rediff.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(src, /loadPlatformConfig|openPlatform/);
+  assert.match(src, /process\.env\["GOOGLE_CLOUD_QUOTA_PROJECT"\] = project;\n  const platform = await gcpPlatform\(\{ project \}\);/);
 });
 
 test("出力: 上書きした閾値に設定の値を添え、判定が変わったページを結果画面のパスとともに出し、changed になったものには領域の大きい順 3 つまでと比較元・今回の画像の場所を添え、比べ直せなかった理由は決まった順に並べ、画面と集計が数えないシャードのサイトはその状態を出す", () => {

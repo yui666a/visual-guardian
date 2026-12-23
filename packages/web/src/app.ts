@@ -1,22 +1,18 @@
 import { randomUUID } from "node:crypto";
 import type { Readable } from "node:stream";
-import { Firestore } from "@google-cloud/firestore";
-import { Storage } from "@google-cloud/storage";
 import { serve } from "@hono/node-server";
 import { Result } from "@praha/byethrow";
 import {
   BATCH_MAX, decide, decideBatch, latestDecisions,
   type ApprovalDeps, type BatchItem, type BatchReport, type Decider, type DecisionError, type DecisionOutcome,
 } from "@vg/shared/approvals";
-import { gcsBlobStores } from "@vg/shared/blob-gcs";
 import { idSchema, VIEWPORTS } from "@vg/shared/config";
 import { normalizeSha } from "@vg/shared/deployments";
 import { deployedSinceBefore } from "@vg/shared/release";
 import { notifierFromEnv } from "@vg/shared/notifier";
 import { baselineObjectPath, deploymentId, type ApprovalScope } from "@vg/shared/models";
-import { BEFORE_RUN_ID_PATTERN, GCP_REGION, isEndedState, RUN_WORKFLOW, workflowsApi } from "@vg/shared/store";
-import { ExecutionsClient } from "@google-cloud/workflows";
-import { GoogleAuth } from "google-auth-library";
+import { loadPlatformConfig, openPlatform } from "@vg/shared/platform";
+import { BEFORE_RUN_ID_PATTERN, isEndedState } from "@vg/shared/store";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
@@ -649,11 +645,13 @@ async function main(): Promise<void> {
   if (!AUDIENCE_PATTERN.test(audience)) return fail(`VG_IAP_AUDIENCE は /projects/<番号>/locations/<region>/services/<名前> の形で指定してください: ${audience}`);
   const keys = keyStoreFromEnv(process.env, jsonLog);
   if (Result.isFailure(keys)) return fail(keys.error);
+  const config = loadPlatformConfig(process.env);
+  if (Result.isFailure(config)) return fail(config.error);
   // 待ち受けの前にプロジェクトを決めるのは、決まらないまま要求を受けて全てを 500 にしないため
-  const project = await new GoogleAuth().getProjectId().catch((e: unknown) => fail(`GCP のプロジェクトを決められません: ${e instanceof Error ? e.message : String(e)}`));
-  const db = new Firestore({ projectId: project });
-  const storage = new Storage({ projectId: project });
-  const stores = gcsBlobStores((purpose) => storage.bucket(`${project}-${purpose}`));
+  const { platform, db } = await openPlatform(config.value)
+    .then((p) => ({ platform: p, db: p.db() }))
+    .catch((e: unknown) => fail(`GCP のプロジェクトか、手元のエミュレーターを決められません: ${e instanceof Error ? e.message : String(e)}`));
+  const stores = platform.blobs();
   const sites = cachedSites(() => loadActiveSites(stores.config), jsonLog);
   const approvals: ApprovalDeps = {
     db,
@@ -663,7 +661,7 @@ async function main(): Promise<void> {
     copyToBaselines: stores.copyToBaselines,
     log: jsonLog,
   };
-  const executions = new ExecutionsClient();
+  const workflow = platform.workflows();
   const app = createApp({
     data: firestoreData(db, sites, jsonLog),
     blobs: stores,
@@ -680,8 +678,8 @@ async function main(): Promise<void> {
       log: jsonLog,
       postCommitTimeoutMs: POST_COMMIT_TIMEOUT_MS,
     }),
-    launch: workflowsLauncher({ project, location: GCP_REGION, workflow: RUN_WORKFLOW }, executions),
-    executionState: workflowsApi({ project, location: GCP_REGION, workflow: RUN_WORKFLOW }, executions).executionState,
+    launch: workflowsLauncher(workflow.start),
+    executionState: workflow.executionState,
     ...(process.env["VG_CAPTURE_IMAGE_DIGEST"] ? { captureDigest: process.env["VG_CAPTURE_IMAGE_DIGEST"] } : {}),
     scheme: "https",
   });

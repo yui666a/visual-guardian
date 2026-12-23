@@ -23,7 +23,7 @@ import { approvalDoc, biz, counts, PAGE_KEY, resultDoc, rid, runDoc, shardDoc, s
 
 const app = fileURLToPath(new URL("../src/app.ts", import.meta.url));
 const AUDIENCE = "/projects/123/locations/asia-northeast1/services/vg-web";
-const startEnv = { ...process.env, PORT: "0", GOOGLE_CLOUD_PROJECT: "demo-vg-test", VG_IAP_AUDIENCE: AUDIENCE, VG_IAP_PUBLIC_KEYS: undefined, K_SERVICE: undefined };
+const startEnv = { ...process.env, PORT: "0", GOOGLE_CLOUD_PROJECT: "demo-vg-test", VG_IAP_AUDIENCE: AUDIENCE, VG_IAP_PUBLIC_KEYS: undefined, K_SERVICE: undefined, FIRESTORE_EMULATOR_HOST: undefined };
 
 describe("起動", () => {
   test("--self-check は @vg/shared の定数を読み、ok を出して 0 で終わる", () => {
@@ -85,6 +85,18 @@ describe("起動", () => {
       assert.match(r.stderr, /VG_IAP_AUDIENCE は/, String(audience));
       assert.equal(r.status, 1, String(audience));
     }
+  });
+
+  test("VG_PLATFORM が知らない値なら、待ち受けずに理由を出して 1 で終わる", () => {
+    const r = spawnSync(process.execPath, [app], { encoding: "utf8", env: { ...startEnv, VG_PLATFORM: "aws" }, timeout: 10_000 });
+    assert.match(r.stderr, /^VG_PLATFORM に使えるのは/);
+    assert.equal(r.status, 1);
+  });
+
+  test("手元でエミュレーターの指定が無ければ、待ち受けずに理由を出して 1 で終わる", () => {
+    const r = spawnSync(process.execPath, [app], { encoding: "utf8", env: { ...startEnv, VG_PLATFORM: "local", VG_LOCAL_DIR: "/tmp/x" }, timeout: 10_000 });
+    assert.match(r.stderr, /^GCP のプロジェクトか、手元のエミュレーターを決められません: .*FIRESTORE_EMULATOR_HOST.*\n$/);
+    assert.equal(r.status, 1);
   });
 
   test("Cloud Run（K_SERVICE がある）で VG_IAP_PUBLIC_KEYS があると、待ち受けずに 1 で終わる", () => {

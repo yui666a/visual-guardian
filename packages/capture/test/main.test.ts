@@ -9,6 +9,7 @@ import { Result } from "@praha/byethrow";
 import { browserEnv } from "../src/browser.ts";
 import { Firestore } from "@google-cloud/firestore";
 import { gcsBlobStores } from "@vg/shared/blob-gcs";
+import { localBlobStores } from "@vg/shared/blob-local";
 import { FakeBucket } from "../../shared/test/gcs-fake.ts";
 import { captureLog, firstLine, ingestDeps, jsonLog, parseModeArgs } from "../src/main.ts";
 
@@ -34,7 +35,7 @@ test("ingest の位置引数が runId と execId の 2 つでなければ、GCP 
 });
 
 test("ingest は GCP のクライアントを作った後、取り込みの依存を組み立てて環境変数の検証まで進む", () => {
-  const { CLOUD_RUN_TASK_INDEX: _t, CLOUD_RUN_EXECUTION: _e, ...rest } = process.env;
+  const { CLOUD_RUN_TASK_INDEX: _t, CLOUD_RUN_EXECUTION: _e, FIRESTORE_EMULATOR_HOST: _f, ...rest } = process.env;
   const r = run(["ingest", "r", "e"], { ...rest, GOOGLE_CLOUD_PROJECT: "vg-test", GOOGLE_APPLICATION_CREDENTIALS: "/nonexistent" });
   assert.doesNotMatch(r.stderr, /ReferenceError/);
   assert.match(r.stdout, /"event":"ingest_bad_input"/);
@@ -50,6 +51,36 @@ test("取り込みの依存は、capture・artifacts・baselines をそれぞれ
   await deps.artifacts.write("shot", Buffer.from("x"), "image/png");
   assert.ok(buckets.artifacts.objects.has("shot"));
   await deps.db.terminate();
+});
+
+test("VG_PLATFORM が知らない値なら、GCP につながずに、組み立ての失敗と同じ event を出して 1 で終わる", () => {
+  const env = { ...process.env, VG_PLATFORM: "aws", VG_SITE_ID: "t", VG_JOB_EXECUTION: "x1", GOOGLE_CLOUD_PROJECT: "vg-test", GOOGLE_APPLICATION_CREDENTIALS: "/nonexistent" };
+  for (const [args, event] of [[["finalize", "r", "e"], "mode_failed"], [["ingest", "r", "e"], "mode_failed"], [["capture", "r", "e", "1"], "capture_failed"]] as const) {
+    const r = run([...args], env);
+    assert.match(r.stdout, new RegExp(`"event":"${event}"`), args.join(" "));
+    assert.match(r.stdout, /VG_PLATFORM に使えるのは/, args.join(" "));
+    assert.equal(r.status, 1, args.join(" "));
+  }
+});
+
+test("手元用の設定があるのに VG_PLATFORM が無ければ、GCP につながずに 1 で終わる", () => {
+  const { FIRESTORE_EMULATOR_HOST: _f, ...rest } = process.env;
+  const env = { ...rest, VG_SITE_ID: "t", VG_JOB_EXECUTION: "x1", GOOGLE_CLOUD_PROJECT: "vg-test", GOOGLE_APPLICATION_CREDENTIALS: "/nonexistent" };
+  for (const name of ["VG_LOCAL_DIR", "VG_CAPTURE_DIR", "FIRESTORE_EMULATOR_HOST"]) {
+    const r = run(["capture", "r", "e", "1"], { ...env, [name]: "/tmp/x" });
+    assert.match(r.stdout, new RegExp(`${name} は手元で動かすときの設定です`), name);
+    assert.equal(r.status, 1, name);
+  }
+});
+
+test("手元の vg-ops と ingest は、Firestore のエミュレーターの指定が無ければ、本物につながずに mode_failed を出して 1 で終わる", () => {
+  const { FIRESTORE_EMULATOR_HOST: _f, ...rest } = process.env;
+  for (const args of [["finalize", "r", "e"], ["ingest", "r", "e"]]) {
+    const r = run(args, { ...rest, VG_PLATFORM: "local", VG_LOCAL_DIR: "/tmp/x" });
+    assert.match(r.stdout, /"event":"mode_failed"/, args.join(" "));
+    assert.match(r.stdout, /FIRESTORE_EMULATOR_HOST/, args.join(" "));
+    assert.equal(r.status, 1, args.join(" "));
+  }
 });
 
 test("引数の誤りは、GCP に触れずに理由と使い方を出して 2 で終わる", () => {
@@ -158,9 +189,9 @@ test("capture は、サイト id と実行名の環境変数が無ければ、�
   }
 });
 
-test("capture は、VG_CAPTURE_DIR のフォルダから config.json を読み、同じ配置の出力フォルダに manifest.json を書く", async (t) => {
+test("手元（VG_PLATFORM=local）の capture は、エミュレーターが無くても、渡した版の config.json を capture のフォルダから読み、出力フォルダに manifest.json を書く", async (t) => {
   const { execFile } = await import("node:child_process");
-  const { mkdir, readFile, writeFile } = await import("node:fs/promises");
+  const { readFile } = await import("node:fs/promises");
   const { startFixture } = await import("./fixture/server.ts");
   const fx = await startFixture({ "/": (_q, r) => { r.writeHead(200, { "content-type": "text/html" }); r.end("<h1>top</h1>"); } });
   const dir = await mkdtemp(join(tmpdir(), "vg-main-"));
@@ -169,16 +200,17 @@ test("capture は、VG_CAPTURE_DIR のフォルダから config.json を読み�
     runId: "daily-20260101-1", kind: "daily", env: "prod", imageDigest: "sha256:1", fixedTime: "2026-01-01T12:00:00+09:00", baselineUrls: [],
     site: { id: "t", name: "t", kind: "app", dataClass: "public", environments: { prod: { baseUrl: fx.baseUrl } }, pages: { include: ["/"] }, viewports: ["desktop"] },
   };
-  await mkdir(join(dir, "t/in/runs/daily-20260101-1"), { recursive: true });
-  await writeFile(join(dir, "t/in/runs/daily-20260101-1/config.json"), JSON.stringify(config));
-  const { CLOUD_RUN_JOB: _j, CLOUD_RUN_EXECUTION: _e, ...rest } = process.env;
-  const env = { ...rest, VG_IMAGE_DIGEST: "sha256:1", VG_CAPTURE_DIR: dir };
-  const shoot = (identity: Readonly<Record<string, string>>) => new Promise<number | null>((ok) => execFile(process.execPath, [main, "capture", "daily-20260101-1", "exec-1", "1"], { env: { ...env, ...identity }, timeout: 60_000 }, (e) => ok(e ? (e.code as number) : 0)));
+  const { capture } = localBlobStores(dir);
+  const { version } = await capture.createOnce("t/in/runs/daily-20260101-1/config.json", Buffer.from(JSON.stringify(config)), "application/json");
+  const { CLOUD_RUN_JOB: _j, CLOUD_RUN_EXECUTION: _e, FIRESTORE_EMULATOR_HOST: _f, ...rest } = process.env;
+  const env = { ...rest, VG_IMAGE_DIGEST: "sha256:1", VG_PLATFORM: "local", VG_LOCAL_DIR: dir };
+  const shoot = (generation: string, identity: Readonly<Record<string, string>>) => new Promise<number | null>((ok) => execFile(process.execPath, [main, "capture", "daily-20260101-1", "exec-1", generation], { env: { ...env, ...identity }, timeout: 60_000 }, (e) => ok(e ? (e.code as number) : 0)));
   // Cloud Run が入れる変数だけのとき（本番）と、VG_* で渡すとき（手元）
   const identities = { "vg-cap-t-x1": { CLOUD_RUN_JOB: "vg-cap-t", CLOUD_RUN_EXECUTION: "vg-cap-t-x1" }, "local-1": { VG_SITE_ID: "t", VG_JOB_EXECUTION: "local-1" } };
+  assert.equal(await shoot("0".repeat(64), identities["local-1"]), 1, "別の版なら撮らずに失敗する");
   for (const [execution, identity] of Object.entries(identities)) {
-    assert.equal(await shoot(identity), 0, execution);
-    const manifest = JSON.parse(await readFile(join(dir, `t/out/runs/daily-20260101-1/${execution}/t_prod/manifest.json`), "utf8"));
+    assert.equal(await shoot(version, identity), 0, execution);
+    const manifest = JSON.parse(await readFile(join(dir, `capture/t/out/runs/daily-20260101-1/${execution}/t_prod/manifest.json`), "utf8"));
     assert.equal(manifest.status, "ok", execution);
     assert.equal(manifest.pages.length, 1, execution);
   }

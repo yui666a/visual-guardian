@@ -35,7 +35,8 @@ visual-guardian/
 │  │  ├─ models.ts              # Firestore の型、URL の正規化と pageKey、文書 ID と GCS パスの組み立て
 │  │  ├─ diff.ts                # pixelmatch → 位置ずれの許容 → 膨張 → 連結成分 → 判定 → 赤枠画像
 │  │  ├─ manifest.ts            # 撮影の出力（manifest.json）のスキーマと上限の検証。撮影ジョブが書き、vg-ops が検証する
-│  │  ├─ blob.ts                # ストレージの口（実装は blob-gcs.ts）
+│  │  ├─ blob.ts                # ストレージの口（実装は blob-gcs.ts と、手元のフォルダの blob-local.ts）
+│  │  ├─ platform.ts            # 基盤の選択と、GCP のクライアントの組み立て
 │  │  ├─ store.ts               # ロックと共通の後始末、冪等な run の作成、finalize
 │  │  ├─ approvals.ts           # 承認・差し戻し・確認不要の記録と基準画像の CAS、監査ログの 1 行と出し直し
 │  │  ├─ release.ts             # リリース前チェックの組み合わせと、本番デプロイの判定（純粋関数）
