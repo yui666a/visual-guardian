@@ -291,6 +291,44 @@ test("投稿の失敗のアラートは、作り直さずに名前を移し、�
   }
 });
 
+test("notify_webhook_url_version は省略でき、版の番号だけを通す（latest と空文字は拒む）", () => {
+  const variable = block(tf("variables.tf"), 'variable "notify_webhook_url_version"');
+  assert.match(variable, /^\s*default\s*=\s*null$/m);
+  const condition = /^\s*condition\s*=\s*var\.notify_webhook_url_version == null \|\| can\(regex\("(.*)", var\.notify_webhook_url_version\)\)$/m.exec(variable);
+  assert.ok(condition);
+  const pattern = new RegExp(condition[1]);
+  for (const ok of ["1", "12"]) assert.ok(pattern.test(ok), ok);
+  for (const bad of ["latest", "", "0", "1 "]) assert.ok(!pattern.test(bad), bad);
+});
+
+test("通知の認証情報は、使う通知先の 1 つだけを vg-ops の Job と vg-web に、シークレットの参照で渡す", () => {
+  const run = tf("run.tf");
+  assert.match(run, /^\s*VG_NOTIFY_KIND\s*=\s*var\.notify_webhook_url_version == null \? "mattermost" : "webhook"$/m);
+  assert.match(
+    run,
+    /notify_secret = \(\s*var\.notify_webhook_url_version == null\s*\? \{ env = "VG_MATTERMOST_TOKEN", secret = "mattermost-bot-token", version = var\.mattermost_token_version \}\s*: \{ env = "VG_NOTIFY_WEBHOOK_URL", secret = "notify-webhook-url", version = var\.notify_webhook_url_version \}\s*\)/,
+  );
+  const reference = /name\s*=\s*local\.notify_secret\.env\s*value_source \{\s*secret_key_ref \{\s*secret\s*=\s*local\.notify_secret\.secret\s*version\s*=\s*local\.notify_secret\.version\s*\}/g;
+  assert.equal([...run.matchAll(reference)].length, 2);
+  assert.equal([...run.matchAll(/secret_key_ref \{/g)].length, 2);
+  assert.deepEqual([...run.matchAll(/^\s*"?([\w$-]+(?:\{s\})?)"? = \{ sa = .*\btoken = true\b/gm)].map((m) => m[1]), ["vg-ops"]);
+});
+
+test("webhook の URL への付与は、送る環境でだけ足し、Job と service より先に作って後に消す", () => {
+  for (const [name, account, header] of [
+    ["webhook_ops", "ops", 'resource "google_cloud_run_v2_job" "jobs"'],
+    ["webhook_web", "web", 'resource "google_cloud_run_v2_service" "web"'],
+  ]) {
+    const member = block(tf("iam.tf"), `resource "google_secret_manager_secret_iam_member" "${name}"`);
+    assert.match(member, /^\s*count\s*=\s*var\.notify_webhook_url_version == null \? 0 : 1$/m);
+    assert.match(member, /^\s*secret_id\s*=\s*"notify-webhook-url"$/m);
+    assert.match(member, new RegExp(`^\\s*member\\s*=\\s*google_service_account\\.${account}\\.member$`, "m"));
+    assert.match(member, /^\s*role\s*=\s*"roles\/secretmanager\.secretAccessor"$/m);
+    assert.match(member, /^\s*create_before_destroy\s*=\s*true$/m);
+    assert.match(block(tf("run.tf"), header), new RegExp(`^ {2}depends_on = \\[.*\\bgoogle_secret_manager_secret_iam_member\\.${name}\\b.*\\]$`, "m"));
+  }
+});
+
 test("送り元を vg-ops に限る event は vg-web のコードに無く、vg-web に限る event は撮影と vg-ops のコードに無い", () => {
   const read = (pkg: string) => {
     const root = join(import.meta.dirname, "../../packages", pkg, "src");

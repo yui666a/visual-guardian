@@ -10,10 +10,17 @@ locals {
   common_env = {
     VG_IMAGE_DIGEST          = var.capture_digest
     TZ                       = "Asia/Tokyo"
-    VG_NOTIFY_KIND           = "mattermost"
+    VG_NOTIFY_KIND           = var.notify_webhook_url_version == null ? "mattermost" : "webhook"
     VG_MATTERMOST_URL        = var.mattermost_url
     VG_MATTERMOST_CHANNEL_ID = var.mattermost_channel_id
   }
+
+  # 使わない通知先の認証情報は渡さない
+  notify_secret = (
+    var.notify_webhook_url_version == null
+    ? { env = "VG_MATTERMOST_TOKEN", secret = "mattermost-bot-token", version = var.mattermost_token_version }
+    : { env = "VG_NOTIFY_WEBHOOK_URL", secret = "notify-webhook-url", version = var.notify_webhook_url_version }
+  )
 
   jobs = merge(
     {
@@ -86,15 +93,15 @@ resource "google_cloud_run_v2_job" "jobs" {
           }
         }
 
-        # 値を環境変数に直接書かないのは、Job の定義と監査ログにトークンを残さないため
+        # 値を環境変数に直接書かないのは、Job の定義と監査ログに認証情報を残さないため
         dynamic "env" {
           for_each = each.value.token ? [1] : []
           content {
-            name = "VG_MATTERMOST_TOKEN"
+            name = local.notify_secret.env
             value_source {
               secret_key_ref {
-                secret  = "mattermost-bot-token"
-                version = var.mattermost_token_version
+                secret  = local.notify_secret.secret
+                version = local.notify_secret.version
               }
             }
           }
@@ -108,7 +115,7 @@ resource "google_cloud_run_v2_job" "jobs" {
   # NAT に依存させないと、NAT ができる前にジョブが切り替わり、外へ出られない実行ができる。
   # アラートに依存させないと、新しい event 名を出す版が先に動き、その投稿の失敗がアラートに届かない。
   # マッピングに依存させないと、import を忘れてマッピングの作成が失敗しても、通知のリンクだけが開けない独自ドメインに切り替わる
-  depends_on = [google_secret_manager_secret_iam_member.token_ops, google_project_service.apis, google_logging_project_sink.audit, google_monitoring_alert_policy.log_match, google_cloud_run_domain_mapping.web, google_compute_router_nat.egress]
+  depends_on = [google_secret_manager_secret_iam_member.token_ops, google_secret_manager_secret_iam_member.webhook_ops, google_project_service.apis, google_logging_project_sink.audit, google_monitoring_alert_policy.log_match, google_cloud_run_domain_mapping.web, google_compute_router_nat.egress]
 }
 
 resource "google_cloud_run_v2_service" "web" {
@@ -145,11 +152,11 @@ resource "google_cloud_run_v2_service" "web" {
       }
 
       env {
-        name = "VG_MATTERMOST_TOKEN"
+        name = local.notify_secret.env
         value_source {
           secret_key_ref {
-            secret  = "mattermost-bot-token"
-            version = var.mattermost_token_version
+            secret  = local.notify_secret.secret
+            version = local.notify_secret.version
           }
         }
       }
@@ -158,7 +165,7 @@ resource "google_cloud_run_v2_service" "web" {
 
   # sink に依存させないと、承認・デプロイ記録を出す新しい版が sink より先に動き、その行が監査ログのバケットに入らない。
   # アラートに依存させないと、新しい event 名を出す版が先に動き、その投稿の失敗がアラートに届かない
-  depends_on = [google_secret_manager_secret_iam_member.token_web, google_project_service.apis, google_logging_project_sink.audit, google_monitoring_alert_policy.log_match]
+  depends_on = [google_secret_manager_secret_iam_member.token_web, google_secret_manager_secret_iam_member.webhook_web, google_project_service.apis, google_logging_project_sink.audit, google_monitoring_alert_policy.log_match]
 }
 
 # Terraform で作らないのは、作れるのがドメインの確認済みの所有者だけで、vg-tf-admin を所有者にすると、借りられる人がそのドメインの
