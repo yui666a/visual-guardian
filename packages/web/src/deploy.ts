@@ -3,9 +3,10 @@ import { FieldValue, Timestamp, type Firestore, type Query, type Transaction } f
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import { COMMENT_MAX_CODE_POINTS, decisionTargetKey, deploymentAuditLine, deploymentDocSchema, latestDecisions, type Decider } from "@vg/shared/approvals";
+import type { SiteConfig } from "@vg/shared/config";
 import { bypassMessage, normalizeSha } from "@vg/shared/deployments";
-import { plainText, recipientOf, type Notifier } from "@vg/shared/mattermost";
 import { deploymentId, type Deployment, type RunState } from "@vg/shared/models";
+import { recipientOf, type Notifier, type PostMeta } from "@vg/shared/notifier";
 import {
   BEFORE_VALID_MS, deployedSinceBefore, releaseStatus, resultState,
   type LatestDeployment, type ReleaseApproval, type ReleaseDocs, type ReleaseRun, type ReleaseStatus, type ReleaseSummary,
@@ -209,8 +210,10 @@ const sameRecord = (doc: DeploymentDoc, siteId: string, input: DeploymentInput):
     ? "key_conflict"
     : doc.initial === true ? "recorded_initial" : doc.bypassReason === undefined && input.reason !== undefined ? "recorded_reason_dropped" : "recorded";
 
+export type NotifiedSite = Pick<SiteConfig, "name" | "notify">;
+
 /** 記録の処理（コミットまで）の例外は投げたまま返す。コミットの後の失敗は記録を取り消さずにログだけを出す */
-export async function recordDeployment(deps: DeployDeps, by: Decider, siteId: string, siteName: string, input: DeploymentInput): Promise<RecordOutcome> {
+export async function recordDeployment(deps: DeployDeps, by: Decider, siteId: string, site: NotifiedSite, input: DeploymentInput): Promise<RecordOutcome> {
   if (by.sub === "" || by.email === "") throw new Error("記録した人（sub とメール）がありません");
   const { db } = deps;
   const id = deploymentId(siteId, input.key);
@@ -257,7 +260,7 @@ export async function recordDeployment(deps: DeployDeps, by: Decider, siteId: st
   });
   if (written.kind === "done") return written.outcome;
 
-  const after = afterCommit(deps, { id, siteId, siteName, sha: input.sha, by, initial, bypassReason: bypass ? input.reason : undefined, previous: written.previous });
+  const after = afterCommit(deps, { id, siteId, site, sha: input.sha, by, initial, bypassReason: bypass ? input.reason : undefined, previous: written.previous });
   const timer = new AbortController();
   const timedOut = await Promise.race([after.then(() => false), sleep(deps.postCommitTimeoutMs, true, { signal: timer.signal })]);
   timer.abort();
@@ -275,7 +278,7 @@ function safeLog(log: Log, event: string, fields: Readonly<Record<string, unknow
 type Committed = Readonly<{
   id: string;
   siteId: string;
-  siteName: string;
+  site: NotifiedSite;
   sha: string;
   by: Decider;
   initial: boolean;
@@ -296,25 +299,26 @@ async function afterCommit(deps: DeployDeps, c: Committed): Promise<void> {
   } catch (e) {
     safeLog(deps.log, "audit_emit_failed", { severity: "WARNING", deploymentId: c.id, error: messageOf(e) });
   }
-  // Promise.resolve().then で包むのは、同期で投げる notifier でもコミット済みの記録を例外にしないため
-  const send = (post: string, f: () => Promise<void>) =>
-    Promise.resolve().then(f).catch((e: unknown) => safeLog(deps.log, "mattermost_post_failed", { severity: "ERROR", post, deploymentId: c.id, error: messageOf(e) }));
-  const name = plainText(c.siteName);
+  // Promise.resolve().then で包み、文の組み立てもその中で行うのは、同期で投げる notifier やエスケープでもコミット済みの記録を例外にしないため
+  const send = (meta: PostMeta, f: (meta: PostMeta) => Promise<void>) =>
+    Promise.resolve(meta).then(f).catch((e: unknown) => safeLog(deps.log, "notify_post_failed", { severity: "ERROR", post: meta.event, deploymentId: c.id, error: messageOf(e) }));
+  const name = () => deps.notifier.escape(c.site.name);
   const tasks: Promise<void>[] = [
-    send("deploy_recorded", () =>
-      deps.notifier.postTo(c.by.email, `${name}の${c.initial ? "導入時の記録を作りました" : "本番デプロイを記録しました"}（${c.sha}）。次のリリース前チェックは『デプロイ前を撮る』から`),
+    send({ event: "deploy_recorded", deploymentId: c.id }, (meta) =>
+      deps.notifier.postTo(c.by.email, `${name()}の${c.initial ? "導入時の記録を作りました" : "本番デプロイを記録しました"}（${c.sha}）。次のリリース前チェックは『デプロイ前を撮る』から`, meta, c.site.notify),
     ),
   ];
   const reason = c.bypassReason;
   if (reason !== undefined) {
+    const meta: PostMeta = { event: "bypass", deploymentId: c.id };
     tasks.push(
-      Promise.resolve().then(() => deps.notifier.postChannel(bypassMessage(c.siteName, c.sha, reason))).then(
+      Promise.resolve().then(() => deps.notifier.postChannel(bypassMessage(deps.notifier.escape, c.site.name, c.sha, reason), meta)).then(
         // 送れた後の印の失敗は投稿の失敗ではないので分ける。印が残れば check-daily がもう一度送る（少なくとも 1 回）
         () => ref.update({ notifyPending: false }).then(
           () => {},
           (e: unknown) => safeLog(deps.log, "bypass_mark_failed", { severity: "WARNING", deploymentId: c.id, error: messageOf(e) }),
         ),
-        (e: unknown) => safeLog(deps.log, "mattermost_post_failed", { severity: "ERROR", post: "bypass", deploymentId: c.id, error: messageOf(e) }),
+        (e: unknown) => safeLog(deps.log, "notify_post_failed", { severity: "ERROR", post: meta.event, deploymentId: c.id, error: messageOf(e) }),
       ),
     );
   }
@@ -325,9 +329,9 @@ async function afterCommit(deps: DeployDeps, c: Committed): Promise<void> {
       lookupBefores(deps, c, at).then((targets) => {
         const text = (runId: string) =>
           c.initial
-            ? `${name}のリリース前チェックの『前』（run: ${runId}）は、導入時の記録の版と違うため使えません。本番の版を含む版で『デプロイ前を撮る』から`
-            : `${name}のリリース前チェックの『前』（run: ${runId}）は使えなくなりました（本番に別の版が出ました）。本番に出た版を含む版に戻してから『デプロイ前を撮る』から`;
-        return Promise.allSettled(targets.map((t) => send("before_invalidated", () => deps.notifier.postTo(t.triggeredBy, text(t.runId))))).then(() => {});
+            ? `${name()}のリリース前チェックの『前』（run: ${runId}）は、導入時の記録の版と違うため使えません。本番の版を含む版で『デプロイ前を撮る』から`
+            : `${name()}のリリース前チェックの『前』（run: ${runId}）は使えなくなりました（本番に別の版が出ました）。本番に出た版を含む版に戻してから『デプロイ前を撮る』から`;
+        return Promise.allSettled(targets.map((t) => send({ event: "before_invalidated", runId: t.runId, deploymentId: c.id }, (meta) => deps.notifier.postTo(t.triggeredBy, text(t.runId), meta, c.site.notify)))).then(() => {});
       }),
     );
   }
@@ -395,13 +399,13 @@ export type ReleasePort = Readonly<{
   /** key は記録できたか分からなかったときに引き継ぐ候補（そのキーの記録があるかも読む） */
   view(siteId: string, rawSha: string | undefined, key?: string): Promise<ReleaseView>;
   /** 本文の検証から記録まで。記録の処理の例外は投げたまま返す（呼ぶ側が unknown にする） */
-  record(by: Decider, siteId: string, siteName: string, body: Readonly<Record<string, unknown>>): Promise<RecordOutcome | FormError>;
+  record(by: Decider, siteId: string, site: NotifiedSite, body: Readonly<Record<string, unknown>>): Promise<RecordOutcome | FormError>;
 }>;
 
 export const releasePort = (deps: DeployDeps): ReleasePort => ({
   view: (siteId, rawSha, key) => releaseView(deps.db, siteId, rawSha, deps.now(), key),
-  record: async (by, siteId, siteName, body) => {
+  record: async (by, siteId, site, body) => {
     const parsed = parseDeploymentForm(body, siteId);
-    return Result.isFailure(parsed) ? parsed.error : recordDeployment(deps, by, siteId, siteName, parsed.value);
+    return Result.isFailure(parsed) ? parsed.error : recordDeployment(deps, by, siteId, site, parsed.value);
   },
 });

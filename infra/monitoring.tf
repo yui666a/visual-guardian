@@ -16,13 +16,14 @@ locals {
   # vg-ingest と撮影ジョブを送り元に入れないのは、信頼しない出力を扱う主体が同じ event を出して、ポリシーごとの 1 日 20 件の通知を使い切れないようにするため（取り込みの失敗は finalize が shard_failed で出す）。
   # for 式で組み立てないのは、scripts/test/infra.test.ts がソースの文字列で event と送り元の対応を照合するため
   log_alerts = {
-    "run_failed"                 = "jsonPayload.event=\"run_failed\" AND ${local.src_ops}"
-    "shard_failed"               = "jsonPayload.event=\"shard_failed\" AND ${local.src_ops}"
-    "lock_check_failed"          = "jsonPayload.event=\"lock_check_failed\" AND ${local.src_ops}"
-    "daily_overdue"              = "jsonPayload.event=\"daily_overdue\" AND ${local.src_ops}"
-    "sitemap_failed_repeated"    = "jsonPayload.event=\"sitemap_failed_repeated\" AND ${local.src_ops}"
-    "login_failed_repeated"      = "jsonPayload.event=\"login_failed_repeated\" AND ${local.src_ops}"
-    "mattermost_post_failed"     = "jsonPayload.event=\"mattermost_post_failed\" AND (${local.src_ops} OR ${local.src_web})"
+    "run_failed"              = "jsonPayload.event=\"run_failed\" AND ${local.src_ops}"
+    "shard_failed"            = "jsonPayload.event=\"shard_failed\" AND ${local.src_ops}"
+    "lock_check_failed"       = "jsonPayload.event=\"lock_check_failed\" AND ${local.src_ops}"
+    "daily_overdue"           = "jsonPayload.event=\"daily_overdue\" AND ${local.src_ops}"
+    "sitemap_failed_repeated" = "jsonPayload.event=\"sitemap_failed_repeated\" AND ${local.src_ops}"
+    "login_failed_repeated"   = "jsonPayload.event=\"login_failed_repeated\" AND ${local.src_ops}"
+    # 旧名の mattermost_post_failed も受けるのは、この Terraform を入れても、イメージが新しくなるまで（--infra-only、apply の途中、コードだけを前の版に戻したとき）は旧名で出るため
+    "notify_post_failed"         = "(jsonPayload.event=\"notify_post_failed\" OR jsonPayload.event=\"mattermost_post_failed\") AND (${local.src_ops} OR ${local.src_web})"
     "dm_unresolved"              = "jsonPayload.event=\"dm_unresolved\" AND (${local.src_ops} OR ${local.src_web})"
     "baseline_unreadable"        = "jsonPayload.event=\"baseline_unreadable\" AND ${local.src_ops}"
     "run_unreadable"             = "jsonPayload.event=\"run_unreadable\" AND ${local.src_ops}"
@@ -38,6 +39,12 @@ locals {
   }
 
   alert_channels = [for c in google_monitoring_notification_channel.email : c.id]
+}
+
+# 作り直させないのは、消してから作るまでのあいだ、投稿の失敗がどのアラートにも届かないため
+moved {
+  from = google_monitoring_alert_policy.log_match["mattermost_post_failed"]
+  to   = google_monitoring_alert_policy.log_match["notify_post_failed"]
 }
 
 # 1 つにまとめないのは、ログ一致のポリシーは通知が 1 日 20 件・新しいアラートが毎分 2 件までとポリシーごとに数えられ、騒がしい event が他の event の通知を使い切るため。

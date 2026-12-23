@@ -202,7 +202,7 @@ test("利用者のグループは group:<メール> の形だけを受け付け�
 });
 
 // event → 送り元（docs/implementation-plan.md 4 章「監視」）。送り元は vg-ops の Job と vg-web だけで、撮影ジョブと vg-ingest は入れない。
-// mattermost_post_failed・dm_unresolved は Mattermost のクライアントを vg-web と共有するので両方
+// notify_post_failed・dm_unresolved は通知の口を vg-web と共有するので両方
 const ALERT_SOURCES: Record<string, "ops" | "web" | "both"> = {
   run_failed: "ops",
   shard_failed: "ops",
@@ -210,7 +210,7 @@ const ALERT_SOURCES: Record<string, "ops" | "web" | "both"> = {
   daily_overdue: "ops",
   sitemap_failed_repeated: "ops",
   login_failed_repeated: "ops",
-  mattermost_post_failed: "both",
+  notify_post_failed: "both",
   dm_unresolved: "both",
   baseline_unreadable: "ops",
   run_unreadable: "ops",
@@ -222,6 +222,8 @@ const ALERT_SOURCES: Record<string, "ops" | "web" | "both"> = {
   iap_keys_fetch_failed: "web",
   iap_rejected: "web",
 };
+// 名前を変えた event の旧名。イメージが前の版のあいだも届くよう、同じポリシーで受ける
+const OLD_NAMES: Readonly<Record<string, string>> = { notify_post_failed: "mattermost_post_failed" };
 const WORKFLOW_ALERT = "Workflows の失敗";
 const hclString = (src: string, name: string) => {
   const m = new RegExp(`^\\s*${escape(name)}\\s*=\\s*"(.*)"$`, "m").exec(src);
@@ -249,7 +251,9 @@ test("ログ一致のアラートは、計画 4 章「監視」の 17 件の eve
   assert.deepEqual([...alerts.keys()].sort(), [...Object.keys(ALERT_SOURCES), WORKFLOW_ALERT].sort());
   const source = { ops: "${local.src_ops}", web: "${local.src_web}", both: "(${local.src_ops} OR ${local.src_web})" };
   for (const [event, from] of Object.entries(ALERT_SOURCES)) {
-    assert.equal(alerts.get(event), `jsonPayload.event=\\"${event}\\" AND ${source[from]}`, event);
+    const old = OLD_NAMES[event];
+    const names = old === undefined ? `jsonPayload.event=\\"${event}\\"` : `(jsonPayload.event=\\"${event}\\" OR jsonPayload.event=\\"${old}\\")`;
+    assert.equal(alerts.get(event), `${names} AND ${source[from]}`, event);
   }
   assert.equal(
     alerts.get(WORKFLOW_ALERT),
@@ -264,7 +268,54 @@ test("アラートにする event と生存の event は、コードがログを
     .flatMap((root) => readdirSync(root, { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts")).map((f) => readFileSync(join(root, f), "utf8")))
     .join("\n");
   for (const event of [...Object.keys(ALERT_SOURCES), "check_daily_alive"]) {
-    assert.match(code, new RegExp(`\\b(?:log|warn)\\(\\s*"${escape(event)}"`), event);
+    // 旧名でもよいのは、コードだけを前の版に戻す PR（docs/runbook.md 4 章）を通すため
+    const names = [event, OLD_NAMES[event]].filter((n) => n !== undefined).map(escape).join("|");
+    assert.match(code, new RegExp(`\\b(?:log|warn)\\(\\s*"(?:${names})"`), event);
+  }
+});
+
+test("投稿の失敗のアラートは、作り直さずに名前を移し、新しい event 名を出す Job と service より先に更新する", () => {
+  assert.match(tf("monitoring.tf"), /^moved \{\n\s*from = google_monitoring_alert_policy\.log_match\["mattermost_post_failed"\]\n\s*to\s*= google_monitoring_alert_policy\.log_match\["notify_post_failed"\]\n\}$/m);
+  for (const header of ['resource "google_cloud_run_v2_job" "jobs"', 'resource "google_cloud_run_v2_service" "web"']) {
+    assert.match(block(tf("run.tf"), header), /^ {2}depends_on = \[.*\bgoogle_monitoring_alert_policy\.log_match\b.*\]$/m, header);
+  }
+});
+
+test("notify_webhook_url_version は省略でき、版の番号だけを通す（latest と空文字は拒む）", () => {
+  const variable = block(tf("variables.tf"), 'variable "notify_webhook_url_version"');
+  assert.match(variable, /^\s*default\s*=\s*null$/m);
+  const condition = /^\s*condition\s*=\s*var\.notify_webhook_url_version == null \|\| can\(regex\("(.*)", var\.notify_webhook_url_version\)\)$/m.exec(variable);
+  assert.ok(condition);
+  const pattern = new RegExp(condition[1]);
+  for (const ok of ["1", "12"]) assert.ok(pattern.test(ok), ok);
+  for (const bad of ["latest", "", "0", "1 "]) assert.ok(!pattern.test(bad), bad);
+});
+
+test("通知の認証情報は、使う通知先の 1 つだけを vg-ops の Job と vg-web に、シークレットの参照で渡す", () => {
+  const run = tf("run.tf");
+  assert.match(run, /^\s*VG_NOTIFY_KIND\s*=\s*var\.notify_webhook_url_version == null \? "mattermost" : "webhook"$/m);
+  assert.match(
+    run,
+    /notify_secret = \(\s*var\.notify_webhook_url_version == null\s*\? \{ env = "VG_MATTERMOST_TOKEN", secret = "mattermost-bot-token", version = var\.mattermost_token_version \}\s*: \{ env = "VG_NOTIFY_WEBHOOK_URL", secret = "notify-webhook-url", version = var\.notify_webhook_url_version \}\s*\)/,
+  );
+  const reference = /name\s*=\s*local\.notify_secret\.env\s*value_source \{\s*secret_key_ref \{\s*secret\s*=\s*local\.notify_secret\.secret\s*version\s*=\s*local\.notify_secret\.version\s*\}/g;
+  assert.equal([...run.matchAll(reference)].length, 2);
+  assert.equal([...run.matchAll(/secret_key_ref \{/g)].length, 2);
+  assert.deepEqual([...run.matchAll(/^\s*"?([\w$-]+(?:\{s\})?)"? = \{ sa = .*\btoken = true\b/gm)].map((m) => m[1]), ["vg-ops"]);
+});
+
+test("webhook の URL への付与は、送る環境でだけ足し、Job と service より先に作って後に消す", () => {
+  for (const [name, account, header] of [
+    ["webhook_ops", "ops", 'resource "google_cloud_run_v2_job" "jobs"'],
+    ["webhook_web", "web", 'resource "google_cloud_run_v2_service" "web"'],
+  ]) {
+    const member = block(tf("iam.tf"), `resource "google_secret_manager_secret_iam_member" "${name}"`);
+    assert.match(member, /^\s*count\s*=\s*var\.notify_webhook_url_version == null \? 0 : 1$/m);
+    assert.match(member, /^\s*secret_id\s*=\s*"notify-webhook-url"$/m);
+    assert.match(member, new RegExp(`^\\s*member\\s*=\\s*google_service_account\\.${account}\\.member$`, "m"));
+    assert.match(member, /^\s*role\s*=\s*"roles\/secretmanager\.secretAccessor"$/m);
+    assert.match(member, /^\s*create_before_destroy\s*=\s*true$/m);
+    assert.match(block(tf("run.tf"), header), new RegExp(`^ {2}depends_on = \\[.*\\bgoogle_secret_manager_secret_iam_member\\.${name}\\b.*\\]$`, "m"));
   }
 });
 

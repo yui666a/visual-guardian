@@ -3,8 +3,10 @@ import { createServer, type IncomingMessage } from "node:http";
 import { test, type TestContext } from "node:test";
 import { Result } from "@praha/byethrow";
 import { RUN_KIND_NAMES } from "@vg/shared/models";
+import { mattermostTransport, parseMattermostEnv, plainText, type MattermostDeps, type MattermostEnv } from "@vg/shared/mattermost";
+import { notifierFromEnv, notifierOf, recipientOf, type PersonFailure, type PostMeta, type Transport } from "@vg/shared/notifier";
 import {
-  checkUnconfirmedMessage, mattermost, notifierFromEnv, overdueMessage, parseMattermostEnv, recipientOf, rejectedMessage, stoppedMessage, summaryMessage,
+  checkUnconfirmedMessage, overdueMessage, rejectedMessage, stoppedMessage, summaryMessage,
   notifyImages, versionChangedMessage, webOrigin, type ChangeView, type RunView, type ShardView, type SummaryView,
 } from "../src/notify.ts";
 
@@ -67,6 +69,8 @@ const logged = () => {
   return { events, log: (event: string, fields: Readonly<Record<string, unknown>>) => void events.push({ event, fields }) };
 };
 
+const META: PostMeta = { event: "summary" };
+const mattermost = (env: MattermostEnv, deps: MattermostDeps) => notifierOf(mattermostTransport(env, deps), deps.log);
 const client = (url: string, log = logged().log, users: Readonly<Record<string, string>> = {}, timeoutMs?: number) =>
   mattermost({ url, channelId: "chan", token: TOKEN }, { log, loadUsers: async () => users, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
 
@@ -76,7 +80,7 @@ const posts = (received: readonly Received[]) => received.filter((r) => r.path =
 
 test("users/email が 200 なら、その id と bot の id で DM のチャンネルを作り、そこに投稿する", async (t) => {
   const mm = await fakeMattermost(t, routes());
-  await client(mm.url).postTo("dev@example.com", "本文");
+  await client(mm.url).postTo("dev@example.com", "本文", META, true);
   assert.deepEqual(mm.received.find((r) => r.path === "/api/v4/channels/direct")?.body, [BOT, USER]);
   assert.deepEqual(posts(mm.received), [{ channel_id: DM, message: "本文" }]);
   assert.ok(mm.received.every((r) => r.auth === `Bearer ${TOKEN}`));
@@ -84,13 +88,13 @@ test("users/email が 200 なら、その id と bot の id で DM のチャン�
 
 test("ops: の接頭辞を外したメールで DM を送る", async (t) => {
   const mm = await fakeMattermost(t, routes());
-  await client(mm.url).postTo("ops:dev@example.com", "本文");
+  await client(mm.url).postTo("ops:dev@example.com", "本文", META, true);
   assert.deepEqual(posts(mm.received), [{ channel_id: DM, message: "本文" }]);
 });
 
 test("users/email が 403 なら、小文字にしたメールで対応表を引いて DM を送る", async (t) => {
   const mm = await fakeMattermost(t, routes({ "GET /api/v4/users/email/Dev%40Example.com": () => ({ status: 403 }) }));
-  await client(mm.url, logged().log, { "dev@example.com": USER }).postTo("Dev@Example.com", "本文");
+  await client(mm.url, logged().log, { "dev@example.com": USER }).postTo("Dev@Example.com", "本文", META, true);
   assert.deepEqual(mm.received.find((r) => r.path === "/api/v4/channels/direct")?.body, [BOT, USER]);
   assert.deepEqual(posts(mm.received), [{ channel_id: DM, message: "本文" }]);
 });
@@ -98,8 +102,8 @@ test("users/email が 403 なら、小文字にしたメールで対応表を引
 test("users/email が 404 でも対応表にあれば DM を送り、bot の id は 1 つのプロセスで 1 回だけ引く", async (t) => {
   const mm = await fakeMattermost(t, routes({ "GET /api/v4/users/email/dev%40example.com": () => ({ status: 404 }) }));
   const c = client(mm.url, logged().log, { "dev@example.com": USER });
-  await c.postTo("dev@example.com", "1");
-  await c.postTo("dev@example.com", "2");
+  await c.postTo("dev@example.com", "1", META, true);
+  await c.postTo("dev@example.com", "2", META, true);
   assert.equal(mm.received.filter((r) => r.path === "/api/v4/users/me").length, 1);
   assert.deepEqual(posts(mm.received), [{ channel_id: DM, message: "1" }, { channel_id: DM, message: "2" }]);
 });
@@ -107,13 +111,13 @@ test("users/email が 404 でも対応表にあれば DM を送り、bot の id 
 test("対応表を読めない・users/email の 200 の本文が JSON でないか id が無い・応答が待ちの上限を超えたときは、lookup_error として通知チャンネルに退避する", async (t) => {
   const forbidden = await fakeMattermost(t, routes({ "GET /api/v4/users/email/dev%40example.com": () => ({ status: 403 }) }));
   const l1 = logged();
-  await mattermost({ url: forbidden.url, channelId: "chan", token: TOKEN }, { log: l1.log, loadUsers: async () => Promise.reject(new Error("読めない")) }).postTo("dev@example.com", "本文");
+  await mattermost({ url: forbidden.url, channelId: "chan", token: TOKEN }, { log: l1.log, loadUsers: async () => Promise.reject(new Error("読めない")) }).postTo("dev@example.com", "本文", META, true);
   assert.equal(l1.events[0]?.fields["reason"], "lookup_error");
 
   for (const body of [{ raw: "<html>" }, { json: { username: "dev" } }]) {
     const garbage = await fakeMattermost(t, routes({ "GET /api/v4/users/email/dev%40example.com": () => ({ status: 200, ...body }) }));
     const l2 = logged();
-    await client(garbage.url, l2.log).postTo("dev@example.com", "本文");
+    await client(garbage.url, l2.log).postTo("dev@example.com", "本文", META, true);
     assert.equal(l2.events[0]?.fields["reason"], "lookup_error", JSON.stringify(body));
   }
 
@@ -127,7 +131,7 @@ test("対応表を読めない・users/email の 200 の本文が JSON でない
     }
     return fetch(input, init);
   };
-  await mattermost({ url: mm.url, channelId: "chan", token: TOKEN }, { log: l3.log, loadUsers: async () => ({}), fetch: delayed, timeoutMs: 50 }).postTo("dev@example.com", "本文");
+  await mattermost({ url: mm.url, channelId: "chan", token: TOKEN }, { log: l3.log, loadUsers: async () => ({}), fetch: delayed, timeoutMs: 50 }).postTo("dev@example.com", "本文", META, true);
   assert.equal(l3.events[0]?.fields["reason"], "lookup_error");
   assert.deepEqual(posts(mm.received), [{ channel_id: "chan", message: "宛先: dev＠example.com\n本文" }]);
 });
@@ -147,7 +151,7 @@ for (const c of fallbackCases) {
   test(`${c.name}ときは、宛先を書いて通知チャンネルにメンションなしで投稿し、dm_unresolved（${c.reason}）を出す`, async (t) => {
     const mm = await fakeMattermost(t, routes(c.over));
     const l = logged();
-    await client(mm.url, l.log, c.users).postTo("dev@example.com", "本文");
+    await client(mm.url, l.log, c.users).postTo("dev@example.com", "本文", META, true);
     assert.deepEqual(posts(mm.received).at(-1), { channel_id: "chan", message: "宛先: dev＠example.com\n本文" });
     assert.deepEqual(l.events, [{ event: "dm_unresolved", fields: { severity: "WARNING", reason: c.reason, to: "dev@example.com" } }]);
   });
@@ -155,7 +159,7 @@ for (const c of fallbackCases) {
 
 test("人でない triggeredBy（system:scheduler）は、通知チャンネルに投稿する", async (t) => {
   const mm = await fakeMattermost(t, routes());
-  await client(mm.url).postTo("system:scheduler", "本文");
+  await client(mm.url).postTo("system:scheduler", "本文", META, true);
   assert.deepEqual(mm.received.map((r) => r.path), ["/api/v4/posts"]);
   assert.deepEqual(posts(mm.received), [{ channel_id: "chan", message: "本文" }]);
   assert.deepEqual(recipientOf("system:scheduler"), { kind: "none" });
@@ -165,8 +169,8 @@ test("人でない triggeredBy（system:scheduler）は、通知チャンネル�
 test("@ を含むが本文に書けない文字のある宛先も DM を試し、退避するときは値を出さずに宛先を書き、dm_unresolved に値を付けない", async (t) => {
   const mm = await fakeMattermost(t, routes({ "GET /api/v4/users/email/o'brien%40example.com": () => ({ status: 200, json: { id: USER } }) }));
   const l = logged();
-  await client(mm.url, l.log).postTo("o'brien@example.com", "1");
-  await client(mm.url, l.log).postTo("ops:[確認](https://evil.example.com)@x", "2");
+  await client(mm.url, l.log).postTo("o'brien@example.com", "1", META, true);
+  await client(mm.url, l.log).postTo("ops:[確認](https://evil.example.com)@x", "2", META, true);
   assert.deepEqual(posts(mm.received), [{ channel_id: DM, message: "1" }, { channel_id: "chan", message: "宛先: 表示できない宛先\n2" }]);
   assert.deepEqual(l.events, [{ event: "dm_unresolved", fields: { severity: "WARNING", reason: "not_found" } }]);
   assert.ok(mm.received.some((r) => r.path === `/api/v4/users/email/${encodeURIComponent("[確認](https://evil.example.com)@x")}`));
@@ -174,12 +178,64 @@ test("@ を含むが本文に書けない文字のある宛先も DM を試し�
 
 test("通知チャンネルへの投稿が 201 以外なら、トークンを含まない例外になる", async (t) => {
   const mm = await fakeMattermost(t, routes({ "POST /api/v4/posts": () => ({ status: 500 }) }));
-  await assert.rejects(client(mm.url).postChannel("本文"), (e: Error) => !e.message.includes(TOKEN) && /500/.test(e.message));
+  await assert.rejects(client(mm.url).postChannel("本文", META), (e: Error) => !e.message.includes(TOKEN) && /500/.test(e.message));
 });
 
 test("DM が失敗し、通知チャンネルへの退避も失敗したら例外になる", async (t) => {
   const mm = await fakeMattermost(t, routes({ "POST /api/v4/channels/direct": () => ({ status: 403 }), "POST /api/v4/posts": () => ({ status: 500 }) }));
-  await assert.rejects(client(mm.url).postTo("dev@example.com", "本文"));
+  await assert.rejects(client(mm.url).postTo("dev@example.com", "本文", META, true));
+});
+
+// ---- 宛先の方針とエスケープ（配送に依らない部分） ----
+
+const fakeTransport = (failure?: PersonFailure) => {
+  const calls: unknown[] = [];
+  const transport: Transport = {
+    escape: (s) => `<${s}>`,
+    post: async (text, meta, images) => void calls.push({ post: text, images: images.length, meta }),
+    postPerson: async (email, text, meta) => (calls.push({ person: email, text, meta }), failure === undefined ? Result.succeed() : Result.fail(failure)),
+  };
+  return { transport, calls };
+};
+
+test("本人あてに送れたら通知チャンネルには投稿せず、送れなければその理由を dm_unresolved に出し、配送のエスケープを当てた宛先を付けて投稿する", async () => {
+  const meta: PostMeta = { event: "rejected", runId: "ui-x" };
+  const person = { person: "dev@example.com", text: "本文", meta };
+  const sent = fakeTransport();
+  const l0 = logged();
+  await notifierOf(sent.transport, l0.log).postTo("ops:dev@example.com", "本文", meta, true);
+  assert.deepEqual([sent.calls, l0.events], [[person], []]);
+  for (const reason of ["not_found", "lookup_error", "dm_failed"] as const) {
+    const f = fakeTransport(reason);
+    const l = logged();
+    await notifierOf(f.transport, l.log).postTo("dev@example.com", "本文", meta, true);
+    assert.deepEqual(f.calls, [person, { post: "宛先: <dev@example.com>\n本文", images: 0, meta }]);
+    assert.deepEqual(l.events, [{ event: "dm_unresolved", fields: { severity: "WARNING", reason, to: "dev@example.com" } }]);
+  }
+});
+
+test("本人あての配送が約束に反して例外を投げても、dm_unresolved を出して通知チャンネルに送る", async () => {
+  const f = fakeTransport();
+  const l = logged();
+  await notifierOf({ ...f.transport, postPerson: () => Promise.reject(new Error("切断")) }, l.log).postTo("dev@example.com", "本文", META, true);
+  assert.deepEqual(f.calls, [{ post: "宛先: <dev@example.com>\n本文", images: 0, meta: META }]);
+  assert.equal(l.events[0]?.fields["reason"], "dm_failed");
+});
+
+test("設定から来た断片だけに配送のエスケープを当て、固定の文言と改行には当てない", () => {
+  const escape = (s: string) => `<${s}>`;
+  assert.equal(stoppedMessage(escape, "ui-x", run()), "毎日の見守り：撮影が途中で止まりました（<会社HP>）\nrun: ui-x");
+  assert.equal(versionChangedMessage(escape, "ui-x", run({ kind: "release-after" }), ["corp"]).split("\n")[0], `${RUN_KIND_NAMES["release-after"]}：撮影中に STG の版が変わりました（<会社HP>）`);
+  assert.equal(overdueMessage(escape, ["A", "B"]), "今朝のチェックが完了していません（<A>、<B>）");
+  assert.match(rejectedMessage(escape, { runId: "ui-x", kind: "daily", reason: "deploying", deployLock: { holder: "a@b", acquiredAt: STARTED } }), /デプロイ担当: <a@b>、/);
+  assert.equal(msg({ escape })?.split("\n")[0], "昨夜のチェック：<会社HP>、全 120 件異常なし ✅");
+});
+
+test("Mattermost では、通知を切ったサイトの本人あても DM で送り、届かなければ通知チャンネルに送る", async (t) => {
+  const mm = await fakeMattermost(t, routes());
+  await client(mm.url).postTo("dev@example.com", "1", META, false);
+  await client(mm.url).postTo("nobody@example.com", "2", META, false);
+  assert.deepEqual(posts(mm.received), [{ channel_id: DM, message: "1" }, { channel_id: "chan", message: "宛先: nobody＠example.com\n2" }]);
 });
 
 // ---- 環境変数 ----
@@ -200,10 +256,28 @@ for (const [name, env] of [
 ] as const) {
   test(`環境変数が${name} notifier は、作るときではなく投稿のたびに、値を含まない例外を投げる`, async () => {
     const n = notifierFromEnv(env, { log: () => {}, loadUsers: async () => ({}) });
-    await assert.rejects(n.postChannel("本文"), (e: Error) => /VG_MATTERMOST/.test(e.message) && !e.message.includes(TOKEN));
-    await assert.rejects(n.postTo("dev@example.com", "本文"));
+    await assert.rejects(n.postChannel("本文", META), (e: Error) => /VG_MATTERMOST/.test(e.message) && !e.message.includes(TOKEN));
+    await assert.rejects(n.postTo("dev@example.com", "本文", META, true));
+    assert.equal(n.escape("業務@all"), "業務＠all");
   });
 }
+
+const fullEnv = { VG_MATTERMOST_URL: "https://mm.example.com", VG_MATTERMOST_CHANNEL_ID: "c", VG_MATTERMOST_TOKEN: TOKEN };
+for (const kind of [undefined, "", "mattermost"]) {
+  test(`VG_NOTIFY_KIND が ${JSON.stringify(kind)} なら Mattermost に投稿する`, async () => {
+    const urls: string[] = [];
+    const fake: typeof fetch = async (input) => (urls.push(String(input)), Response.json({ id: "p" }, { status: 201 }));
+    await notifierFromEnv({ ...fullEnv, VG_NOTIFY_KIND: kind }, { log: () => {}, loadUsers: async () => ({}), fetch: fake }).postChannel("本文", META);
+    assert.deepEqual(urls, ["https://mm.example.com/api/v4/posts"]);
+  });
+}
+
+test("知らない VG_NOTIFY_KIND は、Mattermost の環境変数がそろっていても、投稿のたびに、値を含まない例外になる", async () => {
+  const n = notifierFromEnv({ ...fullEnv, VG_NOTIFY_KIND: "Mattermost" }, { log: () => {}, loadUsers: async () => ({}), fetch: async () => assert.fail("投稿しない") });
+  const message = "通知の環境変数が正しくありません: VG_NOTIFY_KIND";
+  await assert.rejects(n.postChannel("本文", META), { message });
+  await assert.rejects(n.postTo("dev@example.com", "本文", META, true), { message });
+});
 
 // ---- 投稿の文 ----
 
@@ -221,7 +295,7 @@ const ok: ShardView = { status: "ok", ingest: "ok" };
 // JST の 2026-12-07 02:00
 const STARTED = new Date("2026-12-06T17:00:00Z");
 const msg = (input: Partial<Parameters<typeof summaryMessage>[0]> = {}) =>
-  summaryMessage({ runId: "daily-20261207-1", run: run(), summary: summary({ corp: counts({ unchanged: 120 }) }), shards: { corp_prod: ok }, audience: "channel", changes: [], startedAt: STARTED, webOrigin: undefined, ...input });
+  summaryMessage({ runId: "daily-20261207-1", run: run(), summary: summary({ corp: counts({ unchanged: 120 }) }), shards: { corp_prod: ok }, audience: "channel", changes: [], startedAt: STARTED, webOrigin: undefined, escape: plainText, ...input });
 
 test("異常なしは、1 サイトなら「ほか」を付けず、全件の数と ✅ を出す", () => {
   assert.equal(msg(), "昨夜のチェック：会社HP、全 120 件異常なし ✅\nrun: daily-20261207-1");
@@ -381,13 +455,13 @@ test("サイト名の @・`・改行は、メンションや書式が効かな�
 
 test("止まりました・版の変化・完了確認の欠け・確かめられないの文", () => {
   const r = run({ siteIds: ["corp", "shop"], configSnapshot: { corp: site("会社HP"), shop: site("店") } });
-  assert.equal(stoppedMessage("daily-20261207-1", r), "毎日の見守り：撮影が途中で止まりました（会社HP、店）\nrun: daily-20261207-1");
-  assert.equal(versionChangedMessage("ui-x", { ...r, kind: "release-after" }, ["shop"]), "リリース前チェック（デプロイ後）：撮影中に STG の版が変わりました（店）\nrun: ui-x");
+  assert.equal(stoppedMessage(plainText, "daily-20261207-1", r), "毎日の見守り：撮影が途中で止まりました（会社HP、店）\nrun: daily-20261207-1");
+  assert.equal(versionChangedMessage(plainText, "ui-x", { ...r, kind: "release-after" }, ["shop"]), "リリース前チェック（デプロイ後）：撮影中に STG の版が変わりました（店）\nrun: ui-x");
   assert.equal(
-    stoppedMessage("ui-x", { ...r, kind: "release-before" }),
+    stoppedMessage(plainText, "ui-x", { ...r, kind: "release-before" }),
     "リリース前チェック（デプロイ前）：撮影が途中で止まりました（会社HP、店）\nこの撮影は使えません。デプロイせずに「デプロイ前を撮る」から撮り直してください。既に STG にデプロイしていたら、前の版に戻してから撮ってください\nrun: ui-x",
   );
-  assert.equal(overdueMessage(["会社HP", "@店"]), "今朝のチェックが完了していません（会社HP、＠店）");
+  assert.equal(overdueMessage(plainText, ["会社HP", "@店"]), "今朝のチェックが完了していません（会社HP、＠店）");
   assert.equal(checkUnconfirmedMessage(), "今朝のチェックの完了を確かめられませんでした（設定を読めません）");
 });
 
@@ -399,14 +473,14 @@ test("見出し・止まりました・版の変化・拒否の文の種類の�
       const heading = msg({ runId: "ui-x", run: r, summary: summary({ corp: counts({ captured: 1 }) }), shards: { corp_stg: ok }, audience: "person" })?.split("\n")[0];
       assert.ok(heading?.startsWith(`${name}：`), `${kind}: ${heading}`);
     }
-    assert.ok(stoppedMessage("ui-x", r).startsWith(`${name}：`), kind);
-    assert.ok(versionChangedMessage("ui-x", r, ["corp"]).startsWith(`${name}：`), kind);
-    assert.ok(rejectedMessage({ runId: "ui-x", kind, reason: "running" }).startsWith(`${name}を始められませんでした：`), kind);
+    assert.ok(stoppedMessage(plainText, "ui-x", r).startsWith(`${name}：`), kind);
+    assert.ok(versionChangedMessage(plainText, "ui-x", r, ["corp"]).startsWith(`${name}：`), kind);
+    assert.ok(rejectedMessage(plainText, { runId: "ui-x", kind, reason: "running" }).startsWith(`${name}を始められませんでした：`), kind);
   }
 });
 
 test("拒否の文は、計画 3.1 の表の画面の文言を使う", () => {
-  const text = (reason: Parameters<typeof rejectedMessage>[0]["reason"]) => rejectedMessage({ runId: "ui-x", kind: "release-before", reason }).split("\n")[0];
+  const text = (reason: Parameters<typeof rejectedMessage>[1]["reason"]) => rejectedMessage(plainText, { runId: "ui-x", kind: "release-before", reason }).split("\n")[0];
   assert.deepEqual(
     (["running", "lock_check_failed", "deploying", "bad_version", "no_version_url", "no_valid_before", "key_conflict", "unknown_target"] as const).map(text),
     [
@@ -420,24 +494,24 @@ test("拒否の文は、計画 3.1 の表の画面の文言を使う", () => {
       "リリース前チェック（デプロイ前）を始められませんでした：このサイト・環境ではこのチェックを使えません",
     ],
   );
-  assert.equal(rejectedMessage({ runId: "ui-x", kind: "daily", reason: "running" }), "毎日の見守りを始められませんでした：別のチェックが実行中です\nrun: ui-x");
+  assert.equal(rejectedMessage(plainText, { runId: "ui-x", kind: "daily", reason: "running" }), "毎日の見守りを始められませんでした：別のチェックが実行中です\nrun: ui-x");
 });
 
 test("組にできる「前」が無い拒否には、満たさなかった条件を添える", () => {
   assert.equal(
-    rejectedMessage({ runId: "ui-x", kind: "update-after", reason: "no_valid_before", failedCondition: "expired" }),
+    rejectedMessage(plainText, { runId: "ui-x", kind: "update-after", reason: "no_valid_before", failedCondition: "expired" }),
     "更新前後チェック（更新後）を始められませんでした：組にできる「前」がありません（満たさなかった条件: 期限切れ）\nrun: ui-x",
   );
 });
 
 test("デプロイ中の拒否には、デプロイ担当（@ は置き換える）と始まった時刻（JST）を足す", () => {
-  const m = rejectedMessage({ runId: "r", kind: "daily", reason: "deploying", deployLock: { holder: "ops@example.com", acquiredAt: new Date("2026-12-07T01:02:00Z") } });
+  const m = rejectedMessage(plainText, { runId: "r", kind: "daily", reason: "deploying", deployLock: { holder: "ops@example.com", acquiredAt: new Date("2026-12-07T01:02:00Z") } });
   assert.equal(m, "毎日の見守りを始められませんでした：本システムのデプロイ中です（デプロイ担当: ops＠example.com、2026-12-07 10:02 から）\nrun: r");
 });
 
 test("版の不一致の拒否は、40 桁の 16 進の版だけを出し、それ以外は「読めない値」にする", () => {
   const v = "0123456789abcdef0123456789abcdef01234567";
-  const m = (observedVersion?: string) => rejectedMessage({ runId: "r", kind: "release-after", reason: "version_mismatch", ...(observedVersion === undefined ? {} : { observedVersion }) });
+  const m = (observedVersion?: string) => rejectedMessage(plainText, { runId: "r", kind: "release-after", reason: "version_mismatch", ...(observedVersion === undefined ? {} : { observedVersion }) });
   assert.match(m(v), new RegExp(`STG が返した版: ${v}）`));
   for (const bad of ["unreadable", "@all https://evil.example.com", `${v}0`, undefined]) assert.match(m(bad), /STG が返した版: 読めない値）/, String(bad));
   assert.match(m(v), /^リリース前チェック（デプロイ後）を始められませんでした：STG の版が入力した版になりませんでした（10 分待ちました。/);
@@ -555,7 +629,7 @@ const files = (received: readonly Received[]) => received.filter((r) => r.path =
 test("画像があれば、channel_id を先に置いた multipart で change-N.png を上げ、返った id を file_ids に付けて投稿する", async (t) => {
   const mm = await fakeMattermost(t, routes({ "POST /api/v4/files": uploaded([FILE_A, FILE_B]) }));
   const l = logged();
-  await client(mm.url, l.log).postChannel("本文", [PNG_A, PNG_B]);
+  await client(mm.url, l.log).postChannel("本文", META, [PNG_A, PNG_B]);
   assert.deepEqual(files(mm.received), [[
     ["channel_id", "chan"],
     ["files", { filename: "change-1.png", type: "image/png", bytes: PNG_A }],
@@ -568,7 +642,7 @@ test("画像があれば、channel_id を先に置いた multipart で change-N.
 
 test("画像が無ければ /files を呼ばず、file_ids なしで投稿する", async (t) => {
   const mm = await fakeMattermost(t, routes());
-  await client(mm.url).postChannel("本文", []);
+  await client(mm.url).postChannel("本文", META, []);
   assert.deepEqual(files(mm.received), []);
   assert.deepEqual(posts(mm.received), [{ channel_id: "chan", message: "本文" }]);
 });
@@ -582,7 +656,7 @@ for (const [name, route, reason, timeoutMs] of [
   test(`/files が${name}と、image_upload_failed を出し、file_ids なしのテキストだけで投稿する。ログにトークンと URL を出さない`, async (t) => {
     const mm = await fakeMattermost(t, routes({ "POST /api/v4/files": route }));
     const l = logged();
-    await client(mm.url, l.log, {}, timeoutMs).postChannel("本文", [PNG_A, PNG_B]);
+    await client(mm.url, l.log, {}, timeoutMs).postChannel("本文", META, [PNG_A, PNG_B]);
     assert.deepEqual(posts(mm.received), [{ channel_id: "chan", message: "本文" }]);
     assert.deepEqual(l.events, [{ event: "image_upload_failed", fields: { severity: "WARNING", reason, count: 2 } }]);
     assert.doesNotMatch(JSON.stringify(l.events), new RegExp(`${TOKEN}|127\\.0\\.0\\.1`));
@@ -595,7 +669,7 @@ test("file_ids 付きの投稿が 4xx なら、file_ids を外して 1 回だけ
     "POST /api/v4/posts": (r) => ((r.body as { file_ids?: unknown }).file_ids === undefined ? { status: 201, json: { id: "p" } } : { status: 400, json: {} }),
   }));
   const l = logged();
-  await client(mm.url, l.log).postChannel("本文", [PNG_A]);
+  await client(mm.url, l.log).postChannel("本文", META, [PNG_A]);
   assert.deepEqual(posts(mm.received), [{ channel_id: "chan", message: "本文", file_ids: [FILE_A] }, { channel_id: "chan", message: "本文" }]);
   assert.deepEqual(l.events, [{ event: "image_upload_failed", fields: { severity: "WARNING", reason: "posts_400", count: 1 } }]);
 });
@@ -603,14 +677,14 @@ test("file_ids 付きの投稿が 4xx なら、file_ids を外して 1 回だけ
 test("file_ids 付きの投稿が 5xx なら、届いたかもしれないので投稿し直さず、image_upload_failed も出さずに例外になる", async (t) => {
   const mm = await fakeMattermost(t, routes({ "POST /api/v4/files": uploaded([FILE_A]), "POST /api/v4/posts": () => ({ status: 500 }) }));
   const l = logged();
-  await assert.rejects(client(mm.url, l.log).postChannel("本文", [PNG_A]), (e: Error) => /500/.test(e.message) && !e.message.includes(TOKEN));
+  await assert.rejects(client(mm.url, l.log).postChannel("本文", META, [PNG_A]), (e: Error) => /500/.test(e.message) && !e.message.includes(TOKEN));
   assert.equal(posts(mm.received).length, 1);
   assert.deepEqual(l.events, []);
 });
 
 test("file_ids 付きの投稿が待ちの上限を超えたら、届いたかもしれないので投稿し直さず例外になる", async (t) => {
   const mm = await fakeMattermost(t, routes({ "POST /api/v4/files": uploaded([FILE_A]), "POST /api/v4/posts": () => ({ status: 201, json: { id: "p" }, delayMs: 200 }) }));
-  await assert.rejects(client(mm.url, logged().log, {}, 50).postChannel("本文", [PNG_A]), (e: Error) => e.name === "TimeoutError");
+  await assert.rejects(client(mm.url, logged().log, {}, 50).postChannel("本文", META, [PNG_A]), (e: Error) => e.name === "TimeoutError");
   assert.equal(posts(mm.received).length, 1);
 });
 
@@ -619,14 +693,14 @@ test("file_ids 付きの投稿が 4xx で、投稿し直したテキストだけ
     "POST /api/v4/files": uploaded([FILE_A]),
     "POST /api/v4/posts": (r) => ((r.body as { file_ids?: unknown }).file_ids === undefined ? { status: 503 } : { status: 400, json: {} }),
   }));
-  await assert.rejects(client(mm.url).postChannel("本文", [PNG_A]), (e: Error) => /503/.test(e.message));
+  await assert.rejects(client(mm.url).postChannel("本文", META, [PNG_A]), (e: Error) => /503/.test(e.message));
   assert.equal(posts(mm.received).length, 2);
 });
 
 test("/files も、テキストだけの投稿も失敗すると、テキストだけの投稿を試したうえで例外になる", async (t) => {
   const mm = await fakeMattermost(t, routes({ "POST /api/v4/files": () => ({ status: 503 }), "POST /api/v4/posts": () => ({ status: 503 }) }));
   const l = logged();
-  await assert.rejects(client(mm.url, l.log).postChannel("本文", [PNG_A]));
+  await assert.rejects(client(mm.url, l.log).postChannel("本文", META, [PNG_A]));
   assert.deepEqual(posts(mm.received), [{ channel_id: "chan", message: "本文" }]);
   assert.deepEqual(l.events, [{ event: "image_upload_failed", fields: { severity: "WARNING", reason: "files_503", count: 1 } }]);
 });
@@ -635,10 +709,10 @@ test("「後」の版の変化の投稿は、STG が今返している版（40 �
   const r = run({ kind: "release-after", env: "stg", configSnapshot: { corp: site("会社HP") } });
   const guide = "まず結果の画面で「同じ『前』で撮り直す」が出ていることを確かめてください（出ていなければ、画面の理由に従ってください）。出ていれば、自分の版を STG に入れ直してから（デプロイした人と調整して）、そこから同じ SHA を入れて押してください";
   assert.equal(
-    versionChangedMessage("ui-x", r, ["corp"], { releaseId: "a".repeat(40), versionAtClose: "b".repeat(40), webOrigin: "https://vg.example.com" }),
+    versionChangedMessage(plainText, "ui-x", r, ["corp"], { releaseId: "a".repeat(40), versionAtClose: "b".repeat(40), webOrigin: "https://vg.example.com" }),
     `リリース前チェック（デプロイ後）：撮影中に STG の版が変わりました（会社HP）\n入力した SHA: ${"a".repeat(40)}\nSTG が今返している版: ${"b".repeat(40)}\n${guide}\n結果: https://vg.example.com/runs/ui-x\nrun: ui-x`,
   );
-  assert.equal(versionChangedMessage("ui-x", r, ["corp"], { versionAtClose: "unreadable" }), `リリース前チェック（デプロイ後）：撮影中に STG の版が変わりました（会社HP）\n入力した SHA: 読めない値\nSTG が今返している版: 読めない値\n${guide}\nrun: ui-x`);
+  assert.equal(versionChangedMessage(plainText, "ui-x", r, ["corp"], { versionAtClose: "unreadable" }), `リリース前チェック（デプロイ後）：撮影中に STG の版が変わりました（会社HP）\n入力した SHA: 読めない値\nSTG が今返している版: 読めない値\n${guide}\nrun: ui-x`);
 });
 
 test("撮影に失敗したシャードのある「後」は、変化が 0 件でも「見た目の変化はありません」と出さない（毎日の見守りは変えない）", () => {

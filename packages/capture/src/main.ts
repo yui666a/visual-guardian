@@ -19,6 +19,7 @@ import { decodePng } from "@vg/shared/diff";
 import { IMAGE_MAX_BYTES } from "@vg/shared/manifest";
 import { runKindSchema } from "@vg/shared/capture-input";
 import { taskIdentity } from "@vg/shared/runtime-env";
+import { notifierFromEnv, type Log, type Notifier, type PostMeta } from "@vg/shared/notifier";
 import { deployedSinceBefore } from "@vg/shared/release";
 import { captureConfigPath, CONFIG_ACTIVE_PATH, CONFIG_MAX_BYTES, configGenerationPath, DEPLOY_LOCK_PATH, shardId, type RejectReason, type RunKind, type RunState } from "@vg/shared/models";
 import {
@@ -29,8 +30,8 @@ import { launch } from "./browser.ts";
 import { waitForEgress } from "./egress.ts";
 import { runIngest, type IngestDeps } from "./ingest.ts";
 import {
-  audienceOf, checkUnconfirmedMessage, notifierFromEnv, notifyImages, overdueMessage, rejectedMessage, shardViewSchema, stoppedMessage, summaryMessage, summaryViewSchema,
-  versionChangedMessage, webOrigin, type ChangeView, type Log, type Notifier, type ReleaseBeforeView, type RunView, type ShardView,
+  anyNotify, audienceOf, checkUnconfirmedMessage, notifyImages, overdueMessage, rejectedMessage, resultUrl, runNotifies, shardViewSchema, stoppedMessage, summaryMessage, summaryViewSchema,
+  versionChangedMessage, webOrigin, type ChangeView, type ReleaseBeforeView, type RunView, type ShardView,
 } from "./notify.ts";
 import { ID, runCaptureJob, taskDeadline, type JobLog } from "./shoot.ts";
 import { blobSink, localSink, type Sink } from "./sink.ts";
@@ -161,6 +162,10 @@ export type ModeContext = Omit<Deps, "warn"> &
 // ロックを外した後も撮影ジョブが本番を撮り続けうる警告。計画 4 章のログ一致のアラートに無いので、check-daily と unlock は 1 で終えて Workflows の失敗として届ける
 const ORPHAN_EVENTS: ReadonlySet<string> = new Set(["orphan_capture_cancel_failed", "orphan_capture_check_failed"]);
 
+// 送り直しの失敗は投稿の外で記録するので、ログの post と投稿の meta.event を食い違わせないよう定数にする
+const SUMMARY = "summary" satisfies PostMeta["event"];
+const BYPASS = "bypass" satisfies PostMeta["event"];
+
 const deployLockViewSchema = z.object({ holder: z.string(), acquiredAt: z.instanceof(Timestamp) });
 // results の可変の欄は contract が決めるので、通知に使う欄だけを読む
 const resultChangeSchema = z.object({
@@ -188,9 +193,11 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
   const loadBundle = async () => parseBundle(await ctx.loadBundle());
 
   // 失敗で終了コードを変えないのは、送り直さない投稿（§5.7。拒否は画面にも出る）で、ロックを外し終えたモードを処理の誤りに見せないため
-  const send = async (post: string, runId: string | undefined, f: () => Promise<void>): Promise<void> => {
-    await f().catch((e: unknown) => log("mattermost_post_failed", { severity: "ERROR", post, runId, error: messageOf(e) }));
+  const send = async (meta: PostMeta, f: (meta: PostMeta) => Promise<void>): Promise<void> => {
+    // Promise.resolve().then で包むのは、文の組み立ての例外も投稿の失敗として記録するため
+    await Promise.resolve(meta).then(f).catch((e: unknown) => log("notify_post_failed", { severity: "ERROR", post: meta.event, runId: meta.runId, error: messageOf(e) }));
   };
+  const linkOf = (runId: string): Pick<PostMeta, "url"> => (ctx.webOrigin === undefined ? {} : { url: resultUrl(ctx.webOrigin, runId) });
   const readRun = async (runId: string): Promise<RunDoc | undefined> => {
     const snap = await db.collection("runs").doc(runId).get();
     return snap.exists ? runDocSchema.parse(snap.data()) : undefined;
@@ -202,7 +209,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
   };
 
   // 付記を読めないことで拒否の投稿そのものを落とさないよう、読み取りの失敗は付記なし（版は「読めない値」）にする
-  const postRejection = async (runId: string, kind: RunKind, reason: RejectReason, triggeredBy: string, run?: RunDoc): Promise<void> => {
+  const postRejection = async (runId: string, kind: RunKind, reason: RejectReason, triggeredBy: string, siteNotify: boolean, run?: RunDoc): Promise<void> => {
     const [only] = run?.shards ?? [];
     const observedVersion =
       reason === "version_mismatch" && only !== undefined
@@ -210,13 +217,13 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
         : undefined;
     const lock = reason === "deploying" ? await db.doc(DEPLOY_LOCK_PATH).get().then((d) => deployLockViewSchema.safeParse(d.data()), () => undefined) : undefined;
     const failedCondition = reason === "no_valid_before" ? (run ?? (await readRun(runId).catch(() => undefined)))?.failedCondition : undefined;
-    const message = rejectedMessage({
+    const message = () => rejectedMessage(notifier.escape, {
       runId, kind, reason,
       ...(failedCondition === undefined ? {} : { failedCondition }),
       ...(observedVersion === undefined ? {} : { observedVersion }),
       ...(lock?.success === true ? { deployLock: { holder: lock.data.holder, acquiredAt: lock.data.acquiredAt.toDate() } } : {}),
     });
-    await send("rejected", runId, () => notifier.postTo(triggeredBy, message));
+    await send({ event: "rejected", runId }, (meta) => notifier.postTo(triggeredBy, message(), meta, siteNotify));
   };
 
   /**
@@ -232,10 +239,10 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
     if (run === null) return false;
     if (state === "failed") log("run_failed", { severity: "ERROR", runId, failReason: run?.failReason });
     if (run?.state === "failed") {
-      const message = stoppedMessage(runId, viewOf(run));
-      await send("stopped", runId, () => (run.kind === "daily" ? notifier.postChannel(message) : notifier.postTo(run.triggeredBy, message)));
+      const message = () => stoppedMessage(notifier.escape, runId, viewOf(run));
+      await send({ event: "stopped", runId }, (meta) => (run.kind === "daily" ? notifier.postChannel(message(), meta) : notifier.postTo(run.triggeredBy, message(), meta, runNotifies(run))));
     } else if (run?.state === "rejected" && run.rejectReason !== undefined) {
-      await postRejection(runId, run.kind, run.rejectReason, run.triggeredBy, run);
+      await postRejection(runId, run.kind, run.rejectReason, run.triggeredBy, runNotifies(run), run);
     }
     return true;
   };
@@ -294,7 +301,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
   /** 集計の投稿。届かなければ例外（呼び出し側が送り直しを決める） */
   const sendSummary = async (runId: string, run: RunDoc): Promise<void> => {
     const audience = audienceOf(run.kind);
-    // 読み取りの誤りに印を付けるのは、送り直しの記録では投稿の失敗と同じ mattermost_post_failed になり、Mattermost を疑わせないため
+    // 読み取りの誤りに印を付けるのは、送り直しの記録では投稿の失敗と同じ notify_post_failed になり、通知先を疑わせないため
     const read = await (async () => {
       const summary = summaryViewSchema.parse((await db.collection("runSummaries").doc(runId).get()).data());
       // 持ち越しと通知の画像は ingest が毎日の見守りにしか作らないので、ほかの種類では読み取りの失敗で完了の投稿を遅らせないよう読まない
@@ -313,12 +320,13 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
     });
     const counted = { run: viewOf(run), shards: read.shards, audience, changes: read.changes };
     const message = summaryMessage({
-      runId, ...counted, summary: read.summary, startedAt: run.startedAt.toDate(), ...(read.completedAt === undefined ? {} : { completedAt: read.completedAt.toDate() }), webOrigin: ctx.webOrigin,
+      escape: notifier.escape, runId, ...counted, summary: read.summary, startedAt: run.startedAt.toDate(), ...(read.completedAt === undefined ? {} : { completedAt: read.completedAt.toDate() }), webOrigin: ctx.webOrigin,
       ...(read.releaseBefore === undefined ? {} : { releaseBefore: read.releaseBefore }),
     });
     if (message === undefined) return;
     if (ctx.webOrigin === undefined) log("web_url_unset", { severity: "WARNING", runId });
-    await (audience === "channel" ? notifier.postChannel(message, await readNotifyImages(notifyImages(counted))) : notifier.postTo(run.triggeredBy, message));
+    const meta: PostMeta = { event: SUMMARY, runId, ...linkOf(runId) };
+    await (audience === "channel" ? notifier.postChannel(message, meta, await readNotifyImages(notifyImages(counted))) : notifier.postTo(run.triggeredBy, message, meta, runNotifies(run)));
   };
 
   try {
@@ -326,11 +334,16 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
       case "prepare": {
         const { req } = args;
         if (ctx.imageDigest === undefined) throw new Error("VG_IMAGE_DIGEST がありません");
-        const result = await prepareRun(deps, req, await loadBundle(), ctx.imageDigest);
+        const bundle = await loadBundle();
+        const result = await prepareRun(deps, req, bundle, ctx.imageDigest);
         log("prepare", { runId: result.runId, outcome: result.outcome, state: result.state, rejectReason: result.rejectReason });
         const rejected = result.outcome === "rejected" || (result.outcome === "created" && result.state === "rejected");
         if (rejected && result.rejectReason === "lock_check_failed") log("lock_check_failed", { severity: "ERROR", runId: req.runId });
-        if (rejected && result.rejectReason !== undefined) await postRejection(req.runId, req.kind, result.rejectReason, req.triggeredBy);
+        if (rejected && result.rejectReason !== undefined) {
+          // 拒否の理由で決めないのは、通知を切ったサイトでも、環境や種類が合わないときは設定に無いサイトと同じ理由になるため
+          const targets = bundle.sites.filter((s) => (req.siteId === undefined ? s.environments[req.env] !== undefined : s.id === req.siteId));
+          await postRejection(req.runId, req.kind, result.rejectReason, req.triggeredBy, anyNotify(targets));
+        }
         // 古い run の投稿に失敗しても 1 にしないのは、Workflows が新しい run を例外の経路で failed にしてしまうため（finished_post_failed は出る）
         for (const owner of result.releasedOwners) {
           const state = finishedBy(owner.outcome);
@@ -349,7 +362,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
         }
         if (run === undefined) throw new Error(`runs/${runId} がありません`);
         if (out.kind === "rejected") {
-          await postRejection(runId, run.kind, out.rejectReason, run.triggeredBy, run);
+          await postRejection(runId, run.kind, out.rejectReason, run.triggeredBy, runNotifies(run), run);
           return 0;
         }
         for (const shard of out.shardFailed) log("shard_failed", { severity: "ERROR", runId, shard });
@@ -370,12 +383,12 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
             ...(versionAtClose === undefined ? {} : { versionAtClose }),
             ...(ctx.webOrigin === undefined ? {} : { webOrigin: ctx.webOrigin }),
           };
-          await send("version_changed", runId, () => notifier.postTo(run.triggeredBy, versionChangedMessage(runId, viewOf(run), sites, at)));
+          await send({ event: "version_changed", runId, ...linkOf(runId) }, (meta) => notifier.postTo(run.triggeredBy, versionChangedMessage(notifier.escape, runId, viewOf(run), sites, at), meta, runNotifies(run)));
         }
         const sent = await sendSummary(runId, run).then(
           () => true,
           (e: unknown) => {
-            log("mattermost_post_failed", { severity: "ERROR", post: "summary", runId, error: messageOf(e) });
+            log("notify_post_failed", { severity: "ERROR", post: SUMMARY, runId, error: messageOf(e) });
             return false;
           },
         );
@@ -425,7 +438,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
     await step(2, async () => {
       let ok = true;
       for (const r of await resendNotifications(deps, sendSummary)) {
-        if (r.result === "failed" || r.result === "gave_up") log("mattermost_post_failed", { severity: "ERROR", post: "summary", runId: r.runId, result: r.result, error: r.error });
+        if (r.result === "failed" || r.result === "gave_up") log("notify_post_failed", { severity: "ERROR", post: SUMMARY, runId: r.runId, result: r.result, error: r.error });
         if (r.result === "error") {
           log("notify_resend_error", { severity: "ERROR", runId: r.runId, error: r.error });
           ok = false;
@@ -440,8 +453,8 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
         () => new Map<string, string>(),
       );
       let ok = true;
-      for (const r of await resendBypassPosts(deps, (_, d) => notifier.postChannel(bypassMessage(names.get(d.siteId) ?? d.siteId, d.sha, d.bypassReason)))) {
-        if (r.result === "failed" || r.result === "gave_up") log("mattermost_post_failed", { severity: "ERROR", post: "bypass", deploymentId: r.deploymentId, result: r.result, error: r.error });
+      for (const r of await resendBypassPosts(deps, async (deploymentId, d) => notifier.postChannel(bypassMessage(notifier.escape, names.get(d.siteId) ?? d.siteId, d.sha, d.bypassReason), { event: BYPASS, deploymentId }))) {
+        if (r.result === "failed" || r.result === "gave_up") log("notify_post_failed", { severity: "ERROR", post: BYPASS, deploymentId: r.deploymentId, result: r.result, error: r.error });
         if (r.result === "error") {
           log("notify_resend_error", { severity: "ERROR", deploymentId: r.deploymentId, error: r.error });
           ok = false;
@@ -451,14 +464,14 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
     });
     await step(3, async () => {
       const sites = await loadBundle().catch(async (e: unknown) => {
-        await send("check_unconfirmed", undefined, () => notifier.postChannel(checkUnconfirmedMessage()));
+        await send({ event: "check_unconfirmed" }, (meta) => notifier.postChannel(checkUnconfirmedMessage(), meta));
         throw e;
       });
       const missing = await missingDailySites(deps, sites.sites);
       if (missing.length > 0) {
         log("daily_overdue", { severity: "ERROR", siteIds: missing });
         const names = missing.map((id) => sites.sites.find((s) => s.id === id)?.name ?? id);
-        await send("overdue", undefined, () => notifier.postChannel(overdueMessage(names)));
+        await send({ event: "overdue" }, (meta) => notifier.postChannel(overdueMessage(notifier.escape, names), meta));
       }
       return true;
     });

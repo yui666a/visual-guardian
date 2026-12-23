@@ -17,7 +17,9 @@
     "./store": "./src/store.ts",
     "./approvals": "./src/approvals.ts",
     "./release": "./src/release.ts",
+    "./notifier": "./src/notifier.ts",
     "./mattermost": "./src/mattermost.ts",
+    "./webhook": "./src/webhook.ts",
     "./deployments": "./src/deployments.ts"
   },
   "dependencies": {

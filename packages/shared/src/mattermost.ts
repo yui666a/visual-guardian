@@ -1,17 +1,14 @@
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
-
-export type Log = (event: string, fields: Readonly<Record<string, unknown>>) => void;
+import type { EnvError, Log, PersonFailure, PostMeta, Transport } from "./notifier.ts";
 
 /** 設定の値でも、誤記でメンションやコードの書式が効かないよう、全角に置き換える */
 export const plainText = (s: string): string => s.replaceAll("@", "＠").replaceAll("`", "｀").replace(/[\r\n]+/g, " ");
 
 const ENV_NAMES = ["VG_MATTERMOST_URL", "VG_MATTERMOST_CHANNEL_ID", "VG_MATTERMOST_TOKEN"] as const;
 export type MattermostEnv = Readonly<{ url: string; channelId: string; token: string }>;
-// 値を持たないのは、トークンをエラーの文とログに出さないため
-export type MattermostEnvError = Readonly<{ kind: "missing_env" | "invalid_env"; names: readonly string[] }>;
 
-export function parseMattermostEnv(env: Readonly<Record<string, string | undefined>>): Result.Result<MattermostEnv, MattermostEnvError> {
+export function parseMattermostEnv(env: Readonly<Record<string, string | undefined>>): Result.Result<MattermostEnv, EnvError> {
   const missing = ENV_NAMES.filter((n) => (env[n] ?? "") === "");
   if (missing.length > 0) return Result.fail({ kind: "missing_env", names: missing });
   const url = z.url({ protocol: /^https$/ }).safeParse(env["VG_MATTERMOST_URL"]);
@@ -20,13 +17,6 @@ export function parseMattermostEnv(env: Readonly<Record<string, string | undefin
   if (!url.success || invalid.length > 0) return Result.fail({ kind: "invalid_env", names: invalid });
   return Result.succeed({ url: url.data.replace(/\/+$/, ""), channelId: env["VG_MATTERMOST_CHANNEL_ID"] ?? "", token: env["VG_MATTERMOST_TOKEN"] ?? "" });
 }
-
-export type Notifier = Readonly<{
-  /** images は添付する PNG。上げられなければテキストだけで投稿する（spec §5.7） */
-  postChannel(message: string, images?: readonly Uint8Array[]): Promise<void>;
-  /** 起動した人（runs.triggeredBy）あて。人でなければ通知チャンネルに送る */
-  postTo(triggeredBy: string, message: string): Promise<void>;
-}>;
 
 export type MattermostDeps = Readonly<{
   log: Log;
@@ -38,23 +28,12 @@ export type MattermostDeps = Readonly<{
 }>;
 
 const REQUEST_TIMEOUT_MS = 30_000;
-// 本文に書けるメールの文字。運用チームが入れる ops: の値に括弧や角括弧があると、退避の投稿の宛先にリンクを書けるため
-const EMAIL_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$/;
 const idSchema = z.object({ id: z.string().min(1) });
 const uploadSchema = z.object({ file_infos: z.array(idSchema) });
 
-/**
- * ops: の接頭辞を外す。@ を含まなければ人ではない（system:scheduler など）。
- * @ を含めば DM を試す（アポストロフィなど、Workspace のメールに使えても本文に書けない文字があるため、本文に書けるかは shown で分ける）
- */
-export function recipientOf(triggeredBy: string): Readonly<{ kind: "none" } | { kind: "person"; email: string; shown: boolean }> {
-  const value = triggeredBy.startsWith("ops:") ? triggeredBy.slice("ops:".length) : triggeredBy;
-  return value.includes("@") ? { kind: "person", email: value, shown: EMAIL_RE.test(value) } : { kind: "none" };
-}
+type DmTarget = Readonly<{ kind: "found"; botId: string; userId: string } | { kind: "unresolved"; reason: "not_found" | "lookup_error" }>;
 
-type DmTarget = Readonly<{ kind: "found"; userId: string } | { kind: "unresolved"; reason: "not_found" | "lookup_error" }>;
-
-export function mattermost(env: MattermostEnv, deps: MattermostDeps): Notifier {
+export function mattermostTransport(env: MattermostEnv, deps: MattermostDeps): Transport {
   const f = deps.fetch ?? fetch;
   let botId: string | undefined;
 
@@ -99,7 +78,7 @@ export function mattermost(env: MattermostEnv, deps: MattermostDeps): Notifier {
     if (!parsed.success || parsed.data.file_infos.length !== images.length) return (imageFailed("files_invalid_response", images.length), []);
     return parsed.data.file_infos.map((i) => i.id);
   };
-  const postChannel = async (message: string, images: readonly Uint8Array[] = []): Promise<void> => {
+  const postChannel = async (message: string, _meta: PostMeta, images: readonly Uint8Array[]): Promise<void> => {
     const fileIds = images.length === 0 ? [] : await upload(images);
     if (fileIds.length > 0) {
       const r = await call("POST", "/posts", { channel_id: env.channelId, message, file_ids: fileIds });
@@ -114,44 +93,26 @@ export function mattermost(env: MattermostEnv, deps: MattermostDeps): Notifier {
     try {
       botId ??= idOf(await call("GET", "/users/me"), 200, "users/me");
       const r = await call("GET", `/users/email/${encodeURIComponent(email)}`);
-      if (r.status === 200) return { kind: "found", userId: idOf(r, 200, "users/email") };
+      if (r.status === 200) return { kind: "found", botId, userId: idOf(r, 200, "users/email") };
       if (r.status !== 403 && r.status !== 404) return { kind: "unresolved", reason: "lookup_error" };
       const userId = (await deps.loadUsers())[email.toLowerCase()];
-      return userId === undefined ? { kind: "unresolved", reason: "not_found" } : { kind: "found", userId };
+      return userId === undefined ? { kind: "unresolved", reason: "not_found" } : { kind: "found", botId, userId };
     } catch {
       return { kind: "unresolved", reason: "lookup_error" };
     }
   };
 
-  return {
-    postChannel,
-    postTo: async (triggeredBy, message) => {
-      const recipient = recipientOf(triggeredBy);
-      if (recipient.kind === "none") return postChannel(message);
-      const { email, shown } = recipient;
-      const target = await findUser(email);
-      let reason: "not_found" | "lookup_error" | "dm_failed" = target.kind === "unresolved" ? target.reason : "dm_failed";
-      if (target.kind === "found" && botId !== undefined) {
-        const sent = await (async () => {
-          const channel = idOf(await call("POST", "/channels/direct", [botId, target.userId]), 201, "channels/direct");
-          await post(channel, message);
-        })().then(() => true, () => false);
-        if (sent) return;
-        reason = "dm_failed";
-      }
-      deps.log("dm_unresolved", { severity: "WARNING", reason, ...(shown ? { to: email } : {}) });
-      await postChannel(`宛先: ${shown ? plainText(email) : "表示できない宛先"}\n${message}`);
-    },
+  const postPerson = async (email: string, message: string): Result.ResultAsync<void, PersonFailure> => {
+    const target = await findUser(email);
+    if (target.kind === "unresolved") return Result.fail(target.reason);
+    try {
+      const channel = idOf(await call("POST", "/channels/direct", [target.botId, target.userId]), 201, "channels/direct");
+      await post(channel, message);
+      return Result.succeed();
+    } catch {
+      return Result.fail("dm_failed");
+    }
   };
-}
 
-/** 環境変数に不備があれば、投稿のたびに例外を投げる notifier を返す（投稿しないモードと、投稿の失敗を記録して続けるモードを止めないため） */
-export function notifierFromEnv(env: Readonly<Record<string, string | undefined>>, deps: MattermostDeps): Notifier {
-  const parsed = parseMattermostEnv(env);
-  if (Result.isSuccess(parsed)) return mattermost(parsed.value, deps);
-  const { kind, names } = parsed.error;
-  const fail = async (): Promise<never> => {
-    throw new Error(`Mattermost の環境変数が${kind === "missing_env" ? "ありません" : "正しくありません"}: ${names.join("、")}`);
-  };
-  return { postChannel: fail, postTo: fail };
+  return { escape: plainText, post: postChannel, postPerson };
 }

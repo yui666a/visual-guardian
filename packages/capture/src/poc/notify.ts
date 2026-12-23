@@ -1,6 +1,7 @@
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import { assertNever } from "@vg/shared/assert-never";
+import { sendWebhook } from "@vg/shared/webhook";
 import { OUTCOME_LABEL, VIEWPORT_LABEL, formatJst } from "./report.ts";
 import { PAGE_OUTCOMES, type RunResult } from "./result.ts";
 import { displayUrl, sitemapFailureText } from "../urls.ts";
@@ -76,20 +77,8 @@ export async function notify(text: string, { webhook, channel }: NotifyEnv, fetc
     console.log(text);
     return true;
   }
-  try {
-    const res = await fetcher(webhook, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(channel ? { text, channel } : { text }),
-      signal: AbortSignal.timeout(30_000),
-    });
-    if (res.ok) return true;
-    console.log(`${text}\n（Mattermost への投稿に失敗しました: HTTP ${res.status}）`);
-  } catch (err) {
-    // 例外の文には webhook の URL（投稿の認証情報）が入ることがあるので、種類と原因のコード（ENOTFOUND など）だけを出す
-    const cause = err instanceof Error ? err.cause : undefined;
-    const code = typeof cause === "object" && cause !== null && "code" in cause ? cause.code : undefined;
-    console.log(`${text}\n（Mattermost への投稿に失敗しました: ${err instanceof Error ? err.name : "error"}${typeof code === "string" ? ` ${code}` : ""}）`);
-  }
+  const sent = await sendWebhook(webhook, channel ? { text, channel } : { text }, { fetch: fetcher });
+  if (Result.isSuccess(sent)) return true;
+  console.log(`${text}\n（Mattermost への投稿に失敗しました: ${sent.error}）`);
   return false;
 }

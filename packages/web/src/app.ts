@@ -12,7 +12,7 @@ import { gcsBlobStores } from "@vg/shared/blob-gcs";
 import { idSchema, VIEWPORTS } from "@vg/shared/config";
 import { normalizeSha } from "@vg/shared/deployments";
 import { deployedSinceBefore } from "@vg/shared/release";
-import { notifierFromEnv } from "@vg/shared/mattermost";
+import { notifierFromEnv } from "@vg/shared/notifier";
 import { baselineObjectPath, deploymentId, type ApprovalScope } from "@vg/shared/models";
 import { BEFORE_RUN_ID_PATTERN, GCP_REGION, isEndedState, RUN_WORKFLOW, workflowsApi } from "@vg/shared/store";
 import { ExecutionsClient } from "@google-cloud/workflows";
@@ -555,7 +555,7 @@ export function createApp(deps: AppDeps): Hono<Env> {
     const sites = await data.sites();
     if (sites === undefined) return { kind: "unknown", name: siteId } as const;
     const site = sites.find((s) => s.id === siteId);
-    return site?.kind === "app" ? ({ kind: "app", name: site.name, releaseCheck: releaseCheckable(site) } as const) : ({ kind: "not_found" } as const);
+    return site?.kind === "app" ? ({ kind: "app", name: site.name, notify: site.notify, releaseCheck: releaseCheckable(site) } as const) : ({ kind: "not_found" } as const);
   };
 
   app.get("/sites/:siteId/release", async (c) => {
@@ -588,7 +588,7 @@ export function createApp(deps: AppDeps): Hono<Env> {
     const body = await c.req.parseBody().catch(() => undefined);
     const done = body === undefined
       ? "malformed"
-      : await deps.release.record(c.get("user"), siteId, site.name, body).catch((e: unknown) => {
+      : await deps.release.record(c.get("user"), siteId, { name: site.name, notify: site.notify }, body).catch((e: unknown) => {
           deps.warn("deployment_failed", { severity: "ERROR", siteId, message: messageOf(e) });
           return "unknown" as const;
         });
