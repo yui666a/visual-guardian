@@ -61,6 +61,7 @@ body:has(.review) main { max-width: none; padding: 0; }
 .stage img { display: block; max-width: 100%; height: auto; }
 .stage figcaption, .slider-head { position: sticky; top: 0; background: #fff; }
 .stage figcaption, .slider-ends { padding: 0 0.5rem; }
+.stage > p { margin: 0.5rem 1rem; }
 .f-slider { display: none; max-width: 100%; }
 .slider-head { z-index: 1; width: 0; min-width: 100%; }
 .slider-head input { display: block; width: 100%; margin: 0; }
@@ -104,6 +105,7 @@ body:has(.review) main { max-width: none; padding: 0; }
   .review > [data-notice] { grid-row: 2; grid-column: 1 / -1; }
   .stage { grid-row: 3; grid-column: 1; min-height: 0; overflow: auto; margin: 0; padding: 0 0.5rem; }
   .stage figcaption, .slider-ends { padding: 0; }
+  .stage > p { margin: 0.5rem; }
   .side { grid-row: 3; grid-column: 2; min-height: 0; overflow: auto; box-sizing: border-box; width: 22rem; margin: 0; padding: 0 1rem 1rem; border-top: 0; border-left: 1px solid #d0d7de; }
   .side:not([open]) { width: 3rem; padding: 0; }
   .side:not([open]) > summary { writing-mode: vertical-rl; width: 3rem; padding: 0.75rem 0; }

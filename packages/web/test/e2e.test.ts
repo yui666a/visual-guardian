@@ -988,12 +988,13 @@ emulatorTest("切り替えをマウスで選ぶとフォーカスが画像の領
     await page.goto(lUrl(base, L.short));
     assert.equal(await focused(page), "BODY");
     assert.equal(await page.evaluate(() => sessionStorage.getItem("vg-focus")), null);
-    // 狭い画面の配置では、移った先でフォーカスを置いてもページを画像の位置へ動かさない
-    const phone = await sized(browser, 390, 844);
+    // 狭い画面の配置では、移った先でフォーカスを置いてもページを画像の位置へ動かさない（画像の領域が最初の画面の外にある低い画面で確かめる）
+    const phone = await sized(browser, 390, 400);
     await phone.goto(lUrl(base, L.short));
     await phone.keyboard.press("ArrowRight");
     await phone.waitForURL(lUrl(base, L.attention));
     await phone.waitForFunction(() => document.activeElement?.className === "stage");
+    assert.ok((await rect(phone, ".stage")).top >= 400, "画像の領域は最初の画面の外");
     assert.equal(await phone.evaluate(() => scrollY), 0);
   });
 });

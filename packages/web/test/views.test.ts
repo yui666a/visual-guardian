@@ -775,7 +775,7 @@ describe("比較の画面の帯・横の欄と前後の移動", () => {
     assert.doesNotMatch(bar(await compare(id, rows, { summary })), /期限切れ|bar-decide/, "見た目の判断が要らない結果");
   });
 
-  test("横の欄に閉じた記憶を当ててよい印は、帯のボタンだけで判断でき、基準の画像についての文も「前」の期限切れの文も無い結果にだけ付ける", async () => {
+  test("横の欄に閉じた記憶を当ててよい印は、帯のボタンだけで判断でき、基準の画像についての文も「前」の期限切れの文も種類を読めない判断も無い結果にだけ付ける", async () => {
     const id = rid("corp", "c000000000000006");
     const only = { ...summary, needsDecision: { visual: [id], health: [], unconfirmed: [] } };
     const restore = (out: string) => /<details class="side" open data-restore>/.test(out);
