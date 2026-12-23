@@ -111,7 +111,8 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 起動し直したら、フォルダの `capture/`・`artifacts/`・`baselines/` も消す（`config/` と `secrets/` は残してよい）。残すと、前の回の基準画像や config.json とぶつかって、承認や準備が失敗する。
 通知は手元用に切り替わらない。`VG_MATTERMOST_*` か `VG_NOTIFY_WEBHOOK_URL` を設定したシェルで動かすと、手元の実行も本物の通知先に投稿しうる。
 `VG_LOCAL_DIR` か `FIRESTORE_EMULATOR_HOST` があるのに `VG_PLATFORM` が無いか `gcp` のときは、本番につながないよう、上の入口は起動せずに失敗する。
-`vg rediff` はこれらの変数を見ず、常に `--project` の GCP を読むので、エミュレーターのシェルでは使わない。
+`vg rediff` にはこの検査が無く、エミュレーターのシェルでは、Firestore だけがエミュレーターにつながり、画像は `--project` の本物の Cloud Storage から読む。
+「run が見つからない」などの結果が本番の状態に見えるので、エミュレーターのシェルでは使わない。
 
 フォルダの中は、Cloud Storage のバケットと同じ配置を用途ごとに分けたものになる。
 
@@ -133,7 +134,7 @@ echo g1 > data/local/config/sites/active
 ```
 
 Cloud Run と Workflows の代わりはまだ無い。
-途中で落ちた run のロックは、`unlock` でも外せない（持ち主が動いているかを Workflows に聞くため）。エミュレーターを起動し直し、上のフォルダを消す。
+途中で落ちた run のロックは、`unlock` でも外せない（持ち主が動いているかを Workflows に聞くため）。エミュレーターを起動し直し、`capture/`・`artifacts/`・`baselines/` を消す。
 モードを順に呼ぶことと、Workflows が Firestore に書く欄（`jobExecutions`・`ingestShards`・`ingestExecution`）を書くことは、呼ぶ側で行う。
 準備から承認と画像の表示までを通す例は `packages/web/test/local.test.ts` にある。
 画面のログインは手元でも IAP の JWT を求めるので、ブラウザで開くことはできない。
