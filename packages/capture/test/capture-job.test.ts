@@ -613,3 +613,29 @@ test("更新前後チェックは、versionUrl・versionHeader のある環境�
   assert.equal(manifest.stgVersionBefore, undefined);
   assert.equal(versionReads.length, 0);
 });
+
+test("固定の IP から出すサイトは、baseUrl につながるのを待ってから最初の要求を送り、つながらなくても記録して撮影に進む", async () => {
+  const order: string[] = [];
+  const { result, events } = await run(
+    { site: { kind: "wordpress", pages: { sitemap: "/sitemap.xml" } } },
+    {
+      egressWait: async (url) => { order.push(`wait ${url}`); return false; },
+      fetcher: async (url, init) => { order.push(`fetch ${url}`); return fetch(url, init); },
+    },
+  );
+  assert.deepEqual(result, Result.succeed("ok"));
+  assert.deepEqual(order.slice(0, 2), [`wait ${fx.baseUrl}`, `fetch ${fx.baseUrl}sitemap.xml`]);
+  assert.deepEqual(events.filter((e) => e.event === "egress_wait_timeout").map((e) => e.fields), [{ severity: "WARNING", target: "site" }]);
+});
+
+test("固定の IP から出すサイトは、Basic 認証の情報を読む前に待つ", async () => {
+  const order: string[] = [];
+  await run(
+    { env: { basicAuthSecret: "vg-t-prod-basic" } },
+    {
+      egressWait: async () => { order.push("wait"); return true; },
+      secrets: { read: async (name) => { order.push("secret"); return Result.fail({ kind: "unreadable", name }); } },
+    },
+  );
+  assert.deepEqual(order, ["wait", "secret"]);
+});

@@ -177,3 +177,15 @@ variable "web_domain" {
     error_message = "web_domain はスキームを付けない英小文字のホスト名（64 文字まで）にしてください。"
   }
 }
+
+variable "static_egress_sites" {
+  description = "撮影ジョブの外への通信を Cloud NAT の固定の IP から出すサイトの id（docs/runbook.md 4 章「撮影ジョブの出口の IP を固定する」）。空なら何も作らない"
+  type        = set(string)
+  nullable    = false
+  default     = []
+  validation {
+    # 無い id を無視しないのは、書き間違えたサイトが共用の IP から出続けることに気づけないため
+    condition     = length(setsubtract(var.static_egress_sites, local.site_ids)) == 0
+    error_message = "static_egress_sites には config/sites にあるサイトの id だけを書いてください。"
+  }
+}

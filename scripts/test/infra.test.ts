@@ -455,3 +455,70 @@ test("Terraform・tfvars の例・push-image.sh が案内する runbook の節�
   assert.ok(names.includes("vg-web に独自ドメインを付ける"));
   for (const name of names) assert.ok(headings.has(name), name);
 });
+
+test("static_egress_sites は既定が空で、サイト設定に無い id を拒み、空なら出口のリソースを 1 つも作らない", () => {
+  const variable = block(tf("variables.tf"), 'variable "static_egress_sites"');
+  assert.match(variable, /^\s*type\s*=\s*set\(string\)$/m);
+  assert.match(variable, /^\s*default\s*=\s*\[\]$/m);
+  assert.match(variable, /^\s*nullable\s*=\s*false$/m);
+  assert.match(variable, /^\s*condition\s*=\s*length\(setsubtract\(var\.static_egress_sites, local\.site_ids\)\) == 0$/m);
+  const egress = tf("egress.tf");
+  assert.match(egress, /^\s*egress_count\s*=\s*length\(var\.static_egress_sites\) == 0 \? 0 : 1$/m);
+  const headers = [...egress.matchAll(/^resource "[^"]+" "[^"]+"/gm)].map((m) => m[0]);
+  assert.equal(headers.length, 6);
+  for (const h of headers) assert.match(block(egress, h), /^\s*count\s*=\s*local\.egress_count$/m, h);
+  assert.equal([...allTf().matchAll(/"compute\.googleapis\.com"/g)].length, 1, "Compute Engine の API は、使う環境でだけ有効にする");
+});
+
+test("固定の IP から出るのは static_egress_sites に書いたサイトの撮影ジョブだけで、全ての通信を VPC に通し、NAT ができてから切り替える", () => {
+  const run = tf("run.tf");
+  assert.match(run, /^\s*"vg-ops" = \{.*\begress = false \}$/m);
+  assert.match(run, /^\s*"vg-ingest" = \{.*\begress = false \}$/m);
+  assert.match(run, /"vg-cap-\$\{s\}" => \{.*\begress = contains\(var\.static_egress_sites, s\) \}/);
+  const jobs = block(run, 'resource "google_cloud_run_v2_job" "jobs"');
+  assert.match(
+    jobs,
+    /dynamic "vpc_access" \{\s*for_each = each\.value\.egress \? \[1\] : \[\]\s*content \{\s*egress = "ALL_TRAFFIC"\s*network_interfaces \{\s*network\s*=\s*google_compute_network\.egress\[0\]\.id\s*subnetwork\s*=\s*google_compute_subnetwork\.egress\[0\]\.id\s*\}/,
+  );
+  assert.match(jobs, /for_each = each\.value\.egress \? \[1\] : \[\]\s*content \{\s*name\s*=\s*"VG_STATIC_EGRESS"\s*value\s*=\s*"1"/);
+  assert.match(jobs, /^\s*depends_on\s*=\s*\[[^\]]*\bgoogle_compute_router_nat\.egress\b[^\]]*\]$/m);
+  assert.equal([...allTf().matchAll(/vpc_access/g)].length, 1);
+});
+
+test("出口の VPC には、撮影ジョブが届く内部の宛先も、受信を許す規則も置かない", () => {
+  const all = allTf();
+  assert.deepEqual([...all.matchAll(/resource "(google_compute_[^"]+)"/g)].map((m) => m[1]).sort(), [
+    "google_compute_address", "google_compute_network", "google_compute_router", "google_compute_router_nat", "google_compute_subnetwork",
+  ]);
+  assert.doesNotMatch(all, /google_vpc_access_connector|google_service_networking_connection/);
+  assert.match(block(tf("egress.tf"), 'resource "google_compute_network" "egress"'), /^\s*auto_create_subnetworks\s*=\s*false$/m);
+});
+
+test("出口のサブネットは RFC 1918 の /26 以上で、Google の API への通信を NAT に通さない", () => {
+  const subnet = block(tf("egress.tf"), 'resource "google_compute_subnetwork" "egress"');
+  assert.match(subnet, /^\s*private_ip_google_access\s*=\s*true$/m);
+  const cidr = /^\s*ip_cidr_range\s*=\s*"(\d+)\.(\d+)\.\d+\.\d+\/(\d+)"$/m.exec(subnet);
+  assert.ok(cidr);
+  const [a, b, prefix] = cidr.slice(1).map(Number) as [number, number, number];
+  assert.ok(a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168));
+  assert.ok(prefix <= 26);
+});
+
+test("NAT は出口のサブネットだけを、手で割り当てた 1 つの IP から出し、IP は plan で削除を止め、output に出す", () => {
+  const egress = tf("egress.tf");
+  const nat = block(egress, 'resource "google_compute_router_nat" "egress"');
+  assert.match(nat, /nat_ip_allocate_option\s*=\s*"MANUAL_ONLY"/);
+  assert.match(nat, /nat_ips\s*=\s*\[google_compute_address\.egress\[0\]\.self_link\]/);
+  assert.match(nat, /source_subnetwork_ip_ranges_to_nat\s*=\s*"LIST_OF_SUBNETWORKS"/);
+  assert.deepEqual([...nat.matchAll(/subnetwork \{\s*name\s*=\s*(\S+)/g)].map((m) => m[1]), ["google_compute_subnetwork.egress[0].id"]);
+  assert.match(nat, /filter\s*=\s*"ERRORS_ONLY"/);
+  assert.match(block(egress, 'resource "google_compute_address" "egress"'), /prevent_destroy\s*=\s*true/);
+  assert.match(block(egress, 'output "static_egress_ip"'), /value\s*=\s*one\(google_compute_address\.egress\[\*\]\.address\)/);
+});
+
+test("出口のリソースと既定の SA の editor の削除は、Compute Engine の API の有効化の後にする", () => {
+  for (const name of ["google_compute_network", "google_compute_address"]) {
+    assert.match(block(tf("egress.tf"), `resource "${name}" "egress"`), /^\s*depends_on\s*=\s*\[google_project_service\.compute\]$/m, name);
+  }
+  assert.match(block(tf("iam.tf"), 'resource "google_project_iam_member_remove" "compute_default_editor"'), /^\s*depends_on\s*=\s*\[[^\]]*\bgoogle_project_service\.compute\b[^\]]*\]$/m);
+});

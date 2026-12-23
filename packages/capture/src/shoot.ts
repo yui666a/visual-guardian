@@ -666,6 +666,8 @@ export type CaptureJobArgs = Readonly<{
   listsMaxBytes?: number;
   /** リリース前チェックの「後」の版の待ち合わせ。テストで短くする */
   versionWait?: Partial<VersionWait>;
+  /** サイトへの最初の要求の前に、baseUrl につながるのを待つ口。つながらなければ false。固定の IP から出すサイトだけが渡す */
+  egressWait?: (url: string) => Promise<boolean>;
 }>;
 
 /** 撮らずに終える理由。manifest を書かないので、そのシャードは「撮影ジョブの失敗」になる。 */
@@ -843,6 +845,7 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
   const { environments, ...rest } = input.site;
   const env = environments[input.env]!;
   const site: ShootSite = { ...rest, baseUrl: env.baseUrl, apiOrigins: env.apiOrigins, expectedErrors: env.expectedErrors };
+  if (a.egressWait && !(await a.egressWait(site.baseUrl))) a.log("egress_wait_timeout", { severity: "WARNING", target: "site" });
   // 読めなければ撮らずに撮影ジョブの失敗にする。全ページが 401 で写った結果を作らず、失敗のアラートで気づくため（spec §6）
   let credentials: Credentials | undefined;
   if (env.basicAuthSecret !== undefined) {

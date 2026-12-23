@@ -1,0 +1,79 @@
+# 撮影ジョブの出口の IP の固定（spec 7 章、docs/runbook.md 4 章「撮影ジョブの出口の IP を固定する」）。static_egress_sites が空なら何も作らない。
+# この VPC にほかのリソース・受信を許すファイアウォールの規則・ピアリングを足さないのは、撮影ジョブの Node の要求には
+# ブラウザの Local Network Access が効かず、届く内部の宛先がそのまま攻撃の対象になるため（spec 5.3）
+locals {
+  egress_count = length(var.static_egress_sites) == 0 ? 0 : 1
+}
+
+resource "google_project_service" "compute" {
+  count              = local.egress_count
+  project            = var.project_id
+  service            = "compute.googleapis.com"
+  disable_on_destroy = false
+  depends_on         = [google_project.vg]
+}
+
+resource "google_compute_network" "egress" {
+  count                   = local.egress_count
+  name                    = "vg-egress"
+  auto_create_subnetworks = false
+  depends_on              = [google_project_service.compute]
+}
+
+resource "google_compute_subnetwork" "egress" {
+  count   = local.egress_count
+  name    = "vg-egress"
+  region  = local.region
+  network = google_compute_network.egress[0].id
+  # /27 以下にできないのは、Direct VPC egress の最小が /26 のため（https://docs.cloud.google.com/run/docs/configuring/vpc-direct-vpc ）。
+  # クラス E（240.0.0.0/4）にしないのは、Local Network Access がこの範囲を公開のアドレスと見なすため
+  ip_cidr_range            = "10.0.0.0/26"
+  private_ip_google_access = true
+}
+
+resource "google_compute_address" "egress" {
+  count      = local.egress_count
+  name       = "vg-egress"
+  region     = local.region
+  depends_on = [google_project_service.compute]
+
+  lifecycle {
+    # 変数の書き忘れで解放すると同じ IP は戻らず、撮るサイトの側の許可が、次に割り当てられた他人に効くため
+    prevent_destroy = true
+  }
+}
+
+resource "google_compute_router" "egress" {
+  count   = local.egress_count
+  name    = "vg-egress"
+  region  = local.region
+  network = google_compute_network.egress[0].id
+}
+
+resource "google_compute_router_nat" "egress" {
+  count                              = local.egress_count
+  name                               = "vg-egress"
+  router                             = google_compute_router.egress[0].name
+  region                             = local.region
+  nat_ip_allocate_option             = "MANUAL_ONLY"
+  nat_ips                            = [google_compute_address.egress[0].self_link]
+  source_subnetwork_ip_ranges_to_nat = "LIST_OF_SUBNETWORKS"
+  # 既定の 64 にしないのは、撮影ジョブが同じサイトへ短い間隔で開き直す接続が、閉じた後もしばらくポートをふさぐため。
+  # 1 つの IP の 64,512 ポートで 63 インスタンスまで割り当てられ、/26 のアドレスを使い切っても足りる
+  min_ports_per_vm = 1024
+
+  subnetwork {
+    name                    = google_compute_subnetwork.egress[0].id
+    source_ip_ranges_to_nat = ["ALL_IP_RANGES"]
+  }
+
+  log_config {
+    enable = true
+    filter = "ERRORS_ONLY"
+  }
+}
+
+output "static_egress_ip" {
+  description = "撮影ジョブの出口の固定の IP。static_egress_sites が空なら null"
+  value       = one(google_compute_address.egress[*].address)
+}
