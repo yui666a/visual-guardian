@@ -1471,6 +1471,53 @@ export async function readBefore(db: Firestore, run: RunDoc, siteId: string): Pr
   });
 }
 
+// ---- Workflows を通らない実行役が使う読み書き（infra/workflows/vg-run.yaml が直接行うものと同じ条件） ----
+
+/** prepare の結果。無ければ undefined */
+export async function readPrepareOutcome(db: Firestore, execId: string): Promise<PrepareOutcomeDoc | undefined> {
+  return parseDoc(prepareOutcomeDocSchema, await db.collection("prepareOutcomes").doc(execId).get());
+}
+
+const ownsLock = (lock: DocumentSnapshot, runId: string, execId: string): boolean => lock.get("runId") === runId && lock.get("workflowExecution") === execId;
+
+/** 自分のロックがあるシャード（run_capture の selectShards）。shards の status から推し量らないのは、prepare が取ったロックが撮ってよい根拠そのものだから */
+export async function ownedShards(db: Firestore, runId: string, execId: string, shards: readonly string[]): Promise<readonly string[]> {
+  const owned = await Promise.all(shards.map(async (shard) => ownsLock(await lockRefById(db, shard).get(), runId, execId)));
+  return shards.filter((_, i) => owned[i]);
+}
+
+export type LockLost = Readonly<{ kind: "lock_lost" }>;
+
+/**
+ * 撮影の実行名を、ロックと run に書く（record_execution）。文書の全体を検証しないのは、YAML と同じく、判定に使わない欄の崩れで撮影を止めないため。
+ * fenceHolds を使わないのは、取り込みの実行名が記録済みであることも求めるため
+ */
+export async function recordJobExecution(
+  db: Firestore, at: Readonly<{ runId: string; execId: string; shard: string; siteId: string; execution: string }>,
+): Result.ResultAsync<void, LockLost> {
+  const lock = lockRefById(db, at.shard);
+  const run = runRef(db, at.runId);
+  return db.runTransaction(async (tx): Result.ResultAsync<void, LockLost> => {
+    const [lockSnap, runSnap] = [await tx.get(lock), await tx.get(run)];
+    if (!ownsLock(lockSnap, at.runId, at.execId) || runSnap.get("state") !== "active") return Result.fail({ kind: "lock_lost" });
+    tx.update(lock, { jobExecution: at.execution });
+    tx.update(run, new FieldPath("jobExecutions", at.siteId), at.execution);
+    return Result.succeed(undefined);
+  });
+}
+
+// 次の 2 つがロックを確かめないのは YAML と同じ。どちらも、文書が無ければ update() が例外にする
+
+/** 取り込むシャードの順序つきの一覧（writeIngestShards・noShards） */
+export const setIngestShards = async (db: Firestore, runId: string, shards: readonly string[]): Promise<void> => {
+  await runRef(db, runId).update({ ingestShards: [...shards] });
+};
+
+/** 取り込みの実行名（recordIngest） */
+export const recordIngestExecution = async (db: Firestore, runId: string, execution: string): Promise<void> => {
+  await runRef(db, runId).update({ ingestExecution: execution });
+};
+
 // ---- 本物のアダプタ ----
 
 export type GcpLocation = Readonly<{ project: string; location: string }>;
