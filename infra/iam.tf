@@ -233,22 +233,6 @@ resource "google_storage_managed_folder_iam_policy" "cap_out" {
   policy_data    = data.google_iam_policy.cap_out[each.key].policy_data
 }
 
-# 前の _member を destroy させないのは、作る _policy と依存が無く、削除が後に走るとポリシーから同じ付与を外して書き戻し、次の apply まで撮影できなくなるため。
-# state を持つ全ての環境で apply が通るまで、この 2 つを消さない（先に消すと、まだ apply していない環境で destroy が計画される）
-removed {
-  from = google_storage_managed_folder_iam_member.cap_in_viewer
-  lifecycle {
-    destroy = false
-  }
-}
-
-removed {
-  from = google_storage_managed_folder_iam_member.cap_out
-  lifecycle {
-    destroy = false
-  }
-}
-
 # --- Job と service の付与 ---
 
 # ほかの主体に付けないのは、上書き付きの起動で環境変数を差し込めば Secret を読めるため（起動の経路を Workflows の vg-run だけにする）

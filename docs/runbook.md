@@ -560,9 +560,11 @@ users:
 
 複製で upstream の取り込み（merge）を revert で戻したときは、6 章「運用する組織の複製」の取り込みの注意（upstream で直った後の取り込みのブランチで、merge の前にその revert を revert する）に従います。
 
-P3・P4 の Terraform は戻さない: どの行から戻すときも、P3 の Terraform（`infra/audit.tf`、IAP の付与、capture の managed folder の付与と `removed`）と P4 の Terraform（`infra/monitoring.tf`、`infra/budget.tf`、`vg-check-daily` の `paused` を `check_daily_paused` に従わせる行）は revert で戻さず、直す側で進めます。P3 の分を戻すと、ロックした `vg-audit` の削除で apply が止まり続け、managed folder の付与が次の apply まで消え、IAP のポリシーが消えて画面に誰も入れなくなるためです。P4 の分を戻すと、`vg-check-daily` が止まり、途絶のポリシーも消えて、完了確認が止まったことをどのアラートも知らせなくなるためです。`infra/run.tf` の、投稿の失敗のアラート（`google_monitoring_alert_policy.log_match`）への依存も残します。アラートは新旧どちらの event 名（`notify_post_failed`・`mattermost_post_failed`）も受けるので、コードだけを戻せば投稿の失敗は届き続けます。まとめて戻すと、アラートの作り直しのあいだ、どちらも届きません。webhook に送る環境で、`VG_NOTIFY_KIND` を読まない版までコードを戻すときは、先に 3 章「Mattermost に戻す」を済ませます（古いコードは webhook に送れず、投稿が全て失敗するため）。Mattermost が無い環境では、戻さずに直した版を入れます。画面や vg-ops の不具合で戻すときは、そのコードだけを戻します。upstream の取り込みの merge に P3・P4 の Terraform が含まれるときは、merge を丸ごと revert せず、不具合のあるコードだけを戻すコミットを作ります。
+P3・P4 の Terraform は戻さない: どの行から戻すときも、P3 の Terraform（`infra/audit.tf`、IAP の付与、capture の managed folder の付与）と P4 の Terraform（`infra/monitoring.tf`、`infra/budget.tf`、`vg-check-daily` の `paused` を `check_daily_paused` に従わせる行）は revert で戻さず、直す側で進めます。P3 の分を戻すと、ロックした `vg-audit` の削除で apply が止まり続け、managed folder の付与が次の apply まで消え、IAP のポリシーが消えて画面に誰も入れなくなるためです。P4 の分を戻すと、`vg-check-daily` が止まり、途絶のポリシーも消えて、完了確認が止まったことをどのアラートも知らせなくなるためです。`infra/run.tf` の、投稿の失敗のアラート（`google_monitoring_alert_policy.log_match`）への依存も残します。アラートは新旧どちらの event 名（`notify_post_failed`・`mattermost_post_failed`）も受けるので、コードだけを戻せば投稿の失敗は届き続けます。まとめて戻すと、アラートの作り直しのあいだ、どちらも届きません。webhook に送る環境で、`VG_NOTIFY_KIND` を読まない版までコードを戻すときは、先に 3 章「Mattermost に戻す」を済ませます（古いコードは webhook に送れず、投稿が全て失敗するため）。Mattermost が無い環境では、戻さずに直した版を入れます。画面や vg-ops の不具合で戻すときは、そのコードだけを戻します。upstream の取り込みの merge に P3・P4 の Terraform が含まれるときは、merge を丸ごと revert せず、不具合のあるコードだけを戻すコミットを作ります。
 
 ### P3（IAP と監査ログ）を動いている環境に入れる
+
+この節は P3 より前に構築した環境のための手順で、今の main は P1・P2 だけを apply した環境に入れられません（今の main には、P1・P2 が作った capture の managed folder の付与 `google_storage_managed_folder_iam_member` を管理から外す記述が無いので、plan がその付与の削除になり、次の apply まで撮影できなくなるため）。そうした環境が出てきたら、P3 の Terraform を入れた版（#542 より前）で先に apply します。
 
 P1・P2 を apply 済みの環境に、P3 の Terraform（IAP の付与、監査ログのバケット `vg-audit` と sink、借用の記録）を入れるときは、次の順に行います。Terraform は、監査ログの sink を作ってから `vg-web` と Job を新しい版にするので、承認・デプロイ記録の行を出すコードと同じデプロイに入ってもかまいません（`vg-audit` の作成が拒まれたときは、新しい版にする前に apply が止まります）。ただし sink がログを送り始めるまで数分かかる（https://docs.cloud.google.com/logging/docs/export/configure_export_v2 ）ので、P3 のデプロイの後の最初の承認とデプロイ記録の行が `vg-audit` に出ることを「監査ログを見る」で確かめます。出なければ、その行は出し直されない（`auditPending` が外れている）ので、`_Default` から読み出して保存し、issue にします。IAP の JWT を検証する画面（`VG_IAP_AUDIENCE` を読む版）は、この Terraform と同じかそれより後にマージします（先に main に入ると、`VG_IAP_AUDIENCE` が無いので vg-web が起動しないため）。
 
@@ -585,7 +587,7 @@ P1・P2 を apply 済みの環境に、P3 の Terraform（IAP の付与、監査
 
    知らない付与があれば、外す前に組織管理者に知らせ、Admin Activity 監査ログ（上の「実行する」の 3）で誰が足したかを確かめます。
 4. `scripts/deploy.sh` を実行します。`terraform plan` には、次のものが出ます。
-   - capture の managed folder の前の付与（`google_storage_managed_folder_iam_member`）を、消さずに Terraform の管理から外す表示と、同じ付与を決める `google_storage_managed_folder_iam_policy` の作成
+   - capture の managed folder の付与を決める `google_storage_managed_folder_iam_policy` の作成
    - `vg-audit` の作成（ロックするので、作った後は消せません）、sink、`_AllLogs` のビューの付与、`iam.googleapis.com` の監査の設定
    - `vg-web` の IAP の付与（`google_iap_web_cloud_run_service_iam_policy`）の作成
    - `vg-web` の `VG_IAP_AUDIENCE` と、`vg-ops` の Job の `VG_WEB_URL` の追加

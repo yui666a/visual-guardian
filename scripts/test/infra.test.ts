@@ -155,16 +155,6 @@ test("Compute Engine の既定の SA に自動で付く editor を、API の有�
   assert.equal([...allTf().matchAll(/"roles\/editor"/g)].length, 1);
 });
 
-test("capture の managed folder の前の _member は、destroy せずに state から外すだけにする", () => {
-  const iam = tf("iam.tf");
-  for (const name of ["cap_in_viewer", "cap_out"]) {
-    assert.match(
-      iam,
-      new RegExp(`removed \\{\\s*from = google_storage_managed_folder_iam_member\\.${name}\\s*lifecycle \\{\\s*destroy = false\\s*\\}\\s*\\}`),
-    );
-  }
-});
-
 test("監査ログのバケットは 400 日の保持でロックし、sink の宛先にする", () => {
   const audit = tf("audit.tf");
   const bucket = block(audit, 'resource "google_logging_project_bucket_config" "audit"');
