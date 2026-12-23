@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
-import { createServer } from "node:http";
 import { join } from "node:path";
 import { describe, test } from "node:test";
+import { Storage } from "@google-cloud/storage";
 import { Result } from "@praha/byethrow";
 import { bucketName, GCP_REGION, gcpPlatform, loadPlatformConfig, localPlatform, RUN_WORKFLOW, storageOptions, workflowStarter } from "../src/platform.ts";
+import { FakeBucket } from "./gcs-fake.ts";
 
 const root = join(import.meta.dirname, "../../..");
 const read = (path: string) => readFileSync(join(root, path), "utf8");
@@ -101,30 +102,27 @@ describe("GCP の口", () => {
       assert.equal((await gcpPlatform({ project: "from-arg" })).project, "from-arg");
     }));
 
-  test("blobs は、用途ごとに <プロジェクト ID>-<用途> のバケットへ要求を送る", async (t) => {
-    const paths: string[] = [];
-    const server = createServer((req, res) => {
-      paths.push(new URL(req.url ?? "", "http://x").pathname);
-      res.writeHead(404, { "content-type": "application/json" }).end("{}");
+  test("blobs は、用途ごとに <プロジェクト ID>-<用途> のバケットを使い、bounded のときだけ要求の待ちに上限を付ける", async (t) => {
+    // 要求を送って確かめないのは、エミュレーターの指定があってもライブラリが認証の情報を読みに行くため
+    const opened: { bucket: string; timeout: unknown }[] = [];
+    t.mock.method(Storage.prototype, "bucket", function (this: Storage, name: string) {
+      opened.push({ bucket: name, timeout: Reflect.get(this.storageTransport, "timeout") });
+      const b = new FakeBucket();
+      b.put("who", name);
+      return b;
     });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    t.after(() => server.close());
-    const address = server.address();
-    assert.ok(address !== null && typeof address === "object");
-    await withEnv({ STORAGE_EMULATOR_HOST: `http://127.0.0.1:${address.port}` }, async () => {
-      const platform = await gcpPlatform({ project: "demo" });
-      for (const stores of [platform.blobs(), platform.blobs({ bounded: true })]) {
-        paths.length = 0;
-        for (const p of ["capture", "artifacts", "baselines", "config"] as const) assert.deepEqual(await stores[p].read("x", 1), { kind: "not_found" });
-        assert.deepEqual(paths.map((p) => /\/b\/([^/]+)\/o\/x$/.exec(p)?.[1]), ["demo-capture", "demo-artifacts", "demo-baselines", "demo-config"]);
-      }
-    });
+    const platform = await gcpPlatform({ project: "demo" });
+    for (const [options, timeout] of [[undefined, undefined], [{ bounded: true }, 60_000]] as const) {
+      opened.length = 0;
+      const stores = platform.blobs(options);
+      for (const p of ["capture", "artifacts", "baselines", "config"] as const) assert.deepEqual(await stores[p].read("who", 100), { kind: "found", bytes: Buffer.from(`demo-${p}`) });
+      assert.ok(opened.length > 0 && opened.every((o) => o.timeout === timeout), JSON.stringify(opened));
+    }
   });
 
-  test("blobs の bounded は Storage の設定に、region と vg-run は Workflows と Cloud Run の口に渡る", () => {
+  test("region と vg-run は Workflows と Cloud Run の口に渡る", () => {
     // クライアントの中の設定は外から見えないので、組み立ての書き方で確かめる
     const src = read("packages/shared/src/platform.ts");
-    assert.match(src, /new Storage\(storageOptions\(project, bounded\)\)/);
     assert.match(src, /const where = \{ project, location: GCP_REGION \};/);
     assert.match(src, /const workflow = \{ \.\.\.where, workflow: RUN_WORKFLOW \};/);
     assert.match(src, /cloudRunJobsApi\(where, /);
