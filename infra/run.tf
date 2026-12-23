@@ -16,11 +16,11 @@ locals {
 
   jobs = merge(
     {
-      "vg-ops" = { sa = google_service_account.ops.email, parallelism = 1, tasks = 1, timeout = "10800s", token = true }
+      "vg-ops" = { sa = google_service_account.ops.email, parallelism = 1, tasks = 1, timeout = "10800s", token = true, egress = false }
       # Cloud Run は parallelism が task_count を超える定義を受け付けない。起動のたびに ingestShards の件数で上書きするので、定義の値は使わない
-      "vg-ingest" = { sa = google_service_account.ops.email, parallelism = 5, tasks = 5, timeout = "5400s", token = false }
+      "vg-ingest" = { sa = google_service_account.ops.email, parallelism = 5, tasks = 5, timeout = "5400s", token = false, egress = false }
     },
-    { for s in local.site_ids : "vg-cap-${s}" => { sa = google_service_account.cap[s].email, parallelism = 1, tasks = 1, timeout = "10800s", token = false } },
+    { for s in local.site_ids : "vg-cap-${s}" => { sa = google_service_account.cap[s].email, parallelism = 1, tasks = 1, timeout = "10800s", token = false, egress = contains(var.static_egress_sites, s) } },
   )
 }
 
@@ -41,6 +41,17 @@ resource "google_cloud_run_v2_job" "jobs" {
       max_retries           = 0
       execution_environment = "EXECUTION_ENVIRONMENT_GEN2"
 
+      dynamic "vpc_access" {
+        for_each = each.value.egress ? [1] : []
+        content {
+          egress = "ALL_TRAFFIC"
+          network_interfaces {
+            network    = google_compute_network.egress[0].id
+            subnetwork = google_compute_subnetwork.egress[0].id
+          }
+        }
+      }
+
       containers {
         image   = local.capture_image
         command = local.capture_command
@@ -54,6 +65,14 @@ resource "google_cloud_run_v2_job" "jobs" {
           content {
             name  = env.key
             value = env.value
+          }
+        }
+
+        dynamic "env" {
+          for_each = each.value.egress ? [1] : []
+          content {
+            name  = "VG_STATIC_EGRESS"
+            value = "1"
           }
         }
 
@@ -85,8 +104,9 @@ resource "google_cloud_run_v2_job" "jobs" {
 
   # Cloud Run は作成のときに参照するシークレットへの権限を確かめる。付与は名前で指すので、依存を書かないと並行して作られる。
   # sink に依存させないと、承認・デプロイ記録を出す新しい版が sink より先に動き、その行が監査ログのバケットに入らない。
+  # NAT に依存させないと、NAT ができる前にジョブが切り替わり、外へ出られない実行ができる。
   # マッピングに依存させないと、import を忘れてマッピングの作成が失敗しても、通知のリンクだけが開けない独自ドメインに切り替わる
-  depends_on = [google_secret_manager_secret_iam_member.token_ops, google_project_service.apis, google_logging_project_sink.audit, google_cloud_run_domain_mapping.web]
+  depends_on = [google_secret_manager_secret_iam_member.token_ops, google_project_service.apis, google_logging_project_sink.audit, google_cloud_run_domain_mapping.web, google_compute_router_nat.egress]
 }
 
 resource "google_cloud_run_v2_service" "web" {

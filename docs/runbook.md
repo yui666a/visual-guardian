@@ -17,7 +17,7 @@
 - 依存: リポジトリのルートで `pnpm install --frozen-lockfile`
 - 認証: `gcloud auth login`。`scripts/deploy.sh` は、このアカウントの token を元に `vg-tf-admin` を借ります（Terraform を含みます。下の「手で terraform を流すとき」）。ADC（`gcloud auth application-default login`）を使うのは、借りずに流す段 A・B と、`vg rediff`（5 章）だけです。gcloud の設定に `auth/impersonate_service_account`・`auth/access_token_file`・`auth/credential_file_override` を入れません（gcloud が `gcloud auth login` のアカウントと別の主体の token を返し、`scripts/deploy.sh` が止まります）
 - git で追跡しないファイル（デプロイ担当が手元に持ちます）
-  - `infra/terraform.tfvars`: `infra/terraform.tfvars.example` を写して値を入れます。`users_group`（画面を使う利用者のグループ）は必須で、2 名とも同じ値を書きます。書いていないと `scripts/deploy.sh` の plan が通りません（手で流す段 A・C では入力を求められます。下の `billing_account` は入力を求められず、validation のエラーで止まります）。グループの作り方は 2 章の前提のとおりです。`alert_emails`（アラートと予算の通知の宛先。1〜5 件）と `billing_account`（予算を作る請求先アカウント。`create_project = false` でも要ります）も必須で、2 名とも同じ値を書きます。例では `alert_emails` をコメントにしてあり、`billing_account` も例の値をコメントにしてあるので、写したら外して実際の値を書きます（例の値のままだと、宛先に届かないか、予算の作成が失敗します）。宛先は個人のアドレスか、通知の受け取り専用のグループにし、`ops_group` のアドレスは使いません（グループで受けるには外部の送信元からの投稿を受け付ける設定が要り、IAM の権限を持つ運用チームのグループに外部からメールが届くようになるため）。請求先アカウントの通貨（Cloud Console の請求先アカウントの概要で見られます。段 A の後に `vg-tf-admin` に costsManager が付いてからは `gcloud billing accounts describe <id> --format='value(currencyCode)' --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` でも読めます。最初の構築で `budget` を使うのは段 C からなので、段 C の前に確かめれば間に合います）が USD でなければ、`budget` にその通貨で $50 相当を書きます（通貨が違うと予算の作成が拒まれます）。Cloud NAT を入れた環境では、費用の上限が $50 を超えるので `budget` を上げます（spec 8 章）
+  - `infra/terraform.tfvars`: `infra/terraform.tfvars.example` を写して値を入れます。`users_group`（画面を使う利用者のグループ）は必須で、2 名とも同じ値を書きます。書いていないと `scripts/deploy.sh` の plan が通りません（手で流す段 A・C では入力を求められます。下の `billing_account` は入力を求められず、validation のエラーで止まります）。グループの作り方は 2 章の前提のとおりです。`alert_emails`（アラートと予算の通知の宛先。1〜5 件）と `billing_account`（予算を作る請求先アカウント。`create_project = false` でも要ります）も必須で、2 名とも同じ値を書きます。例では `alert_emails` をコメントにしてあり、`billing_account` も例の値をコメントにしてあるので、写したら外して実際の値を書きます（例の値のままだと、宛先に届かないか、予算の作成が失敗します）。宛先は個人のアドレスか、通知の受け取り専用のグループにし、`ops_group` のアドレスは使いません（グループで受けるには外部の送信元からの投稿を受け付ける設定が要り、IAM の権限を持つ運用チームのグループに外部からメールが届くようになるため）。請求先アカウントの通貨（Cloud Console の請求先アカウントの概要で見られます。段 A の後に `vg-tf-admin` に costsManager が付いてからは `gcloud billing accounts describe <id> --format='value(currencyCode)' --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` でも読めます。最初の構築で `budget` を使うのは段 C からなので、段 C の前に確かめれば間に合います）が USD でなければ、`budget` にその通貨で $50 相当を書きます（通貨が違うと予算の作成が拒まれます）。Cloud NAT を通すサイトを増やすときは、`budget` を見直します（spec 8 章）
 - 複製で追跡するファイル（`git add -f`。このリポジトリには置きません。6 章「運用する組織の複製」）
   - `config/sites/*.yaml`: サイト設定（`example.yaml` は書式の見本で、撮影しません）
   - `config/mattermost-users.yaml`: メールから Mattermost の利用者 ID への対応表。空でも `users: {}` と書いたファイルを置きます（`vg config build` はファイルが無いと失敗します）。メールは小文字で書きます。要るかと埋め方は 3 章「本人あての DM の宛先」のとおりです
@@ -438,6 +438,7 @@ users:
      ```
    - `vg-daily`・`vg-check-daily` の `paused` の変更が出たら、tfvars の `daily_paused`・`check_daily_paused` を変えたときか、誰かが `gcloud` で止めた・動かしたままのときです。tfvars を変えていないのに出たら、向きにかかわらず `yes` を押さずに止め、2 名の tfvars が揃っているか（片方の書き忘れが無いか）と、誰がなぜ止めた・動かしたかを確かめます（下の「Scheduler を止めて試し、再開する」）
    - `google_project_iam_member_remove.compute_default_editor` の作成が出たら、Compute Engine の既定の SA に自動で付いた `roles/editor` を外す差分です。このリソースを含む最初のデプロイと、API を新たに有効にして付与が付け直されたときに出ます。知らない変更ではないので `yes` で外します（2 章の段 D）
+   - tfvars の `static_egress_sites` を変えていないのに、撮影ジョブの `vpc_access` の追加・削除が出たら、`yes` を押さずに止め、2 名の値をそろえます（下の「撮影ジョブの出口の IP を固定する」）
    - `google_cloud_run_domain_mapping.web` の置き換え（`-/+`）・削除・作成が出たら、`yes` を押さずに止めます（下の「vg-web に独自ドメインを付ける」）。マッピングについて出てよいのは、取り込んだ直後の `deletion_policy` の変更だけです
 4. 終わったら、ブラウザで `vg-web` の URL（`gcloud run services describe vg-web --region=asia-northeast1 --project=vg-example-123456 --format='value(uri)'`）を開き、一覧が出ること（401・503 でないこと）を確かめます。独自ドメインを付けていれば、その URL（`https://<web_domain>`）も開きます。Cloud Run の Ready の確認では、IAP の JWT の検証の誤り（`VG_IAP_AUDIENCE` の取り違えなど）で全員が 401 になることに気づけないためです。デプロイ担当は `ops_group` にいる前提です。
    - 401（「ログインを確かめられませんでした」）: vg-web のログの `iap_rejected` の `cause` を見ます（「アラートの表」の「vg: iap_rejected」）
@@ -872,6 +873,89 @@ plan にマッピングの置き換え（`-/+`）・削除・作成が出たら:
 
 証明書が切れて独自ドメインで開けなくなったら、`describe` の `conditions` の理由を見ます（ドメインの所有者から一時的な所有者を外した後も、証明書は発行・更新される前提です。作るときの 5 で Ready にならないか、後から切れたら、作るときの 1 と 3 と同じく一時的な所有者を足して外し、そのあいだに `describe` を見直して、issue にします）。
 
+### 撮影ジョブの出口の IP を固定する
+
+撮影ジョブは、ふだん Cloud Run の共用の出口の IP から外へ出ます。この IP からの接続を落とすサイトや、送信元 IP の許可が要るサイトは、撮影ジョブの通信を Cloud NAT の固定の IP から出します（spec 7 章）。対象は `infra/terraform.tfvars` の `static_egress_sites` に書いたサイトの撮影ジョブだけです。
+
+前提:
+
+- 費用は 1 サイトで月 $6〜9 の見込みです（spec 8 章）。固定の IP の月 $3.65 は、撮影をしなくてもかかります。サイトを増やすときは、`budget` を見直します
+- Direct VPC egress は Cloud Run Jobs の gen2 で使えます。サブネットは `/26` 以上が要り、`10.0.0.0/26` を専用の VPC に作ります。`vg-tf-admin` は `owner` を持ち、Cloud Run のサービスエージェントは既定の `roles/run.serviceAgent` で足りるので、付ける権限はありません（https://docs.cloud.google.com/run/docs/configuring/vpc-direct-vpc ）
+- 使うのは、つながらないか、IP の許可が要ると確かめたサイトだけにします。同じ IP から出るサイトは、互いに相手の許可を通れるためです
+- `run.app` など Google の上で受けるサイトへの通信は、固定の IP にならないことがあります（NAT は Google の API のアドレスへの通信を変換しないため）
+- この VPC（`vg-egress`）に、ほかのリソース、受信を許すファイアウォールの規則、ピアリングや VPN を足しません。撮影ジョブから届く内部の宛先になるためです（spec 5.3）
+
+有効にする（デプロイ担当）:
+
+1. この機能を含む版を、通常のデプロイで一度出しておきます。`--infra-only` は動いている版のイメージのまま流すので、古い版だと、起動の直後の接続の遅れを待たずに撮影が失敗します
+2. Compute Engine の API を先に有効にします。有効にすると、既定の SA に `roles/editor` が付くことがあり、先に済ませておけば 4 の plan で外せます
+
+   ```sh
+   I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+   gcloud services enable compute.googleapis.com --project=vg-example-123456 $I
+   gcloud compute networks list --project=vg-example-123456 $I
+   gcloud compute firewall-rules list --filter='network:default' --project=vg-example-123456 $I
+   gcloud compute instances list --project=vg-example-123456 $I
+   ```
+
+   `default` のネットワークができていて、使うものが無ければ（最後のコマンドが何も出さない）、消します。SSH と RDP をどこからでも受ける規則が付いていて、後で VM を置いたときに外から届くためです。規則が残っているとネットワークを消せないので、規則を先に消します。組織ポリシーで作られていなければ、この作業は要りません
+
+   ```sh
+   gcloud compute firewall-rules delete <上の一覧の名前> --project=vg-example-123456 $I   # 名前ごとに
+   gcloud compute networks delete default --project=vg-example-123456 $I
+   ```
+
+3. 2 名とも、手元の `infra/terraform.tfvars` に `static_egress_sites = ["<サイト id>"]` を書きます。もう 1 人の値が空のままだと、そのデプロイの plan が `Instance cannot be destroyed` で止まります（IP を守るため）。空でなくても中身が違うと、plan は止まらず、そのデプロイで対象のサイトが変わります。サイトを足す・外すときも、2 名の値をそろえてから流します
+4. `scripts/deploy.sh --infra-only` を流します。plan に出てよいのは、`vg-egress` の作成（VPC・サブネット・IP・Router・NAT）、`google_project_service.compute` の作成、対象の `vg-cap-<サイト id>` の変更（`vpc_access` と `VG_STATIC_EGRESS`）、`compute_default_editor` の作成（既定の SA の `roles/editor` を外す）、output の追加です
+5. 2 章の段 D の全てのロールの表で、既定の SA に `roles/editor` が無いことを確かめます。付与が遅れて後から付くことがあるので、残っていれば `scripts/deploy.sh --infra-only` をもう一度流します。Google が管理する `<プロジェクト番号>@cloudservices.gserviceaccount.com` の `roles/editor` と、`service-<プロジェクト番号>@compute-system.iam.gserviceaccount.com` の `roles/compute.serviceAgent` は、出てかまいません。2 の `gcloud compute networks list` ももう一度流し、`vg-egress` だけであることを確かめます
+6. 1 章「手で terraform を流すとき」の準備をして、IP を読みます
+
+   ```sh
+   vg_tf output -raw static_egress_ip
+   ```
+
+7. 許可が要るサイトなら、下のとおり IP を伝えて許可してもらいます。その後、運用チームがそのサイトを 1 回撮り（下の「サイトを追加する」の 4 と同じコマンド。キーは新しくします）、サイトマップの取得とページの撮影が済むことを確かめます
+8. 最初に有効にしたときは、このサイトの撮影ジョブでも、ブラウザからメタデータサーバーのトークンを読めないことを確かめます（計画 P5 の完了条件と同じ確かめ方。spec 5.3）
+
+撮るサイトの側への伝え方:
+
+- 伝えるのは、6 の IP（1 つ）、User-Agent に `visual-guardian` が入ること、撮る時刻（毎日 3:00 ごろと、手で撮るとき）です。IP は公開の場（公開のリポジトリの issue・PR など）に書きません
+- 許可は、その IP から出る全ての撮影に効きます。1 サイトだけでも、本番のページに載った第三者の JS から、同じ IP を許可した STG に要求が届きます。IP の許可だけで非公開の環境を守らず、Basic 認証かログインを必ず併用してもらいます
+- 使わなくなったときは、こちらから知らせるので、許可を消して返答をもらえるよう頼んでおきます
+
+つながらないとき:
+
+- 対象のサイトの撮影ジョブのログに `egress_wait_timeout` が出ていれば、起動から 2 分待っても外へつながっていません。`target` が `gcs` なら、サブネットの限定公開の Google アクセスを、`site` なら、NAT か、サイトの側の拒否を疑います
+- NAT のポート不足などで落ちた通信は、NAT のエラーのログに出ます
+
+  ```sh
+  gcloud logging read 'resource.type="nat_gateway"' --project=vg-example-123456 --freshness=1d --limit=20 $I
+  ```
+
+一部のサイトを外すとき:
+
+1. サイトの側に許可を消してもらい、消したと返答をもらいます。残ったサイトのページの JS に、許可が効き続けるためです
+2. 2 名の tfvars の `static_egress_sites` から id を消し、`scripts/deploy.sh --infra-only` を流します
+
+最後の 1 サイトを外すとき（固定の IP をやめる）:
+
+1. 上の 1 と同じく、許可を消したと返答をもらいます。確かめられるまでは進みません。解放した IP はほかの人に割り当てられ、許可が残っていると、その人が許可された送信元になるためです
+2. もう 1 人のデプロイ担当に、6 が終わるまでデプロイしないよう頼みます
+3. 2 名の tfvars から `static_egress_sites` を消します
+4. 1 章「手で terraform を流すとき」で、IP を Terraform の管理から外します（IP そのものは残ります）
+
+   ```sh
+   vg_tf state rm 'google_compute_address.egress[0]'
+   ```
+
+5. `scripts/deploy.sh --infra-only` を流します。plan に出てよいのは、撮影ジョブの `vpc_access` と `VG_STATIC_EGRESS` の削除と、`vg-egress` の削除、`google_project_service.compute` の削除（API は有効のまま残ります）、output の削除です。撮影ジョブが先に VPC から離れ、その後に削除が走ります。サブネットの削除は、Cloud Run がアドレスを離すまで失敗するので、失敗したら 1〜2 時間後に流し直します
+6. IP を解放します。使っていない固定の IP は $0.01/時と、使用中の 2 倍かかるので、NAT が消えたらすぐ行います
+
+   ```sh
+   I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+   gcloud compute addresses delete vg-egress --region=asia-northeast1 --project=vg-example-123456 $I
+   ```
+
 ### ロックを外す
 
 端末が落ちるなどで、デプロイのロックが外れ損ねたときに使います。外れるまで、新しい撮影は全て「デプロイ中です」で拒否されます。
@@ -1186,7 +1270,7 @@ gcloud secrets update vg-<サイト id>-<環境>-<用途> --update-annotations=v
 
 #### 削除する
 
-1. 複製でそのサイトの YAML を消す PR を出し、マージします。
+1. 固定の IP から出しているサイトなら、先に 4 章「撮影ジョブの出口の IP を固定する」の手順で `static_egress_sites` から外します（残すと、2 の `--infra-only` の plan が失敗します）。続けて、複製でそのサイトの YAML を消す PR を出し、マージします。
 2. マージしたらすぐ、デプロイ担当が `scripts/deploy.sh --config-only` で今の設定から外し、続けて `scripts/deploy.sh --infra-only` で撮影ジョブとサービスアカウントを消します（逆の順だと、そのあいだの撮影が撮影ジョブの無いサイトで失敗します）。コードの変更と同じデプロイに含めません（通常のデプロイは apply を先に行うので、疎通確認で止まると、設定にあるのに撮影ジョブの無いサイトが残ります）。
 3. デプロイ担当が、そのサイトのシークレットを消します。Terraform の管理外なので、消さないと残り続けるためです（運用チームの `vgSecretEditor` は削除の権限を持ちません）。一覧を出し、`vg-<サイト id>-` で始まる名前だけであることを目で確かめてから消します。接頭辞の末尾の `-` を落とすと、別のサイト（`vg-<サイト id>x-…`）のシークレットまで当たります。
 

@@ -33,3 +33,6 @@ deployers   = ["user:deployer-a@example.com", "user:deployer-b@example.com"]
 
 # vg-web の独自ドメイン。マッピングを手で作って確かめてから書く（docs/runbook.md 4 章「vg-web に独自ドメインを付ける」）。デプロイ担当 2 名とも手元の terraform.tfvars に書く
 # web_domain = "vg.example.com"
+
+# 撮影ジョブの通信を固定の IP から出すサイトの id。有効にする前の手順がある（docs/runbook.md 4 章「撮影ジョブの出口の IP を固定する」）。デプロイ担当 2 名とも手元の terraform.tfvars に書く
+# static_egress_sites = ["<サイト id>"]

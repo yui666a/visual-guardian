@@ -136,7 +136,7 @@ resource "google_project_iam_member_remove" "compute_default_editor" {
   project    = var.project_id
   role       = "roles/editor"
   member     = "serviceAccount:${local.project_number}-compute@developer.gserviceaccount.com"
-  depends_on = [google_project_service.apis, google_project_iam_member.project, google_project_iam_member.cap_secrets, google_project_iam_audit_config.iam, google_project_iam_audit_config.secretmanager, google_project_iam_member_remove.cloudbuild_legacy]
+  depends_on = [google_project_service.apis, google_project_iam_member.project, google_project_iam_member.cap_secrets, google_project_iam_audit_config.iam, google_project_iam_audit_config.secretmanager, google_project_iam_member_remove.cloudbuild_legacy, google_project_service.compute]
 }
 
 # --- シークレット単位の付与（mattermost-bot-token は runbook の手順で手で作る） ---

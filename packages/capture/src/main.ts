@@ -23,6 +23,7 @@ import {
   readLatestDeployment, resendNotifications, runDocSchema, unlockSites, workflowsApi, type CaptureBucket, type CleanupOutcome, type Deps, type GcsBucketLike, type PrepareRequest, type RunDoc,
 } from "@vg/shared/store";
 import { launch } from "./browser.ts";
+import { waitForEgress } from "./egress.ts";
 import { artifactsBucketApi, readBucketApi, runIngest, type ArtifactsGcsBucket, type IngestDeps } from "./ingest.ts";
 import {
   audienceOf, checkUnconfirmedMessage, notifierFromEnv, notifyImages, overdueMessage, rejectedMessage, shardViewSchema, stoppedMessage, summaryMessage, summaryViewSchema,
@@ -662,11 +663,13 @@ async function capture([runId, execId, generation]: string[]): Promise<void> {
     let config: Buffer;
     let openSink: (outDir: string) => Sink;
     let secrets: SecretSource;
+    const egressWait = process.env.VG_STATIC_EGRESS === "1" ? waitForEgress : undefined;
     if (dir) {
       config = await readFile(join(dir, captureConfigPath(siteId, runId)));
       openSink = (outDir) => localSink(join(dir, outDir));
       secrets = fileSource(join(dir, "secrets"));
     } else {
+      if (egressWait && !(await egressWait("https://storage.googleapis.com"))) captureLog("egress_wait_timeout", { severity: "WARNING", target: "gcs" });
       // 1 回の要求と再試行の合計に上限を付ける。put の全体の上限は gcsSink が壁時計で当てる
       const storage = new Storage({ timeout: GCS_REQUEST_TIMEOUT_MS, retryOptions: { maxRetries: 3, totalTimeout: GCS_PUT_LIMIT_MS / 1000 } });
       const project = await storage.storageTransport.authClient.getProjectId();
@@ -676,7 +679,7 @@ async function capture([runId, execId, generation]: string[]): Promise<void> {
       secrets = secretManagerSource(new SecretManagerServiceClient(), project);
     }
     captureLog("capture_started", { runId, execId, siteId, execution });
-    const done = await runCaptureJob({ runId, siteId, execution, imageDigest: process.env.VG_IMAGE_DIGEST, config, openSink, secrets, deadline, log: captureLog, writeLimitMs: dir ? 0 : GCS_PUT_LIMIT_MS });
+    const done = await runCaptureJob({ runId, siteId, execution, imageDigest: process.env.VG_IMAGE_DIGEST, config, openSink, secrets, deadline, log: captureLog, writeLimitMs: dir ? 0 : GCS_PUT_LIMIT_MS, egressWait });
     if (Result.isFailure(done)) {
       console.log(JSON.stringify({ severity: "ERROR", message: done.error.message, event: "capture_refused", reason: done.error.kind }));
       process.exitCode = 1;
