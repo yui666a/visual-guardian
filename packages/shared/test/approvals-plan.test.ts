@@ -289,6 +289,14 @@ test("承認の 1 行は列挙した欄だけを出し、改行を含む comment
   assert.equal("reemitted" in first.value.fields, false);
 });
 
+test("監査ログの時刻は、ミリ秒未満を切り捨てずに四捨五入する", () => {
+  const at = new Timestamp(ms("2026-01-10T00:00:00Z").seconds, 999_600_000);
+  const approval = approvalAuditLine("a1", { ...approvalDoc, at }, false);
+  assert.equal(Result.isSuccess(approval) && approval.value.fields["at"], "2026-01-10T00:00:01.000Z");
+  const deployment = deploymentAuditLine("s1_uuid", { auditId: "d", auditPending: true, siteId: "s1", sha: "a".repeat(40), recordedAt: at, recordedBy: { sub: "u-1", email: "alice@example.com" } }, false);
+  assert.equal(Result.isSuccess(deployment) && deployment.value.fields["recordedAt"], "2026-01-10T00:00:01.000Z");
+});
+
 test("承認は欄の auditId が文書 ID と違えば audit_id_mismatch、形が崩れていれば schema_mismatch", () => {
   assert.deepEqual(approvalAuditLine("other", approvalDoc, true), Result.fail("audit_id_mismatch"));
   assert.deepEqual(approvalAuditLine("a1", { ...approvalDoc, at: "昨日" }, true), Result.fail("schema_mismatch"));

@@ -203,7 +203,7 @@ type DeploymentFits = Fits<Pick<Deployment, "sha" | "recordedAt" | "initial">, z
 /** 組の条件に使う集計の欄。画面（web の beforeDocs）も同じスキーマで読み、画面と prepare で組にできるかを食い違わせない */
 export const failedShardsOnlySchema = z.object({ failedShards: z.array(z.string()) });
 
-// 集計の中身（perSite・needsDecision など）は finalize が書くだけで store は読まないので、通知の送り直しで読む欄だけを持つ
+// 投稿に使う中身（notifySummarySchema）と一緒に読まないのは、中身の崩れで、送り直しの回数の記録まで止めないため
 export const runSummaryNotifyDocSchema = z.object({
   notifiedAt: timestampSchema.optional(),
   notifyAttempts: z.number().int().min(0).optional(),
@@ -1278,7 +1278,7 @@ const notifyCountsSchema = z.object({
   carried: z.number(),
   attention: z.number(),
 });
-/** runSummaries/{runId} のうち、投稿に使う欄 */
+/** runSummaries/{runId} のうち、投稿に使う欄。画面（web の data.ts）の厳しいスキーマとまとめないのは、古い集計も投稿できるようにするため（#314） */
 const notifySummarySchema = z.object({ perSite: z.record(z.string(), notifyCountsSchema), failedShards: z.array(z.string()) });
 export type NotifySummary = z.output<typeof notifySummarySchema>;
 
