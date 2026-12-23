@@ -371,7 +371,7 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add mattermost-bot-toke
 webhook の URL は、それだけで投稿できる認証情報です。トークンと同じく、引数やシェルの履歴に残しません。Mattermost との違いは次のとおりです（spec 5.7）。
 
 - 画像は付きません
-- 本人あての投稿（「前」の完了、拒否、途中で止まったこと、版の変化、デプロイの記録）は、宛先のメールを付けて通知チャンネルに出ます。`notify: false` のサイトの分はどこにも届かず、vg-ops か vg-web のログに `person_post_skipped` だけが残ります。そのサイトで撮る人には、結果の画面で確かめるように伝えます（始められなかったときは「撮った『前』」の一覧に何も出ないので、押した直後に開く画面で確かめるか、押し直します）
+- 本人あての投稿（「前」の完了、拒否、途中で止まったこと、版の変化、デプロイの記録、「前」が使えなくなったこと）は、宛先のメールを付けて通知チャンネルに出ます。`notify: false` のサイトの分はどこにも届かず、vg-ops か vg-web のログに `person_post_skipped` だけが残ります。そのサイトで撮る人には、結果の画面で確かめるように伝えます（始められなかったときは「撮った『前』」の一覧に何も出ないので、押した直後に開く画面で確かめるか、押し直します）
 - `config/mattermost-users.yaml` は使いません（ファイルは要ります）
 
 #### URL を用意する
@@ -508,7 +508,7 @@ users:
      ```
 
      足したのが Terraform でも知っている人でもなければ、組織管理者に知らせ、段 D の確認を流します。同じ差分がデプロイのたびに出るなら、Google が自動で足す付与なので、issue にして Terraform のポリシーに取り込むかを決めます。
-   - 通知先を替えていないのに、`VG_NOTIFY_KIND` の値か、通知のシークレットの環境変数の名前（`VG_MATTERMOST_TOKEN`・`VG_NOTIFY_WEBHOOK_URL`）が変わる差分が出たら、`yes` を押さずに止めます。2 名の tfvars の `notify_webhook_url_version` が揃っていません（書き忘れか消し忘れ）。版の番号だけが変わる差分に心当たりが無いときも、2 名の `mattermost_token_version`・`notify_webhook_url_version` を照らし合わせます（`VG_NOTIFY_KIND` を初めて入れるデプロイでの追加は除きます）
+   - 通知先を替えていないのに、`VG_NOTIFY_KIND` の値か、通知のシークレットの環境変数の名前（`VG_MATTERMOST_TOKEN`・`VG_NOTIFY_WEBHOOK_URL`）が変わる差分が出たら（`VG_NOTIFY_KIND` を初めて入れるデプロイでの追加は除きます）、`yes` を押さずに止めます。2 名の tfvars の `notify_webhook_url_version` が揃っていません（書き忘れか消し忘れ）。版の番号だけが変わる差分に心当たりが無いときも、2 名の `mattermost_token_version`・`notify_webhook_url_version` を照らし合わせます
    - 2 名の `infra/terraform.tfvars` の `alert_emails`・`billing_account`・`budget` が同じで、`infra/monitoring.tf`・`infra/budget.tf` を変えていない（取り込んだ upstream の変更にも無い）のに、アラートポリシー（`google_monitoring_alert_policy`）・通知チャンネル（`google_monitoring_notification_channel`）・予算（`google_billing_budget`）の更新が出たら、Terraform の外で変えられたものです（ポリシーとチャンネルは運用チームが `monitoring.editor` で変えられます。予算は請求先アカウントのリソースで、請求先アカウントの権限を持つ人と、このプロジェクトの Owner（段 D の後は `vg-tf-admin` を借りた人）が変えられます）。上と同じく `yes` で戻します。ポリシーとチャンネルを誰が変えたかは、次のコマンドで確かめます。2 名の tfvars の値が違うなら、先に替えた人の値に戻すことになるので、揃えてから進めます（予算の置き換え（destroy と create）が出たら、`billing_account` の食い違いを先に疑います。どちらの値が正しいかは、「P4（監視と予算）を動いている環境に入れる」の 2 の `gcloud billing projects describe` で決めます）
 
      ```sh

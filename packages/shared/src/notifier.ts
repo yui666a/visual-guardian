@@ -13,7 +13,7 @@ export type PersonFailure = "not_found" | "lookup_error" | "dm_failed";
 
 /** 通知先ごとの配送。宛先の方針（人でなければチャンネル、DM が届かなければチャンネル）は notifierOf が持つ */
 export type Transport = Readonly<{
-  /** 設定や利用者の入力から来た断片の、メンションと書式を効かなくする。本文の全体に当てないのは、改行も潰すため。*/
+  /** 設定や利用者の入力から来た断片の、メンションと書式を効かなくする。本文の全体に当てないのは、改行も潰すため */
   escape: Escape;
   /** 通知チャンネルに投稿する。images は添付する PNG。上げられない・添付できない通知先ではテキストだけで投稿する（spec §5.7） */
   post(text: string, meta: PostMeta, images: readonly Uint8Array[]): Promise<void>;
