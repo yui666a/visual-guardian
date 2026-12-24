@@ -230,8 +230,15 @@ function canonicalPart(value: unknown): string | undefined {
   return `{${fields.join(",")}}`;
 }
 
-// slot と state を含めないのは、枠を移しても、止めて再開しても、撮る中身は変わらないため
-export const configHash = ({ slot: _slot, state: _state, ...site }: SiteConfig): string => createHash("sha256").update(canonicalJson(site)).digest("hex");
+/** slot と state を含めず、シークレット名の枠もサイト id に読み替えるのは、枠を移しても、止めて再開しても、撮る中身は変わらないため */
+export function configHash({ slot, state: _state, ...site }: SiteConfig): string {
+  const unslotted = (name: string): string => `vg-${site.id}-${name.slice(`vg-${slot}-`.length)}`;
+  const environments = Object.fromEntries(
+    Object.entries(site.environments).map(([env, e]) => [env, e?.basicAuthSecret === undefined ? e : { ...e, basicAuthSecret: unslotted(e.basicAuthSecret) }]),
+  );
+  const roles = site.roles.map((r) => ({ ...r, secret: unslotted(r.secret) }));
+  return createHash("sha256").update(canonicalJson({ ...site, environments, roles })).digest("hex");
+}
 
 const isRecord = (v: unknown): v is Readonly<Record<string, unknown>> => v !== null && typeof v === "object" && !Array.isArray(v);
 

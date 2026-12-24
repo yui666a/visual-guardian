@@ -122,6 +122,22 @@ test("slot の無い YAML も読める", async (t) => {
   assert.equal(Result.unwrap(await loadSite(await siteFile(t, JSON.stringify({ ...noSlot, id: "corp2" })))).id, "corp2");
 });
 
+test("シークレットのあるサイトも、枠を移しただけでは configHash は変わらず、別のシークレットに替えれば変わる", () => {
+  const { slot: _, ...noSlot } = withRole({ secret: "vg-biz-{env}-admin" });
+  const at = (slot: string, use: string) => {
+    const environments = { ...app.environments, prod: { ...app.environments.prod, basicAuthSecret: `vg-biz-prod-${use}` } };
+    return configHash(Result.unwrap(parseSite(assignSlot({ ...noSlot, environments }, slot))));
+  };
+  assert.equal(at("s02", "basic"), at("s03", "basic"));
+  assert.notEqual(at("s02", "basic"), at("s02", "other"));
+});
+
+test("枠の割り当ては、書いてある sitemap と、サイト id で始まらないシークレット名を変えない", () => {
+  const { slot: _, ...noSlot } = minimal;
+  const source = { ...noSlot, environments: { prod: { baseUrl: BASE, basicAuthSecret: "vg-other-prod-basic" } }, pages: { sitemap: "/sitemap_index.xml" } };
+  assert.deepEqual(assignSlot(source, "s07"), { ...source, slot: "s07" });
+});
+
 test("sitemap の auto は、環境が 2 つあっても書ける", () => {
   accepts({ ...minimal, environments: { stg: { baseUrl: "https://stg.example.co.jp" }, prod: { baseUrl: BASE } }, pages: { sitemap: "auto" } });
 });
