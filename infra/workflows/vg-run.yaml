@@ -173,7 +173,7 @@ run_capture:
         call: get_doc
         args:
           name: ${runName}
-          fields: [state, rejectReason, workflowExecution, shards, configGenerations]
+          fields: [state, rejectReason, workflowExecution, shards, slots, configGenerations]
         result: run
     - runCheck:
         switch:
@@ -234,6 +234,7 @@ run_capture:
                     runId: ${req.runId}
                     execId: ${execId}
                     siteId: ${siteId}
+                    slot: ${map.get(run, ["fields", "slots", "mapValue", "fields", siteId, "stringValue"])}
                     shardId: ${shardId}
                     generation: ${default(map.get(generations, "stringValue"), map.get(generations, "integerValue"))}
                     jobs: ${jobs}
@@ -407,21 +408,28 @@ run_capture:
 
 # 枝の例外を外に出すのは、撮影ジョブが動いているかもしれないまま finalize にロックを外させないため。起動を拒まれたときだけは動いていないので、記録して他のサイトの集計に進む（仕様 §5.5、計画 2.1-4）
 capture_site:
-  params: [runId, execId, siteId, shardId, generation, jobs, docs]
+  params: [runId, execId, siteId, slot, shardId, generation, jobs, docs]
   steps:
     - init:
         assign:
-          - job: ${jobs + "vg-cap-" + siteId}
+          - job: null
           - executionName: null
     - attempt:
         try:
           steps:
-            - hasGeneration:
+            - hasInputs:
                 switch:
                   - condition: ${generation == null}
                     raise:
                       code: no_config_generation
                       message: '${"runs/" + runId + " に " + siteId + " の configGenerations がありません"}'
+                  - condition: ${slot == null}
+                    raise:
+                      code: no_slot
+                      message: '${"runs/" + runId + " に " + siteId + " の slots がありません"}'
+            - jobOf:
+                assign:
+                  - job: ${jobs + "vg-cap-" + slot}
             - launchCapture:
                 try:
                   call: launch
