@@ -105,7 +105,7 @@ const runDoc = (over: Readonly<Record<string, unknown>> = {}) => ({
   state: "active",
   ...over,
 });
-const seedRun = (db: Firestore, runId: string, over: Readonly<Record<string, unknown>> = {}) => db.doc(`runs/${runId}`).set(runDoc(over));
+const seedRun = (db: Firestore, runId: string, over: Readonly<Record<string, unknown>> = {}) => db.doc(`runs/${runId}`).set({ slots: Object.fromEntries((Array.isArray(over["siteIds"]) ? over["siteIds"] : ["corp"]).map((id) => [id, "s01"])), ...runDoc(over) });
 const seedLock = (db: Firestore, shard: string, runId: string, workflowExecution = "exec-old") => db.doc(`locks/${shard}`).set({ runId, workflowExecution });
 const stateOf = async (db: Firestore, runId: string) => (await db.doc(`runs/${runId}`).get()).get("state");
 

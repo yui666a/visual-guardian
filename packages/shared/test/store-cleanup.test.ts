@@ -151,13 +151,15 @@ const prereject = (runId: string, error: string, over: Record<string, unknown> =
 const releaseRun = (kind: RunKind, over: Partial<RunSeed> = {}) =>
   ({ kind, env: "stg", shards: ["s1_stg"], jobExecutions: { s1: "vg-cap-s01-a" }, configSnapshot: { s1: appSite }, ...over }) satisfies Partial<RunSeed>;
 
-emulatorTest("枠を記録していない run（枠に移す前のもの）は、サイト id の名前の撮影ジョブを取り消す", async (db) => {
-  await seedRun(db, R, { jobExecutions: { s1: "vg-cap-s1-a" } });
+emulatorTest("枠を記録していない run（枠に移す前のもの）は、撮影ジョブを参照せずに failed にし、ロックを外す", async (db) => {
+  await seedRun(db, R, { ...releaseRun("release-after"), shards: ["s1_prod"], env: "prod" });
   await db.doc(`runs/${R}`).update({ slots: FieldValue.delete() });
   await seedLock(db, "s1_prod", R);
-  const jobs = fakeJobs({ "vg-cap-s1": [running("vg-cap-s1-a", ["capture", R])] });
-  assert.equal((await cleanupRun(testDeps(db, { jobs: jobs.api }), { runId: R, execId: "exec-run", steps: "all" })).kind, "done");
-  assert.deepEqual(jobs.cancelled, ["vg-cap-s1/vg-cap-s1-a"]);
+  // ジョブごとの付与はジョブと一緒に消えるので、消えたジョブの参照は 404 ではなく 403 になりうる
+  const denied = () => Promise.reject(new Error("PERMISSION_DENIED"));
+  const deps = testDeps(db, { jobs: { get: denied, list: denied, cancel: denied } });
+  assert.deepEqual(await cleanupRun(deps, { runId: R, execId: "exec-run", steps: "all" }), { kind: "done", state: "failed", transitioned: true });
+  assert.deepEqual(deps.warnings, []);
   assert.equal(await lockExists(db, "s1_prod"), false);
 });
 

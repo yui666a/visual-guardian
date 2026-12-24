@@ -226,13 +226,9 @@ export type Deps = Readonly<{
 
 export const captureJobName = (slot: string): string => `vg-cap-${slot}`;
 
-/**
- * run に記録した、サイトの枠。slots の無い run（枠に移す前のもの）を例外にしないのは、その撮影ジョブとフォルダはサイト id の名前で作られていて、
- * 後始末が止まるとロックが残るため
- */
+/** run に記録した、サイトの枠 */
 export function slotOf(run: Pick<RunDoc, "slots">, siteId: string): string {
-  if (run.slots === undefined) return siteId;
-  const slot = run.slots[siteId];
+  const slot = run.slots?.[siteId];
   if (slot === undefined) throw new Error(`run に ${siteId} の枠がありません`);
   return slot;
 }
@@ -297,6 +293,13 @@ async function cancelAndWait(deps: Pick<Deps, "jobs" | "warn" | "sleep">, target
   if (errors.length > 0) throw new AggregateError(errors, `撮影ジョブの取り消しに失敗しました: ${errors.map(messageOf).join("; ")}`);
 }
 
+/**
+ * run の撮影ジョブ。枠に移す前の run（slots が無い）のサイトごとのジョブを返さないのは、枠への切り替えのデプロイで付与ごと消えていて、
+ * 参照が 403 で失敗すると、後始末が止まってロックが残るため
+ */
+const captureJobsOf = (run: RunDoc, sites: readonly string[]): readonly Readonly<{ siteId: string; job: string }>[] =>
+  run.slots === undefined ? [] : sites.map((siteId) => ({ siteId, job: captureJobName(slotOf(run, siteId)) }));
+
 const hasRunArg = (e: JobExecution, runId: string): boolean | undefined => executionArgs(e)?.includes(runId);
 
 // run の文書全体ではなく jobExecutions の欄だけを検証する（ほかの欄の不備では止めない）。この欄の不備を safeParse で飛ばさないのは、
@@ -314,8 +317,7 @@ async function cancelCaptureJobs(deps: Deps, runId: string, run: RunDoc, sites: 
   const others = await otherActiveJobExecutions(deps.db, runId);
   const startedAt = run.startedAt.toMillis();
   const targets: JobRef[] = [];
-  for (const siteId of sites) {
-    const job = captureJobName(slotOf(run, siteId));
+  for (const { siteId, job } of captureJobsOf(run, sites)) {
     const recorded = run.jobExecutions?.[siteId];
     const names = new Set<string>();
     if (recorded !== undefined && !(await jobExecutionDone(deps, job, shortExecutionName(recorded)))) names.add(shortExecutionName(recorded));
@@ -334,9 +336,9 @@ async function cancelCaptureJobs(deps: Deps, runId: string, run: RunDoc, sites: 
 async function cancelDuplicates(deps: Deps, runId: string, run: RunDoc, sites: readonly string[]): Promise<void> {
   const others = await otherActiveJobExecutions(deps.db, runId);
   const recordedJobs = [
-    ...sites.flatMap((siteId) => {
+    ...captureJobsOf(run, sites).flatMap(({ siteId, job }) => {
       const recorded = run.jobExecutions?.[siteId];
-      return recorded === undefined ? [] : [{ job: captureJobName(slotOf(run, siteId)), recorded: shortExecutionName(recorded) }];
+      return recorded === undefined ? [] : [{ job, recorded: shortExecutionName(recorded) }];
     }),
     ...(run.ingestExecution === undefined ? [] : [{ job: INGEST_JOB_NAME, recorded: shortExecutionName(run.ingestExecution) }]),
   ];
@@ -394,7 +396,7 @@ export function manifestExpect(runId: string, run: RunDoc, siteId: string): Mani
 async function prerejectReason(deps: Deps, runId: string, run: RunDoc): Promise<"version_mismatch" | "bad_version" | undefined> {
   const [siteId] = run.siteIds;
   const execution = siteId === undefined ? undefined : run.jobExecutions?.[siteId];
-  if (!run.kind.startsWith("release-") || run.shards.length !== 1 || siteId === undefined || execution === undefined) return undefined;
+  if (!run.kind.startsWith("release-") || run.shards.length !== 1 || siteId === undefined || execution === undefined || run.slots === undefined) return undefined;
   const path = captureManifestPath(captureOutDir(slotOf(run, siteId), siteId, runId, shortExecutionName(execution), run.env));
   // 読めないときを例外にしないのは、GCS の一時的な失敗で後始末全体が止まり、run とロックが残り続けないため（拒否ではなく失敗にする）
   const read = await deps.capture.read(path, MANIFEST_MAX_BYTES).catch((e: unknown) => {
@@ -457,8 +459,7 @@ export async function cleanupRun(deps: Deps, input: CleanupInput): Promise<Clean
 async function cancelOrphanCaptures(deps: Deps, runId: string, run: RunDoc): Promise<void> {
   try {
     const others = await otherActiveJobExecutions(deps.db, runId);
-    for (const siteId of run.siteIds) {
-      const job = captureJobName(slotOf(run, siteId));
+    for (const { job } of captureJobsOf(run, run.siteIds)) {
       for (const e of await listExecutions(deps, job)) {
         const name = shortExecutionName(e.name);
         if (executionDone(e) || others.has(name)) continue;
