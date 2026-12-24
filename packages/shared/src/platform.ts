@@ -1,3 +1,7 @@
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { fileURLToPath } from "node:url";
 import { Firestore } from "@google-cloud/firestore";
 import { Storage, type StorageOptions } from "@google-cloud/storage";
 import { ExecutionsClient } from "@google-cloud/workflows";
@@ -6,7 +10,7 @@ import { GoogleAuth } from "google-auth-library";
 import type { BlobPurpose, BlobStores } from "./blob.ts";
 import { GCS_PUT_LIMIT_MS, GCS_REQUEST_TIMEOUT_MS, gcsBlobStores } from "./blob-gcs.ts";
 import { localBlobStores } from "./blob-local.ts";
-import { cloudRunJobsApi, googleAuthRequest, shortExecutionName, workflowsApi, type GcpLocation, type JobsApi, type WorkflowsApi } from "./store.ts";
+import { cloudRunJobsApi, googleAuthRequest, shortExecutionName, workflowsApi, type GcpLocation, type JobsApi, type WorkflowExecutionState, type WorkflowsApi } from "./store.ts";
 
 /** Terraform が決める場所と名前（infra/main.tf の local.region と vg-run）。環境変数にしないのは、Terraform と別の値を指す設定の誤りを作らないため */
 export const GCP_REGION = "asia-northeast1";
@@ -90,10 +94,58 @@ export async function gcpPlatform(options: Readonly<{ project?: string }> = {}):
 /** demo- で始まるプロジェクトは、エミュレーターが本物の GCP につながない */
 const LOCAL_PROJECT = "demo-vg-local";
 
-/** 手元のフォルダと Firestore のエミュレーター。Cloud Run と Workflows の操作は、口だけを返して呼んだときに失敗する（組み立ての時点で失敗すると、使わないモードも動かないため） */
+// ---- 手元の Workflows の代わり（実行役は capture/src/local-run.ts） ----
+
+/** 手元の実行の ID。pid を入れるのは、落ちた実行を pid で見分けるため */
+export const LOCAL_EXECUTION = /^local-(\d+)-[0-9a-f]+$/;
+export const LOCAL_EXEC_SUFFIX = /^[0-9a-f]{12}$/;
+export const newLocalExecSuffix = (): string => randomBytes(6).toString("hex");
+export const localExecId = (pid: number, suffix: string): string => `local-${pid}-${suffix}`;
+
+const isAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    // 権限が無くて確かめられない（EPERM）のは、プロセスがあるとき
+    return !(e instanceof Error && "code" in e && e.code === "ESRCH");
+  }
+};
+
+/**
+ * ponytail: pid で見分けるので、使い回された pid は動作中とみなし（busy になる側）、別のコンテナの pid は見えない。実行役を 2 つ以上のコンテナで動かすなら、Firestore に生存の記録を持つ。
+ * 形の違う ID を not_found にしないのは、動いているかを確かめられない実行を、unlock が「終わった」とみなして外さないようにするため
+ */
+export function localExecutionAlive(execId: string): WorkflowExecutionState {
+  const pid = LOCAL_EXECUTION.exec(execId)?.[1];
+  if (pid === undefined) throw new Error(`手元の実行役が作った実行ではないので、動いているかを確かめられません: ${execId}`);
+  return { kind: "state", state: isAlive(Number(pid)) ? "ACTIVE" : "FAILED" };
+}
+
+// import しないのは、capture が shared に依存していて、逆向きの依存を作れないため
+const LOCAL_RUN = fileURLToPath(new URL("../../capture/src/local-run.ts", import.meta.url));
+
+/**
+ * 手元の実行役を子プロセスで起動し、その実行の ID を返す。
+ * 同じプロセスの中で動かさないのは、実行役が「自分と同じ pid で ID の違う実行」を落ちたとみなし、2 つの run が互いを片付けるため
+ */
+export const localRunStarter = (at: Readonly<{ exec: string; script: string }> = { exec: process.execPath, script: LOCAL_RUN }): RunWorkflow["start"] => async (argument) => {
+  const suffix = newLocalExecSuffix();
+  // ID は起動の時点で返す必要があるので、後ろの部分をこちらで決めて渡す
+  const child = spawn(at.exec, [at.script, argument], { env: { ...process.env, VG_LOCAL_EXEC_SUFFIX: suffix }, stdio: "inherit" });
+  await once(child, "spawn");
+  if (child.pid === undefined) throw new Error("手元の実行役の pid を取得できません");
+  // リスナーを残すのは、起動の後に届く error を受ける相手がいないと、プロセスごと落ちるため
+  child.on("error", () => {});
+  // 待ち受けを閉じた後に、動いている実行役のハンドルで終われなくならないようにする
+  child.unref();
+  return localExecId(child.pid, suffix);
+};
+
+/** 手元のフォルダと Firestore のエミュレーター。Cloud Run の操作は、口だけを返して呼んだときに失敗する（組み立ての時点で失敗すると、使わないモードも動かないため） */
 export function localPlatform(dir: string): Platform {
   const unavailable = async (): Promise<never> => {
-    throw new Error("手元では Cloud Run のジョブと Workflows を操作できません");
+    throw new Error("手元では Cloud Run のジョブを操作できません");
   };
   let db: Firestore | undefined;
   return {
@@ -105,7 +157,7 @@ export function localPlatform(dir: string): Platform {
       return (db ??= new Firestore({ projectId: LOCAL_PROJECT }));
     },
     jobs: async () => ({ get: unavailable, list: unavailable, cancel: unavailable }),
-    workflows: () => ({ executionState: unavailable, start: unavailable }),
+    workflows: () => ({ executionState: async (execId) => localExecutionAlive(execId), start: localRunStarter() }),
   };
 }
 

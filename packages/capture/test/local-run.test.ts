@@ -289,14 +289,33 @@ test("実行の状態は pid で見分け、確かめられなければ動作中
   assert.deepEqual(state("local-1-0"), { kind: "state", state: "ACTIVE" });
 });
 
+const newId = (env: NodeJS.ProcessEnv = {}): string => Result.unwrap(newExecId(env));
+
 test("実行 ID は、実行の状態を pid で見分けられる形にする", () => {
-  assert.deepEqual(localExecutionState("local-1-0", newExecId()), { kind: "state", state: "FAILED" });
+  assert.deepEqual(localExecutionState("local-1-0", newId()), { kind: "state", state: "FAILED" });
+});
+
+test("画面が渡した VG_LOCAL_EXEC_SUFFIX があれば、実行 ID の後ろをその値にし、子に引き継がないよう環境から消す", () => {
+  const env: NodeJS.ProcessEnv = { VG_LOCAL_EXEC_SUFFIX: "0123456789ab", OTHER: "x" };
+  assert.equal(newId(env), `local-${process.pid}-0123456789ab`);
+  assert.deepEqual(env, { OTHER: "x" });
+  assert.notEqual(newId({}), newId({}));
+});
+
+test("VG_LOCAL_EXEC_SUFFIX が 16 進 12 文字でなければ、実行 ID を作らず、環境からは消す", () => {
+  for (const bad of ["", "0123456789a", "0123456789abc", "0123456789AB", "0123456789ag", " 0123456789ab"]) {
+    const env: NodeJS.ProcessEnv = { VG_LOCAL_EXEC_SUFFIX: bad };
+    const r = newExecId(env);
+    assert.ok(Result.isFailure(r), JSON.stringify(bad));
+    assert.match(r.error, /VG_LOCAL_EXEC_SUFFIX/);
+    assert.deepEqual(env, {});
+  }
 });
 
 emulatorTest("実行 ID と子の実行名は、最も長いサイト id でも、撮影ジョブが受ける形に収まる", async (db) => {
   const w = world(db, { sites: ["a".repeat(20)] });
   assert.equal(await runInput(w.deps, daily, EXEC), 0);
-  for (const id of [newExecId(), ...w.launches.map((l) => l.env["VG_JOB_EXECUTION"] ?? "")]) assert.match(id, ID);
+  for (const id of [newId(), ...w.launches.map((l) => l.env["VG_JOB_EXECUTION"] ?? "")]) assert.match(id, ID);
 });
 
 // ---- 入口 ----
@@ -314,6 +333,7 @@ test("入力か設定が誤っていれば、何も書かずに理由と使い�
     [[], local, /引数は入力の JSON の 1 つ/],
     [["{"], local, /JSON ではありません/],
     [['{"kind":"daily","env":"stg"}'], local, /daily は env prod だけ/],
+    [[ok], { ...local, VG_LOCAL_EXEC_SUFFIX: "x" }, /VG_LOCAL_EXEC_SUFFIX/],
     [[ok], local, /FIRESTORE_EMULATOR_HOST/],
   ] as const) {
     const r = main(args, env);

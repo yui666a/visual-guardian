@@ -1,11 +1,10 @@
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import type { Firestore } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import type { RejectReason, RunState } from "@vg/shared/models";
 import type { Log } from "@vg/shared/notifier";
-import { loadPlatformConfig, openPlatform } from "@vg/shared/platform";
+import { LOCAL_EXEC_SUFFIX, LOCAL_EXECUTION, localExecId, localExecutionAlive, loadPlatformConfig, newLocalExecSuffix, openPlatform } from "@vg/shared/platform";
 import { validateRunInput, type CaptureRunInput, type RunInput } from "@vg/shared/run-input";
 import {
   captureJobName, INGEST_JOB_NAME, ownedShards, readPrepareOutcome, readRun, recordIngestExecution, recordJobExecution, setIngestShards,
@@ -17,7 +16,6 @@ import { jsonLog, openOps, runMode, type ModeArgs } from "./main.ts";
 // 違う所は docs/development.md「手元のフォルダで v1 のジョブを動かす」にまとめてある
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
-const suffix = (): string => randomBytes(6).toString("hex");
 
 export type LocalDeps = Readonly<{
   db: Firestore;
@@ -103,7 +101,7 @@ async function captureShard(deps: LocalDeps, at: Readonly<{ runId: string; execI
   try {
     const generation = run.configGenerations?.[siteId];
     if (generation === undefined) throw new Error(`runs/${runId} に ${siteId} の configGenerations がありません`);
-    const execution = `${captureJobName(siteId)}-${suffix()}`;
+    const execution = `${captureJobName(siteId)}-${newLocalExecSuffix()}`;
     // 起動の前に記録するのは、名前を自分で決められる手元では、ロックを失っていれば撮り始めずに済むため
     const recorded = await recordJobExecution(deps.db, { runId, execId, shard, siteId, execution });
     if (Result.isFailure(recorded)) throw new Error(`ロックか run が自分のものではなくなりました: ${shard}`);
@@ -116,7 +114,7 @@ async function captureShard(deps: LocalDeps, at: Readonly<{ runId: string; execI
 async function ingestShards(deps: LocalDeps, at: Readonly<{ runId: string; execId: string; shards: readonly string[] }>): Promise<void> {
   const { runId, execId, shards } = at;
   const failed = (e: unknown) => deps.log("ingest_job_failed", { severity: "WARNING", runId, error: messageOf(e) });
-  const execution = `${INGEST_JOB_NAME}-${suffix()}`;
+  const execution = `${INGEST_JOB_NAME}-${newLocalExecSuffix()}`;
   try {
     await recordIngestExecution(deps.db, runId, execution);
   } catch (e) {
@@ -136,26 +134,22 @@ export const finishedJobs: JobsApi = {
   cancel: async () => {},
 };
 
-const LOCAL_EXECUTION = /^local-(\d+)-[0-9a-f]+$/;
-export const newExecId = (): string => `local-${process.pid}-${suffix()}`;
+/**
+ * この実行の ID。画面が起動したとき（VG_LOCAL_EXEC_SUFFIX がある）は、画面が先に返した ID と同じになるよう、渡された後ろの部分を使う。
+ * 読んだ後に env から消すのは、撮影と取り込みの子に引き継がないため
+ */
+export function newExecId(env: NodeJS.ProcessEnv): Result.Result<string, string> {
+  const given = env["VG_LOCAL_EXEC_SUFFIX"];
+  delete env["VG_LOCAL_EXEC_SUFFIX"];
+  if (given !== undefined && !LOCAL_EXEC_SUFFIX.test(given)) return Result.fail(`VG_LOCAL_EXEC_SUFFIX は画面が実行役に渡す値で、手で設定しません: ${given}`);
+  return Result.succeed(localExecId(process.pid, given ?? newLocalExecSuffix()));
+}
 
-const isAlive = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    // 権限が無くて確かめられない（EPERM）のは、プロセスがあるとき
-    return !(e instanceof Error && "code" in e && e.code === "ESRCH");
-  }
-};
-
-/** ponytail: pid で見分けるので、使い回された pid は動作中とみなし（busy になる側）、別のコンテナの pid は見えない。実行役を 2 つ以上のコンテナで動かすなら、Firestore に生存の記録を持つ */
 export function localExecutionState(mine: string, execId: string): WorkflowExecutionState {
   if (execId === mine) return { kind: "state", state: "ACTIVE" };
-  const pid = LOCAL_EXECUTION.exec(execId)?.[1];
-  if (pid === undefined) throw new Error(`手元の実行役が作った実行ではないので、動いているかを確かめられません: ${execId}`);
   // 自分の pid で ID が違うのは、前の実行が落ちた後に同じ pid で起動したとき（コンテナでは毎回同じ pid になりうる）
-  return { kind: "state", state: Number(pid) !== process.pid && isAlive(Number(pid)) ? "ACTIVE" : "FAILED" };
+  if (Number(LOCAL_EXECUTION.exec(execId)?.[1]) === process.pid) return { kind: "state", state: "FAILED" };
+  return localExecutionAlive(execId);
 }
 
 // ---- 入口 ----
@@ -188,7 +182,9 @@ async function main(argv: readonly string[]): Promise<number> {
   const input = validateRunInput(json.value, new Date());
   if (Result.isFailure(input)) return usage(input.error.message);
 
-  const execId = newExecId();
+  const id = newExecId(process.env);
+  if (Result.isFailure(id)) return usage(id.error);
+  const execId = id.value;
   const opened = await Result.try({
     try: async () => {
       const platform = await openPlatform(local);
