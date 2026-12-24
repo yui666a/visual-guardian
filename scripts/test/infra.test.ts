@@ -606,7 +606,7 @@ test("撮影ジョブ・サービスアカウント・フォルダ・シーク�
   for (const header of [
     'resource "google_service_account" "cap"', 'resource "google_storage_managed_folder" "capture_in"', 'resource "google_storage_managed_folder" "capture_out"',
     'resource "google_storage_managed_folder_iam_policy" "cap_in"', 'resource "google_storage_managed_folder_iam_policy" "cap_out"',
-    'resource "google_secret_manager_secret" "slot_basic"', 'resource "google_secret_manager_secret_iam_member" "web_slot_basic"',
+    'resource "google_secret_manager_secret" "slot_basic"',
   ]) assert.match(block(all, header), /^\s*for_each\s*=\s*local\.slots$/m, header);
   assert.match(tf("run.tf"), /for s in local\.slots : "vg-cap-\$\{s\}"/);
 });
@@ -624,7 +624,7 @@ test("撮影ジョブが読めるのは、自分の枠の名前で始まるシ�
   assert.ok(grant.includes('expression = "resource.name.startsWith(\\"projects/${local.project_number}/secrets/vg-${each.value.slot}-\\")"'));
 });
 
-test("枠の Basic 認証のシークレットは入れ物だけを作り、vg-web とデプロイ担当が書く annotation の差を無視する", () => {
+test("枠の Basic 認証のシークレットは入れ物だけを作り、値と一緒に書く annotation の差を無視する", () => {
   const secret = block(tf("slots.tf"), 'resource "google_secret_manager_secret" "slot_basic"');
   assert.match(secret, /^\s*secret_id\s*=\s*"vg-\$\{each\.key\}-prod-basic"$/m);
   assert.match(secret, /user_managed \{\s*replicas \{\s*location = local\.region/);
@@ -632,25 +632,14 @@ test("枠の Basic 認証のシークレットは入れ物だけを作り、vg-w
   assert.doesNotMatch(allTf(), /resource "google_secret_manager_secret_version"/);
 });
 
-test("vg-web が枠の Basic 認証のシークレットに持つのは、annotation の更新と、版の追加・一覧・無効化だけで、値は読めない", () => {
-  const slots = tf("slots.tf");
-  const role = block(slots, 'resource "google_project_iam_custom_role" "web_site_secret_writer"');
-  assert.deepEqual([...role.matchAll(/"(secretmanager\.[^"]+)"/g)].map((m) => m[1]).sort(), [
-    "secretmanager.secrets.get", "secretmanager.secrets.update", "secretmanager.versions.add", "secretmanager.versions.disable", "secretmanager.versions.list",
-  ]);
-  const grant = block(slots, 'resource "google_secret_manager_secret_iam_member" "web_slot_basic"');
-  assert.match(grant, /^\s*secret_id\s*=\s*google_secret_manager_secret\.slot_basic\[each\.key\]\.secret_id$/m);
-  assert.match(grant, /^\s*role\s*=\s*google_project_iam_custom_role\.web_site_secret_writer\.id$/m);
-  assert.equal([...allTf().matchAll(/google_project_iam_custom_role\.web_site_secret_writer\.id/g)].length, 1, "プロジェクト全体には付けない");
+test("vg-web は、設定の世代を読むだけで、設定とサイトのシークレットを書く権限を持たない", () => {
+  assert.match(tf("iam.tf"), /"web\/config"\s*=\s*\{[^}]*google_storage_bucket\.config\.name[^}]*role = "roles\/storage\.objectViewer" \}/);
+  assert.equal([...allTf().matchAll(/google_storage_bucket\.config\.name/g)].length, 2, "config バケットへの付与は vg-ops と vg-web の読み取りだけ");
+  assert.doesNotMatch(allTf(), /secret_id\s*=\s*google_secret_manager_secret\.slot_basic/);
 });
 
-test("vg-web の config バケットへの権限は、sites/ の下だけに限る", () => {
-  assert.doesNotMatch(tf("iam.tf"), /"web\/config"/);
-  const grant = block(tf("slots.tf"), 'resource "google_storage_bucket_iam_member" "web_config"');
-  assert.match(grant, /^\s*role\s*=\s*"roles\/storage\.objectUser"$/m);
-  assert.ok(grant.includes('expression = "resource.name.startsWith(\\"projects/_/buckets/${google_storage_bucket.config.name}/objects/sites/\\")"'));
-  assert.match(block(tf("main.tf"), 'resource "google_storage_bucket" "config"'), /^\s*uniform_bucket_level_access\s*=\s*true$/m, "条件を付けるのに要る");
-  assert.match(block(tf("main.tf"), 'resource "google_storage_bucket" "config"'), /retention_duration_seconds = 604800/, "消された世代を戻せる");
+test("config バケットは、消された世代を 7 日のあいだ戻せる", () => {
+  assert.match(block(tf("main.tf"), 'resource "google_storage_bucket" "config"'), /retention_duration_seconds = 604800/);
 });
 
 test("枠の名前の一覧は vg-ops と vg-web に、固定の IP の枠は vg-web だけに、あるときだけ渡す", () => {

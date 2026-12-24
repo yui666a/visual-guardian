@@ -176,6 +176,7 @@ locals {
     "ops/baselines" = { bucket = google_storage_bucket.baselines.name, member = google_service_account.ops.member, role = "roles/storage.objectAdmin" }
     "ops/config"    = { bucket = google_storage_bucket.config.name, member = google_service_account.ops.member, role = "roles/storage.objectViewer" }
     "web/artifacts" = { bucket = google_storage_bucket.artifacts.name, member = google_service_account.web.member, role = "roles/storage.objectViewer" }
+    "web/config"    = { bucket = google_storage_bucket.config.name, member = google_service_account.web.member, role = "roles/storage.objectViewer" }
     "web/baselines" = { bucket = google_storage_bucket.baselines.name, member = google_service_account.web.member, role = "roles/storage.objectAdmin" }
   }
 }
