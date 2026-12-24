@@ -6,7 +6,7 @@ import { buildGeneration, generationErrorText, generationSchema, type Generation
 
 const source = (id: string, slot: string) => ({ id, slot, name: id, kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: `https://${id}.example.com` } } }) as const satisfies SiteInput;
 const input = (sources: readonly unknown[], retired: readonly Retired[] = []) => ({ sources, mattermostUsers: { "a@example.com": "a".repeat(26) }, retired, slots: ["s01", "s02"] });
-const gone = { siteId: "old", slot: "s02", removedAt: "2026-01-01T00:00:00Z", cleanupRequired: false } as const satisfies Retired;
+const gone = { siteId: "old", slot: "s02", reason: "removed", removedAt: "2026-01-01T00:00:00Z", cleanupRequired: false } as const satisfies Retired;
 
 const failsWith = (sources: readonly unknown[], error: GenerationError, text: RegExp, retired?: readonly Retired[]) => {
   const r = buildGeneration(input(sources, retired));
@@ -19,6 +19,11 @@ test("同じ id の 2 サイトを拒む", () => failsWith([source("corp", "s01"
 test("同じ枠の 2 サイトを拒む", () => failsWith([source("corp", "s01"), source("biz", "s01")], { kind: "duplicate_slot", slot: "s01" }, /s01/));
 test("slots に無い枠を拒む", () => failsWith([source("corp", "s03")], { kind: "unknown_slot", slot: "s03" }, /s03/));
 test("外した id で足し直すのを拒む", () => failsWith([source("old", "s01")], { kind: "retired_id", siteId: "old" }, /old/, [gone]));
+
+test("枠を移したサイトは、元の枠が片付け待ちでも、同じ id のまま使える", () => {
+  const moved = { ...gone, siteId: "corp", reason: "moved" } as const satisfies Retired;
+  assert.ok(Result.isSuccess(buildGeneration(input([source("corp", "s01")], [moved]))));
+});
 
 test("検査に通らないサイトは、何番目のどの項目かを伝える", () => {
   const r = buildGeneration(input([source("corp", "s01"), { ...source("biz", "s02"), name: "" }]));
@@ -40,6 +45,6 @@ test("作った世代は、JSON にして読み直しても同じ", () => {
   assert.deepEqual(generationSchema.parse(JSON.parse(JSON.stringify(g))), JSON.parse(JSON.stringify(g)));
 });
 
-test("今より後の版が足した欄があっても読め、retired が無ければ空にする", () => {
+test("世代の最上位に知らない欄があっても読め、retired が無ければ空にする", () => {
   assert.deepEqual(generationSchema.parse({ sources: [], sites: [], mattermostUsers: {}, later: 1 }), { sources: [], sites: [], mattermostUsers: {}, retired: [] });
 });

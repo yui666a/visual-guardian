@@ -3,10 +3,11 @@ import { z } from "zod";
 import { assertNever } from "./assert-never.ts";
 import { idSchema, parseSite, siteSchema, slotSchema, type InvalidSite, type MattermostUsers, type SiteConfig } from "./config.ts";
 
-/** 外したサイト。id を使い回さないことと、枠を空きに戻す時期を決めるために残す */
+/** サイトが離れた枠（外した removed、別の枠へ移した moved）。枠を空きに戻す時期と、外した id を使い回さないことを決めるために残す */
 export const retiredSchema = z.strictObject({
   siteId: idSchema,
   slot: slotSchema,
+  reason: z.enum(["removed", "moved"]),
   removedAt: z.iso.datetime(),
   cleanupRequired: z.boolean(),
   cleanedAt: z.iso.datetime().optional(),
@@ -16,7 +17,7 @@ export type Retired = z.output<typeof retiredSchema>;
 
 /**
  * 設定の世代。sources は利用者が書いた形、sites は既定値を埋めて検査を通した形。
- * strictObject にしないのは、後の版が欄を足した世代も、今の版で読めるようにするため
+ * strictObject にしないのは、最上位の欄を知らない版でも読めるようにするため（サイトと retired の中の知らない欄は拒む）
  */
 export const generationSchema = z.object({
   sources: z.array(z.unknown()),
@@ -64,7 +65,7 @@ export function buildGeneration(input: Readonly<{
     if (sites.some((s) => s.id === siteId)) return Result.fail({ kind: "duplicate_id", siteId });
     if (sites.some((s) => s.slot === slot)) return Result.fail({ kind: "duplicate_slot", slot });
     if (!input.slots.includes(slot)) return Result.fail({ kind: "unknown_slot", slot });
-    if (input.retired.some((r) => r.siteId === siteId)) return Result.fail({ kind: "retired_id", siteId });
+    if (input.retired.some((r) => r.siteId === siteId && r.reason === "removed")) return Result.fail({ kind: "retired_id", siteId });
     sites.push(parsed.value);
   }
   return Result.succeed({ sources: [...input.sources], sites, mattermostUsers: { ...input.mattermostUsers }, retired: [...input.retired] });

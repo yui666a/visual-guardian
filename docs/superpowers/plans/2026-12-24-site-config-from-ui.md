@@ -86,20 +86,19 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 
 **Files:**
 - Create: `packages/shared/src/site-generation.ts`
-- Modify: `packages/shared/src/config.ts`（`buildBundle` を消し、`site-generation.ts` を使う）
 - Test: `packages/shared/test/site-generation.test.ts`
 
 **Interfaces:**
 - Consumes: Task 1 の `siteSchema`・`slotSchema`。
 - Produces:
-  - `retiredSchema = z.strictObject({ siteId: idSchema, slot: slotSchema, removedAt: z.iso.datetime(), cleanupRequired: z.boolean(), cleanedAt: z.iso.datetime().optional(), cleanedBy: z.string().optional() })`、`type Retired`
+  - `retiredSchema = z.strictObject({ siteId: idSchema, slot: slotSchema, reason: z.enum(["removed", "moved"]), removedAt: z.iso.datetime(), cleanupRequired: z.boolean(), cleanedAt: z.iso.datetime().optional(), cleanedBy: z.string().optional() })`、`type Retired`
   - `generationSchema = z.object({ sources: z.array(z.unknown()), sites: z.array(siteSchema), mattermostUsers: z.record(z.string(), z.string()), retired: z.array(retiredSchema).default([]) })`、`type Generation`。`z.object` にするのは、今の世代の読み手（`sources`・`retired` を知らない版）が新しい世代を読めるようにするため。
-  - `buildGeneration(input: { sources: readonly unknown[]; mattermostUsers: MattermostUsers; retired: readonly Retired[]; slots: readonly string[] }): Result.Result<Generation, GenerationError>`。各 `source` を `siteSchema` で検査し、id と slot の重複、`slots` に無い枠、`retired` にある id を拒む。
+  - `buildGeneration(input: { sources: readonly unknown[]; mattermostUsers: MattermostUsers; retired: readonly Retired[]; slots: readonly string[] }): Result.Result<Generation, GenerationError>`。各 `source` を `siteSchema` で検査し、id と slot の重複、`slots` に無い枠、`retired` に `reason: "removed"` である id を拒む（`moved` は、枠を移した元の枠の片付け待ちなので拒まない）。
   - `type GenerationError = { kind: "invalid_site"; index: number; issues } | { kind: "duplicate_id"; siteId } | { kind: "duplicate_slot"; slot } | { kind: "unknown_slot"; slot } | { kind: "retired_id"; siteId }`、`generationErrorText(e): string`
 
 - [ ] **Step 1: 失敗するテストを書く** — `site-generation.test.ts` に次の名前で、それぞれ `Result.isFailure` と `error.kind` を確かめる: 「同じ id の 2 サイトを拒む」（`duplicate_id`）、「同じ枠の 2 サイトを拒む」（`duplicate_slot`）、「slots に無い枠を拒む」（`unknown_slot`、`slots: ["s01"]` に `slot: "s02"`）、「外した id で足し直すのを拒む」（`retired_id`）、「sources をそのまま残し、sites に既定値を埋める」（`sources[0]` が入力と `deepEqual`、`sites[0].threshold.pixelThreshold === 0.1`）。
 - [ ] **Step 2: 失敗を確かめる** — Run: `node --test packages/shared/test/site-generation.test.ts` / Expected: FAIL（モジュールが無い）
-- [ ] **Step 3: 実装する** — `site-generation.ts` に上の型と関数。`config.ts` の `SitesBundle`・`buildBundle`・`bundleErrorText` を消し、呼び出し元（`packages/capture/src/poc/cli.ts` の `config build`）は Task 8 で置き換える。
+- [ ] **Step 3: 実装する** — `site-generation.ts` に上の型と関数。`config.ts` の `SitesBundle`・`buildBundle`・`bundleErrorText` は、使っている `config build` を置き換える Task 8 で消す。
 - [ ] **Step 4: 通ることを確かめる** — Run: `node --test packages/shared/test/site-generation.test.ts packages/shared/test/config.test.ts` / Expected: PASS
 - [ ] **Step 5: コミット** — `feat: 設定の世代に、利用者が書いた形と外したサイトの記録を持たせる`
 
@@ -197,7 +196,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 ### Task 8: デプロイを YAML から外し、移行のコマンドを足す
 
 **Files:**
-- Modify: `scripts/deploy.sh`（設定の世代の作り方、撮影ジョブとサイトの差の確認、古い世代の削除）、`packages/capture/src/poc/cli.ts`（`config build` を `config rebuild`・`config migrate` に替える）
+- Modify: `scripts/deploy.sh`（設定の世代の作り方、撮影ジョブとサイトの差の確認、古い世代の削除）、`packages/capture/src/poc/cli.ts`（`config build` を `config rebuild`・`config migrate` に替える）、`packages/shared/src/config.ts`（`SitesBundle`・`buildBundle`・`bundleErrorText` を消す。`SitesBundle` を使う `store.ts`・`capture/src/main.ts` とテストは `Generation` に替える）
 - Modify: `compose.yaml`（`config build` を `config migrate --slots s01,…` に替える）、`README.md`（`config build` の説明）、`infra/ci.tf`（`config build` を `config check` と対応表の有無の確認に替える）
 - Modify: `docs/runbook.md`（4 章のデプロイ。6 章「サイトを追加する・削除する」は、画面が入るまでサイトを変えないと書き、画面の手順は PR 2 で書く。YAML を直して `--config-only` で反映するほかの手順（ignore・閾値・`keepAllImages`・`too_many_urls` など）も、`config/sites` で検索して全て同じに直し、シークレット名の `vg-<サイト id>-` は枠に替える。「枠に移す」の節を足す）、`docs/spec.md`（設定の正本と枠）、`docs/development.md`
 - Test: `scripts/test/deploy-sh.test.ts`、`packages/capture/test/poc/cli.test.ts`
@@ -206,11 +205,11 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 - Consumes: Task 2・7。
 - Produces:
   - `pnpm vg config rebuild --active <path> --users config/mattermost-users.yaml --slots <csv> --out <path>`: 今の世代の `sources`・`retired` と手元の宛先の表から、`buildGeneration` で新しい世代を作る。`sources` が無い世代（移行の前）では止まる。
-  - `pnpm vg config migrate --sites config/sites --users config/mattermost-users.yaml --slots <csv> --out <path>`: 生の YAML に Task 7 の `assignSlots` を当て（省いた sitemap は `/wp-sitemap.xml` と書かれる）、サイト id の順に `s01` から枠に割り当て、`state: "active"` を足し、`basicAuthSecret` とロールの `secret` を `vg-<枠>-<env>-…` に書き替えた世代を作る（本番の Basic 認証は、今の名前によらず `vg-<枠>-prod-basic`）。`example.yaml` は除く（含めると、移行の前の世代を読むときの割り当てと枠がずれる）。サイトと枠の対応（`static_egress_slots` に書くため）と、書き替えたシークレット名の対応（前 → 後）を標準出力に出す（デプロイ担当が作り直すため）。
+  - `pnpm vg config migrate --sites config/sites --users config/mattermost-users.yaml --slots <csv> --out <path>`: 生の YAML に Task 7 の `assignSlots` を当て（省いた sitemap は `/wp-sitemap.xml` と書かれる）、サイト id の順に `s01` から枠に割り当て、`state: "active"` を足し、`basicAuthSecret` とロールの `secret` を `vg-<枠>-<env>-…` に書き替えた世代を作る（本番の Basic 認証は、今の名前によらず `vg-<枠>-prod-basic`）。サイトが 0 件のときと、宛先の表が無いときは止める（YAML を持たない端末から、全サイトの見守りを止めないため）。`example.yaml` は除く（含めると、移行の前の世代を読むときの割り当てと枠がずれる）。サイトと枠の対応（`static_egress_slots` に書くため）と、書き替えたシークレット名の対応（前 → 後）を標準出力に出す（デプロイ担当が作り直すため）。
   - `deploy.sh`: 世代は `config rebuild` で作る。今の世代に `sources` が無ければ（移行の前）、通常のデプロイは apply と疎通確認までを行い、世代の作成と切り替えを飛ばして、次に `--config-only --migrate` を実行するよう出す。世代があって `sources` が無いとき、`--infra-only` は止める（古いイメージに枠の Terraform が当たり、全ての撮影が失敗するため）。今の世代に `sources` があるときと、撮影ジョブ `vg-cap-s01` が無いとき（枠のデプロイの前。古いイメージは `slot` のある世代を読めない）は、`--migrate` は止める。世代がまだ無い環境では、`--migrate` で最初の世代を作る。「今ある撮影ジョブのサイトと手元の config/sites の差」の確認を、「割り当て中の枠が `capture_slots` の外に出る plan を止める」に替える。古い世代は、`sites/active` が指すものを含めて新しい順に 20 個を残す。
 - runbook の「枠に移す」の手順（1 回だけ）: (1) `config migrate` の出力のとおりに、`vg-<枠>-prod-basic` を除くシークレットを `vg-<枠>-` で作り直す（`vg-origin` の annotation も写す。`vg-<枠>-prod-basic` は (2) の Terraform が作るので、先に作ると apply が失敗する）。`static_egress_sites` を `static_egress_slots` に書き替える。(2) この PR をマージして通常のデプロイ。plan では、サイトごとの撮影ジョブ・サービスアカウントの削除と、枠の作成が出る。設定は切り替わらない。続けて、本番の Basic 認証の値と `vg-origin` を `vg-<枠>-prod-basic` に入れる（入れるまで、そのサイトの撮影は失敗する）。(3) `config migrate` の世代を置いて切り替える（`deploy.sh --config-only --migrate`）。(4) そのサイトを 1 つずつ撮り、通ることを確かめる。(5) 毎日の見守りが数日通ってから、`vg-<サイト id>-` のシークレットと、複製の `config/sites` のサイトの YAML を消す（ここから先は戻せない）。あわせて次を書く: 始める前に YAML と今の世代のサイトの一覧が同じことを確かめること、(1) を流す checkout（この PR を取り込むブランチ）と `--slots` の値、取り込む PR の `vg-ci` はトリガーが古い `config build` を呼ぶので失敗し、(2) の apply で直ること、apply が途中で失敗したら毎日の見守りの前に流し直すこと、戻し方（`sites/active` を戻すコマンド、main の revert、`static_egress_sites` の書き戻し、`vg-<枠>-prod-basic` は値ごと消えること）、移行の前に撮った更新前後チェックの「前」は撮り直すこと。
 
-- [ ] **Step 1: 失敗するテストを書く** — `cli.test.ts`: 「migrate は example.yaml を除き、id の順に枠を割り当て、シークレット名を枠に書き替え、対応を出す」「rebuild は sources の無い世代で止まる」。`deploy-sh.test.ts`: 「deploy.sh は `--migrate` のほかでは config/sites を読まない」「割り当て中の枠を消す plan で止まる」「sources の無い世代では、apply まで行い、世代を作らず切り替えない」「`--config-only --migrate` は移行の世代を置いて切り替える」「移行の後と、枠のデプロイの前の `--migrate` を止める」「移行の前の `--infra-only` を止める」。
+- [ ] **Step 1: 失敗するテストを書く** — `cli.test.ts`: 「migrate は example.yaml を除き、id の順に枠を割り当て、シークレット名を枠に書き替え、対応を出す」「migrate はサイトが 0 件か宛先の表が無ければ止まる」「rebuild は sources の無い世代で止まる」。`deploy-sh.test.ts`: 「deploy.sh は `--migrate` のほかでは config/sites を読まない」「割り当て中の枠を消す plan で止まる」「sources の無い世代では、apply まで行い、世代を作らず切り替えない」「`--config-only --migrate` は移行の世代を置いて切り替える」「移行の後と、枠のデプロイの前の `--migrate` を止める」「移行の前の `--infra-only` を止める」。
 - [ ] **Step 2〜4** — Run: `node --test packages/capture/test/poc/cli.test.ts scripts/test/deploy-sh.test.ts` / Expected: FAIL → 実装 → PASS
 - [ ] **Step 5: コミット** — `feat: サイトの設定を YAML から作るのをやめ、枠への移行のコマンドを足す`
 
@@ -227,7 +226,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 - Produces:
   - `siteIdFromUrl(url: string): string`（ホスト名から `www.` と TLD 以外の記号を除いた英小文字と数字。20 文字まで。例 `https://www.example-shop.co.jp/` → `exampleshop`）
   - `freeSlot(input: { slots: readonly string[]; staticEgressSlots: readonly string[]; generation: Generation; lockedSiteIds: ReadonlySet<string>; now: Date }): string | undefined`。使われている枠、固定の IP の枠、`retired` のうち `removedAt` から 7 日たっていないもの・`cleanupRequired && cleanedAt === undefined` のもの・`lockedSiteIds` にあるサイトの枠を除き、番号の小さい順の 1 つ目。
-  - `addSiteSource(generation: Generation, source: SiteInput): readonly unknown[]`、`replaceSiteSource(generation, siteId, source)`、`removeSite(generation, siteId, now: Date, by: string): { sources; retired }`（`cleanupRequired` は `roles` が 1 つ以上か、`prod` 以外の `basicAuthSecret` があるとき true）、`setSiteState(generation, siteId, state)`、`markCleaned(generation, slot, now, by)`
+  - `addSiteSource(generation: Generation, source: SiteInput): readonly unknown[]`、`replaceSiteSource(generation, siteId, source, now: Date): { sources; retired }`（`slot` が変わったら、元の枠を `reason: "moved"` で `retired` に足す）、`removeSite(generation, siteId, now: Date, by: string): { sources; retired }`（`cleanupRequired` は `roles` が 1 つ以上か、`prod` 以外の `basicAuthSecret` があるとき true）、`setSiteState(generation, siteId, state)`、`markCleaned(generation, slot, now, by)`
 - [ ] **Step 1: 失敗するテストを書く** — 「固定の IP の枠を割り当てない」「外して 7 日たたない枠を割り当てない」「片付けが要って済んでいない枠を割り当てない」「ロックのあるサイトの枠を割り当てない」「空きが無ければ undefined」「ロールのあったサイトを外すと cleanupRequired」「siteIdFromUrl は www. と記号を除き 20 文字に切る」。
 - [ ] **Step 2〜4** — Run: `node --test packages/shared/test/site-edit.test.ts` / Expected: FAIL → 実装 → PASS
 - [ ] **Step 5: コミット** — `feat: 空き枠の選び方と、サイトの足す・直す・外すの計算を足す`
@@ -244,7 +243,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 - Produces（ルート）:
   - `GET /sites`: サイトの一覧（名前・URL・状態・枠）と「空き枠 n / 全部」。空きが 0 のとき、足すボタンを出さず「エンジニアに枠の追加を頼んでください」。
   - `GET /sites/new`・`POST /sites/new`: 欄は 名前・URL・Basic 認証の要否と値・画面の幅（既定 PC とスマホ）・`dataClass`（「ログインした人しか見られない情報（個人情報など）が写るか」、既定「写らない」）・詳細（YAML の文字列）。サイト id は `siteIdFromUrl` を初期値にし、直せる。保存は `state: "onboarding"`、`freeSlot` の枠。続けて最初の撮影（そのサイトだけの daily、`ui-` のキー）を起動し、その run の画面へ移る。
-  - `GET /sites/:siteId/settings`・`POST /sites/:siteId/settings`: 名前・画面の幅・詳細の YAML を直す。`slot` は詳細の欄でだけ、空いている枠に替えられる（その枠の run が動いていれば断る）。`id` と `dataClass` は変えられない。
+  - `GET /sites/:siteId/settings`・`POST /sites/:siteId/settings`: 名前・画面の幅・詳細の YAML を直す。`slot` は詳細の欄でだけ、空いている枠に替えられる（その枠の run が動いているときと、片付け待ちの枠は断る。固定の IP の枠は選べる）。`id` と `dataClass` は変えられない。
   - `POST /sites/:siteId/state`（`state=active|paused`）: 「見守りを始める」「見守りを止める」
   - `POST /sites/:siteId/remove`: Task 9 の `removeSite`。確認の画面を挟み、「戻せません」と、同じ id では足し直せないことを書く。
   - どの POST も、`publishGeneration` が `conflict` なら 409 で「先に別の変更が入りました。開き直してください」。デプロイのロックがあれば 409 で「デプロイ中です。終わってからやり直してください」。設定の検査に落ちたら 400 で項目ごとの文（`generationErrorText`）。
