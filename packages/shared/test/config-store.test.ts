@@ -4,6 +4,7 @@ import { Result } from "@praha/byethrow";
 import { gcsBlobStore } from "../src/blob-gcs.ts";
 import { parseSite, type SiteInput } from "../src/config.ts";
 import { publishGeneration, readActiveGeneration } from "../src/config-store.ts";
+import { CONFIG_MAX_BYTES } from "../src/models.ts";
 import { assignSlots, buildGeneration, type Generation } from "../src/site-generation.ts";
 import { FakeBucket } from "./gcs-fake.ts";
 
@@ -93,4 +94,14 @@ test("間に別の publish があれば conflict を返し、先に切り替え�
   assert.ok(Result.isSuccess(await publishGeneration(store, base, first)));
   assert.deepEqual(await publishGeneration(store, base, generation(source("corp", "s01"), source("biz", "s02"))), Result.fail("conflict"));
   assert.deepEqual((await readActiveGeneration(store)).generation, first);
+});
+
+test("読める大きさを超える世代と、同じ名前で中身の違う世代があるときは、切り替えずに例外にする", async () => {
+  const { bucket, store } = bucketWith("g-1", { "g-1": generation(source("corp", "s01")) });
+  const base = await readActiveGeneration(store);
+  const next = generation(source("shop", "s02"));
+  await assert.rejects(publishGeneration(store, base, { ...next, mattermostUsers: { "a@example.com": "a".repeat(CONFIG_MAX_BYTES) } }), /大きすぎます/);
+  const taken: typeof store.createOnce = async (path, _bytes, type) => (await store.createOnce(path, Buffer.from("{}"), type), store.createOnce(path, Buffer.from("{}"), type));
+  await assert.rejects(publishGeneration({ ...store, createOnce: taken }, base, next), /既にあります/);
+  assert.equal(bucket.objects.get("sites/active")?.bytes.toString(), "g-1");
 });

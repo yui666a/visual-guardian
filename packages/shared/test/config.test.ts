@@ -83,9 +83,9 @@ test("既定値を補った後の設定をもう一度通すと、同じ値に�
   for (const input of [minimal, app, withRole({}), specExample, rich] as const) assert.deepEqual(parsed(parsed(input)), parsed(input));
 });
 
-test("シークレット名は、サイト id ではなく枠の名前で始める", () => {
+test("シークレット名は、サイト id ではなく枠の名前で始め、本番の Basic 認証は vg-<枠>-prod-basic に限る", () => {
   accepts(withProd({ basicAuthSecret: "vg-s01-prod-basic" }));
-  rejectsAt(withProd({ basicAuthSecret: "vg-corphp-prod-basic" }), "environments.prod.basicAuthSecret");
+  for (const name of ["vg-corphp-prod-basic", "vg-s01-prod-auth"]) rejectsAt(withProd({ basicAuthSecret: name }), "environments.prod.basicAuthSecret");
 });
 
 test("枠の名前は s と 2 桁の数で、省けない", () => {
@@ -127,6 +127,17 @@ test("slot のある設定と、オブジェクトでない値には、割り当
 test("slot の無い YAML も読める", async (t) => {
   const { slot: _, ...noSlot } = minimal;
   assert.equal(Result.unwrap(await loadSite(await siteFile(t, JSON.stringify({ ...noSlot, id: "corp2" })))).id, "corp2");
+});
+
+test("slot の無い YAML のシークレット名は vg-<サイト id>- で始める。枠の名前で書くと、割り当てと食い違うので拒む", async (t) => {
+  const { slot: _, ...noSlot } = minimal;
+  const at = async (name: string) => loadSite(await siteFile(t, JSON.stringify({ ...noSlot, id: "corp2", environments: { stg: { baseUrl: "https://stg.example.co.jp", basicAuthSecret: name } } })));
+  assert.ok(Result.isSuccess(await at("vg-corp2-stg-basic")));
+  for (const name of ["vg-s01-stg-basic", "vg-s03-stg-basic"]) {
+    const loaded = await at(name);
+    assert.ok(Result.isFailure(loaded), name);
+    assert.match(siteErrorText(loaded.error), /vg-corp2-stg- で始めてください/);
+  }
 });
 
 test("シークレット名の用途が同じなら、枠が違っても configHash は変わらず、用途が違えば変わる", () => {

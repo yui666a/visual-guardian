@@ -72,7 +72,7 @@ describe("手元の compose の組み立て", () => {
     assert.deepEqual([sh, flags], ["sh", "-ec"]);
     assert.deepEqual((script ?? "").trim().split("\n").map((l) => l.trim()), [
       "mkdir -p /data/config/sites /data/secrets",
-      "node packages/capture/src/poc/cli.ts config migrate --sites /config/sites --users /config/mattermost-users.yaml --slots s01,s02,s03,s04,s05,s06,s07,s08,s09,s10 --out /data/config/sites/local.json",
+      "node packages/capture/src/poc/cli.ts config migrate --sites /config/sites --users /config/mattermost-users.yaml --slots \"$$(seq -f s%02g -s, 50)\" --out /data/config/sites/local.json",
       "echo local > /data/config/sites/active",
       "node packages/web/local/reset-stale.ts",
       "exec node packages/web/local/main.ts",

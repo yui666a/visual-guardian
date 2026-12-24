@@ -166,6 +166,8 @@ export const siteSchema = z
       if (s.pages.sitemap !== undefined && differsFrom(s.pages.sitemap, e.baseUrl)) issue(["pages", "sitemap"], `sitemap は ${env} の baseUrl と同じ origin にしてください`);
       if (e.versionUrl !== undefined && differsFrom(e.versionUrl, e.baseUrl)) issue(["environments", env, "versionUrl"], "versionUrl は baseUrl と同じ origin にしてください");
       if (e.basicAuthSecret !== undefined && !isSecretFor(e.basicAuthSecret, s.slot, env)) issue(["environments", env, "basicAuthSecret"], `シークレット名は vg-${s.slot}-${env}- で始めてください`);
+      // 撮影ジョブは、この名前のシークレットにだけ、値と一緒に固定した送り先を必ず求める（packages/capture/src/secrets.ts）
+      else if (env === "prod" && e.basicAuthSecret !== undefined && e.basicAuthSecret !== `vg-${s.slot}-prod-basic`) issue(["environments", env, "basicAuthSecret"], `本番の Basic 認証のシークレット名は vg-${s.slot}-prod-basic にしてください`);
       const origins = new Set(URL.canParse(e.baseUrl) ? [new URL(e.baseUrl).origin] : []);
       e.apiOrigins.forEach((a, i) => {
         if (typeof a === "string") {
@@ -307,8 +309,9 @@ const parseYaml = (text: string): Result.Result<unknown, BrokenYaml> => Result.t
   catch: (e): BrokenYaml => ({ kind: "broken_yaml", message: e instanceof Error ? e.message : String(e) }),
 });
 
-// 手元の PoC と検証は枠を使わないので、slot の無い YAML はどの枠でもよい
-const LOCAL_SLOT = "s01";
+// 手元の PoC と検証は枠を使わないので、slot の無い YAML はどの枠でもよい。s01 にしないのは、YAML に vg-s01- と書いた設定が検査を通り、
+// 別の枠が割り当たる移行のときに初めて落ちるため（s00 は Terraform が作らない）
+const LOCAL_SLOT = "s00";
 
 /** ファイル名（拡張子を除く）と id が一致しない設定は弾く。--site で指定した id とファイルが食い違わないため。 */
 export async function loadSite(path: string): Result.ResultAsync<SiteConfig, LoadSiteError> {
@@ -320,7 +323,10 @@ async function loadSource(path: string): Result.ResultAsync<Readonly<{ source: u
   const source = parseYaml(await readFile(path, "utf8"));
   if (Result.isFailure(source)) return source;
   const site = parseSite(assignSlot(source.value, LOCAL_SLOT));
-  if (Result.isFailure(site)) return site;
+  if (Result.isFailure(site)) {
+    const id = isRecord(source.value) ? String(source.value["id"]) : "";
+    return Result.fail({ ...site.error, issues: site.error.issues.map((i) => ({ ...i, message: i.message.replaceAll(`vg-${LOCAL_SLOT}-`, `vg-${id}-`) })) });
+  }
   if (basename(path, ".yaml") !== site.value.id) return Result.fail({ kind: "site_id_mismatch", file: basename(path), id: site.value.id });
   return Result.succeed({ source: source.value, site: site.value });
 }

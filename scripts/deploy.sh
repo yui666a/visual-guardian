@@ -240,6 +240,9 @@ if [[ $mode != infra-only ]] && { ((migrate)) || [[ $config_state == ready ]]; }
   if ((migrate)); then
     # 古いイメージは枠のある世代を読めない
     [[ -n $slots ]] || die "枠の撮影ジョブがまだありません。先に通常のデプロイ（scripts/deploy.sh）を最後まで終えてください"
+    # 枠の撮影ジョブだけを見ないのは、apply が途中で止まると、撮影ジョブだけができて vg-ops が古いイメージのまま残りうるため
+    gcloud run jobs describe vg-ops --region "$region" --format=json | jq -e '[.. | .name? // empty] | index("VG_CAPTURE_SLOTS") != null' >/dev/null ||
+      die "vg-ops がまだ枠の版ではありません。先に通常のデプロイ（scripts/deploy.sh）を最後まで終えてください"
     pnpm vg config migrate --slots "$slots" --out "$tmp/sites.json"
   else
     [[ -n $slots ]] || die "枠の撮影ジョブが 1 つもありません。scripts/deploy.sh --infra-only で作ってから流し直してください"
@@ -297,6 +300,10 @@ if ((built)); then
     echo "設定は今の世代と同じなので、切り替えません。" >&2
   else
     diff -u --label "今の設定（sites/active）" --label "新しい設定" <(json_or_empty "$tmp/current.json") <(json_or_empty "$tmp/sites.json") || true
+    # 止めないのは、最初の移行が世代を置いた後に失敗した環境でも、流し直せるようにするため
+    if [[ $config_state == none ]] && gcloud storage ls "$config_bucket/sites/*.json" >/dev/null 2>&1; then
+      echo "注意: sites/active が無いのに、設定の世代が残っています。移行を終えた環境なら yes を入力せずに止め、docs/runbook.md の「消えた設定を戻す」に進んでください（続けると、移行の後の変更が消えます）。" >&2
+    fi
     confirm "上の差で設定を置きます。知らない削除や変更があれば止めてください。" || die "設定を置かずに止めました"
     gcloud storage cp --if-generation-match=0 "$tmp/sites.json" "$config_bucket/sites/$token.json"
     publish=1
@@ -346,8 +353,12 @@ fi
 gcloud run jobs execute vg-ops --region "$region" --args=--self-check --task-timeout=600s --wait || die "$self_check_failed"
 
 if ((!built)); then
-  echo "設定は切り替えていません。続けて docs/runbook.md の「枠に移す」の順に、scripts/deploy.sh --config-only --migrate を実行してください。" >&2
-  [[ $config_state != none ]] || echo "移行を終えた環境なら sites/active が消えています。--migrate は使わず、docs/runbook.md の「消えた設定を戻す」に進んでください。" >&2
+  next="docs/runbook.md の「枠に移す」の順に、scripts/deploy.sh --config-only --migrate を実行してください"
+  if [[ $config_state == none ]]; then
+    echo "設定は切り替えていません（sites/active がありません）。新しい環境なら、続けて${next}。移行を終えた環境なら、--migrate は使わず、docs/runbook.md の「消えた設定を戻す」に進んでください。" >&2
+  else
+    echo "設定は切り替えていません。続けて${next}。" >&2
+  fi
   exit 0
 fi
 
@@ -356,6 +367,8 @@ if ((publish)); then
   still_mine
   printf '%s' "$token" >"$tmp/active"
   gcloud storage cp --if-generation-match="$active_generation" "$tmp/active" "$config_bucket/sites/active" ||
+    # 書けた後の応答だけが失敗したとき
+    [[ $(gcloud storage cat "$config_bucket/sites/active") == "$token" ]] ||
     die "sites/active を切り替えられませんでした。デプロイの途中で設定が変わっていれば、流し直すと新しい設定から作り直します"
   using=$token
   echo "sites/active を $token に切り替えました（直前の世代: ${active_name:-無し}）。" >&2

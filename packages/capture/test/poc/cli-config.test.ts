@@ -223,3 +223,30 @@ test("サイト設定の置き場所がフォルダでないときは、読め�
   assert.match(r.stderr, /^NG {3}not-dir を読めません: .*ENOTDIR/m);
   assert.equal(r.status, 1);
 });
+
+test("migrate は、枠の名前と紛れるサイト id と、別々のシークレットが同じ名前になる設定を拒む", async (t) => {
+  const users = "users: {}\n";
+  const id = await vgConfig(t, ["migrate", "--out", "g.json", ...SLOTS], { files: { "s02.yaml": yaml({ id: "s02" }) }, users });
+  assert.equal(id.status, 1);
+  assert.match(id.stderr, /s02 .*枠の名前/);
+  const roles = [{ ...biz.roles[0], secret: "vg-biz-{env}-basic" }];
+  const secret = await vgConfig(t, ["migrate", "--out", "g.json", ...SLOTS], { files: { "biz.yaml": JSON.stringify({ ...biz, roles }) }, users });
+  assert.equal(secret.status, 1);
+  assert.match(secret.stderr, /vg-biz-prod-auth.*vg-biz-prod-basic.*vg-s01-prod-basic/);
+});
+
+test("deploy.sh が渡す形の引数で、migrate の結果を rebuild で作り直しても、同じ世代になる", async (t) => {
+  const deploySh = await readFile(new URL("../../../../scripts/deploy.sh", import.meta.url), "utf8");
+  const files = { "corp1.yaml": yaml({ pages: {} }), "biz.yaml": JSON.stringify(biz) };
+  const argsOf = (sub: string): string[] => {
+    const line = new RegExp(`pnpm vg config (${sub} .*)$`, "m").exec(deploySh)?.[1] ?? "";
+    return line.replaceAll('"', "").replace("$slots", "s01,s02").replace("$tmp/current.json", "current.json").replace("$tmp/sites.json", "sites.json").split(" ");
+  };
+  const m = await vgConfig(t, argsOf("migrate"), { files, users: "users: {}\n" });
+  assert.equal(m.status, 0, m.stderr);
+  const migrated = await readFile(join(m.cwd, "sites.json"), "utf8");
+  await writeFile(join(m.cwd, "current.json"), migrated);
+  const r = spawnSync(process.execPath, [script, "config", ...argsOf("rebuild")], { cwd: m.cwd, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(await readFile(join(m.cwd, "sites.json"), "utf8"), migrated);
+});

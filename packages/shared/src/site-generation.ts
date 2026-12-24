@@ -21,7 +21,11 @@ export type Retired = z.output<typeof retiredSchema>;
  */
 export const generationSchema = z.object({
   sources: z.array(z.unknown()),
-  sites: z.array(siteSchema),
+  // 作るとき（buildGeneration）だけに任せないのは、同じ枠の 2 サイトを撮ると、撮影ジョブの権限と出力の分離が崩れるため
+  sites: z
+    .array(siteSchema)
+    .refine((sites) => new Set(sites.map((s) => s.id)).size === sites.length, "サイト id が重複しています")
+    .refine((sites) => new Set(sites.map((s) => s.slot)).size === sites.length, "同じ枠を 2 つのサイトが使っています"),
   mattermostUsers: z.record(z.string(), z.string()),
   retired: z.array(retiredSchema).default([]),
 });

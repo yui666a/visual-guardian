@@ -5,7 +5,7 @@ import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import type { BlobStore } from "./blob.ts";
 import { captureInputBytes, captureInputSchema, FIXED_TIME, runKindSchema, type CaptureInput } from "./capture-input.ts";
-import { ALL_SITES, ANON_ROLE, canonicalJson, configHash, envSchema, siteSchema, viewportSchema, type Env, type SiteConfig, type Viewport } from "./config.ts";
+import { ALL_SITES, ANON_ROLE, canonicalJson, configHash, envSchema, siteSchema, slotSchema, viewportSchema, type Env, type SiteConfig, type Viewport } from "./config.ts";
 import { MANIFEST_MAX_BYTES, parseManifest, RELEASE_SHA, type ManifestExpect } from "./manifest.ts";
 import { beforeCondition, pairCondition } from "./release.ts";
 import {
@@ -137,7 +137,7 @@ export const runDocSchema = z.object({
   kind: runKindSchema,
   env: envSchema,
   siteIds: z.array(z.string()),
-  slots: z.record(z.string(), z.string()).optional(),
+  slots: z.record(z.string(), slotSchema).optional(),
   shards: z.array(z.string()),
   ingestShards: z.array(z.string()).optional(),
   workflowExecution: z.string(),

@@ -3,7 +3,7 @@ import { parseArgs } from "node:util";
 import { basename, join } from "node:path";
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
-import { checkConfig, checkPassed, checkUsers, envSchema, EXAMPLE_SITE_FILE, loadSiteById, MATTERMOST_USERS_PATH, secretName, siteErrorText, SITES_DIR, type ConfigCheck, type UsersCheck } from "@vg/shared/config";
+import { checkConfig, checkPassed, checkUsers, envSchema, EXAMPLE_SITE_FILE, loadSiteById, MATTERMOST_USERS_PATH, secretName, siteErrorText, SITES_DIR, slotSchema, type ConfigCheck, type UsersCheck } from "@vg/shared/config";
 import { assignSlots, buildGeneration, generationErrorText, retiredSchema, type Generation } from "@vg/shared/site-generation";
 import { buildMessage, exitCode, notify, notifyEnvErrorText, parseNotifyEnv } from "./notify.ts";
 import { RunId, runIdErrorText } from "./run-id.ts";
@@ -128,17 +128,24 @@ async function migrate(slots: readonly string[], out: string): Promise<void> {
   if (check.users.kind !== "ok") return stop(NO_USERS);
   const before = check.sites.files.flatMap((f) => (f.kind === "ok" && basename(f.file) !== EXAMPLE_SITE_FILE ? [f.source] : []));
   if (before.length === 0) return stop(`${EXAMPLE_SITE_FILE} のほかにサイト設定がありません`);
+  // 古いシークレット vg-<サイト id>- が、同じ名前の枠の撮影ジョブから読めてしまう
+  const confusing = before.map((s) => idSchema.parse(s).id).find((id) => slotSchema.safeParse(id).success);
+  if (confusing !== undefined) return stop(`サイト id ${confusing} は枠の名前と同じ形なので、枠に移せません。別の id にしてください`);
   const generation = await writeGeneration(out, { sources: assignSlots(before), mattermostUsers: check.users.users, retired: [], slots });
   if (generation === undefined) return;
   for (const site of generation.sites) {
     console.log(`枠   ${site.id} → ${site.slot}`);
     const old = secretNames(before.find((s) => idSchema.safeParse(s).data?.id === site.id));
     // 同じ欄の順に並ぶので、位置で対応させる
-    secretNames(site).forEach((name, i) => {
+    const moved = new Map<string, string>();
+    for (const [i, name] of secretNames(site).entries()) {
       const from = old[i];
-      if (from === undefined || from === name) return;
+      if (from === undefined || from === name) continue;
+      const other = moved.get(name);
+      if (other !== undefined && other !== from) return stop(`${site.id} の別々のシークレット ${other} と ${from} が、同じ ${name} になります。ロールの側の用途の名前を変えてください`);
+      moved.set(name, from);
       console.log(name.endsWith("-prod-basic") ? `値だけ ${from} → ${name}（入れ物は Terraform が作る。apply の後に値を入れる）` : `作る ${from} → ${name}`);
-    });
+    }
   }
 }
 

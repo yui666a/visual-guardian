@@ -203,7 +203,7 @@ done
 - 組織管理者
 - `vg-tf-admin`（owner）
 - デプロイ担当（`deployers`。`vg-tf-admin` の `serviceAccountTokenCreator` で `iam.serviceAccounts.getAccessToken` に届く）
-- `infra/iam.tf` が付けたサービスアカウント（`vg-ops`・`vg-web`・`vg-launcher` の `datastore.user`、`vg-launcher` の `run.jobsExecutorWithOverrides`、`vg-cap-*` の条件付きの `secretmanager.secretAccessor`、`mattermost-bot-token`（webhook に送る環境では `notify-webhook-url` も）の `vg-ops`・`vg-web` の `secretmanager.secretAccessor`（結果に出ないことがあります。確かめるのは「Policy Analyzer で見えないもの」の側です）、`vg-ops` などのバケットの付与（`vg-web` の config への付与は、`sites/` の下に限った条件付きの `storage.objectUser`）、枠の `vg-<枠>-prod-basic` への `vg-web` の `vgWebSiteSecretWriter`）と、`infra/ci.tf` が付けたもの（Cloud Build の CI を作ったときの、`vg-ci-build` の CI のログのバケットの付与）
+- `infra/iam.tf` が付けたサービスアカウント（`vg-ops`・`vg-web`・`vg-launcher` の `datastore.user`、`vg-launcher` の `run.jobsExecutorWithOverrides`、`vg-cap-*` の条件付きの `secretmanager.secretAccessor`、`mattermost-bot-token`（webhook に送る環境では `notify-webhook-url` も）の `vg-ops`・`vg-web` の `secretmanager.secretAccessor`（結果に出ないことがあります。確かめるのは「Policy Analyzer で見えないもの」の側です）、`vg-ops` などのバケットの付与）と、`infra/ci.tf` が付けたもの（Cloud Build の CI を作ったときの、`vg-ci-build` の CI のログのバケットの付与）
 - Google のサービスエージェント
 
 ただし、2 つ目の組の最後の 4 つの権限に届く主体は、上の一覧ではなく、権限ごとに次のものだけであることを確かめます。上の一覧には、運用チームのように、ほかの権限に届いてはならない主体を入れていないためです。
@@ -268,7 +268,7 @@ else echo '!! リージョンのシークレットの一覧を取れません'; 
 - managed folder: capture のバケットに、枠ごとの `<枠>/in/` と `<枠>/out/`（`s01` から `capture_slots` の数まで）だけがあり、ほかのバケットには無いこと。CI のログのバケットには、PR のコードが作ったフォルダがありえます（`vg-ci-build` の `objectAdmin` で作れ、ポリシーは付けられないため）。そこでは付与が空であることだけを確かめます（どのバケットも UBLA なので、managed folder の付与が効き、Terraform も Policy Analyzer も見ないため）。ほかのフォルダがあれば、`gcloud storage managed-folders get-iam-policy gs://<バケット>/<フォルダ> $I` で付与を見て、組織管理者に確かめます（上のフォルダのポリシーは、名前の接頭辞が一致するオブジェクトに効くため）
 - ログビュー: `_AllLogs` だけであること
 - Cloud Build の接続（6 章「Cloud Build の CI」を作ったときだけ出ます。作っていない環境では、Cloud Build API が無効というエラーになるのが正常です。`--quiet` は、API を有効にするかの問いに答えず止めるためで、有効にすると旧来の SA に `cloudbuild.builds.builder` が付き、`ci` が無いと Terraform が外しません）: どの接続のポリシーにも `bindings` が無いこと（リポジトリは IAM のポリシーを持たず、接続の付与が効きます）。接続とリポジトリは Policy Analyzer の分析の対象外で、接続のポリシーは Terraform が決めていないので、付けられた付与は apply でも外れず、5 つ目の組の token に届くためです（https://docs.cloud.google.com/asset-inventory/docs/supported-asset-types ）
-- シークレット（グローバル）: `mattermost-bot-token` の付与が `vg-ops`・`vg-web` の `roles/secretmanager.secretAccessor` だけで（webhook に送る環境では、`notify-webhook-url` にも同じ 2 つがあるのが正しい状態です。送っていない環境では付与が無いこと）、枠の Basic 認証のシークレット `vg-<枠>-prod-basic` の付与が `vg-web` のカスタムロール `vgWebSiteSecretWriter`（値は読めません）だけで、ほかのシークレット（ロールと STG の `vg-<枠>-…` など）には付与が無いこと。サイトのシークレットは、プロジェクトの条件付きの付与（段 D の全てのロールの表）で撮影ジョブが読むためです。シークレット単体の付与は、Policy Analyzer の結果に出るかを文書から決められないので（上の Policy Analyzer の段落）、ここで見ます。`== secret mattermost-bot-token` の行が出ないときと、`!!` の行が出たときは、確かめられていません
+- シークレット（グローバル）: `mattermost-bot-token` の付与が `vg-ops`・`vg-web` の `roles/secretmanager.secretAccessor` だけで（webhook に送る環境では、`notify-webhook-url` にも同じ 2 つがあるのが正しい状態です。送っていない環境では付与が無いこと）、ほかのシークレット（サイトの `vg-<枠>-…` など）には付与が無いこと。サイトのシークレットは、プロジェクトの条件付きの付与（段 D の全てのロールの表）で撮影ジョブが読むためです。シークレット単体の付与は、Policy Analyzer の結果に出るかを文書から決められないので（上の Policy Analyzer の段落）、ここで見ます。`== secret mattermost-bot-token` の行が出ないときと、`!!` の行が出たときは、確かめられていません
 - リージョンのシークレット: Cloud Build の接続の token のシークレット（6 章「Cloud Build の CI」）だけで、付与が Cloud Build のサービスエージェントの `roles/secretmanager.secretAccessor` だけであること。グローバルのシークレットと同じく（https://docs.cloud.google.com/secret-manager/regional-secrets/analyze-resources-rs ）、結果に出ない付与が 5 つ目の組の token に届きうるためです。CI を作っていない環境では、`== regional secrets: 以上` の行だけが出るのが正常です（この行も出ないか、`!!` の行が出たら、確かめられていません）。調べるのは asia-northeast1 だけで、ほかのリージョンに作れないことは 2 章の前提の組織ポリシー `gcp.resourceLocations` に頼ります（前提の確認で、許されたリージョンを控えておきます。asia-northeast1 のほかにもあれば、そのリージョンも、`CLOUDSDK_API_ENDPOINT_OVERRIDES_SECRETMANAGER` の URL と `--location` の 2 か所をそのリージョンに替えた同じループで調べます）
 - 監査の設定: `iam.googleapis.com` と `secretmanager.googleapis.com` の `DATA_READ` だけで、`exemptedMembers` が無いこと。監査の設定はプロジェクト・祖先・`allServices` の和集合で決まり、Terraform が決めるのはこの 2 つのサービスだけなので、`allServices` に除外を足されても apply で戻らないためです。このコマンドで見えるのはプロジェクトの設定だけです。組織とフォルダの設定の除外は、組織管理者の信頼の範囲として扱います
 - SA の鍵と SA ごとの付与: 4 章「デプロイ担当を替える」の 3 のコマンドを流します（「デプロイ担当を替える」の 4 から流しているときは、3 で流したので飛ばします）
@@ -549,7 +549,7 @@ users:
 | まだ枠の世代がありません・枠への移行の前なので、--infra-only は使えません | 枠への移行の途中なら、下の「枠に移す」の順に進めます。移行を終えた環境で「まだ枠の世代がありません」と出たら、`sites/active` が消えています。`--migrate` で作り直さず（移行の後の変更が消えます）、「消えた設定を戻す」に進みます |
 | 枠の撮影ジョブがまだありません | `--migrate` の前に、通常のデプロイ（`scripts/deploy.sh`）を最後まで終えます。途中で失敗していたら流し直します |
 | 枠への移行は済んでいます | `--migrate` は使えません。YAML から作り直すと、移行の後の変更が消えるためです |
-| サイトが使う枠が、この plan の後に無くなります | 表示された枠をサイトが使っています（移行の前は、サイトの数だけ `s01` から使います）。2 名の tfvars の `capture_slots` を増やして流し直します。何も変えていません |
+| サイトが使う枠が、この plan の後に無くなります | 表示された枠をサイトが使っています（移行の前は、サイトの数だけ `s01` から使います）。2 名の tfvars の `capture_slots` を増やして流し直します。Job も `sites/active` も変えていません |
 | 枠 … はありません（移行の後）、枠の撮影ジョブが 1 つもありません | サイトが使う枠の撮影ジョブ（`vg-cap-<枠>`）が、消えているか、apply の途中の失敗でできていません。`scripts/deploy.sh --infra-only` で作ってから流し直します |
 | … 番目のサイトの設定に誤りがあります | 今の世代の `sources` が、新しい版の検査を通りません。表示された項目が、その版で変わった所です。版を戻すか、`sources` をそのまま受け付ける版に直します。設定も Job も変えていません |
 | ロックが残りました | 下の「ロックを外す」 |
@@ -667,17 +667,17 @@ P4 の変更が入った main をデプロイする前に、1〜3 を済ませ�
    - `値だけ <前の名前> → vg-<枠>-prod-basic`: **ここでは作りません。** 4 の Terraform が同じ名前で作るので、先にあると apply が失敗します
    - 固定の IP を使っていれば、2 名とも tfvars の `static_egress_sites = ["<サイト id>"]` を、`static_egress_slots = ["<そのサイトの枠>"]` に書き替えます
 
-3. 更新前後チェックとリリース前チェックの「前」を撮った人に、「後」まで終えてもらいます。撮影ジョブのイメージが変わるので、移す前の「前」は組にできません。まだ更新していない「前」は、6 の後に撮り直します。この版を取り込む PR をマージします。`vg-ci` は、動いているトリガーが古いコマンドを呼ぶので失敗します。想定どおりで、4 の apply で直ります（複製の main で `vg-ci` を必須のチェックにしていれば、このマージのあいだだけ外します）。
+3. 更新前後チェックとリリース前チェックの「前」を撮った人に、「後」まで終えてもらいます。撮影ジョブのイメージが変わるので、リリース前チェックの「前」は、移した後は組にできません。更新前後チェックの「前」は組にできますが、撮影の版の違いが差に出ることがあります。まだリリースや更新をしていなければ、どちらも 6 の後に撮り直します。この版を取り込む PR をマージします。`vg-ci` は、動いているトリガーが古いコマンドを呼ぶので失敗します。想定どおりで、4 の apply で直ります（複製の main で `vg-ci` を必須のチェックにしていれば、このマージのあいだだけ外します）。
 4. `scripts/deploy.sh`（通常のデプロイ）を流します。
    - `実行中` で始まる行が出て止まったら、終わるのを待って流し直します。`--force` で続けません（その run の撮影と取り込みが失敗します）
    - `前` で始まる行だけなら、撮った人に「後」まで終えたか、6 の後に撮り直すことを確かめて、`--force` を付けて流し直します（「後」まで終えた「前」も、24 時間は一覧に出ます）。5 でも同じです
-   - plan には、サイトごとの撮影ジョブ・サービスアカウント・フォルダの削除と、枠の分の作成、枠のシークレット `vg-<枠>-prod-basic` の作成、`vg-web` の付与の変更が出ます。`vg-egress` の IP の削除が出て止まったら、2 の tfvars の書き替えが漏れています
+   - plan には、サイトごとの撮影ジョブ・サービスアカウント・フォルダの削除と、枠の分の作成、枠のシークレット `vg-<枠>-prod-basic` の作成が出ます。`vg-egress` の IP の削除が出て止まったら、2 の tfvars の書き替えが漏れています
    - 最後に「設定は切り替えていません」と出れば成功です。設定は移す前の世代のままで、新しい版が 5 と同じ割り当てで読みます
    - apply が途中で失敗したら、最後まで成功するまで流し直します（作ったばかりのサービスアカウントへの付与は、反映が遅れて失敗することがあります）。5 には進みません。Workflows だけが新しくなっていると、全ての撮影が失敗します
    - 2 で `値だけ` と出たサイトがあれば、続けて `vg-<枠>-prod-basic` に値を入れます（6 章「本番の Basic 認証」）。入れるまで、そのサイトの撮影は失敗します
-5. `scripts/deploy.sh --config-only --migrate` を流します。差に、サイトごとの `slot`・`state` の追加、`sources` と空の `retired` の追加、シークレット名の変更、WordPress のサイトの `pages.sitemap`（`/wp-sitemap.xml`。前の既定と同じ値）だけが出ることを確かめて `yes` を入力します。
-6. サイトを 1 つずつ撮り、通ることを確かめます（6 章「追加する」の 4 と同じコマンド。`idempotencyKey` は `ops-slots-<サイト id>-1` など新しいものにします）。撮るページと結果が、移す前と大きく変わらないことを見ます。
-7. 毎日の見守りが数日通ってから、`vg-<サイト id>-` のシークレットと、複製の `config/sites/` のサイトの YAML（`example.yaml` は残します）を消します。**ここから先は、移す前に戻せません。** 一覧を出し、消してよい名前だけであることを目で確かめてから、名前ごとに消します。
+5. `scripts/deploy.sh --config-only --migrate` を流します。差に、サイトごとの `slot`・`state` の追加、`sources` と空の `retired` の追加、シークレット名の変更、WordPress のサイトの `pages.sitemap`（`/wp-sitemap.xml`。前の既定と同じ値）だけが出ることを確かめて `yes` を入力します。ほかの差が出たら、YAML が今の設定と違っています。`yes` を入力せずに止め、YAML を直す PR をマージしてから流し直します。
+6. サイトを 1 つずつ撮り、通ることを確かめます（6 章「追加する」の 4 と同じコマンド。`idempotencyKey` は `ops-slots-<サイト id>-1` など新しいものにします）。撮るページと結果が、移す前と大きく変わらないことを見ます。このコマンドが撮るのは本番だけです。STG のシークレットを作り直したサイトは、STG の更新前後チェックかリリース前チェックの「前」も画面から撮り、通ることを確かめます。
+7. 毎日の見守りが数日通り、6 の STG の確認も済んでから、`vg-<サイト id>-` のシークレットと、複製の `config/sites/` のサイトの YAML（`example.yaml` は残します）を消します。**ここから先は、移す前に戻せません。** 一覧を出し、消してよい名前だけであることを目で確かめてから、名前ごとに消します。
 
    ```sh
    I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
@@ -805,7 +805,7 @@ gcloud scheduler jobs describe $J --location=asia-northeast1 --project=vg-exampl
 | vg: decision_failed | 判断の記録の途中で例外になった（`runId`、`scope`、`resultId`（ID の形でなければ null）、一括承認なら要求の中の `index`、`message`）。画面には「記録できたか確かめられませんでした」と出る | 記録できたかは、比較の画面 `/runs/<runId>/results/<resultId>` の判断の記録で確かめる。`message` が Firestore・GCS の一時的な失敗なら、利用者に開き直して送り直してもらう。`message` が「結果の baselineKey（…）が」で始まるなら取り込みの不具合で、送り直しても直らないので issue にする（結果の ID とサイトは issue に書かない） |
 | vg: iap_keys_fetch_failed | IAP の JWT を検証する公開鍵（`https://www.gstatic.com/iap/verify/public_key`）を取得できなかった（`message`、`hasKeys`） | `hasKeys: true` は前に取れた鍵で動いていて、1 回だけなら次の取得で直るので様子を見てよい。続くと、最後に取れてから 24 時間で全員が 503（「IAP の公開鍵を取得できません」）になる。`hasKeys: false` は今、全員が 503。vg-web からその URL に届くか（外への通信）を確かめる |
 | vg: iap_rejected | IAP の JWT を拒み、401（「ログインを確かめられませんでした」）を返した（`cause`、`path`）。`cause` は、`shape`（JWT の形が崩れている）、`kid`（鍵の ID が公開鍵に無い。鍵の入れ替えの直後なら次の取得で直る）、`signature`（署名が合わない）、`iss`（発行者が IAP でない）、`aud`（audience が `VG_IAP_AUDIENCE` と違う）、`time`（期限切れか未来の時刻）、`email`（メールが無い） | IAP を通らない経路は無いので、利用者の操作では出ない。デプロイの直後に全員が 401 で `aud` なら、Terraform の `VG_IAP_AUDIENCE`（`infra/run.tf`）を確かめる。`signature`・`iss`・`aud` が続くなら、設定の誤りか改ざんを疑い、組織管理者に知らせる |
-| vg: Workflows の失敗 | `vg-run` の実行が失敗したか、撮影の種類で例外を後始末した（`workflow_error`・`cleanup_failed`・`ingest_cancel_failed`・`stop_failed` の ERROR のログ）。check-daily・unlock では、vg-ops が 1 で終わった（下の「vg-ops のログの event」の表の event）ときも届く。ロックを外した後も撮影ジョブが本番を撮り続けているかもしれない `orphan_capture_cancel_failed`・`orphan_capture_check_failed` も、check-daily・unlock ではここで届く（prepare で出たときは vg-ops を 1 で終えない（新しい run を失敗にしないため）ので届かず、ログの検索でだけ見つかる） | 下の「`vg-run` の失敗を見る」。同じ時刻の vg-ops のログで、下の表の event と `orphan_capture_*` を探す。`orphan_capture_*` なら、`gcloud run jobs executions list --job=vg-cap-<サイト> --region=asia-northeast1 --project=vg-example-123456` で終わっていない実行を確かめ、あればデプロイ担当が `gcloud run jobs executions cancel <実行名> --region=asia-northeast1 --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で取り消す（運用チームの権限では取り消せない） |
+| vg: Workflows の失敗 | `vg-run` の実行が失敗したか、撮影の種類で例外を後始末した（`workflow_error`・`cleanup_failed`・`ingest_cancel_failed`・`stop_failed` の ERROR のログ）。check-daily・unlock では、vg-ops が 1 で終わった（下の「vg-ops のログの event」の表の event）ときも届く。ロックを外した後も撮影ジョブが本番を撮り続けているかもしれない `orphan_capture_cancel_failed`・`orphan_capture_check_failed` も、check-daily・unlock ではここで届く（prepare で出たときは vg-ops を 1 で終えない（新しい run を失敗にしないため）ので届かず、ログの検索でだけ見つかる） | 下の「`vg-run` の失敗を見る」。同じ時刻の vg-ops のログで、下の表の event と `orphan_capture_*` を探す。`orphan_capture_*` なら、ログの `job` の撮影ジョブについて、`gcloud run jobs executions list --job=vg-cap-<枠> --region=asia-northeast1 --project=vg-example-123456` で終わっていない実行を確かめ、あればデプロイ担当が `gcloud run jobs executions cancel <実行名> --region=asia-northeast1 --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で取り消す（運用チームの権限では取り消せない） |
 | vg: check_daily_alive の途絶 | 毎朝の完了確認の生存のログ（`check_daily_alive`。完了確認の最後に、手順の成否に関わらず出る）が 13 時間無い。`vg-check-daily` を動かす前に手で check-daily を起動した後と、止めた後に 1 通届くのは想定どおり | `gcloud scheduler jobs describe vg-check-daily --location=asia-northeast1 --project=vg-example-123456` の `state`、check-daily の `vg-run` の実行の一覧、`gcloud run jobs executions list --job=vg-ops --region=asia-northeast1 --project=vg-example-123456` の実行の状態と、vg-ops のログ（クライアントの組み立ての失敗は `mode_failed`、落ちたときは stderr）。完了確認が長引いて遅れただけのこともある（5:00 と 17:00 の間隔 12 時間に対し、余裕は約 50 分）ので、check-daily の `vg-run` の実行の所要時間も見る |
 | 予算（50%・90%・100%） | このプロジェクトの月の費用が、予算（`budget`。既定 USD 50）の割合を超えた。請求先アカウントの管理者にも届く | 50% が月の後半なら想定どおり。月の前半の 50% と、90%・100% は、Cloud Console の請求のレポートで増えたサービスを確かめ、撮影の枚数か保存期間の設定を見直す。`create_project = false` の環境で一度も届かないときは、プロジェクトの請求先が `billing_account` と同じか（「P4（監視と予算）を動いている環境に入れる」の 2）を確かめる |
 
@@ -946,7 +946,7 @@ gcloud logging read 'protoPayload.serviceName="secretmanager.googleapis.com"' --
 ```
 
 - 承認の行は監査 ID（`jsonPayload.auditId`）、デプロイ記録の行は記録の ID（`jsonPayload.deploymentId`）で重複を見分けます。毎朝の完了確認が、出し損ねた行を `reemitted: true` を付けて出し直すためです（計画 2.4）
-- シークレットの読み取りの行の `principalEmail` が読んだ主体、`resourceName` が読んだシークレットと版です。行に値は入りません。`vg-ops` の SA の読み取りには、同じ SA で動く `vg-ingest` からのものも含まれ、区別できません（#177）。Cloud Run が環境変数のシークレットを起動時に解決する読み取りが記録されるか、記録されるならどの主体になるかは、まだ GCP で確かめていません（P4 の導入の 6）。記録される場合、`vg-web` は最小インスタンス 0 の service なので、画面を開いてインスタンスが起動するたびに読み取りの行が出ます（時刻では見分けられません）。`vg-ops` は Job の実行のたびに出るので、Job の実行の時刻と合わない `vg-ops` の SA の読み取りと、人のアカウント・`vg-tf-admin` の読み取りは調べる対象です。P5 からは、撮影ジョブの SA（`vg-cap-<サイト>`）がログインのシークレットを撮影のたびに読むので、撮影の時刻と突き合わせます
+- シークレットの読み取りの行の `principalEmail` が読んだ主体、`resourceName` が読んだシークレットと版です。行に値は入りません。`vg-ops` の SA の読み取りには、同じ SA で動く `vg-ingest` からのものも含まれ、区別できません（#177）。Cloud Run が環境変数のシークレットを起動時に解決する読み取りが記録されるか、記録されるならどの主体になるかは、まだ GCP で確かめていません（P4 の導入の 6）。記録される場合、`vg-web` は最小インスタンス 0 の service なので、画面を開いてインスタンスが起動するたびに読み取りの行が出ます（時刻では見分けられません）。`vg-ops` は Job の実行のたびに出るので、Job の実行の時刻と合わない `vg-ops` の SA の読み取りと、人のアカウント・`vg-tf-admin` の読み取りは調べる対象です。P5 からは、撮影ジョブの SA（`vg-cap-<枠>`）がログインのシークレットを撮影のたびに読むので、撮影の時刻と突き合わせます
 - 借用の記録の `principalEmail` が借りた人、`email_id` が借りられた SA です。人で絞るときは、フィルタに `AND protoPayload.authenticationInfo.principalEmail="<メール>"` を足します
 - 借用の記録が空のときは、「読めない」と「借用が無い」を見分けるため、先に直近の `scripts/deploy.sh` での借用（誰のものでもよい）が出ることを確かめます。`--freshness` は直近のデプロイが入る日数にします。出なければ読めていないので、デプロイ担当が `--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` を付けて読みます（借りた分だけ、自分の借用の行が増えます）。借りて読んでも出なければ、記録そのものが止まっています。段 D の「Policy Analyzer で見えないもの」の監査の設定と、`gcloud logging sinks describe vg-audit --project=vg-example-123456` を確かめます
 - 限界: 監査ログが守るのは、入った行を消せないことまでです。次の行は偽れるか、残りません（計画 4 章「監査ログ」）
@@ -1382,7 +1382,7 @@ cherry-pick はコミットのメッセージも運ぶので、3 つ目を省き
 
 業務システムのログイン情報と Basic 認証の情報は、運用チームが Secret Manager に手で作ります（spec 6 章。Terraform とサイト設定からは作りません）。運用チームは `vgSecretEditor` で作って版を足せますが、値は読めません。
 
-- 名前は `vg-<枠>-<環境>-<用途>`（例 `vg-s03-stg-admin`。英小文字・数字・ハイフン）にします。`<枠>` はサイトが使う枠です（見方は 4 章「撮影ジョブの出口の IP を固定する」のコマンド）。その枠の撮影ジョブだけが `vg-<枠>-` で始まるシークレットを読めます（`infra/iam.tf`）。スキーマは、枠と環境が一致しない名前を弾きます（spec 4.1）。サイト設定にはシークレットの名前だけを書き、`vg-s03-{env}-admin` のように `{env}` で書くと環境名に置き換わります
+- 名前は `vg-<枠>-<環境>-<用途>`（例 `vg-s03-stg-admin`。英小文字・数字・ハイフン）にします。`<枠>` はサイトが使う枠です（見方は 4 章「撮影ジョブの出口の IP を固定する」のコマンド）。その枠の撮影ジョブだけが `vg-<枠>-` で始まるシークレットを読めます（`infra/iam.tf`）。スキーマは、枠と環境が一致しない名前を弾きます（spec 4.1）。最初の世代を作る YAML だけは `vg-<サイト id>-<環境>-<用途>` と書き、作るシークレットの名前は、移行のコマンドが出す `作る` の行の右側に従います。サイト設定にはシークレットの名前だけを書き、`vg-s03-{env}-admin` のように `{env}` で書くと環境名に置き換わります
 - 本番の Basic 認証だけは、名前が `vg-<枠>-prod-basic` に決まっていて、入れ物を Terraform が作ります。手で作りません（下の「本番の Basic 認証」）
 - 環境（STG・本番）ごとに別のシークレットにします。`vg-origin` に書ける送り先は 1 つで、環境ごとに origin が違うためです
 - annotation `vg-origin` に、値を送ってよい送り先の origin（例 `https://stg.biz.example.com`）を書きます。撮影ジョブは、`vg-origin` がその環境の `baseUrl`・`login.url`・`login.postUrl` の origin と一致しないと、値を使わずにそのロールを「ログインの失敗」にします
@@ -1410,8 +1410,10 @@ gcloud secrets update vg-<枠>-<環境>-<用途> --update-annotations=vg-origin=
 ```sh
 N=vg-<枠>-prod-basic
 gcloud secrets update $N --update-annotations=vg-origin=<本番の origin> --project=vg-example-123456
-read -rs T && printf '%s' "$T" | gcloud secrets versions add $N --data-file=- --project=vg-example-123456; unset T   # 1 行の JSON を貼る
+read -rs T && printf '%s' "$T" | gcloud secrets versions add $N --data-file=- --project=vg-example-123456; unset T
 ```
+
+3 行目を打つと入力を待つので、値の JSON を 1 行で貼って Enter を押します（画面には出ません）。
 
 サイトの本番の origin を変えるときも、`vg-origin` だけを直さず、新しい `origin` を入れた版を足します。
 
@@ -1442,7 +1444,7 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add $N --data-file=- --
 
 最初の世代に入れるサイトの手順です。
 
-1. 複製で `config/sites/<サイト id>.yaml` を書き（`config/sites/example.yaml` が書式の見本です。spec 4.1。`slot` は書きません）、`git add -f` して PR を出します。CI がスキーマを確かめ、運用チームがレビューします（設定は認証情報の送り先を決めるため）。試験運用のあいだは `notify: false` で書きます。webhook に送る環境では、`notify: false` のあいだ、そのサイトで撮る人への本人あての投稿も届きません。「前」の完了や拒否を結果の画面で確かめるように、撮る人に伝えます（3 章「webhook に送る」）
+1. 複製で `config/sites/<サイト id>.yaml` を書き（`config/sites/example.yaml` が書式の見本です。spec 4.1。`slot` は書かず、シークレットの名前は `vg-<サイト id>-<環境>-<用途>` と書きます。枠の名前には、移行のコマンドが替えます。WordPress のサイトで `pages.sitemap` を省くと `/wp-sitemap.xml` になるので、別の場所にあるなら書くか、`auto` にします）、`git add -f` して PR を出します。CI がスキーマを確かめ、運用チームがレビューします（設定は認証情報の送り先を決めるため）。試験運用のあいだは `notify: false` で書きます。webhook に送る環境では、`notify: false` のあいだ、そのサイトで撮る人への本人あての投稿も届きません。「前」の完了や拒否を結果の画面で確かめるように、撮る人に伝えます（3 章「webhook に送る」）
 2. ログインか Basic 認証の要るサイトのシークレットを、4 章「枠に移す」の手順の中で作ります
 3. 4 章「枠に移す」で、最初の世代を作って切り替えます
 4. 運用チームが、毎日の見守りの種類で、そのサイトを 1 回撮ります（別の種類で撮ると、その日の完了確認が `daily_overdue` を出すため。spec 7 章）。3 と 4 は、撮影が 17:00 の完了確認までに集計まで終わる時刻に行います

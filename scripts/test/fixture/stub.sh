@@ -122,7 +122,10 @@ case $cmd in
         read -ra gens <<<"${STUB_ACTIVE_GENERATIONS:-7}"
         echo "${gens[$((n - 1))]:-${gens[${#gens[@]} - 1]}}"
         ;;
-      "storage cat "*/sites/active) echo "$STUB_ACTIVE" ;;
+      # 切り替えを試した後は STUB_ACTIVE_AFTER を返す（書けたのに、応答だけが失敗したとき）
+      "storage cat "*/sites/active)
+        if grep -q '^gcloud storage cp .*/sites/active$' "$STUB_LOG"; then echo "${STUB_ACTIVE_AFTER-$STUB_ACTIVE}"; else echo "$STUB_ACTIVE"; fi
+        ;;
       "storage cat "*)
         current=${STUB_CURRENT:-}
         [[ -n $current ]] || current='{"sources":[],"sites":[{"id":"a","slot":"s01"},{"id":"gone","slot":"s02"}],"mattermostUsers":{},"retired":[]}'
@@ -137,13 +140,20 @@ case $cmd in
         done | sort -k3
         echo "TOTAL: 3 objects, 3702 bytes (3.62kiB)"
         ;;
+      "storage ls "*)
+        [[ -n ${STUB_GENERATIONS:-} ]] || {
+          echo "ERROR: (gcloud.storage.ls) One or more URLs matched no objects." >&2
+          exit 1
+        }
+        printf 'gs://vg-example-123456-config/sites/%s.json\n' $STUB_GENERATIONS
+        ;;
       "storage rm "*) exit "${STUB_RM_RC:-0}" ;;
       "storage cp "*/sites/active) exit "${STUB_CP_ACTIVE_RC:-0}" ;;
       "run jobs list "*) printf '%s\n' vg-ops vg-ingest ${STUB_CAP_JOBS-vg-cap-s01 vg-cap-s02} ;;
       "run services describe "*)
         echo "{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"image\":\"r/vg-web@$(digest 4)\"}]}}},\"status\":{\"conditions\":[{\"type\":\"Ready\",\"status\":\"${STUB_WEB_READY:-True}\"}],\"latestReadyRevisionName\":\"r2\",\"latestCreatedRevisionName\":\"${STUB_WEB_CREATED:-r2}\",\"traffic\":[{\"latestRevision\":true,\"percent\":${STUB_WEB_PERCENT:-100}}]}}"
         ;;
-      "run jobs describe "*) echo "{\"spec\":{\"template\":{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"image\":\"r/vg-capture@$(digest 3)\"}]}}}}}}" ;;
+      "run jobs describe "*) echo "{\"spec\":{\"template\":{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"image\":\"r/vg-capture@$(digest 3)\",\"env\":[{\"name\":\"${STUB_OPS_ENV-VG_CAPTURE_SLOTS}\",\"value\":\"x\"}]}]}}}}}}" ;;
       "run jobs execute "*) exit "${STUB_SELF_CHECK_RC:-0}" ;;
     esac
     ;;

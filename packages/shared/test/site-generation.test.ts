@@ -48,3 +48,10 @@ test("作った世代は、JSON にして読み直しても同じ", () => {
 test("世代の最上位に知らない欄があっても読め、retired が無ければ空にする", () => {
   assert.deepEqual(generationSchema.parse({ sources: [], sites: [], mattermostUsers: {}, later: 1 }), { sources: [], sites: [], mattermostUsers: {}, retired: [] });
 });
+
+test("id か枠が重複した世代は、読むときにも拒む", () => {
+  const g = Result.unwrap(buildGeneration(input([source("corp", "s01"), source("biz", "s02")])));
+  for (const over of [{ id: "corp" }, { slot: "s01" }]) {
+    assert.equal(generationSchema.safeParse({ ...g, sites: [g.sites[0], { ...g.sites[1], ...over }] }).success, false, JSON.stringify(over));
+  }
+});

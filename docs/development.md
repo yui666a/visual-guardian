@@ -238,6 +238,7 @@ docker compose logs -f vg   # 設定の検証の結果と、画面と、画面�
 `http://localhost:8080` を開く（ポートは `VG_PORT` で変えられる）。
 `vg` は起動のたびに、設定（既定は `local/config`）から設定の世代を作って `/data/config/sites/` に置き、エミュレーターに run が無ければ前の回のファイル（`capture/`・`artifacts/`・`baselines/`）を消してから、画面を起動する（`packages/web/local/reset-stale.ts`）。
 設定の検証に落ちると、`up -d` は成功するが画面は起動せず、ブラウザは接続できない。理由は `docker compose logs vg` に出る。設定を直して `docker compose up -d` を打ち直す。
+枠も、起動のたびに id の順で割り当て直す。サイトを足して後ろのサイトの枠がずれたら、ログの `枠   <サイト id> → <枠>` を見て、`/data/secrets/` のログイン情報のファイルの名前を直す。
 
 変えた後に打つものは、次のとおりである。打たなければ、エラーは出ずに古いもので動き続ける。
 

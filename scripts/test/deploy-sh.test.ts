@@ -171,6 +171,8 @@ test("移行の後と、枠のデプロイの前の --migrate は、設定を作
   const cases: [Record<string, string>, RegExp][] = [
     [{ STUB_ACTIVE: "old" }, /移行は済んでいます/],
     [{ STUB_ACTIVE: "old", STUB_CURRENT: BEFORE_SLOTS, STUB_CAP_JOBS: "vg-cap-a vg-cap-b" }, /枠の撮影ジョブ/],
+    // apply が途中で止まり、枠の撮影ジョブだけができている
+    [{ STUB_ACTIVE: "old", STUB_CURRENT: BEFORE_SLOTS, STUB_OPS_ENV: "VG_WEB_URL" }, /vg-ops/],
   ];
   for (const [env, message] of cases) {
     const r = deploy(["--config-only", "--migrate"], env);
@@ -179,6 +181,23 @@ test("移行の後と、枠のデプロイの前の --migrate は、設定を作
     assert.ok(!has(r, "pnpm ") && !has(r, "gcloud storage cp "));
     assert.ok(fsCalls(r).includes(`release ${TOKEN}`));
   }
+});
+
+test("sites/active が無いのに世代が残っていれば、--migrate は、確認の前に、消えた設定の戻し方を出す", () => {
+  const left = deploy(["--config-only", "--migrate"], { STUB_GENERATIONS: "g1" }, "no\n");
+  assert.equal(left.status, 1);
+  assert.match(left.stderr, /世代が残っています.*消えた設定を戻す/);
+  assert.ok(!has(left, "gcloud storage cp "));
+  assert.doesNotMatch(deploy(["--config-only", "--migrate"], {}).stderr, /世代が残っています/);
+});
+
+test("sites/active の書き込みが失敗しても、自分の世代に切り替わっていれば続け、そうでなければ止める", () => {
+  const env = { STUB_ACTIVE: "old", STUB_GENERATIONS: TOKEN, STUB_CP_ACTIVE_RC: "1" };
+  const done = deploy(["--config-only"], { ...env, STUB_ACTIVE_AFTER: TOKEN });
+  assert.equal(done.status, 0, done.stderr);
+  const lost = deploy(["--config-only"], env);
+  assert.equal(lost.status, 1);
+  assert.match(lost.stderr, /切り替えられませんでした/);
 });
 
 test("移行の前は、--infra-only と、--migrate の無い --config-only を止める", () => {
@@ -196,6 +215,7 @@ test("割り当て中の枠が無くなる plan は、確認を出さずに止�
     [["--infra-only"], { STUB_ACTIVE: "old", STUB_PLANNED_SLOTS: "s01" }, /s02/],
     [[], { STUB_ACTIVE: "old", STUB_PLANNED_SLOTS: "s01" }, /s02/],
     [[], { STUB_ACTIVE: "old", STUB_CURRENT: BEFORE_SLOTS, STUB_PLANNED_SLOTS: "s01" }, /s02/],
+    [[], { STUB_ACTIVE: "old", STUB_CURRENT: JSON.stringify({ sites: Array.from({ length: 10 }, () => ({})), mattermostUsers: {} }), STUB_PLANNED_SLOTS: "s01 s02 s03 s04 s05 s06 s07 s08 s09" }, /: s10。/],
   ];
   for (const [args, env, slot] of cases) {
     const r = deploy(args, env);
