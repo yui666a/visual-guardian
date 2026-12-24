@@ -537,11 +537,14 @@ export type PrepareRequest = Readonly<{
 
 export type Targets = Readonly<{ kind: "ok"; sites: readonly SiteConfig[] } | { kind: "rejected"; reason: "unknown_target" | "no_version_url" }>;
 
+/** 毎日の見守りの対象（見守り中で、その環境を持つサイト） */
+export const watchedSites = (sites: readonly SiteConfig[], env: Env): readonly SiteConfig[] => sites.filter((s) => s.state === "active" && s.environments[env] !== undefined);
+
 export function resolveTargets(req: Pick<PrepareRequest, "kind" | "siteId" | "env">, sites: readonly SiteConfig[]): Targets {
   if (req.siteId === undefined) {
     if (req.kind !== "daily") return { kind: "rejected", reason: "unknown_target" };
-    const withEnv = sites.filter((s) => s.environments[req.env] !== undefined);
-    return withEnv.length === 0 ? { kind: "rejected", reason: "unknown_target" } : { kind: "ok", sites: withEnv };
+    const watched = watchedSites(sites, req.env);
+    return watched.length === 0 ? { kind: "rejected", reason: "unknown_target" } : { kind: "ok", sites: watched };
   }
   const site = sites.find((s) => s.id === req.siteId);
   const env = site?.environments[req.env];
@@ -1228,7 +1231,7 @@ async function resendOne(
   return { runId, result, error: sent };
 }
 
-const prodSiteIds = (sites: readonly SiteConfig[]): readonly string[] => sites.filter((s) => s.environments.prod !== undefined).map((s) => s.id);
+const prodSiteIds = (sites: readonly SiteConfig[]): readonly string[] => watchedSites(sites, "prod").map((s) => s.id);
 const isCompleted = (r: Pick<RunDoc, "state">): boolean => r.state === "finalized" || r.state === "notified";
 
 const dailyRunSummarySchema = z.object({ siteIds: z.array(z.string()), state: runStateSchema, startedAt: timestampSchema });

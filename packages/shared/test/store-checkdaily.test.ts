@@ -112,6 +112,16 @@ emulatorTest("サイトマップの失敗とロールのログインの失敗が
   assert.deepEqual(await repeatedFailures(testDeps(db, { now: () => NOW }), SITES), { sitemapFailed: ["s1"], loginFailed: [{ siteId: "s2", roleId: "admin" }] });
 });
 
+emulatorTest("完了確認は、onboarding と paused のサイトを、揃いにも 3 日続きの失敗にも数えない", async (db) => {
+  for (const day of ["2026-01-08", "2026-01-09", "2026-01-10"]) await seedDay(db, day, { s1_prod: { status: "sitemap_failed" }, s2_prod: { status: "ok", ingest: "ok", loginFailedRoles: ["admin"] } });
+  const [s1, s2] = SITES;
+  assert.ok(s1 !== undefined && s2 !== undefined);
+  const stopped: readonly SiteConfig[] = [{ ...s1, state: "onboarding" }, { ...s2, state: "paused" }, { ...site("s4", true), state: "onboarding" }];
+  const deps = testDeps(db, { now: () => NOW });
+  assert.deepEqual(await repeatedFailures(deps, stopped), { sitemapFailed: [], loginFailed: [] });
+  assert.deepEqual(await missingDailySites(deps, stopped), []);
+});
+
 emulatorTest("同じ日に ops- で撮り直して直っていれば、その日は撮り直しの結果で見て、続いたとみなさない", async (db) => {
   const failing = { s1_prod: { status: "sitemap_failed" }, s2_prod: { status: "sitemap_failed" } };
   await seedDay(db, "2026-01-08", failing);

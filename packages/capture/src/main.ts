@@ -21,7 +21,7 @@ import { deployedSinceBefore } from "@vg/shared/release";
 import { captureConfigPath, CONFIG_ACTIVE_PATH, CONFIG_MAX_BYTES, configGenerationPath, dateOf, shardId, type RejectReason, type RunKind, type RunState } from "@vg/shared/models";
 import {
   cleanupActiveRuns, cleanupRun, finalizeRun, markNotified, missingDailySites, prepareRun, repeatedFailures,
-  readChangedResults, readDeployLock, readLatestDeployment, readNotifyShards, readNotifySummary, readObservedVersion, readRun, resendNotifications, unlockSites, type CleanupOutcome, type Deps, type PrepareRequest, type RunDoc,
+  readChangedResults, readDeployLock, readLatestDeployment, readNotifyShards, readNotifySummary, readObservedVersion, readRun, resendNotifications, unlockSites, watchedSites, type CleanupOutcome, type Deps, type PrepareRequest, type RunDoc,
 } from "@vg/shared/store";
 import { launch } from "./browser.ts";
 import { waitForEgress } from "./egress.ts";
@@ -313,7 +313,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
         if (rejected && result.rejectReason === "lock_check_failed") log("lock_check_failed", { severity: "ERROR", runId: req.runId });
         if (rejected && result.rejectReason !== undefined) {
           // 拒否の理由で決めないのは、通知を切ったサイトでも、環境や種類が合わないときは設定に無いサイトと同じ理由になるため
-          const targets = bundle.sites.filter((s) => (req.siteId === undefined ? s.environments[req.env] !== undefined : s.id === req.siteId));
+          const targets = req.siteId === undefined ? watchedSites(bundle.sites, req.env) : bundle.sites.filter((s) => s.id === req.siteId);
           await postRejection(req.runId, req.kind, result.rejectReason, req.triggeredBy, anyNotify(targets));
         }
         // 古い run の投稿に失敗しても 1 にしないのは、Workflows が新しい run を例外の経路で failed にしてしまうため（finished_post_failed は出る）

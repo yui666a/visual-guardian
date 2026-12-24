@@ -1,6 +1,7 @@
 import { matchesGlob } from "node:path";
 import { Result } from "@praha/byethrow";
 import { assertNever } from "@vg/shared/assert-never";
+import { AUTO_SITEMAP, SITEMAP_CANDIDATES } from "@vg/shared/config";
 import type { ShootSite } from "./browser.ts";
 import { canonicalUrl } from "@vg/shared/models";
 import { MAX_URLS as V1_MAX_URLS } from "@vg/shared/manifest";
@@ -263,10 +264,23 @@ export async function fetchVersion(url: string, fetcher: Fetcher, basicAuth?: Ba
 
 const pathAndQuery = (href: string) => (URL.canParse(href) ? new URL(href).pathname + new URL(href).search : href);
 
+/**
+ * 候補の場所に一覧が無いと分かる失敗。5xx・通信の失敗を含めないのは、一時的な失敗で別の一覧に切り替わると、
+ * その回だけ多くのページが見つからなくなったように見えるため
+ */
+const sitemapAbsent = (e: SitemapFailure, url: string): boolean =>
+  e.url === url && (e.kind === "not_sitemap" || (e.kind === "http_status" && ((e.status >= 300 && e.status < 400) || e.status === 404 || e.status === 410)));
+
 /** サイトマップと include から URL を集め、除外と並べ替えをして maxPages 件を選ぶ（poc.md 3.2-1）。 */
 export async function collectUrls(
   site: ShootSite, baselineUrls: Set<string>, fetcher: Fetcher = fetch, mode: CollectMode = POC_COLLECT,
 ): Result.ResultAsync<Collected, SitemapFailure> {
+  if (site.pages.sitemap === AUTO_SITEMAP) {
+    const [first, second] = SITEMAP_CANDIDATES;
+    const at = (sitemap: string) => collectUrls({ ...site, pages: { ...site.pages, sitemap } }, baselineUrls, fetcher, mode);
+    const got = await at(first);
+    return Result.isFailure(got) && sitemapAbsent(got.error, new URL(first, site.baseUrl).href) ? at(second) : got;
+  }
   const origin = new URL(site.baseUrl).origin;
   const found = new Set<string>();
   let offOriginCount = 0;
