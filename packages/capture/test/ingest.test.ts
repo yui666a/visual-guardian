@@ -33,7 +33,7 @@ function fakeBucket(initial: Readonly<Record<string, Buffer | string>> = {}): Fa
       if (failOn.has(path)) throw new Error(`偽の GCS の失敗: ${path}`);
       const o = objects.get(path);
       if (o === undefined) return { kind: "not_found" };
-      return o.bytes.length > maxBytes ? { kind: "too_large" } : { kind: "found", bytes: o.bytes };
+      return o.bytes.length > maxBytes ? { kind: "too_large" } : { kind: "found", bytes: o.bytes, version: "1" };
     },
     write: async (path, bytes, contentType) => {
       if (failOn.has(path)) throw new Error(`偽の GCS の失敗: ${path}`);

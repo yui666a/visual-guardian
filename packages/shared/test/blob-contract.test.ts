@@ -29,22 +29,39 @@ for (const [name, make] of Object.entries(IMPLEMENTATIONS)) {
       const made = await capture.createOnce(PATH, b("first"), "application/json");
       assert.equal(made.kind, "created");
       assert.deepEqual(await capture.createOnce(PATH, b("second"), "application/json"), { kind: "exists", version: made.version, bytes: b("first") });
-      assert.deepEqual(await capture.read(PATH, 100), { kind: "found", bytes: b("first") });
+      assert.partialDeepStrictEqual(await capture.read(PATH, 100), { kind: "found", bytes: b("first") });
     });
 
     test("版を渡した読み取りは、その版だけを読み、上書きされた後は not_found", async (t) => {
       const { capture } = await make(t);
       const { version } = await capture.createOnce(PATH, b("first"), "application/json");
-      assert.deepEqual(await capture.read(PATH, 100, version), { kind: "found", bytes: b("first") });
+      assert.partialDeepStrictEqual(await capture.read(PATH, 100, version), { kind: "found", bytes: b("first") });
       await capture.write(PATH, b("second"), "application/json");
       assert.deepEqual(await capture.read(PATH, 100, version), { kind: "not_found" });
-      assert.deepEqual(await capture.read(PATH, 100), { kind: "found", bytes: b("second") });
+      assert.partialDeepStrictEqual(await capture.read(PATH, 100), { kind: "found", bytes: b("second") });
+    });
+
+    test("replaceIf は、読んだときの版のままなら書き換え、間に書き換えられていれば書かずに conflict", async (t) => {
+      const { config } = await make(t);
+      await config.write("sites/active", b("g-1"), "text/plain");
+      const read = await config.read("sites/active", 100);
+      assert.ok(read.kind === "found");
+      assert.equal(await config.replaceIf("sites/active", b("g-2"), "text/plain", read.version), "replaced");
+      assert.equal(await config.replaceIf("sites/active", b("g-3"), "text/plain", read.version), "conflict");
+      assert.partialDeepStrictEqual(await config.read("sites/active", 100), { kind: "found", bytes: b("g-2") });
+    });
+
+    test("replaceIf は、無いものを作らずに conflict", async (t) => {
+      const { config } = await make(t);
+      const made = await config.createOnce("other", b("x"), "text/plain");
+      assert.equal(await config.replaceIf("sites/active", b("g-1"), "text/plain", made.version), "conflict");
+      assert.equal(await config.exists("sites/active"), false);
     });
 
     test("読み取りは、上限ちょうどまで読み、1 バイトでも超えれば too_large", async (t) => {
       const { capture } = await make(t);
       await capture.write("a", b("12345"), "text/plain");
-      assert.deepEqual(await capture.read("a", 5), { kind: "found", bytes: b("12345") });
+      assert.partialDeepStrictEqual(await capture.read("a", 5), { kind: "found", bytes: b("12345") });
       assert.deepEqual(await capture.read("a", 4), { kind: "too_large" });
     });
 
@@ -82,10 +99,10 @@ for (const [name, make] of Object.entries(IMPLEMENTATIONS)) {
       await artifacts.write("shot.png", b("one"), "image/png");
       const copied = await copyToBaselines("shot.png", "k/v1.png");
       assert.ok(copied.kind === "created");
-      assert.deepEqual(await baselines.read("k/v1.png", 100, copied.version), { kind: "found", bytes: b("one") });
+      assert.partialDeepStrictEqual(await baselines.read("k/v1.png", 100, copied.version), { kind: "found", bytes: b("one") });
       await artifacts.write("shot.png", b("two"), "image/png");
       assert.deepEqual(await copyToBaselines("shot.png", "k/v1.png"), { kind: "exists", createdAt: copied.createdAt });
-      assert.deepEqual(await baselines.read("k/v1.png", 100), { kind: "found", bytes: b("one") });
+      assert.partialDeepStrictEqual(await baselines.read("k/v1.png", 100), { kind: "found", bytes: b("one") });
     });
 
     test("用途ごとに置き場所が分かれている", async (t) => {

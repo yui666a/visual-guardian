@@ -50,7 +50,8 @@ class FakeFile implements GcsFileLike {
   }
   async save(data: Buffer, options: { contentType: string; preconditionOpts?: { ifGenerationMatch: number } }): Promise<void> {
     this.#record("save", options);
-    if (options.preconditionOpts?.ifGenerationMatch === 0 && this.bucket.objects.has(this.name)) throw gcsError(412);
+    const expected = options.preconditionOpts?.ifGenerationMatch;
+    if (expected !== undefined && expected !== (this.bucket.objects.get(this.name)?.generation ?? 0)) throw gcsError(412);
     this.metadata = { generation: this.bucket.put(this.name, data, { contentType: options.contentType }).generation };
   }
   async getMetadata() {

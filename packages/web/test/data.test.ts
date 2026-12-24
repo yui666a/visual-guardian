@@ -3,7 +3,7 @@ import { describe, test } from "node:test";
 import { Timestamp, type Firestore } from "@google-cloud/firestore";
 import type { BlobStore } from "@vg/shared/blob";
 import { emulatorTest } from "../../shared/test/emulator.ts";
-import { cachedSites, firestoreData, loadActiveBundle, loadActiveSites, type Warn } from "../src/data.ts";
+import { cachedSites, firestoreData, type Warn } from "../src/data.ts";
 import { approvalDoc, LATER, resultDoc, rid, runDoc, shardDoc, site, siteInput, summaryDoc, T0, T1 } from "./fixtures.ts";
 
 const warnings = () => {
@@ -37,46 +37,6 @@ describe("cachedSites", () => {
     assert.deepEqual(w.seen, ["web_config_unreadable"]);
     fail = false;
     assert.deepEqual(await get(), [site], "同じ時刻でも読み直す");
-  });
-});
-
-describe("loadActiveSites", () => {
-  const bucket = (files: Record<string, string>): Pick<BlobStore, "read"> & { reads: string[] } => {
-    const reads: string[] = [];
-    return {
-      reads,
-      read: async (path) => {
-        reads.push(path);
-        const body = files[path];
-        return body === undefined ? { kind: "not_found" } : { kind: "found", bytes: Buffer.from(body) };
-      },
-    };
-  };
-
-  test("sites/active が指す世代のファイルを読み、サイト設定として検証する", async () => {
-    const b = bucket({ "sites/active": "g-1\n", "sites/g-1.json": JSON.stringify({ sites: [siteInput], mattermostUsers: {} }) });
-    assert.deepEqual(await loadActiveSites(b), [site]);
-    assert.deepEqual(b.reads, ["sites/active", "sites/g-1.json"]);
-  });
-
-  test("loadActiveBundle は、同じ世代のサイト設定と Mattermost の対応表を返す", async () => {
-    const b = bucket({ "sites/active": "g-1", "sites/g-1.json": JSON.stringify({ sites: [siteInput], mattermostUsers: { "dev@example.com": "u1" } }) });
-    assert.deepEqual(await loadActiveBundle(b), { sites: [site], mattermostUsers: { "dev@example.com": "u1" } });
-  });
-
-  test("世代の名前が英数字・_・- でなければ、その名前でパスを組み立てずに失敗する", async () => {
-    for (const name of ["../x", "a/b", "", "a.json"]) {
-      const b = bucket({ "sites/active": name });
-      await assert.rejects(loadActiveSites(b), Error, name);
-      assert.deepEqual(b.reads, ["sites/active"], name);
-    }
-  });
-
-  test("サイト設定が規則に合わない、または vg-ops と同じ形（mattermostUsers を含む）でなければ失敗する", async () => {
-    const bad = bucket({ "sites/active": "g", "sites/g.json": JSON.stringify({ sites: [{ ...siteInput, id: "Bad" }], mattermostUsers: {} }) });
-    await assert.rejects(loadActiveSites(bad));
-    const noUsers = bucket({ "sites/active": "g", "sites/g.json": JSON.stringify({ sites: [siteInput] }) });
-    await assert.rejects(loadActiveSites(noUsers));
   });
 });
 

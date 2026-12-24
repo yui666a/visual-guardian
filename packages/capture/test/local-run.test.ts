@@ -365,7 +365,7 @@ test("入口から 1 つのサイトを撮って集計まで進み、同じ入�
   const siteId = `r${key}`;
   const stores = platform.blobs();
   const siteInput = { id: siteId, slot: "s01", name: siteId, kind: "app", dataClass: "public", environments: { prod: { baseUrl: fx.baseUrl } }, pages: { include: ["/"] }, viewports: ["desktop"] };
-  await stores.config.write("sites/g-1.json", Buffer.from(JSON.stringify({ sites: [siteInput], mattermostUsers: {} })), "application/json");
+  await stores.config.write("sites/g-1.json", Buffer.from(JSON.stringify({ sources: [siteInput], sites: [siteInput], mattermostUsers: {} })), "application/json");
   await stores.config.write("sites/active", Buffer.from("g-1\n"), "text/plain");
   const { VG_IMAGE_DIGEST: _i, ...rest } = process.env;
   const env = { ...rest, VG_PLATFORM: "local", VG_LOCAL_DIR: dir };

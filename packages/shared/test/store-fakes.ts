@@ -74,7 +74,7 @@ export function fakeCapture(objects: Readonly<Record<string, string>> = {}): Dep
     read: async (path, maxBytes) => {
       const o = stored.get(path);
       if (o === undefined) return { kind: "not_found" };
-      return o.bytes.length > maxBytes ? { kind: "too_large" } : { kind: "found", bytes: o.bytes };
+      return o.bytes.length > maxBytes ? { kind: "too_large" } : { kind: "found", bytes: o.bytes, version: o.version };
     },
   };
 }

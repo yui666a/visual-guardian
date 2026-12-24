@@ -68,9 +68,10 @@ export function gcsBlobStore(bucket: GcsBucketLike, sleep: (ms: number) => Promi
     // 撮影ジョブは gzip の Content-Encoding を付けて置ける。展開して読むと、小さく置いた中身でメモリが尽きるまで膨らむので、印の付いたものは読まない
     const encoded = metadata.contentEncoding !== undefined && metadata.contentEncoding !== null && metadata.contentEncoding !== "" && metadata.contentEncoding !== "identity";
     if (encoded || !Number.isFinite(size) || size > maxBytes) return { kind: "too_large" };
-    const bytes = await bucket.file(path, { generation: generationOf(metadata, path) }).download({ decompress: false }).then(([b]) => b, undefinedIfMissing);
+    const read = generationOf(metadata, path);
+    const bytes = await bucket.file(path, { generation: read }).download({ decompress: false }).then(([b]) => b, undefinedIfMissing);
     if (bytes === undefined) return { kind: "replaced" };
-    return bytes.length > maxBytes ? { kind: "too_large" } : { kind: "found", bytes };
+    return bytes.length > maxBytes ? { kind: "too_large" } : { kind: "found", bytes, version: read };
   };
   return {
     read: async (path, maxBytes, version) => {
@@ -105,6 +106,18 @@ export function gcsBlobStore(bucket: GcsBucketLike, sleep: (ms: number) => Promi
           if (attempt >= WRITE_ATTEMPTS || !retryable(e)) throw e;
           await sleep(WRITE_BACKOFF_MS * 2 ** (attempt - 1));
         }
+      }
+    },
+    replaceIf: async (path, bytes, contentType, ifVersion) => {
+      assertGeneration(ifVersion, path);
+      try {
+        await bucket.file(path).save(bufferOf(bytes), { resumable: false, contentType, preconditionOpts: { ifGenerationMatch: Number(ifVersion) } });
+        return "replaced";
+      } catch (e) {
+        if (statusOf(e) !== HTTP_PRECONDITION_FAILED) throw e;
+        // 書けた後の応答が途切れると、クライアントの再試行が自分の書き込みに当たって 412 になる。今の中身が同じなら、自分が書いたもの
+        const now = await readOnce(path, bytes.byteLength, undefined);
+        return now.kind === "found" && now.bytes.equals(bytes) ? "replaced" : "conflict";
       }
     },
     exists: async (path) => (await bucket.file(path).exists())[0],

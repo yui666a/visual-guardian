@@ -201,7 +201,7 @@ describe("GCP の口", () => {
     for (const [options, timeout] of [[undefined, undefined], [{ bounded: true }, 60_000]] as const) {
       opened.length = 0;
       const stores = platform.blobs(options);
-      for (const p of ["capture", "artifacts", "baselines", "config"] as const) assert.deepEqual(await stores[p].read("who", 100), { kind: "found", bytes: Buffer.from(`demo-${p}`) });
+      for (const p of ["capture", "artifacts", "baselines", "config"] as const) assert.partialDeepStrictEqual(await stores[p].read("who", 100), { kind: "found", bytes: Buffer.from(`demo-${p}`) });
       assert.ok(opened.length > 0 && opened.every((o) => o.timeout === timeout), JSON.stringify(opened));
     }
   });

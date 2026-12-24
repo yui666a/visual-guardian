@@ -47,7 +47,7 @@ test("取り込みの依存は、capture・artifacts・baselines をそれぞれ
   const buckets = { capture: new FakeBucket(), artifacts: new FakeBucket(), baselines: new FakeBucket(), config: new FakeBucket() };
   for (const [purpose, b] of Object.entries(buckets)) b.put("who", purpose);
   const deps = ingestDeps(new Firestore({ projectId: "demo-vg-test" }), gcsBlobStores((purpose) => buckets[purpose]));
-  for (const purpose of ["capture", "artifacts", "baselines"] as const) assert.deepEqual(await deps[purpose].read("who", 100), { kind: "found", bytes: Buffer.from(purpose) });
+  for (const purpose of ["capture", "artifacts", "baselines"] as const) assert.partialDeepStrictEqual(await deps[purpose].read("who", 100), { kind: "found", bytes: Buffer.from(purpose) });
   await deps.artifacts.write("shot", Buffer.from("x"), "image/png");
   assert.ok(buckets.artifacts.objects.has("shot"));
   await deps.db.terminate();

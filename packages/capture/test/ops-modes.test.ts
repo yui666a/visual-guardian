@@ -6,7 +6,7 @@ import { parseSite, type SiteConfig, type SiteInput, type SitesBundle } from "@v
 import type { BlobStore } from "@vg/shared/blob";
 import type { JobsApi, WorkflowExecutionState, WorkflowsApi } from "@vg/shared/store";
 import { emulatorTest } from "../../shared/test/emulator.ts";
-import { jsonLog, loadActiveBundle, onceOnSuccess, runMode, type ModeArgs, type ModeContext } from "../src/main.ts";
+import { jsonLog, onceOnSuccess, runMode, type ModeArgs, type ModeContext } from "../src/main.ts";
 import { plainText } from "@vg/shared/mattermost";
 import { notifierFromEnv, type Notifier, type PostMeta } from "@vg/shared/notifier";
 
@@ -171,7 +171,7 @@ for (const notify of [true, false]) {
     const manifest = Buffer.from(JSON.stringify({ status: "prereject", runId: "ui-r", shardId: "corp_stg", imageDigest: "sha256:0", error: "bad_version" }));
     const w = world(db, {
       workflows: workflows({ "exec-dead": { kind: "state", state: "FAILED" } }),
-      capture: { ...capture, read: async () => ({ kind: "found", bytes: manifest }) },
+      capture: { ...capture, read: async () => ({ kind: "found", bytes: manifest, version: "1" }) },
     });
     await runMode(w.ctx, checkDaily);
     assert.deepEqual([w.metas[0]?.event, w.siteNotifies], ["rejected", [notify]]);
@@ -267,11 +267,9 @@ emulatorTest("prepare の拒否の投稿が失敗しても、notify_post_failed 
   assert.match(String(noEnv.logs.find((l) => l.event === "notify_post_failed")?.fields["error"]), /VG_MATTERMOST_URL/);
 });
 
-emulatorTest("prepare は、VG_IMAGE_DIGEST が無いか、設定を読めないか形が崩れていれば、run を作らずに 1 で終わる", async (db) => {
+emulatorTest("prepare は、VG_IMAGE_DIGEST が無いか、設定を読めなければ、run を作らずに 1 で終わる", async (db) => {
   const noDigest = world(db, { imageDigest: undefined });
   assert.equal(await runMode(noDigest.ctx, prepare()), 1);
-  const broken = world(db, { loadBundle: async () => ({ sites: [{ id: "corp" }], mattermostUsers: {} }) });
-  assert.equal(await runMode(broken.ctx, prepare()), 1);
   const noConfig = world(db, { bundle: new Error("sites/active を読めません") });
   assert.equal(await runMode(noConfig.ctx, prepare()), 1);
   assert.equal((await db.doc("runs/daily-20261207-1").get()).exists, false);
@@ -601,7 +599,7 @@ emulatorTest("finalize は、新しい変化の画像を候補の順（1 サイ�
   const read: string[] = [];
   const artifacts = { read: async (path: string) => {
     read.push(path);
-    return path === notifyPath("b") ? { kind: "not_found" as const } : { kind: "found" as const, bytes: Buffer.from(path) };
+    return path === notifyPath("b") ? { kind: "not_found" as const } : { kind: "found" as const, bytes: Buffer.from(path), version: "1" };
   } };
   const w = world(db, { artifacts, webOrigin: "https://vg.example.com" });
   assert.equal(await runMode(w.ctx, finalize("daily-20261207-1")), 0);
@@ -643,7 +641,7 @@ emulatorTest("check-daily の送り直しでも、新しい変化の画像を添
   await db.doc("runSummaries/daily-20261207-1").set({ perSite: { corp: { captured: 0, unchanged: 3, changed: 1, new: 0, missing: 0, unconfirmed: 0, carried: 0, attention: 0 } }, failedShards: [], offOriginUrlCount: 0, skippedUrlCount: 0, needsDecision: { visual: ["a"], health: [], unconfirmed: [] }, imagesExpireAt: {} });
   await db.doc("runs/daily-20261207-1/shards/corp_prod").set({ status: "ok", ingest: "ok" });
   await db.doc("runs/daily-20261207-1/results/a").set(changedResult({ images: { notify: notifyPath("a") } }));
-  const w = world(db, { artifacts: { read: async (path) => ({ kind: "found", bytes: Buffer.from(path) }) }, webOrigin: "https://vg.example.com" });
+  const w = world(db, { artifacts: { read: async (path) => ({ kind: "found", bytes: Buffer.from(path), version: "1" }) }, webOrigin: "https://vg.example.com" });
   await runMode(w.ctx, checkDaily);
   assert.deepEqual(w.posts[0], { to: "channel", message: "昨夜のチェック：1 件で見た目が変わりました\n結果: https://vg.example.com/runs/daily-20261207-1\nrun: daily-20261207-1", images: 1 });
   assert.equal(await stateOf(db, "daily-20261207-1"), "notified");
@@ -670,7 +668,7 @@ emulatorTest("finalize は、複数のサイトの画像の候補を、サイト
     await db.doc(`runs/daily-20261207-1/results/${siteId}_prod_${id}`).set(changedResult({ siteId, images: { notify: `${siteId}/${id}` } }));
   }
   const read: string[] = [];
-  const w = world(db, { artifacts: { read: async (path) => (read.push(path), { kind: "found", bytes: Buffer.from(path) }) } });
+  const w = world(db, { artifacts: { read: async (path) => (read.push(path), { kind: "found", bytes: Buffer.from(path), version: "1" }) } });
   assert.equal(await runMode(w.ctx, finalize("daily-20261207-1")), 0);
   assert.deepEqual(read, ["corp/c1", "shop/s1", "corp/c2"]);
   assert.equal(w.posts[0]?.images, 3);
@@ -692,7 +690,7 @@ emulatorTest("本人あての集計（「前」）には画像を付けず、art
   await db.doc("runs/ui-b/shards/corp_stg").set({ status: "ok", ingest: "ok", stgVersionBefore: "a".repeat(40) });
   await db.doc("runs/ui-b/results/a").set(changedResult({ env: "stg", images: { notify: notifyPath("a") } }));
   const read: string[] = [];
-  const w = world(db, { artifacts: { read: async (path) => (read.push(path), { kind: "found", bytes: Buffer.from(path) }) }, webOrigin: "https://vg.example.com" });
+  const w = world(db, { artifacts: { read: async (path) => (read.push(path), { kind: "found", bytes: Buffer.from(path), version: "1" }) }, webOrigin: "https://vg.example.com" });
   assert.equal(await runMode(w.ctx, finalize("ui-b")), 0);
   assert.deepEqual(w.posts.map((p) => [p.to, p.images]), [["dev@example.com", undefined]]);
   assert.deepEqual(read, []);
@@ -765,7 +763,7 @@ emulatorTest("finalize で results を読めなければ、集計は記録して
 emulatorTest("finalize は、大きすぎる画像を飛ばして次の候補で埋め、何枚か読めた後でも GCS の例外なら画像を全てやめる", async (db) => {
   await seedFinalizable(db, "daily-20261207-1");
   for (const id of ["a", "b", "c"]) await db.doc(`runs/daily-20261207-1/results/${id}`).set(changedResult({ images: { notify: notifyPath(id) } }));
-  const tooLarge = world(db, { artifacts: { read: async (path) => (path === notifyPath("a") ? { kind: "too_large" } : { kind: "found", bytes: Buffer.from(path) }) } });
+  const tooLarge = world(db, { artifacts: { read: async (path) => (path === notifyPath("a") ? { kind: "too_large" } : { kind: "found", bytes: Buffer.from(path), version: "1" }) } });
   assert.equal(await runMode(tooLarge.ctx, finalize("daily-20261207-1")), 0);
   assert.equal(tooLarge.posts[0]?.images, 2);
 
@@ -773,7 +771,7 @@ emulatorTest("finalize は、大きすぎる画像を飛ばして次の候補で
   for (const id of ["a", "b", "c", "d"]) await db.doc(`runs/daily-20261208-1/results/${id}`).set(changedResult({ images: { notify: notifyPath(id) } }));
   const thrown = world(db, { artifacts: { read: async (path) => {
     if (path === notifyPath("b")) throw new Error("GCS が 503 を返しました");
-    return { kind: "found", bytes: Buffer.from(path) };
+    return { kind: "found", bytes: Buffer.from(path), version: "1" };
   } } });
   assert.equal(await runMode(thrown.ctx, finalize("daily-20261208-1")), 0);
   assert.equal(thrown.posts.length, 1);
@@ -920,18 +918,6 @@ test("ログは severity（無ければ INFO）と event を一番外に置い�
     [true, { severity: "INFO", event: "check_daily_alive" }],
     [true, { severity: "ERROR", event: "daily_overdue", siteIds: ["corp"] }],
   ]);
-});
-
-test("設定の世代は、sites/active の名前（前後の空白を除く）で sites/<名前>.json を読み、英数字と - _ 以外を含む名前は拒む", async () => {
-  const bucket = (active: string): Pick<BlobStore, "read"> => ({
-    read: async (path) => {
-      if (path === "sites/active") return { kind: "found", bytes: Buffer.from(active) };
-      if (path === "sites/gen-1.json") return { kind: "found", bytes: Buffer.from(JSON.stringify({ sites: [], mattermostUsers: {} })) };
-      throw new Error(`知らないパス: ${path}`);
-    },
-  });
-  assert.deepEqual(await loadActiveBundle(bucket("gen-1\n")), { sites: [], mattermostUsers: {} });
-  for (const name of ["../x", "..", "a/b"]) await assert.rejects(loadActiveBundle(bucket(name)), name);
 });
 
 test("設定の読み込みは、成功した結果だけを覚え、失敗したら次の呼び出しで読み直す", async () => {

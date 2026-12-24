@@ -1,7 +1,7 @@
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import { assertNever } from "./assert-never.ts";
-import { idSchema, parseSite, siteSchema, slotSchema, type InvalidSite, type MattermostUsers, type SiteConfig } from "./config.ts";
+import { assignSlot, idSchema, parseSite, siteSchema, slotSchema, type InvalidSite, type MattermostUsers, type SiteConfig } from "./config.ts";
 
 /** サイトが離れた枠（外した removed、別の枠へ移した moved）。枠を空きに戻す時期と、外した id を使い回さないことを決めるために残す */
 export const retiredSchema = z.strictObject({
@@ -26,6 +26,26 @@ export const generationSchema = z.object({
   retired: z.array(retiredSchema).default([]),
 });
 export type Generation = z.output<typeof generationSchema>;
+
+const idOf = (source: unknown): string => String(z.looseObject({ id: z.unknown() }).safeParse(source).data?.id);
+
+/** slot の無い設定に、サイト id の順に s01 から枠を割り当てる。移行のコマンドと、移行の前の世代の読み取りで共有する */
+export const assignSlots = (sources: readonly unknown[]): readonly unknown[] =>
+  [...sources].sort((a, b) => (idOf(a) < idOf(b) ? -1 : idOf(a) > idOf(b) ? 1 : 0)).map((source, i) => assignSlot(source, `s${String(i + 1).padStart(2, "0")}`));
+
+const beforeSlotsSchema = z.looseObject({ sources: z.undefined().optional(), sites: z.array(z.looseObject({ slot: z.undefined().optional() })) });
+
+/**
+ * 保存した世代を検証して読む。形が崩れていれば例外。
+ * 移行の前の世代（どのサイトにも slot が無い）だけは、枠を割り当ててから検証する。枠の版をデプロイしてから設定を切り替えるまで、
+ * 今の版が前の世代を読むため。この読み替えは移行の後に消す
+ */
+export function parseGeneration(raw: unknown): Generation {
+  const before = beforeSlotsSchema.safeParse(raw);
+  if (!before.success) return generationSchema.parse(raw);
+  const assigned = assignSlots(before.data.sites);
+  return generationSchema.parse({ ...before.data, sources: assigned, sites: assigned });
+}
 
 export type GenerationError =
   | Readonly<{ kind: "invalid_site"; index: number; issues: InvalidSite["issues"] }>

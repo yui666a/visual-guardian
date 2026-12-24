@@ -426,7 +426,7 @@ export const decodable = (bytes: Buffer, fits: FitsLimits): boolean => {
 };
 
 async function readImage(store: Pick<BlobStore, "read">, path: string, fits: FitsLimits): Promise<Buffer> {
-  const bytes = await readRequired(store, path, IMAGE_MAX_BYTES);
+  const { bytes } = await readRequired(store, path, IMAGE_MAX_BYTES);
   if (!decodable(bytes, fits)) throw new Error(`${path} はデコードしてよい形か大きさではありません`);
   return bytes;
 }

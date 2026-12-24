@@ -42,7 +42,7 @@ test("手元のフォルダとエミュレーターだけで、準備・撮影�
 
   const site = { id: siteId, slot: "s01", name: siteId, kind: "app", dataClass: "public", environments: { prod: { baseUrl: fx.baseUrl } }, pages: { include: ["/"] }, viewports: ["desktop"] };
   const stores = platform.blobs();
-  await stores.config.write("sites/g-1.json", Buffer.from(JSON.stringify({ sites: [site], mattermostUsers: {} })), "application/json");
+  await stores.config.write("sites/g-1.json", Buffer.from(JSON.stringify({ sources: [site], sites: [site], mattermostUsers: {} })), "application/json");
   await stores.config.write("sites/active", Buffer.from("g-1\n"), "text/plain");
 
   await run(["prepare", "daily", runId, siteId, "prod", execId, "ops:dev@example.com", "_", "_", "false"]);
@@ -108,7 +108,7 @@ test("手元の画面の「チェックを始める」は実行役を起動し�
   const siteId = `u${randomBytes(6).toString("hex")}`;
   const site = { id: siteId, slot: "s01", name: siteId, kind: "app", dataClass: "public", environments: { prod: { baseUrl: fx.baseUrl } }, pages: { include: ["/"] }, viewports: ["desktop"] };
   const stores = platform.blobs();
-  await stores.config.write("sites/g-1.json", Buffer.from(JSON.stringify({ sites: [site], mattermostUsers: {} })), "application/json");
+  await stores.config.write("sites/g-1.json", Buffer.from(JSON.stringify({ sources: [site], sites: [site], mattermostUsers: {} })), "application/json");
   await stores.config.write("sites/active", Buffer.from("g-1\n"), "text/plain");
 
   const { VG_LOCAL_EXEC_SUFFIX: _s, ...rest } = process.env;
