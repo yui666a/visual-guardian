@@ -285,7 +285,8 @@ export async function collectUrls(
     const first = await at(SITEMAP_CANDIDATES[0]);
     if (!first.absent) return first.got;
     const second = await at(SITEMAP_CANDIDATES[1]);
-    return second.absent ? first.got : second.got;
+    // 2 つ目があるのに壊れているときは、その失敗を返す（1 つ目が正常な転送だけのことがあるため）
+    return Result.isFailure(second.got) && second.got.error.kind === "http_status" && second.absent ? first.got : second.got;
   }
   const origin = new URL(site.baseUrl).origin;
   const found = new Set<string>();

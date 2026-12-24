@@ -122,6 +122,11 @@ test("auto は、/sitemap.xml に一覧が無ければ（404・410・転送・�
   }
 });
 
+test("auto は、転送先の /wp-sitemap.xml が壊れていれば、その失敗を残す", async () => {
+  const moved = { [BASE + "sitemap.xml"]: new Response(null, { status: 301, headers: { location: "/wp-sitemap.xml" } }) };
+  await failsWith({ sitemap: "auto" }, { ...moved, [BASE + "wp-sitemap.xml"]: new Response("<html>保守中</html>") }, { kind: "not_sitemap", url: BASE + "wp-sitemap.xml" });
+});
+
 test("auto は、v1 の撮影で、一覧の中に読めない子サイトマップの URL があっても、別の一覧に切り替えない", async () => {
   const { fetcher, requested } = fakeFetch({ [BASE + "sitemap.xml"]: new Response(index("mailto:x")), [BASE + "wp-sitemap.xml"]: new Response(urlset("/wp")) });
   const r = await collectUrls(site({ sitemap: "auto" }), new Set(), fetcher, V1_COLLECT);
