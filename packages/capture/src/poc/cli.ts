@@ -4,7 +4,7 @@ import { basename, join } from "node:path";
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import { checkConfig, checkPassed, checkUsers, envSchema, EXAMPLE_SITE_FILE, loadSiteById, MATTERMOST_USERS_PATH, secretName, siteErrorText, SITES_DIR, slotSchema, type ConfigCheck, type UsersCheck } from "@vg/shared/config";
-import { assignSlots, buildGeneration, generationErrorText, retiredSchema, type Generation } from "@vg/shared/site-generation";
+import { assignSlots, buildGeneration, generationErrorText, retiredSchema } from "@vg/shared/site-generation";
 import { buildMessage, exitCode, notify, notifyEnvErrorText, parseNotifyEnv } from "./notify.ts";
 import { RunId, runIdErrorText } from "./run-id.ts";
 import { runSite } from "./run.ts";
@@ -34,6 +34,7 @@ const NO_USERS = "対応表のファイルがありません。空でよけれ�
 // sites を読まないのは、作り直すものなので、サイトの欄を消す・改名する版で、古い sites のためにデプロイが止まらないようにするため
 const rebuildInputSchema = z.object({ sources: z.array(z.unknown()).optional(), retired: z.array(retiredSchema).default([]) });
 const idSchema = z.looseObject({ id: z.string() });
+const slottedSchema = z.looseObject({ id: z.string(), slot: z.string() });
 const secretsSchema = z.looseObject({
   environments: z.partialRecord(envSchema, z.looseObject({ basicAuthSecret: z.string().optional() })),
   roles: z.array(z.looseObject({ secret: z.string() })).default([]),
@@ -101,15 +102,15 @@ async function main(): Promise<void> {
   }
 }
 
-async function writeGeneration(out: string, input: Parameters<typeof buildGeneration>[0]): Promise<Generation | undefined> {
+async function writeGeneration(out: string, input: Parameters<typeof buildGeneration>[0]): Promise<boolean> {
   const built = buildGeneration(input);
   if (Result.isFailure(built)) {
     stop(generationErrorText(built.error));
-    return undefined;
+    return false;
   }
   await writeFile(out, JSON.stringify(built.value, null, 2) + "\n");
   console.log(`${out} に ${built.value.sites.length} サイトを書きました`);
-  return built.value;
+  return true;
 }
 
 async function rebuild(activePath: string, slots: readonly string[], out: string): Promise<void> {
@@ -131,22 +132,24 @@ async function migrate(slots: readonly string[], out: string): Promise<void> {
   // 古いシークレット vg-<サイト id>- が、同じ名前の枠の撮影ジョブから読めてしまう
   const confusing = before.map((s) => idSchema.parse(s).id).find((id) => slotSchema.safeParse(id).success);
   if (confusing !== undefined) return stop(`サイト id ${confusing} は枠の名前と同じ形なので、枠に移せません。別の id にしてください`);
-  const generation = await writeGeneration(out, { sources: assignSlots(before), mattermostUsers: check.users.users, retired: [], slots });
-  if (generation === undefined) return;
-  for (const site of generation.sites) {
-    console.log(`枠   ${site.id} → ${site.slot}`);
-    const old = secretNames(before.find((s) => idSchema.safeParse(s).data?.id === site.id));
+  const sources = assignSlots(before);
+  const moves: string[] = [];
+  for (const source of sources) {
+    const { id, slot } = slottedSchema.parse(source);
+    moves.push(`枠   ${id} → ${slot}`);
+    const old = secretNames(before.find((s) => idSchema.parse(s).id === id));
     // 同じ欄の順に並ぶので、位置で対応させる
     const moved = new Map<string, string>();
-    for (const [i, name] of secretNames(site).entries()) {
+    for (const [i, name] of secretNames(source).entries()) {
       const from = old[i];
       if (from === undefined || from === name) continue;
       const other = moved.get(name);
-      if (other !== undefined && other !== from) return stop(`${site.id} の別々のシークレット ${other} と ${from} が、同じ ${name} になります。ロールの側の用途の名前を変えてください`);
+      if (other !== undefined && other !== from) return stop(`${id} の別々のシークレット ${other} と ${from} が、同じ ${name} になります。ロールの側の用途の名前を変えてください`);
       moved.set(name, from);
-      console.log(name.endsWith("-prod-basic") ? `値だけ ${from} → ${name}（入れ物は Terraform が作る。apply の後に値を入れる）` : `作る ${from} → ${name}`);
+      moves.push(name.endsWith("-prod-basic") ? `値だけ ${from} → ${name}（入れ物は Terraform が作る。apply の後に値を入れる）` : `作る ${from} → ${name}`);
     }
   }
+  if (await writeGeneration(out, { sources, mattermostUsers: check.users.users, retired: [], slots })) for (const line of moves) console.log(line);
 }
 
 /** サイトが使うシークレットの名前。環境ごとに、Basic 認証、ロールの順 */

@@ -124,6 +124,7 @@ case $cmd in
         ;;
       # 切り替えを試した後は STUB_ACTIVE_AFTER を返す（書けたのに、応答だけが失敗したとき）
       "storage cat "*/sites/active)
+        [[ ${STUB_ACTIVE_AFTER:-} != unreadable ]] || ! grep -q '^gcloud storage cp .*/sites/active$' "$STUB_LOG" || exit 1
         if grep -q '^gcloud storage cp .*/sites/active$' "$STUB_LOG"; then echo "${STUB_ACTIVE_AFTER-$STUB_ACTIVE}"; else echo "$STUB_ACTIVE"; fi
         ;;
       "storage cat "*)
@@ -141,6 +142,10 @@ case $cmd in
         echo "TOTAL: 3 objects, 3702 bytes (3.62kiB)"
         ;;
       "storage ls "*)
+        [[ -z ${STUB_LS_ERROR:-} ]] || {
+          echo "ERROR: (gcloud.storage.ls) HTTPError 503: unavailable" >&2
+          exit 1
+        }
         [[ -n ${STUB_GENERATIONS:-} ]] || {
           echo "ERROR: (gcloud.storage.ls) One or more URLs matched no objects." >&2
           exit 1
@@ -153,7 +158,10 @@ case $cmd in
       "run services describe "*)
         echo "{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"image\":\"r/vg-web@$(digest 4)\"}]}}},\"status\":{\"conditions\":[{\"type\":\"Ready\",\"status\":\"${STUB_WEB_READY:-True}\"}],\"latestReadyRevisionName\":\"r2\",\"latestCreatedRevisionName\":\"${STUB_WEB_CREATED:-r2}\",\"traffic\":[{\"latestRevision\":true,\"percent\":${STUB_WEB_PERCENT:-100}}]}}"
         ;;
-      "run jobs describe "*) echo "{\"spec\":{\"template\":{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"image\":\"r/vg-capture@$(digest 3)\",\"env\":[{\"name\":\"${STUB_OPS_ENV-VG_CAPTURE_SLOTS}\",\"value\":\"x\"}]}]}}}}}}" ;;
+      "run jobs describe "*)
+        [[ -z ${STUB_DESCRIBE_ERROR:-} ]] || exit 1
+        echo "{\"spec\":{\"template\":{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"image\":\"r/vg-capture@$(digest 3)\",\"env\":[{\"name\":\"${STUB_OPS_ENV-VG_CAPTURE_SLOTS}\",\"value\":\"x\"}]}]}}}}}}"
+        ;;
       "run jobs execute "*) exit "${STUB_SELF_CHECK_RC:-0}" ;;
     esac
     ;;

@@ -103,6 +103,7 @@ test("run の文書は、Timestamp と、保存したサイト設定をそのま
   assert.deepEqual(parsed.configSnapshot, { s1: site.value });
   assert.equal(parsed.startedAt.toMillis(), startedAt.getTime());
   assert.throws(() => runDocSchema.parse({ ...doc, state: "unknown" }));
+  assert.throws(() => runDocSchema.parse({ ...doc, slots: { s1: "../s02" } }), "枠はジョブ名とパスの組み立てに使う");
 });
 
 test("「後」の run の文書は、比較元の「前」の beforeRunId を読める", () => {

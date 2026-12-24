@@ -172,7 +172,8 @@ test("移行の後と、枠のデプロイの前の --migrate は、設定を作
     [{ STUB_ACTIVE: "old" }, /移行は済んでいます/],
     [{ STUB_ACTIVE: "old", STUB_CURRENT: BEFORE_SLOTS, STUB_CAP_JOBS: "vg-cap-a vg-cap-b" }, /枠の撮影ジョブ/],
     // apply が途中で止まり、枠の撮影ジョブだけができている
-    [{ STUB_ACTIVE: "old", STUB_CURRENT: BEFORE_SLOTS, STUB_OPS_ENV: "VG_WEB_URL" }, /vg-ops/],
+    [{ STUB_ACTIVE: "old", STUB_CURRENT: BEFORE_SLOTS, STUB_OPS_ENV: "VG_WEB_URL" }, /vg-ops がまだ枠の版ではありません/],
+    [{ STUB_ACTIVE: "old", STUB_CURRENT: BEFORE_SLOTS, STUB_DESCRIBE_ERROR: "1" }, /vg-ops を読めません/],
   ];
   for (const [env, message] of cases) {
     const r = deploy(["--config-only", "--migrate"], env);
@@ -189,6 +190,9 @@ test("sites/active が無いのに世代が残っていれば、--migrate は、
   assert.match(left.stderr, /世代が残っています.*消えた設定を戻す/);
   assert.ok(!has(left, "gcloud storage cp "));
   assert.doesNotMatch(deploy(["--config-only", "--migrate"], {}).stderr, /世代が残っています/);
+  const unknown = deploy(["--config-only", "--migrate"], { STUB_LS_ERROR: "1" });
+  assert.equal(unknown.status, 1, "残っているかを確かめられなければ続けない");
+  assert.ok(!has(unknown, "gcloud storage cp "));
 });
 
 test("sites/active の書き込みが失敗しても、自分の世代に切り替わっていれば続け、そうでなければ止める", () => {
@@ -198,6 +202,9 @@ test("sites/active の書き込みが失敗しても、自分の世代に切り�
   const lost = deploy(["--config-only"], env);
   assert.equal(lost.status, 1);
   assert.match(lost.stderr, /切り替えられませんでした/);
+  const unknown = deploy(["--config-only"], { ...env, STUB_ACTIVE_AFTER: "unreadable" });
+  assert.equal(unknown.status, 1);
+  assert.match(unknown.stderr, /切り替わったかを確かめられません/);
 });
 
 test("移行の前は、--infra-only と、--migrate の無い --config-only を止める", () => {

@@ -233,6 +233,7 @@ test("migrate は、枠の名前と紛れるサイト id と、別々のシー�
   const secret = await vgConfig(t, ["migrate", "--out", "g.json", ...SLOTS], { files: { "biz.yaml": JSON.stringify({ ...biz, roles }) }, users });
   assert.equal(secret.status, 1);
   assert.match(secret.stderr, /vg-biz-prod-auth.*vg-biz-prod-basic.*vg-s01-prod-basic/);
+  assert.ok(!(await readdir(secret.cwd)).includes("g.json"), "使えない世代を残さない");
 });
 
 test("deploy.sh が渡す形の引数で、migrate の結果を rebuild で作り直しても、同じ世代になる", async (t) => {
