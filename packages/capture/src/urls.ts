@@ -271,7 +271,7 @@ const pathAndQuery = (href: string) => (URL.canParse(href) ? new URL(href).pathn
 
 /** parseSitemap が読めなかった本文が、一覧でないのではなく、届き損ねた一覧らしいか */
 const isCutOff = (xml: string): boolean =>
-  xml.trim() === "" || /<(?:[\w.-]+:)?(?:urlset|sitemapindex)(?:[\s>]|$)/.test(xml) || (/^\s*<\?xml/.test(xml) && !/<html/i.test(xml));
+  xml.trim() === "" || /<(?:[\w.-]+:)?(?:urlset|sitemapindex)(?:[\s>]|$)/.test(xml) || (/^\s*</.test(xml) && !/<[A-Za-z_][\w.:-]*[\s/>]/.test(xml));
 
 /**
  * 候補の場所に一覧が無いと分かる失敗。5xx・通信の失敗・途中で切れた一覧を含めないのは、一時的な失敗で別の一覧に切り替わると、

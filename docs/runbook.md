@@ -546,7 +546,7 @@ users:
 | `--config-only` で、今のイメージの `vg-ops` が `--self-check` に失敗した | イメージは変えていません。今動いている版そのものが壊れているので、直した版をマージして `scripts/deploy.sh` を実行します |
 | `terraform apply` が vg-web（`google_cloud_run_v2_service.web`）の更新で失敗し、vg-web のリビジョンのログに `VG_IAP_AUDIENCE は … の形で指定してください` | vg-web の Cloud Run に IAP の audience（`/projects/<番号>/locations/asia-northeast1/services/vg-web`）が渡っていません。Terraform の vg-web の `VG_IAP_AUDIENCE`（`infra/run.tf`）を確かめます。ログは `gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="vg-web"' --limit=20 --freshness=1d --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で見ます。全ての Job（`google_cloud_run_v2_job.jobs`）は vg-ops に渡す vg-web の URL（`VG_WEB_URL`）を参照して vg-web の後に更新されるので、前のイメージのまま残ります。vg-web は前のリビジョンが応答を続け、`sites/active` も前の世代のままです。vg-web にも Job にも依存しないリソース（`vg-run` の Workflow、IAM など）は新しくなっていることがあるので、次の毎日の見守り（3:00）までに、直した版をマージするか main でその変更を revert して、`scripts/deploy.sh` を実行し直します。P3・P4 の変更か、`VG_NOTIFY_KIND` を入れた変更を戻すときは、表の下の「P3・P4 の Terraform は戻さない」に従います。疎通確認で Ready でないと出たとき（apply は済んでいる）は下の行に従います |
 | vg-web が Ready でない、`vg-ops --self-check` が失敗した（通常のデプロイ） | apply は済んでいて、Job と service はもう新しいイメージで動いています（`sites/active` だけが前の世代のままです）。次の毎日の見守り（3:00）までに、main でその変更を revert するか直した版をマージして（upstream の取り込みの merge を戻すときは `git revert -m 1 <merge のコミット>` か GitHub の Revert。P3・P4 の Terraform か `VG_NOTIFY_KIND` を入れた変更を含むときは表の下の段落に従います）、`scripts/deploy.sh` を実行し直します（`--infra-only` は今のイメージ、つまり失敗した版のまま apply するので、戻すのには使えません）。P3・P4 の変更か、`VG_NOTIFY_KIND` を入れた変更を戻すときは、表の下の「P3・P4 の Terraform は戻さない」に従います |
-| まだ枠の世代がありません・枠への移行の前なので、--infra-only は使えません | 枠への移行の途中なら、下の「枠に移す」の順に進めます。「今の設定は、枠への移行の前の世代です」も同じですが、移行の後に前の世代へ戻して出たのなら、`sources` のある世代に切り替え直します（「消えた設定を戻す」）。移行を終えた環境で「まだ枠の世代がありません」と出たら、`sites/active` が消えています。`--migrate` で作り直さず（移行の後の変更が消えます）、「消えた設定を戻す」に進みます |
+| まだ枠の世代がありません・枠への移行の前なので、--infra-only は使えません | 枠への移行の途中なら、下の「枠に移す」の順に進めます。「今の設定は、枠への移行の前の世代です」も同じですが、版は戻さず、設定だけを移行の前の世代に戻したのなら、`sources` のある世代に切り替え直します（「消えた設定を戻す」）。移行を終えた環境で「まだ枠の世代がありません」と出たら、`sites/active` が消えています。`--migrate` で作り直さず（移行の後の変更が消えます）、「消えた設定を戻す」に進みます |
 | 枠の撮影ジョブがまだありません・vg-ops がまだ枠の版ではありません・vg-ops を読めません | `--migrate` の前に、通常のデプロイ（`scripts/deploy.sh`）を最後まで終えます。途中で失敗していたら流し直します。デプロイが終わっているのに「読めません」と出たら、上に出た gcloud のエラー（通信や認証）を直して流し直します |
 | 設定の世代が残っているかを確かめられません | 何も変えていません。上に出た gcloud のエラー（通信や認証）を直して流し直します |
 | 枠への移行は済んでいます | `--migrate` は使えません。YAML から作り直すと、移行の後の変更が消えるためです |
@@ -705,7 +705,7 @@ P4 の変更が入った main をデプロイする前に、1〜3 を済ませ�
 2. 取り込みの merge を revert する PR をマージします（`git revert -m 1 <merge のコミット>`）。「枠に移す」の 2 で YAML のロールの `secret` の用途の名前を変えていれば、その PR も revert します（変えた後の名前のシークレットは無いので、ログインが失敗します）。固定の IP を使っていれば、2 名の tfvars を `static_egress_sites` に書き戻します（戻さないと、plan が IP の削除で止まります）。
 3. `scripts/deploy.sh` を流します。枠の撮影ジョブと、`vg-<枠>-prod-basic` が値ごと消え、サイトごとの撮影ジョブが戻ります。次の毎日の見守りまでに終えます。
 
-「枠に移す」の 2 で手で作った `vg-<枠>-` のシークレットは残ります。古い版は読まないので、残しておいてかまいません。もう一度移すときは、作り直さずに、戻しているあいだにパスワードか `vg-origin` を変えたもの（分からなければ全て）に版を足し、`vg-origin` も合わせます（割り当てる枠が前と変わっていないことを、2 の出力で確かめます）。
+「枠に移す」の 2 で手で作った `vg-<枠>-` のシークレットは残ります。古い版は読まないので、残しておいてかまいません。もう一度移すときは、作り直さずに、戻しているあいだに値（ユーザー名・パスワード）か `vg-origin` を変えたもの（分からなければ全て）に版を足し、`vg-origin` も合わせます（割り当てる枠が前と変わっていないことを、2 の出力で確かめます）。
 
 #### 新しい環境で最初の世代を作る
 
