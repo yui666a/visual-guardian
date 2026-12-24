@@ -2,6 +2,9 @@ import { Timestamp, type Firestore } from "@google-cloud/firestore";
 import type { Deps, JobExecution, JobsApi, RunDoc, WorkflowExecutionState, WorkflowsApi } from "../src/store.ts";
 import { shortExecutionName } from "../src/store.ts";
 
+/** テストのサイトの枠。末尾の数字を番号にし（s1 → s01）、無ければ s09 */
+export const testSlot = (siteId: string): string => `s0${/[0-9]$/.exec(siteId)?.[0] ?? "9"}`;
+
 export const STARTED_AT = new Date("2026-01-01T00:00:00Z");
 
 export type FakeJobs = Readonly<{
@@ -71,7 +74,7 @@ export function fakeCapture(objects: Readonly<Record<string, string>> = {}): Dep
     read: async (path, maxBytes) => {
       const o = stored.get(path);
       if (o === undefined) return { kind: "not_found" };
-      return o.bytes.length > maxBytes ? { kind: "too_large" } : { kind: "found", bytes: o.bytes };
+      return o.bytes.length > maxBytes ? { kind: "too_large" } : { kind: "found", bytes: o.bytes, version: o.version };
     },
   };
 }
@@ -97,6 +100,7 @@ export const runSeed = (over: Partial<RunSeed> = {}): RunSeed => ({
   kind: "daily",
   env: "prod",
   siteIds: ["s1"],
+  slots: Object.fromEntries((over.siteIds ?? ["s1"]).map((id) => [id, testSlot(id)])),
   shards: ["s1_prod"],
   workflowExecution: "exec-run",
   imageDigest: "sha256:0",

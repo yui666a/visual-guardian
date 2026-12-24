@@ -26,12 +26,19 @@ export const VIEWPORTS = {
   tablet: { width: 820, height: 1180, mobile: true },
 } as const satisfies Record<Viewport, { width: number; height: number; mobile: boolean }>;
 
-const DEFAULT_SITEMAP = "/wp-sitemap.xml";
+/** 撮影のときに SITEMAP_CANDIDATES を順に試す */
+export const AUTO_SITEMAP = "auto";
+const WORDPRESS_SITEMAP = "/wp-sitemap.xml";
+export const SITEMAP_CANDIDATES = ["/sitemap.xml", WORDPRESS_SITEMAP] as const;
 const HTTP_METHODS = ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"] as const;
 
 const positiveInt = z.number().int().positive();
 const nonEmpty = z.string().min(1);
 export const idSchema = z.string().regex(/^[a-z0-9]+$/).max(20);
+/** 撮影ジョブ・サービスアカウント・シークレットの組。Terraform（infra/slots.tf）が前もって作る */
+export const slotSchema = z.string().regex(/^s[0-9]{2}$/, "枠の名前は s01 の形（s と 2 桁の数）で書いてください");
+export const siteStateSchema = z.enum(["onboarding", "active", "paused"]);
+export type SiteState = z.infer<typeof siteStateSchema>;
 const pathSchema = z.string().startsWith("/");
 const headerNameSchema = z.string().regex(/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/);
 
@@ -95,8 +102,8 @@ export const thresholdSchema = z
 
 export const secretName = (template: string, env: Env): string => template.replaceAll("{env}", env);
 
-function isSecretFor(name: string, siteId: string, env: Env): boolean {
-  const prefix = `vg-${siteId}-${env}-`;
+function isSecretFor(name: string, slot: string, env: Env): boolean {
+  const prefix = `vg-${slot}-${env}-`;
   return name.startsWith(prefix) && /^[a-z0-9-]+$/.test(name.slice(prefix.length));
 }
 
@@ -104,6 +111,8 @@ export const siteSchema = z
   .strictObject({
     id: idSchema.refine((id) => id !== ALL_SITES, `${ALL_SITES} は予約語なのでサイト id に使えません`),
     name: nonEmpty,
+    slot: slotSchema,
+    state: siteStateSchema.default("active"),
     kind: z.enum(["wordpress", "app"]),
     dataClass: z.enum(["public", "confidential"]),
     environments: z
@@ -156,7 +165,9 @@ export const siteSchema = z
       if (e.versionHeader !== undefined && !releaseEnv) issue(["environments", env, "versionHeader"], "versionHeader は kind: app の stg にだけ書けます");
       if (s.pages.sitemap !== undefined && differsFrom(s.pages.sitemap, e.baseUrl)) issue(["pages", "sitemap"], `sitemap は ${env} の baseUrl と同じ origin にしてください`);
       if (e.versionUrl !== undefined && differsFrom(e.versionUrl, e.baseUrl)) issue(["environments", env, "versionUrl"], "versionUrl は baseUrl と同じ origin にしてください");
-      if (e.basicAuthSecret !== undefined && !isSecretFor(e.basicAuthSecret, s.id, env)) issue(["environments", env, "basicAuthSecret"], `シークレット名は vg-${s.id}-${env}- で始めてください`);
+      if (e.basicAuthSecret !== undefined && !isSecretFor(e.basicAuthSecret, s.slot, env)) issue(["environments", env, "basicAuthSecret"], `シークレット名は vg-${s.slot}-${env}- で始めてください`);
+      // 撮影ジョブは、この名前のシークレットにだけ、値と一緒に固定した送り先を必ず求める（packages/capture/src/secrets.ts）
+      else if (env === "prod" && e.basicAuthSecret !== undefined && e.basicAuthSecret !== `vg-${s.slot}-prod-basic`) issue(["environments", env, "basicAuthSecret"], `本番の Basic 認証のシークレット名は vg-${s.slot}-prod-basic にしてください`);
       const origins = new Set(URL.canParse(e.baseUrl) ? [new URL(e.baseUrl).origin] : []);
       e.apiOrigins.forEach((a, i) => {
         if (typeof a === "string") {
@@ -172,7 +183,7 @@ export const siteSchema = z
         }
       });
       s.roles.forEach((r, i) => {
-        if (!isSecretFor(secretName(r.secret, env), s.id, env)) issue(["roles", i, "secret"], `${env} のシークレット名が vg-${s.id}-${env}- で始まりません（環境は {env} と書けます）`);
+        if (!isSecretFor(secretName(r.secret, env), s.slot, env)) issue(["roles", i, "secret"], `${env} のシークレット名が vg-${s.slot}-${env}- で始まりません（環境は {env} と書けます）`);
         for (const key of ["url", "postUrl"] as const) {
           const v = r.login[key];
           if (v !== undefined && differsFrom(v, e.baseUrl)) issue(["roles", i, "login", key], `${env} の baseUrl と同じ origin にしてください`);
@@ -196,7 +207,7 @@ export const siteSchema = z
       }
     }
   })
-  .transform((s) => (s.kind === "wordpress" && s.pages.sitemap === undefined ? { ...s, pages: { ...s.pages, sitemap: DEFAULT_SITEMAP } } : s));
+  .transform((s) => (s.kind === "wordpress" && s.pages.sitemap === undefined ? { ...s, pages: { ...s.pages, sitemap: AUTO_SITEMAP } } : s));
 
 export type SiteInput = z.input<typeof siteSchema>;
 export type SiteConfig = z.output<typeof siteSchema>;
@@ -221,7 +232,43 @@ function canonicalPart(value: unknown): string | undefined {
   return `{${fields.join(",")}}`;
 }
 
-export const configHash = (site: SiteConfig): string => createHash("sha256").update(canonicalJson(site)).digest("hex");
+/** slot と state を含めず、シークレット名の枠もサイト id に読み替えるのは、枠を移しても、止めて再開しても、撮る中身は変わらないため */
+export function configHash({ slot, state: _state, ...site }: SiteConfig): string {
+  const unslotted = (name: string): string => `vg-${site.id}-${name.slice(`vg-${slot}-`.length)}`;
+  const environments = Object.fromEntries(
+    Object.entries(site.environments).map(([env, e]) => [env, e?.basicAuthSecret === undefined ? e : { ...e, basicAuthSecret: unslotted(e.basicAuthSecret) }]),
+  );
+  const roles = site.roles.map((r) => ({ ...r, secret: unslotted(r.secret) }));
+  return createHash("sha256").update(canonicalJson({ ...site, environments, roles })).digest("hex");
+}
+
+const isRecord = (v: unknown): v is Readonly<Record<string, unknown>> => v !== null && typeof v === "object" && !Array.isArray(v);
+
+/**
+ * slot の無い設定（サイトごとの撮影ジョブで動いていた形）を枠に割り当てる。slot があればそのまま返す。
+ * wordpress で省いた sitemap を auto に任せないのは、/sitemap.xml が別の一覧を返すサイトで、撮るページが割り当ての前後で変わるため
+ */
+export function assignSlot(source: unknown, slot: string): unknown {
+  if (!isRecord(source) || source["slot"] !== undefined) return source;
+  const { id, environments, roles, pages = {} } = source;
+  const oldPrefix = `vg-${String(id)}-`;
+  const moved = (holder: unknown, key: string): unknown => {
+    const name = isRecord(holder) ? holder[key] : undefined;
+    return isRecord(holder) && typeof name === "string" && name.startsWith(oldPrefix) ? { ...holder, [key]: `vg-${slot}-${name.slice(oldPrefix.length)}` } : holder;
+  };
+  // 用途の名前を引き継がないのは、本番の Basic 認証の入れ物を Terraform が vg-<枠>-prod-basic の名前で作るため
+  const prodPrefix = `vg-${slot}-prod-`;
+  const fixedProdBasic = (e: unknown): unknown =>
+    isRecord(e) && typeof e["basicAuthSecret"] === "string" && e["basicAuthSecret"].startsWith(prodPrefix) ? { ...e, basicAuthSecret: `${prodPrefix}basic` } : e;
+  return {
+    ...source,
+    slot,
+    state: source["state"] ?? "active",
+    ...(isRecord(environments) ? { environments: Object.fromEntries(Object.entries(environments).map(([env, e]) => [env, env === "prod" ? fixedProdBasic(moved(e, "basicAuthSecret")) : moved(e, "basicAuthSecret")])) } : {}),
+    ...(Array.isArray(roles) ? { roles: roles.map((r) => moved(r, "secret")) } : {}),
+    ...(source["kind"] === "wordpress" && isRecord(pages) && pages["sitemap"] === undefined ? { pages: { ...pages, sitemap: WORDPRESS_SITEMAP } } : {}),
+  };
+}
 
 export type InvalidSite = Readonly<{ kind: "invalid_site"; issues: readonly z.core.$ZodIssue[] }>;
 type BrokenYaml = Readonly<{ kind: "broken_yaml"; message: string }>;
@@ -262,12 +309,26 @@ const parseYaml = (text: string): Result.Result<unknown, BrokenYaml> => Result.t
   catch: (e): BrokenYaml => ({ kind: "broken_yaml", message: e instanceof Error ? e.message : String(e) }),
 });
 
+// 手元の PoC と検証は枠を使わないので、slot の無い YAML はどの枠でもよい。s01 にしないのは、YAML に vg-s01- と書いた設定が検査を通り、
+// 別の枠が割り当たる移行のときに初めて落ちるため（s00 は Terraform が作らない）
+const LOCAL_SLOT = "s00";
+
 /** ファイル名（拡張子を除く）と id が一致しない設定は弾く。--site で指定した id とファイルが食い違わないため。 */
 export async function loadSite(path: string): Result.ResultAsync<SiteConfig, LoadSiteError> {
-  const site = Result.pipe(parseYaml(await readFile(path, "utf8")), Result.andThen(parseSite));
-  if (Result.isFailure(site)) return site;
+  return Result.pipe(await loadSource(path), Result.map(({ site }) => site));
+}
+
+/** source は、利用者が書いたまま（枠の割り当ても既定値も無い）の形 */
+async function loadSource(path: string): Result.ResultAsync<Readonly<{ source: unknown; site: SiteConfig }>, LoadSiteError> {
+  const source = parseYaml(await readFile(path, "utf8"));
+  if (Result.isFailure(source)) return source;
+  const site = parseSite(assignSlot(source.value, LOCAL_SLOT));
+  if (Result.isFailure(site)) {
+    const id = isRecord(source.value) ? String(source.value["id"]) : "";
+    return Result.fail({ ...site.error, issues: site.error.issues.map((i) => ({ ...i, message: i.message.replaceAll(`vg-${LOCAL_SLOT}-`, `vg-${id}-`) })) });
+  }
   if (basename(path, ".yaml") !== site.value.id) return Result.fail({ kind: "site_id_mismatch", file: basename(path), id: site.value.id });
-  return site;
+  return Result.succeed({ source: source.value, site: site.value });
 }
 
 /** サイト設定の置き場所。example.yaml 以外は .gitignore で git の管理から外している。 */
@@ -294,7 +355,7 @@ const mattermostUsersSchema = z.strictObject({
 });
 export type MattermostUsers = Readonly<Record<string, string>>;
 
-export type SiteFileCheck = Readonly<{ kind: "ok"; file: string; site: SiteConfig } | { kind: "ng"; file: string; text: string }>;
+export type SiteFileCheck = Readonly<{ kind: "ok"; file: string; source: unknown; site: SiteConfig } | { kind: "ng"; file: string; text: string }>;
 export type UsersCheck = Readonly<{ kind: "ok"; users: MattermostUsers } | { kind: "missing" } | { kind: "ng"; text: string }>;
 export type SitesCheck = Readonly<{ kind: "unreadable"; text: string } | { kind: "listed"; files: readonly SiteFileCheck[] }>;
 export type ConfigCheck = Readonly<{ sites: SitesCheck; users: UsersCheck }>;
@@ -308,7 +369,7 @@ export async function checkConfig(sitesDir: string, usersPath: string): Promise<
 async function checkSites(dir: string): Promise<SitesCheck> {
   const names = await readdir(dir).catch((e: unknown) => errorText(e));
   if (typeof names === "string") return { kind: "unreadable", text: names };
-  // .yaml 以外の拡張子の YAML を数えずに済ませないのは、build でそのサイトが黙って本番の世代から消えるため
+  // .yaml 以外の拡張子の YAML を数えずに済ませないのは、移行のコマンドでそのサイトが黙って世代から消えるため
   const misnamed = names
     .filter((f) => /\.ya?ml$/i.test(f) && !f.endsWith(".yaml"))
     .map((f) => ({ kind: "ng", file: join(dir, f), text: "拡張子は .yaml にしてください" }) as const);
@@ -318,20 +379,20 @@ async function checkSites(dir: string): Promise<SitesCheck> {
 
 async function checkSiteFile(file: string): Promise<SiteFileCheck> {
   try {
-    const site = await loadSite(file);
-    return Result.isSuccess(site) ? { kind: "ok", file, site: site.value } : { kind: "ng", file, text: siteErrorText(site.error) };
+    const loaded = await loadSource(file);
+    return Result.isSuccess(loaded) ? { kind: "ok", file, ...loaded.value } : { kind: "ng", file, text: siteErrorText(loaded.error) };
   } catch (e) {
     // 例外のまま投げないのは、読めないファイルが 1 つあるだけで、残りの設定を検証できなくなるため
     return { kind: "ng", file, text: errorText(e) };
   }
 }
 
-async function checkUsers(path: string): Promise<UsersCheck> {
+export async function checkUsers(path: string): Promise<UsersCheck> {
   let text: string;
   try {
     text = await readFile(path, "utf8");
   } catch (e) {
-    // リンク切れを「無い」としないのは、build の「users: {} のファイルを置く」の案内で、リンクを置き換えさせないため
+    // リンク切れを「無い」としないのは、「users: {} のファイルを置く」の案内で、リンクを置き換えさせないため
     const exists = await lstat(path).then(() => true, () => false);
     return isMissingFile(e) && !exists ? { kind: "missing" } : { kind: "ng", text: errorText(e) };
   }
@@ -345,33 +406,3 @@ async function checkUsers(path: string): Promise<UsersCheck> {
 // 対応表が無いことは問わない。CI の端末には対応表が無いため
 export const checkPassed = (c: ConfigCheck): boolean =>
   c.sites.kind === "listed" && c.sites.files.length > 0 && c.sites.files.every((s) => s.kind === "ok") && c.users.kind !== "ng";
-
-export type SitesBundle = Readonly<{ sites: readonly SiteConfig[]; mattermostUsers: MattermostUsers }>;
-
-export type BundleError = Readonly<{ kind: "check_failed" } | { kind: "users_missing" } | { kind: "no_sites" }>;
-
-export function bundleErrorText(e: BundleError): string {
-  switch (e.kind) {
-    case "check_failed":
-      return "検証が通らない設定があります";
-    case "users_missing":
-      return "対応表のファイルがありません。空でよければ users: {} のファイルを置いてください";
-    case "no_sites":
-      return `${EXAMPLE_SITE_FILE} のほかにサイト設定がありません`;
-    default:
-      return assertNever(e);
-  }
-}
-
-// 対応表が無い・サイトが 0 件の世代を作らないのは、それを持たない端末からのデプロイで、本番の対応表や全サイトの撮影が黙って消えるため
-export function buildBundle(c: ConfigCheck): Result.Result<SitesBundle, BundleError> {
-  if (!checkPassed(c)) return Result.fail({ kind: "check_failed" });
-  if (c.users.kind !== "ok") return Result.fail({ kind: "users_missing" });
-  const sites = (c.sites.kind === "listed" ? c.sites.files : []).flatMap((s) => (s.kind === "ok" && basename(s.file) !== EXAMPLE_SITE_FILE ? [s.site] : []));
-  if (sites.length === 0) return Result.fail({ kind: "no_sites" });
-  const byKey = <T>(entries: [string, T][]) => entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  return Result.succeed({
-    sites: [...sites].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
-    mattermostUsers: Object.fromEntries(byKey(Object.entries(c.users.users))),
-  });
-}

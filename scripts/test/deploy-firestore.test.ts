@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { EXAMPLE_SITE_FILE } from "../../packages/shared/src/config.ts";
 import { DEPLOY_LOCK_PATH } from "../../packages/shared/src/models.ts";
 import { BEFORE_VALID_MS, deployedSinceBefore as sharedDeployedSinceBefore } from "../../packages/shared/src/release.ts";
 import {
@@ -283,6 +282,7 @@ test("check は実行中の run と、24 時間以内に集計済みになった
   assert.equal(await check(d), EXIT.found);
   const text = out.join("\n");
   assert.match(text, /実行中 {2}act/);
+  assert.doesNotMatch(out[0] ?? "", /^(実行中|前)/, "手順書は行の始まりで見分けるので、見出しは run の行と紛れない");
   assert.match(text, /前 {2}rb .*dev@example\.com.*最新の後 ra2（failed）/);
   assert.match(text, /前 {2}ub-edge {2}update-before .*ops:z@example\.com.*最新の後 無し/, "ちょうど 24 時間前に集計済みになった「前」は一覧に入る");
   assert.doesNotMatch(text, /ub-old|ub-failed/);
@@ -438,9 +438,4 @@ test("deployedSinceBefore は、組の条件の deployedSinceBefore と同じ入
       assert.equal(deployedSinceBefore(b, l), shared, JSON.stringify({ b, l }));
     }
   }
-});
-
-test("Terraform が撮影ジョブを作らないサンプルのファイル名は、vg config build が除く EXAMPLE_SITE_FILE と同じ", () => {
-  const main = readFileSync(join(import.meta.dirname, "..", "..", "infra", "main.tf"), "utf8");
-  assert.ok(main.includes(`if f != "${EXAMPLE_SITE_FILE}"`));
 });

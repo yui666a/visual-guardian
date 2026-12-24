@@ -459,6 +459,18 @@ test("撮影の種類の例外は外側の except が unlock を呼んでから�
 const conditionsOf = (sub: string, step: string): Obj[] =>
   asList(bodies(sub).find((b) => b.step === step)?.body.switch).map(asObj);
 
+test("撮影ジョブの名前は、prepare が run に書いた枠で決め、枠が無ければ起動せずに枝の失敗にする", () => {
+  const jobNames = bodies("capture_site").flatMap(({ body }) => asList(body.assign).flatMap((a) => strings(asObj(a).job)));
+  assert.deepEqual(jobNames, ['${jobs + "vg-cap-" + slot}']);
+  assert.ok(!source.includes('"vg-cap-" + siteId'));
+  const args = asObj(bodies("run_capture").find(({ step }) => step === "captureSite")?.body.args);
+  assert.equal(args.slot, '${map.get(run, ["fields", "slots", "mapValue", "fields", siteId, "stringValue"])}');
+  assert.ok(asList(asObj(bodies("run_capture").find(({ step }) => step === "readRun")?.body.args).fields).includes("slots"), "run の slots を読む");
+  assert.ok(conditionsOf("capture_site", "hasInputs").some((c) => c.condition === "${slot == null}" && asObj(c.raise).code === "no_slot"));
+  const steps = asList(asObj(bodies("capture_site").find(({ step }) => step === "attempt")?.body.try).steps).map((s) => Object.keys(asObj(s))[0]);
+  assert.deepEqual(steps.slice(0, 3), ["hasInputs", "jobOf", "launchCapture"], "確かめてから名前を作って起動する");
+});
+
 test("起動を拒まれたとみなすのは 408・429 を除く 4xx だけで、枝の except はそれ以外の cleanup の失敗を外に出す", () => {
   assert.deepEqual(
     conditionsOf("capture_site", "launchStatus").map((c) => [c.condition, c.raise]),

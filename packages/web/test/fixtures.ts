@@ -7,13 +7,13 @@ export const T0 = Timestamp.fromDate(new Date("2026-12-01T03:00:00+09:00"));
 export const T1 = Timestamp.fromDate(new Date("2026-12-01T03:40:00+09:00"));
 export const LATER = Timestamp.fromDate(new Date("2027-03-01T00:00:00+09:00"));
 
-export const siteInput = { id: "corp", name: "会社 HP", kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: "https://www.example.com" } } } as const satisfies SiteInput;
+export const siteInput = { id: "corp", slot: "s01", name: "会社 HP", kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: "https://www.example.com" } } } as const satisfies SiteInput;
 export const site = Result.unwrap(parseSite(siteInput));
 export const bizInput = {
-  id: "biz", name: "業務システム", kind: "app", dataClass: "confidential",
+  id: "biz", slot: "s02", name: "業務システム", kind: "app", dataClass: "confidential",
   environments: { prod: { baseUrl: "https://biz.example.com" } },
   pages: { include: ["/dashboard"] },
-  roles: [{ id: "admin", label: "管理者", secret: "vg-biz-{env}-admin", login: { url: "/login", username: "#u", password: "#p", submit: "button", success: "nav" } }],
+  roles: [{ id: "admin", label: "管理者", secret: "vg-s02-{env}-admin", login: { url: "/login", username: "#u", password: "#p", submit: "button", success: "nav" } }],
 } as const satisfies SiteInput;
 export const biz = Result.unwrap(parseSite(bizInput));
 

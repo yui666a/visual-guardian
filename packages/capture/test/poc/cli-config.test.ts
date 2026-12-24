@@ -8,9 +8,9 @@ import { fileURLToPath } from "node:url";
 import { parseSite, type SiteInput } from "@vg/shared/config";
 
 const script = fileURLToPath(new URL("../../src/poc/cli.ts", import.meta.url));
-const site = { id: "corp1", name: "会社 HP", kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: "https://www.example.co.jp" } }, pages: { sitemap: "/wp-sitemap.xml" } } as const satisfies SiteInput;
+const site = { id: "corp1", name: "会社 HP", kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: "https://www.example.co.jp" } }, pages: { sitemap: "/wp-sitemap.xml" } } as const satisfies Omit<SiteInput, "slot">;
 const valid = JSON.stringify(site);
-const invalid = JSON.stringify({ ...site, id: "corp00", environments: { prod: { baseUrl: "https://www.example.co.jp/sub/" } } } as const satisfies SiteInput);
+const invalid = JSON.stringify({ ...site, id: "corp00", environments: { prod: { baseUrl: "https://www.example.co.jp/sub/" } } } as const satisfies Omit<SiteInput, "slot">);
 
 type Setup = { files?: Record<string, string>; broken?: string[]; users?: string };
 
@@ -55,7 +55,7 @@ test("全ての設定が正しければ終了コード 0", async (t) => {
 test("誤りのある設定を全て挙げ、正しい設定も検証したうえで終了コード 1", async (t) => {
   // 誤りと正しい設定をどちらも 1 つにしないのは、それが最後に読まれると、そこで検証をやめる壊れ方に気づけないため。
   // 正しい設定を最後の名前にしないと、終了コードが最後の 1 件だけで決まる壊れ方に気づけない
-  const r = await checkConfig(t, { "corp0.yaml": valid, "corp00.yaml": invalid, "corp1.yaml": valid, "corp2.yaml": JSON.stringify({ ...site, id: "corp2" } as const satisfies SiteInput) });
+  const r = await checkConfig(t, { "corp0.yaml": valid, "corp00.yaml": invalid, "corp1.yaml": valid, "corp2.yaml": JSON.stringify({ ...site, id: "corp2" } as const satisfies Omit<SiteInput, "slot">) });
   assert.match(r.stderr, /^NG   config[\\/]sites[\\/]corp0\.yaml\ncorp0\.yaml の id が corp1 になっています$/m);
   assert.match(r.stderr, /^NG   config[\\/]sites[\\/]corp00\.yaml\n[\s\S]*http\(s\) の origin/m);
   assert.match(r.stdout, /^ok   config[\\/]sites[\\/]corp1\.yaml$/m);
@@ -64,7 +64,7 @@ test("誤りのある設定を全て挙げ、正しい設定も検証したう�
 });
 
 test("読めない設定があっても、残りの設定を検証したうえで終了コード 1", async (t) => {
-  const r = await checkConfig(t, { "corp1.yaml": valid, "corp2.yaml": JSON.stringify({ ...site, id: "corp2" } as const satisfies SiteInput) }, ["corp0.yaml", "corp00.yaml"]);
+  const r = await checkConfig(t, { "corp1.yaml": valid, "corp2.yaml": JSON.stringify({ ...site, id: "corp2" } as const satisfies Omit<SiteInput, "slot">) }, ["corp0.yaml", "corp00.yaml"]);
   // 読めない設定を 1 つにしないのは、それが最後に読まれると、そこで検証をやめる壊れ方に気づけないため
   for (const id of ["corp0", "corp00"]) assert.match(r.stderr, new RegExp(`^NG   config[\\\\/]sites[\\\\/]${id}\\.yaml\\nENOENT`, "m"));
   assert.match(r.stdout, /^ok   config[\\/]sites[\\/]corp1\.yaml$/m);
@@ -92,55 +92,106 @@ test("対応表はメールと Mattermost の利用者 ID（英小文字と数�
   }
 });
 
-test("check と build は、--sites と --users で読む場所を変えられる", async (t) => {
+type Generation = Readonly<{ sources: Record<string, unknown>[]; sites: Record<string, unknown>[]; mattermostUsers: Record<string, string>; retired: unknown[] }>;
+const yaml = (over: Readonly<Record<string, unknown>>) => JSON.stringify({ ...site, ...over });
+const SLOTS = ["--slots", "s01,s02,s03"];
+const generationIn = async (cwd: string): Promise<Generation> => JSON.parse(await readFile(join(cwd, "g.json"), "utf8"));
+
+test("check と migrate は、--sites と --users で読む場所を変えられる", async (t) => {
   const { cwd } = await vgConfig(t, ["check"], { files: { "corp1.yaml": valid } });
   await mkdir(join(cwd, "other"));
-  await writeFile(join(cwd, "other/corp2.yaml"), JSON.stringify({ ...site, id: "corp2" } as const satisfies SiteInput));
+  await writeFile(join(cwd, "other/corp2.yaml"), yaml({ id: "corp2" }));
   await writeFile(join(cwd, "users.yaml"), "users: {}\n");
   const r = spawnSync(process.execPath, [script, "config", "check", "--sites", "other", "--users", "users.yaml"], { cwd, encoding: "utf8" });
   assert.equal(r.stdout, "ok   other/corp2.yaml\nok   users.yaml\n");
   assert.equal(r.status, 0);
-  const b = spawnSync(process.execPath, [script, "config", "build", "--out", "sites.json", "--sites", "other", "--users", "users.yaml"], { cwd, encoding: "utf8" });
-  assert.equal(b.status, 0, b.stderr);
-  assert.deepEqual(JSON.parse(await readFile(join(cwd, "sites.json"), "utf8")).sites.map((x: { id: string }) => x.id), ["corp2"]);
+  const m = spawnSync(process.execPath, [script, "config", "migrate", "--out", "g.json", "--sites", "other", "--users", "users.yaml", ...SLOTS], { cwd, encoding: "utf8" });
+  assert.equal(m.status, 0, m.stderr);
+  assert.deepEqual((await generationIn(cwd)).sites.map((x) => x["id"]), ["corp2"]);
 });
 
-test("build は example.yaml を除いたサイトを id の順に、既定値を補って、対応表をメールの順に書く", async (t) => {
-  const files = { "example.yaml": JSON.stringify({ ...site, id: "example" } as const satisfies SiteInput), "corp2.yaml": JSON.stringify({ ...site, id: "corp2" } as const satisfies SiteInput), "corp1.yaml": valid };
-  const { cwd, status, stdout } = await vgConfig(t, ["build", "--out", "sites.json"], { files, users: `users:\n  b@example.com: ${ID_B}\n  a@example.com: ${ID_A}\n` });
-  assert.equal(status, 0);
-  assert.match(stdout, /^sites\.json に 2 サイトを書きました$/m);
-  const text = await readFile(join(cwd, "sites.json"), "utf8");
-  const out = JSON.parse(text);
-  assert.deepEqual(out.sites.map((x: { id: string }) => x.id), ["corp1", "corp2"]);
-  assert.equal(out.sites[0].pages.maxPages, 100);
-  assert.deepEqual(Object.keys(out.mattermostUsers), ["a@example.com", "b@example.com"]);
-  for (const x of out.sites) assert.deepEqual(parseSite(x), { type: "Success", value: x });
-  assert.ok(text.endsWith("}\n"));
+// ---- 枠への移行 ----
+
+const biz = {
+  id: "biz", name: "業務", kind: "app", dataClass: "confidential", pages: { include: ["/"] },
+  environments: { stg: { baseUrl: "https://stg.example.com", versionUrl: "/v", basicAuthSecret: "vg-biz-stg-basic" }, prod: { baseUrl: "https://biz.example.com", basicAuthSecret: "vg-biz-prod-auth" } },
+  roles: [{ id: "admin", label: "管理者", secret: "vg-biz-{env}-admin", login: { url: "/login", username: "#u", password: "#p", submit: "button", success: "nav" } }],
+};
+
+test("migrate は example.yaml を除き、id の順に枠を割り当て、シークレット名を枠に書き替え、対応を出す", async (t) => {
+  const files = { "example.yaml": yaml({ id: "example" }), "corp1.yaml": yaml({ pages: {} }), "biz.yaml": JSON.stringify(biz) };
+  const { cwd, status, stdout, stderr } = await vgConfig(t, ["migrate", "--out", "g.json", ...SLOTS], { files, users: `users:\n  a@example.com: ${ID_A}\n` });
+  assert.equal(status, 0, stderr);
+  const g = await generationIn(cwd);
+  assert.deepEqual(g.sources.map((x) => [x["id"], x["slot"], x["state"]]), [["biz", "s01", "active"], ["corp1", "s02", "active"]]);
+  assert.deepEqual(g.sources[1]?.["pages"], { sitemap: "/wp-sitemap.xml" }, "撮るページを変えないよう、前の既定を書く。ほかの既定値は埋めない");
+  assert.deepEqual([g.mattermostUsers, g.retired], [{ "a@example.com": ID_A }, []]);
+  for (const x of g.sites) assert.deepEqual(parseSite(x), { type: "Success", value: x });
+  assert.match(stdout, /^枠 {3}biz → s01$/m);
+  assert.match(stdout, /^枠 {3}corp1 → s02$/m);
+  assert.match(stdout, /^作る vg-biz-stg-basic → vg-s01-stg-basic$/m);
+  for (const env of ["stg", "prod"]) assert.match(stdout, new RegExp(`^作る vg-biz-${env}-admin → vg-s01-${env}-admin$`, "m"));
+  assert.match(stdout, /^値だけ vg-biz-prod-auth → vg-s01-prod-basic（/m, "入れ物は Terraform が作る");
 });
 
-test("build は、対応表が無い・example.yaml のほかにサイトが無い・検証が通らないときは書かずに終了コード 1", async (t) => {
+test("migrate は、サイトが 0 件か、対応表が無いか、検証が通らないか、枠が足りなければ、書かずに終了コード 1", async (t) => {
+  const users = "users: {}\n";
   const cases: [string, Setup, RegExp][] = [
     ["対応表が無い", { files: { "corp1.yaml": valid } }, /対応表のファイルがありません/],
-    ["example だけ", { files: { "example.yaml": JSON.stringify({ ...site, id: "example" } as const satisfies SiteInput) }, users: "users: {}\n" }, /example\.yaml のほかにサイト設定がありません/],
-    [".yml のサイトがある", { files: { "corp1.yaml": valid, "corp2.yml": valid }, users: "users: {}\n" }, /検証が通らない設定があります/],
-    ["検証が通らない", { files: { "corp1.yaml": valid, "corp00.yaml": invalid }, users: "users: {}\n" }, /検証が通らない設定があります/],
+    ["example だけ", { files: { "example.yaml": yaml({ id: "example" }) }, users }, /example\.yaml のほかにサイト設定がありません/],
+    [".yml のサイトがある", { files: { "corp1.yaml": valid, "corp2.yml": valid }, users }, /検証が通らない設定があります/],
+    ["検証が通らない", { files: { "corp1.yaml": valid, "corp00.yaml": invalid }, users }, /検証が通らない設定があります/],
     ["対応表が壊れている", { files: { "corp1.yaml": valid }, users: "users: [" }, /検証が通らない設定があります/],
-    ["置き場所が無い", { users: "users: {}\n" }, /検証が通らない設定があります/],
-    ["*.yaml が 0 件", { files: { "corp1.yml": valid }, users: "users: {}\n" }, /検証が通らない設定があります/],
+    ["置き場所が無い", { users }, /検証が通らない設定があります/],
+    ["枠が足りない", { files: Object.fromEntries(["a", "b", "c", "d"].map((id) => [`${id}.yaml`, yaml({ id })])), users }, /枠 s04 はありません/],
   ];
   for (const [label, setup, reason] of cases) {
-    const { cwd, stderr, status } = await vgConfig(t, ["build", "--out", "sites.json"], setup);
+    const { cwd, stderr, status } = await vgConfig(t, ["migrate", "--out", "g.json", ...SLOTS], setup);
     assert.match(stderr, reason, label);
     assert.equal(status, 1, label);
-    assert.ok(!(await readdir(cwd)).includes("sites.json"), label);
+    assert.ok(!(await readdir(cwd)).includes("g.json"), label);
   }
 });
 
-test("build に --out が無ければ、使い方を出して終了コード 2", async (t) => {
-  const r = await vgConfig(t, ["build"], { files: { "corp1.yaml": valid }, users: "users: {}\n" });
-  assert.match(r.stderr, /^使い方:/);
-  assert.equal(r.status, 2);
+// ---- デプロイでの作り直し ----
+
+const active = { sources: [{ ...site, slot: "s02" }], sites: [{ id: "corp1", droppedLater: true }], mattermostUsers: { "old@example.com": ID_B }, retired: [{ siteId: "gone", slot: "s01", reason: "removed", removedAt: "2026-01-01T00:00:00Z", cleanupRequired: false }] };
+const rebuild = async (t: TestContext, current: unknown, users: string | null = `users:\n  a@example.com: ${ID_A}\n`) => {
+  const { cwd } = await vgConfig(t, ["check"], { files: { "corp9.yaml": yaml({ id: "corp9" }) }, ...(users === null ? {} : { users }) });
+  await writeFile(join(cwd, "active.json"), JSON.stringify(current));
+  return { cwd, ...spawnSync(process.execPath, [script, "config", "rebuild", "--active", "active.json", "--out", "g.json", ...SLOTS], { cwd, encoding: "utf8" }) };
+};
+
+test("rebuild は、今のスキーマに通らない sites があっても sources から作り直し、対応表だけを手元のものに替え、retired を引き継ぐ。YAML のサイトは読まない", async (t) => {
+  const { cwd, status, stderr } = await rebuild(t, active);
+  assert.equal(status, 0, stderr);
+  const g = await generationIn(cwd);
+  assert.deepEqual([g.sources, g.retired, g.mattermostUsers], [active.sources, active.retired, { "a@example.com": ID_A }]);
+  assert.equal(g.sites[0]?.["state"], "active");
+  assert.deepEqual(parseSite(g.sites[0]), { type: "Success", value: g.sites[0] });
+});
+
+test("rebuild は、sources の無い世代・対応表なし・今のスキーマに通らない sources で、書かずに理由を出して止まる", async (t) => {
+  const cases: [string, unknown, string | null, RegExp][] = [
+    ["移行の前", { sites: active.sites, mattermostUsers: {} }, "users: {}\n", /sources がありません/],
+    ["対応表が無い", active, null, /対応表のファイルがありません/],
+    ["対応表が壊れている", active, "users: [", /対応表に誤りがあります/],
+    ["sources の誤り", { ...active, sources: [{ ...site, slot: "s02", name: "" }] }, "users: {}\n", /1 番目のサイトの設定に誤りがあります[\s\S]*name/],
+  ];
+  for (const [label, current, users, reason] of cases) {
+    const { cwd, status, stderr } = await rebuild(t, current, users);
+    assert.match(stderr, reason, label);
+    assert.equal(status, 1, label);
+    assert.ok(!(await readdir(cwd)).includes("g.json"), label);
+  }
+});
+
+test("migrate と rebuild に要る引数が無ければ、使い方を出して終了コード 2", async (t) => {
+  for (const args of [["migrate", ...SLOTS], ["migrate", "--out", "g.json"], ["rebuild", "--out", "g.json", ...SLOTS], ["build", "--out", "g.json"]]) {
+    const r = await vgConfig(t, args, { files: { "corp1.yaml": valid }, users: "users: {}\n" });
+    assert.match(r.stderr, /^使い方:/, args.join(" "));
+    assert.equal(r.status, 2, args.join(" "));
+  }
 });
 
 test("対応表の場所がファイルとして読めないとき（フォルダなど）は、無いものとして扱わずに NG", async (t) => {
@@ -171,4 +222,32 @@ test("サイト設定の置き場所がフォルダでないときは、読め�
   const r = spawnSync(process.execPath, [script, "config", "check", "--sites", "not-dir"], { cwd, encoding: "utf8" });
   assert.match(r.stderr, /^NG {3}not-dir を読めません: .*ENOTDIR/m);
   assert.equal(r.status, 1);
+});
+
+test("migrate は、枠の名前と紛れるサイト id と、別々のシークレットが同じ名前になる設定を拒む", async (t) => {
+  const users = "users: {}\n";
+  const id = await vgConfig(t, ["migrate", "--out", "g.json", ...SLOTS], { files: { "s02.yaml": yaml({ id: "s02" }) }, users });
+  assert.equal(id.status, 1);
+  assert.match(id.stderr, /s02 .*枠の名前/);
+  const roles = [{ ...biz.roles[0], secret: "vg-biz-{env}-basic" }];
+  const secret = await vgConfig(t, ["migrate", "--out", "g.json", ...SLOTS], { files: { "biz.yaml": JSON.stringify({ ...biz, roles }) }, users });
+  assert.equal(secret.status, 1);
+  assert.match(secret.stderr, /vg-biz-prod-auth.*vg-biz-prod-basic.*vg-s01-prod-basic/);
+  assert.ok(!(await readdir(secret.cwd)).includes("g.json"), "使えない世代を残さない");
+});
+
+test("deploy.sh が渡す形の引数で、migrate の結果を rebuild で作り直しても、同じ世代になる", async (t) => {
+  const deploySh = await readFile(new URL("../../../../scripts/deploy.sh", import.meta.url), "utf8");
+  const files = { "corp1.yaml": yaml({ pages: {} }), "biz.yaml": JSON.stringify(biz) };
+  const argsOf = (sub: string): string[] => {
+    const line = new RegExp(`pnpm vg config (${sub} .*?)(?: \\|\\|)?$`, "m").exec(deploySh)?.[1] ?? "";
+    return line.replaceAll('"', "").replace("$slots", "s01,s02").replace("$tmp/current.json", "current.json").replace("$tmp/sites.json", "sites.json").split(" ");
+  };
+  const m = await vgConfig(t, argsOf("migrate"), { files, users: "users: {}\n" });
+  assert.equal(m.status, 0, m.stderr);
+  const migrated = await readFile(join(m.cwd, "sites.json"), "utf8");
+  await writeFile(join(m.cwd, "current.json"), migrated);
+  const r = spawnSync(process.execPath, [script, "config", ...argsOf("rebuild")], { cwd: m.cwd, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(await readFile(join(m.cwd, "sites.json"), "utf8"), migrated);
 });

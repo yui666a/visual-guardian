@@ -35,21 +35,21 @@ test("手元のフォルダとエミュレーターだけで、準備・撮影�
   const siteId = `l${unique}`;
   const runId = `ops-${siteId}-1`;
   const execId = `exec-${unique}`;
-  const jobExecution = `vg-cap-${siteId}-a`;
+  const jobExecution = "vg-cap-s01-a";
   const env = { ...process.env, ...UNREACHABLE_NOTIFY, VG_PLATFORM: "local", VG_LOCAL_DIR: dir, VG_IMAGE_DIGEST: "sha256:1" };
   const run = (args: readonly string[], over: Readonly<Record<string, string>> = {}) =>
     new Promise<string>((resolve, reject) => execFile(process.execPath, [job, ...args], { env: { ...env, ...over }, timeout: 60_000 }, (e, stdout, stderr) => (e === null ? resolve(stdout) : reject(new Error(`${args[0]}: ${stdout}${stderr}`)))));
 
-  const site = { id: siteId, name: siteId, kind: "app", dataClass: "public", environments: { prod: { baseUrl: fx.baseUrl } }, pages: { include: ["/"] }, viewports: ["desktop"] };
+  const site = { id: siteId, slot: "s01", name: siteId, kind: "app", dataClass: "public", environments: { prod: { baseUrl: fx.baseUrl } }, pages: { include: ["/"] }, viewports: ["desktop"] };
   const stores = platform.blobs();
-  await stores.config.write("sites/g-1.json", Buffer.from(JSON.stringify({ sites: [site], mattermostUsers: {} })), "application/json");
+  await stores.config.write("sites/g-1.json", Buffer.from(JSON.stringify({ sources: [site], sites: [site], mattermostUsers: {} })), "application/json");
   await stores.config.write("sites/active", Buffer.from("g-1\n"), "text/plain");
 
   await run(["prepare", "daily", runId, siteId, "prod", execId, "ops:dev@example.com", "_", "_", "false"]);
   const runRef = db.collection("runs").doc(runId);
   const generation: unknown = (await runRef.get()).get(`configGenerations.${siteId}`);
   assert.ok(typeof generation === "string");
-  await run(["capture", runId, execId, generation], { VG_SITE_ID: siteId, VG_JOB_EXECUTION: jobExecution });
+  await run(["capture", runId, execId, generation], { VG_SLOT: "s01", VG_JOB_EXECUTION: jobExecution });
   // 実行名と取り込むシャードの一覧は、本番では Workflows が書く
   await runRef.update({ [`jobExecutions.${siteId}`]: jobExecution, ingestShards: [`${siteId}_prod`], ingestExecution: "ingest-1" });
   await run(["ingest", runId, execId], { VG_TASK_INDEX: "0", VG_JOB_EXECUTION: "ingest-1" });
@@ -106,9 +106,9 @@ test("手元の画面の「チェックを始める」は実行役を起動し�
   const platform = localPlatform(dir);
   const db = platform.db();
   const siteId = `u${randomBytes(6).toString("hex")}`;
-  const site = { id: siteId, name: siteId, kind: "app", dataClass: "public", environments: { prod: { baseUrl: fx.baseUrl } }, pages: { include: ["/"] }, viewports: ["desktop"] };
+  const site = { id: siteId, slot: "s01", name: siteId, kind: "app", dataClass: "public", environments: { prod: { baseUrl: fx.baseUrl } }, pages: { include: ["/"] }, viewports: ["desktop"] };
   const stores = platform.blobs();
-  await stores.config.write("sites/g-1.json", Buffer.from(JSON.stringify({ sites: [site], mattermostUsers: {} })), "application/json");
+  await stores.config.write("sites/g-1.json", Buffer.from(JSON.stringify({ sources: [site], sites: [site], mattermostUsers: {} })), "application/json");
   await stores.config.write("sites/active", Buffer.from("g-1\n"), "text/plain");
 
   const { VG_LOCAL_EXEC_SUFFIX: _s, ...rest } = process.env;

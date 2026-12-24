@@ -7,7 +7,7 @@ import type { Log } from "@vg/shared/notifier";
 import { LOCAL_EXEC_SUFFIX, LOCAL_EXECUTION, localExecId, localExecutionAlive, loadPlatformConfig, newLocalExecSuffix, openPlatform } from "@vg/shared/platform";
 import { validateRunInput, type CaptureRunInput, type RunInput } from "@vg/shared/run-input";
 import {
-  captureJobName, INGEST_JOB_NAME, ownedShards, readPrepareOutcome, readRun, recordIngestExecution, recordJobExecution, setIngestShards,
+  captureJobName, INGEST_JOB_NAME, ownedShards, readPrepareOutcome, readRun, recordIngestExecution, recordJobExecution, setIngestShards, slotOf,
   type JobsApi, type RunDoc, type WorkflowExecutionState,
 } from "@vg/shared/store";
 import { jsonLog, openOps, runMode, type ModeArgs } from "./main.ts";
@@ -101,11 +101,12 @@ async function captureShard(deps: LocalDeps, at: Readonly<{ runId: string; execI
   try {
     const generation = run.configGenerations?.[siteId];
     if (generation === undefined) throw new Error(`runs/${runId} に ${siteId} の configGenerations がありません`);
-    const execution = `${captureJobName(siteId)}-${newLocalExecSuffix()}`;
+    const slot = slotOf(run, siteId);
+    const execution = `${captureJobName(slot)}-${newLocalExecSuffix()}`;
     // 起動の前に記録するのは、名前を自分で決められる手元では、ロックを失っていれば撮り始めずに済むため
     const recorded = await recordJobExecution(deps.db, { runId, execId, shard, siteId, execution });
     if (Result.isFailure(recorded)) throw new Error(`ロックか run が自分のものではなくなりました: ${shard}`);
-    await deps.launch(["capture", runId, execId, generation], { VG_SITE_ID: siteId, VG_JOB_EXECUTION: execution });
+    await deps.launch(["capture", runId, execId, generation], { VG_SLOT: slot, VG_JOB_EXECUTION: execution });
   } catch (e) {
     deps.log("capture_branch_failed", { severity: "WARNING", runId, siteId, error: messageOf(e) });
   }

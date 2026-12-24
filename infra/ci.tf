@@ -97,14 +97,15 @@ resource "google_cloudbuild_trigger" "ci" {
       # packages/capture/Dockerfile の deps と同じイメージ
       name = "node:24-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f"
       env  = ["COREPACK_ENABLE_DOWNLOAD_PROMPT=0"]
-      # check ではなく build にするのは、scripts/deploy.sh と同じ検証にして、マージした後のデプロイで初めて止まらないようにするため
+      # 対応表の有無も見るのは、check は無くても通り、scripts/deploy.sh で初めて止まるため
       # PR のコードを動かす前に .git を消すのは、取得に使った GitHub の token が .git の設定に残りうるため
       script = <<-EOT
         set -eu
         rm -rf .git
         corepack enable
         pnpm install --frozen-lockfile --filter "@vg/capture..."
-        pnpm vg config build --out /tmp/sites.json
+        test -f config/mattermost-users.yaml
+        pnpm vg config check
       EOT
     }
   }

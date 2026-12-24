@@ -41,7 +41,9 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 
 | ファイル | 役割 | 入出力 |
 |---|---|---|
-| `shared/src/config.ts` | サイト設定と Mattermost の対応表のスキーマ、読み込み、本番の設定（`sites.json`）の組み立て | ファイルを読む |
+| `shared/src/config.ts` | サイト設定と Mattermost の対応表のスキーマ、YAML の読み込み、`slot` の無い設定への枠の割り当て | ファイルを読む |
+| `shared/src/site-generation.ts` | 設定の世代のスキーマと組み立て（id・枠の重複、無い枠、外した id を拒む）、移行の前の世代の読み替え | 無し |
+| `shared/src/config-store.ts` | 今の設定の世代の読み取りと、版を条件にした切り替え | `blob.ts` の口 |
 | `shared/src/models.ts` | Firestore の文書の型、時刻の形の検査と `Date` への変換、URL の正規化と `pageKey`、文書 ID と GCS のパスの組み立て（v1。計画 3 章） | 無し |
 | `shared/src/manifest.ts` | 撮影の出力（`manifest.json`）のスキーマと上限、一覧の切り方、書く前と取り込むときの検証（計画 2.1-4・2.1-5） | 無し |
 | `shared/src/diff.ts` | 2 枚の画像の比較と、変化の領域の算出 | 無し |
@@ -50,11 +52,11 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `shared/src/capture-input.ts` | 撮影ジョブへの入力（`config.json`）のスキーマとバイト列 | 無し |
 | `shared/src/run-input.ts` | `vg-run` の入力の検証と runId の組み立て（`vg-run.yaml` の `validate_input` と同じもの。手元の実行役が使い、画面はキーの形と runId の組み立てだけを使う） | 無し |
 | `shared/src/store.ts` | 実行の記録とロック（prepare・後始末・取り込みのフェンシング・finalize・完了確認）、通知と取り込みが読む文書、Workflows が直接行う読み書きと同じ条件の関数、Workflows・Cloud Run の差し替え口と本物の実装 | Firestore、Workflows・Cloud Run の API、`blob.ts` の口 |
-| `shared/src/blob.ts` | ストレージの口（読む・上書きしない作成・上書き・有無・中継・写し）の型。版の形は実装が決める | 無し |
+| `shared/src/blob.ts` | ストレージの口（読む・上書きしない作成・上書き・版を条件にした上書き・有無・中継・写し）の型。版の形は実装が決める | 無し |
 | `shared/src/blob-gcs.ts` | ストレージの口の Cloud Storage の実装。世代・412・404・再試行の扱いはここだけに置く | GCS |
 | `shared/src/blob-local.ts` | ストレージの口の手元のフォルダの実装（開発用） | ファイルを読み書きする |
 | `shared/src/platform.ts` | 基盤の選択（`VG_PLATFORM`）と、GCP のクライアントと手元の代わりの組み立て。プロジェクト ID・バケット名・region・Workflow の名前はここで決める。手元の Workflows の代わり（実行役の起動、実行 ID の形、pid での生存の確認）もここに置く | Firestore、GCS、Workflows・Cloud Run の API（クライアントを作る）、子プロセス（手元だけ） |
-| `shared/src/runtime-env.ts` | 撮影と取り込みが自分を見分ける値（サイト id・実行名・task の番号）を環境変数から取る関数 | 無し |
+| `shared/src/runtime-env.ts` | 撮影と取り込みが自分を見分ける値（枠・実行名・task の番号）を環境変数から取る関数 | 無し |
 | `shared/src/approvals.ts` | 承認・差し戻し・確認不要の判定（純粋関数）と記録（基準画像の CAS、ファイルの写し）、最新の判断、監査ログの 1 行と出し直し | Firestore、`blob.ts` の口、標準出力 |
 | `shared/src/release.ts` | 本番デプロイの判定と「前」「後」の組の条件（純粋関数） | 無し |
 | `shared/src/deployments.ts` | 本番デプロイの記録の部品（SHA の正規化、迂回の投稿の本文、迂回の投稿の送り直し） | Firestore |
@@ -78,7 +80,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `capture/src/poc/store.ts` | `data/` の置き場所、基準画像、採用（adopt） | ファイルを読み書きする |
 | `capture/src/poc/report.ts` | 結果の画面（`report.html`）の組み立て | 無し |
 | `capture/src/poc/notify.ts` | 通知の文と終了コード、Mattermost への投稿 | 通信する、標準出力 |
-| `capture/src/poc/cli.ts` | コマンドの入口（`run`・`adopt`・`config check`・`config build`・`rediff`） | ファイルを読み書きする、ブラウザ、通信する、Firestore と GCS を読む、標準出力・標準エラー |
+| `capture/src/poc/cli.ts` | コマンドの入口（`run`・`adopt`・`config check`・`config rebuild`・`config migrate`・`rediff`） | ファイルを読み書きする、ブラウザ、通信する、Firestore と GCS を読む、標準出力・標準エラー |
 | `stub/stub.js` | 最初の構築で Cloud Run の Job と service を作るためのスタブ（イメージだけで使う） | 通信を受ける、標準出力 |
 | `web/src/app.ts` | 本番の画面の入口と、手元用の入口も使う組み立て（利用者を確かめた後に、トップ・チェック結果・比較・本番デプロイの判定の画面と画像の中継を返す。状態を変える要求の `Origin` の検査と、判断の記録・一括承認・「本番に出した」の受け口。`--self-check`） | 通信を受ける、Firestore、ストレージ（`blob.ts` の口）、通知先、標準出力 |
 | `web/local/reset-stale.ts` | docker compose の `vg` が画面より先に流す片付け。エミュレーターに run が無ければ、手元のフォルダの run のファイルを消す | Firestore を読む、ファイルを消す、標準出力・標準エラー |
@@ -96,7 +98,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 
 サイト設定は `config/sites/`、撮った画像と結果は `data/` に置く。
 どちらも顧客の名前や URL を含むので、git の管理から外している（`config/sites/example.yaml` だけを管理する）。
-社員のメールを含む Mattermost の対応表（`config/mattermost-users.yaml`）と、`vg config build` の出力をルートに置いたとき（`sites.json`）も外している。
+社員のメールを含む Mattermost の対応表（`config/mattermost-users.yaml`）と、`vg config migrate` の出力をルートに置いたとき（`sites.json`）も外している。
 
 ## 手元のフォルダで v1 のジョブを動かす
 
@@ -110,7 +112,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `VG_LOCAL_DIR` | 手元のフォルダ。ログイン情報と撮影画像が入るので、git が無視する `data/local` を使う |
 | `FIRESTORE_EMULATOR_HOST` | Firestore のエミュレーター。`packages/shared/scripts/firestore-emulator.sh <コマンド>` が設定する |
 | `VG_IMAGE_DIGEST` | 撮影のイメージの識別子。手元では何でもよいが、準備と撮影で同じ値にする（違うと撮らない） |
-| `VG_SITE_ID`・`VG_JOB_EXECUTION`・`VG_TASK_INDEX` | 撮影と取り込みが、自分のサイト id・実行名・task の番号として読む（Cloud Run では自動で入る値を使う） |
+| `VG_SLOT`・`VG_JOB_EXECUTION`・`VG_TASK_INDEX` | 撮影と取り込みが、自分の枠・実行名・task の番号として読む（Cloud Run では自動で入る値を使う） |
 | `VG_WEB_URL` | vg-ops だけ。通知の本文に付ける、結果画面へのリンクの origin（例: `http://localhost:8080`）。無ければリンクを付けない。http を受けるのは手元だけ |
 | `PORT` | 画面だけ。待ち受けるポート。無ければ 8080 |
 | `VG_LOCAL_BIND` | 手元用の画面だけ。待ち受けるアドレス。`127.0.0.1`（既定）か `0.0.0.0`。`0.0.0.0` は、コンテナの中（`/.dockerenv` か `/run/.containerenv` がある）でだけ受け付け、ホストの側で 127.0.0.1 にだけ公開して使う（`compose.yaml`）。コンテナの外では起動しない |
@@ -131,19 +133,23 @@ PoC のコマンド（`pnpm vg run`）は `VG_PLATFORM` を見ないので、`VG
 ```
 data/local/
   config/sites/active        今の設定の世代の名前
-  config/sites/<世代>.json   設定（pnpm vg config build の出力）
+  config/sites/<世代>.json   設定（pnpm vg config migrate の出力）
   capture/ artifacts/ baselines/
   secrets/<名前>.json        撮るサイトのログイン情報（形は capture/src/secrets.ts の fileSource）
 ```
 
 設定は次のように置く。
-`config build` には、自分のサイト設定（`config/sites/` の `example.yaml` のほかのファイル）と、対応表（`config/mattermost-users.yaml`。空なら `users: {}`）が要る。
+`config migrate` には、自分のサイト設定（`config/sites/` の `example.yaml` のほかのファイル）と、対応表（`config/mattermost-users.yaml`。空なら `users: {}`）が要る。
 
 ```sh
 mkdir -p data/local/config/sites data/local/secrets
-pnpm vg config build --out data/local/config/sites/g1.json
+pnpm vg config migrate --slots s01,s02,s03 --out data/local/config/sites/g1.json
 echo g1 > data/local/config/sites/active
 ```
+
+`config migrate` は、サイト id の順に `s01` から枠を割り当て、`枠   <サイト id> → <枠>` を出す。YAML を直したら、もう一度流す。
+ログイン情報のファイルの名前は、枠で始まるシークレットの名前にする（YAML に `vg-<サイト id>-stg-admin` と書いていても、`secrets/vg-<枠>-stg-admin.json`。対応は `作る <前> → <後>` に出る）。
+本番の Basic 認証（`vg-<枠>-prod-basic.json`）だけは、`value` に送り先の `origin` も書く（`{"vg-origin": "http://site", "value": {"username": "…", "password": "…", "origin": "http://site"}}`）。
 
 モードを順に呼ぶのは、次の節の実行役が行う。
 準備から承認と画像の表示までを通す例は `packages/web/test/local.test.ts` にある。
@@ -232,6 +238,7 @@ docker compose logs -f vg   # 設定の検証の結果と、画面と、画面�
 `http://localhost:8080` を開く（ポートは `VG_PORT` で変えられる）。
 `vg` は起動のたびに、設定（既定は `local/config`）から設定の世代を作って `/data/config/sites/` に置き、エミュレーターに run が無ければ前の回のファイル（`capture/`・`artifacts/`・`baselines/`）を消してから、画面を起動する（`packages/web/local/reset-stale.ts`）。
 設定の検証に落ちると、`up -d` は成功するが画面は起動せず、ブラウザは接続できない。理由は `docker compose logs vg` に出る。設定を直して `docker compose up -d` を打ち直す。
+枠も、起動のたびに id の順で割り当て直す。サイトを足して後ろのサイトの枠がずれたら、ログの `枠   <サイト id> → <枠>` を見て、`/data/secrets/` のログイン情報のファイルの名前を直す。
 
 変えた後に打つものは、次のとおりである。打たなければ、エラーは出ずに古いもので動き続ける。
 
@@ -268,7 +275,7 @@ docker compose exec vg node packages/capture/src/local-run.ts '{"kind":"unlock",
 フォルダの形は `config/` と同じ（`sites/*.yaml` と `mattermost-users.yaml`。`example.yaml` は除かれる）で、読み取り専用でマウントされる。
 `mattermost-users.yaml` は clone に無いので、無ければ `users: {}` の 1 行で作る。
 PC で動かしている開発中のサイトを撮るときは、`baseUrl` に `localhost` を書かない（コンテナの中では、コンテナ自身を指す）。Docker Desktop と OrbStack では `host.docker.internal` を使う。
-ログイン情報は、環境変数や `compose.yaml` に書かず、コンテナの中のファイルとして置く（`docker compose cp` は使わない。置き先の持ち主が合わず、実行役が読めないことがある）。
+ログイン情報は、環境変数や `compose.yaml` に書かず、コンテナの中のファイルとして置く（ファイルの名前は枠で始まる。枠は `docker compose logs vg` の `枠   <サイト id> → <枠>` に出る。形は上の節と同じ。`docker compose cp` は使わない。置き先の持ち主が合わず、実行役が読めないことがある）。
 元のファイルは、リポジトリの外か、git が無視する `data/` に置き、入れた後に消す。
 
 ```sh

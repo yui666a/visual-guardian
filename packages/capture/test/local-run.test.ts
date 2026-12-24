@@ -23,7 +23,9 @@ import { startFixture } from "./fixture/server.ts";
 // ---- 流れ（vg-ops は本物の runMode、撮影と取り込みの子プロセスは偽物） ----
 
 const EXEC = `local-${process.pid}-abc`;
-const site = (id: string) => Result.unwrap(parseSite({ id, name: id, kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: `https://${id}.example.com` } } }));
+const SLOTS: Readonly<Record<string, string>> = { a: "s01", b: "s02", c: "s03" };
+const siteOfSlot = (slot: string | undefined): string | undefined => Object.keys(SLOTS).find((id) => SLOTS[id] === slot);
+const site = (id: string) => Result.unwrap(parseSite({ id, slot: SLOTS[id] ?? "s09", name: id, kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: `https://${id}.example.com` } } }));
 const RUN = "ops-all-1";
 const daily: CaptureRunInput = { kind: "daily", runId: RUN, env: "prod", triggeredBy: "ops:dev@example.com" };
 
@@ -66,10 +68,10 @@ const launched = (w: World, mode: string) => w.launches.filter((l) => l.args[0] 
 emulatorTest("準備 → サイトごとの撮影 → シャードごとの取り込み → dedupe → 集計の順に 1 つずつ動かし、実行名と取り込む一覧を記録する", async (db) => {
   const order: string[] = [];
   const w = world(db, { onOps: async (a, run) => (order.push(a.mode), run()), onLaunch: async (l) => {
-    order.push(`${l.args[0]}:${l.env["VG_SITE_ID"] ?? l.env["VG_TASK_INDEX"]}`);
+    order.push(`${l.args[0]}:${siteOfSlot(l.env["VG_SLOT"]) ?? l.env["VG_TASK_INDEX"]}`);
     // 子が動く時点で、実行名は記録済み（取り込みの子は、記録が無いと 2 分待つ）
     const run = await doc(db, `runs/${RUN}`);
-    assert.equal(l.args[0] === "capture" ? run?.["jobExecutions"]?.[l.env["VG_SITE_ID"] ?? ""] : run?.["ingestExecution"], l.env["VG_JOB_EXECUTION"]);
+    assert.equal(l.args[0] === "capture" ? run?.["jobExecutions"]?.[siteOfSlot(l.env["VG_SLOT"]) ?? ""] : run?.["ingestExecution"], l.env["VG_JOB_EXECUTION"]);
   } });
   assert.equal(await runInput(w.deps, daily, EXEC), 0);
   assert.deepEqual(order, ["prepare", "capture:a", "capture:b", "ingest:0", "ingest:1", "cleanup", "finalize"]);
@@ -167,9 +169,9 @@ emulatorTest("ロックを取れたサイトが無ければ、空の取り込む
 });
 
 emulatorTest("1 つのサイトの子を起動できなくても、残りのサイトを撮り、集計まで進む", async (db) => {
-  const w = world(db, { onLaunch: async (l) => { if (l.env["VG_SITE_ID"] === "a") throw new Error("spawn EAGAIN"); } });
+  const w = world(db, { onLaunch: async (l) => { if (siteOfSlot(l.env["VG_SLOT"]) === "a") throw new Error("spawn EAGAIN"); } });
   assert.equal(await runInput(w.deps, daily, EXEC), 0);
-  assert.deepEqual(launched(w, "capture").map((l) => l.env["VG_SITE_ID"]), ["a", "b"]);
+  assert.deepEqual(launched(w, "capture").map((l) => siteOfSlot(l.env["VG_SLOT"])), ["a", "b"]);
   assert.deepEqual(w.logs.filter((l) => l.event === "capture_branch_failed").map((l) => l.fields["siteId"]), ["a"]);
   assert.equal(doneOf(w)?.["outcome"], "created");
 });
@@ -182,10 +184,10 @@ emulatorTest("撮る前にロックを失ったサイトと、世代の無いサ
       if (a.mode === "prepare") await db.doc(`runs/${RUN}`).update({ configGenerations: { a: "1", b: "1" } });
       return code;
     },
-    onLaunch: async (l) => { if (l.env["VG_SITE_ID"] === "a") await db.doc("locks/b_prod").delete(); },
+    onLaunch: async (l) => { if (siteOfSlot(l.env["VG_SLOT"]) === "a") await db.doc("locks/b_prod").delete(); },
   });
   assert.equal(await runInput(w.deps, daily, EXEC), 0);
-  assert.deepEqual(launched(w, "capture").map((l) => l.env["VG_SITE_ID"]), ["a"]);
+  assert.deepEqual(launched(w, "capture").map((l) => siteOfSlot(l.env["VG_SLOT"])), ["a"]);
   assert.deepEqual(w.logs.filter((l) => l.event === "capture_branch_failed").map((l) => l.fields["siteId"]), ["b", "c"]);
   assert.equal(doneOf(w)?.["outcome"], "created");
 });
@@ -261,7 +263,7 @@ emulatorTest("落ちた実行のロックは、別の runId の次の実行が�
   const w = world(db);
   assert.equal(await runInput(w.deps, daily, EXEC), 0);
   assert.equal((await doc(db, "runs/ops-all-0"))?.["state"], "failed");
-  assert.deepEqual(launched(w, "capture").map((l) => l.env["VG_SITE_ID"]), ["a", "b"]);
+  assert.deepEqual(launched(w, "capture").map((l) => siteOfSlot(l.env["VG_SLOT"])), ["a", "b"]);
 });
 
 emulatorTest("落ちた run は、run を指定した unlock で片付けられる。動いている実行の run は片付けない", async (db) => {
@@ -362,8 +364,8 @@ test("入口から 1 つのサイトを撮って集計まで進み、同じ入�
   const key = randomBytes(6).toString("hex");
   const siteId = `r${key}`;
   const stores = platform.blobs();
-  const siteInput = { id: siteId, name: siteId, kind: "app", dataClass: "public", environments: { prod: { baseUrl: fx.baseUrl } }, pages: { include: ["/"] }, viewports: ["desktop"] };
-  await stores.config.write("sites/g-1.json", Buffer.from(JSON.stringify({ sites: [siteInput], mattermostUsers: {} })), "application/json");
+  const siteInput = { id: siteId, slot: "s01", name: siteId, kind: "app", dataClass: "public", environments: { prod: { baseUrl: fx.baseUrl } }, pages: { include: ["/"] }, viewports: ["desktop"] };
+  await stores.config.write("sites/g-1.json", Buffer.from(JSON.stringify({ sources: [siteInput], sites: [siteInput], mattermostUsers: {} })), "application/json");
   await stores.config.write("sites/active", Buffer.from("g-1\n"), "text/plain");
   const { VG_IMAGE_DIGEST: _i, ...rest } = process.env;
   const env = { ...rest, VG_PLATFORM: "local", VG_LOCAL_DIR: dir };
@@ -383,7 +385,7 @@ test("入口から 1 つのサイトを撮って集計まで進み、同じ入�
   const after = await runRef.get();
   assert.ok(["finalized", "notified"].includes(after.get("state")), first.out);
   assert.deepEqual(after.get("ingestShards"), [`${siteId}_prod`]);
-  assert.match(after.get(`jobExecutions.${siteId}`), new RegExp(`^vg-cap-${siteId}-`));
+  assert.match(after.get(`jobExecutions.${siteId}`), new RegExp(`^vg-cap-s01-`));
   assert.match(after.get("ingestExecution"), /^vg-ingest-/);
   assert.equal(after.get("imageDigest"), "local");
   assert.deepEqual((await runRef.collection("results").get()).docs.map((d) => d.get("status")), ["new"], first.out);

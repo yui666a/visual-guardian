@@ -1,8 +1,8 @@
 import type { DocumentSnapshot, Firestore, Query } from "@google-cloud/firestore";
-import { readRequired, type BlobStore } from "@vg/shared/blob";
-import { envSchema, siteSchema, viewportSchema, type Env, type SiteConfig } from "@vg/shared/config";
+import type { BlobStore } from "@vg/shared/blob";
+import { envSchema, viewportSchema, type Env, type SiteConfig } from "@vg/shared/config";
 import {
-  CONFIG_ACTIVE_PATH, CONFIG_MAX_BYTES, configGenerationPath, shardId, timestampSchema, UNCONFIRMED_REASONS, type ApprovalScope, type Decision, type ResultStatus, type Timestamp,
+  shardId, timestampSchema, UNCONFIRMED_REASONS, type ApprovalScope, type Decision, type ResultStatus, type Timestamp,
 } from "@vg/shared/models";
 import type { LatestDeployment } from "@vg/shared/release";
 import { countable, failedShardsOnlySchema, prepareOutcomeDocSchema, readLatestDeployment, runDocSchema, shardDocSchema, type PrepareOutcomeDoc } from "@vg/shared/store";
@@ -248,21 +248,6 @@ export function firestoreData(db: Firestore, sites: () => Promise<readonly SiteC
 }
 
 // ---- サイト設定 ----
-
-// 世代の名前を検証するのは、sites/active の中身でパスを組み立てるため（deploy.sh が作る名前は UUID）
-const generationNameSchema = z.string().regex(/^[A-Za-z0-9_-]+$/);
-// capture の vg-ops と同じ形で検証する（片方だけが受け付ける世代を作らないため）
-const bundleSchema = z.object({ sites: z.array(siteSchema), mattermostUsers: z.record(z.string(), z.string()) });
-
-/** 今の世代の設定（サイトと、Mattermost の対応表） */
-export async function loadActiveBundle(config: Pick<BlobStore, "read">): Promise<z.output<typeof bundleSchema>> {
-  const active = await readRequired(config, CONFIG_ACTIVE_PATH, CONFIG_MAX_BYTES);
-  const name = generationNameSchema.parse(active.toString("utf8").trim());
-  const bytes = await readRequired(config, configGenerationPath(name), CONFIG_MAX_BYTES);
-  return bundleSchema.parse(JSON.parse(bytes.toString("utf8")));
-}
-
-export const loadActiveSites = async (config: Pick<BlobStore, "read">): Promise<readonly SiteConfig[]> => (await loadActiveBundle(config)).sites;
 
 const SITES_TTL_MS = 60_000;
 

@@ -5,7 +5,7 @@ import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import type { BlobStore } from "./blob.ts";
 import { captureInputBytes, captureInputSchema, FIXED_TIME, runKindSchema, type CaptureInput } from "./capture-input.ts";
-import { ALL_SITES, ANON_ROLE, canonicalJson, configHash, envSchema, siteSchema, viewportSchema, type Env, type SiteConfig, type SitesBundle, type Viewport } from "./config.ts";
+import { ALL_SITES, ANON_ROLE, canonicalJson, configHash, envSchema, siteSchema, slotSchema, viewportSchema, type Env, type SiteConfig, type Viewport } from "./config.ts";
 import { MANIFEST_MAX_BYTES, parseManifest, RELEASE_SHA, type ManifestExpect } from "./manifest.ts";
 import { beforeCondition, pairCondition } from "./release.ts";
 import {
@@ -137,6 +137,7 @@ export const runDocSchema = z.object({
   kind: runKindSchema,
   env: envSchema,
   siteIds: z.array(z.string()),
+  slots: z.record(z.string(), slotSchema).optional(),
   shards: z.array(z.string()),
   ingestShards: z.array(z.string()).optional(),
   workflowExecution: z.string(),
@@ -223,7 +224,14 @@ export type Deps = Readonly<{
   warn: (event: string, fields: Readonly<Record<string, unknown>>) => void;
 }>;
 
-export const captureJobName = (siteId: string): string => `vg-cap-${siteId}`;
+export const captureJobName = (slot: string): string => `vg-cap-${slot}`;
+
+/** run に記録した、サイトの枠 */
+export function slotOf(run: Pick<RunDoc, "slots">, siteId: string): string {
+  const slot = run.slots?.[siteId];
+  if (slot === undefined) throw new Error(`run に ${siteId} の枠がありません`);
+  return slot;
+}
 export const INGEST_JOB_NAME = "vg-ingest";
 const CANCEL_POLL_MS = 5_000;
 const CANCEL_POLL_ATTEMPTS = 60;
@@ -285,6 +293,16 @@ async function cancelAndWait(deps: Pick<Deps, "jobs" | "warn" | "sleep">, target
   if (errors.length > 0) throw new AggregateError(errors, `撮影ジョブの取り消しに失敗しました: ${errors.map(messageOf).join("; ")}`);
 }
 
+/**
+ * run の撮影ジョブ。枠の無いサイトを例外にしないのは、後始末が止まるとロックが残るため（Workflows は、枠が無ければ撮影ジョブを起動しない）。
+ * 枠に移す前の run のサイトごとのジョブも、枠への切り替えのデプロイで付与ごと消えていて、参照が 403 で失敗するので返さない
+ */
+const captureJobsOf = (run: RunDoc, sites: readonly string[]): readonly Readonly<{ siteId: string; job: string }>[] =>
+  sites.flatMap((siteId) => {
+    const slot = run.slots?.[siteId];
+    return slot === undefined ? [] : [{ siteId, job: captureJobName(slot) }];
+  });
+
 const hasRunArg = (e: JobExecution, runId: string): boolean | undefined => executionArgs(e)?.includes(runId);
 
 // run の文書全体ではなく jobExecutions の欄だけを検証する（ほかの欄の不備では止めない）。この欄の不備を safeParse で飛ばさないのは、
@@ -302,8 +320,7 @@ async function cancelCaptureJobs(deps: Deps, runId: string, run: RunDoc, sites: 
   const others = await otherActiveJobExecutions(deps.db, runId);
   const startedAt = run.startedAt.toMillis();
   const targets: JobRef[] = [];
-  for (const siteId of sites) {
-    const job = captureJobName(siteId);
+  for (const { siteId, job } of captureJobsOf(run, sites)) {
     const recorded = run.jobExecutions?.[siteId];
     const names = new Set<string>();
     if (recorded !== undefined && !(await jobExecutionDone(deps, job, shortExecutionName(recorded)))) names.add(shortExecutionName(recorded));
@@ -322,9 +339,9 @@ async function cancelCaptureJobs(deps: Deps, runId: string, run: RunDoc, sites: 
 async function cancelDuplicates(deps: Deps, runId: string, run: RunDoc, sites: readonly string[]): Promise<void> {
   const others = await otherActiveJobExecutions(deps.db, runId);
   const recordedJobs = [
-    ...sites.flatMap((siteId) => {
+    ...captureJobsOf(run, sites).flatMap(({ siteId, job }) => {
       const recorded = run.jobExecutions?.[siteId];
-      return recorded === undefined ? [] : [{ job: captureJobName(siteId), recorded: shortExecutionName(recorded) }];
+      return recorded === undefined ? [] : [{ job, recorded: shortExecutionName(recorded) }];
     }),
     ...(run.ingestExecution === undefined ? [] : [{ job: INGEST_JOB_NAME, recorded: shortExecutionName(run.ingestExecution) }]),
   ];
@@ -382,8 +399,8 @@ export function manifestExpect(runId: string, run: RunDoc, siteId: string): Mani
 async function prerejectReason(deps: Deps, runId: string, run: RunDoc): Promise<"version_mismatch" | "bad_version" | undefined> {
   const [siteId] = run.siteIds;
   const execution = siteId === undefined ? undefined : run.jobExecutions?.[siteId];
-  if (!run.kind.startsWith("release-") || run.shards.length !== 1 || siteId === undefined || execution === undefined) return undefined;
-  const path = captureManifestPath(captureOutDir(siteId, runId, shortExecutionName(execution), run.env));
+  if (!run.kind.startsWith("release-") || run.shards.length !== 1 || siteId === undefined || execution === undefined || run.slots?.[siteId] === undefined) return undefined;
+  const path = captureManifestPath(captureOutDir(slotOf(run, siteId), siteId, runId, shortExecutionName(execution), run.env));
   // 読めないときを例外にしないのは、GCS の一時的な失敗で後始末全体が止まり、run とロックが残り続けないため（拒否ではなく失敗にする）
   const read = await deps.capture.read(path, MANIFEST_MAX_BYTES).catch((e: unknown) => {
     deps.warn("manifest_unreadable", { path, error: messageOf(e) });
@@ -445,8 +462,7 @@ export async function cleanupRun(deps: Deps, input: CleanupInput): Promise<Clean
 async function cancelOrphanCaptures(deps: Deps, runId: string, run: RunDoc): Promise<void> {
   try {
     const others = await otherActiveJobExecutions(deps.db, runId);
-    for (const siteId of run.siteIds) {
-      const job = captureJobName(siteId);
+    for (const { job } of captureJobsOf(run, run.siteIds)) {
       for (const e of await listExecutions(deps, job)) {
         const name = shortExecutionName(e.name);
         if (executionDone(e) || others.has(name)) continue;
@@ -524,11 +540,14 @@ export type PrepareRequest = Readonly<{
 
 export type Targets = Readonly<{ kind: "ok"; sites: readonly SiteConfig[] } | { kind: "rejected"; reason: "unknown_target" | "no_version_url" }>;
 
+/** 毎日の見守りの対象（見守り中で、その環境を持つサイト） */
+export const watchedSites = (sites: readonly SiteConfig[], env: Env): readonly SiteConfig[] => sites.filter((s) => s.state === "active" && s.environments[env] !== undefined);
+
 export function resolveTargets(req: Pick<PrepareRequest, "kind" | "siteId" | "env">, sites: readonly SiteConfig[]): Targets {
   if (req.siteId === undefined) {
     if (req.kind !== "daily") return { kind: "rejected", reason: "unknown_target" };
-    const withEnv = sites.filter((s) => s.environments[req.env] !== undefined);
-    return withEnv.length === 0 ? { kind: "rejected", reason: "unknown_target" } : { kind: "ok", sites: withEnv };
+    const watched = watchedSites(sites, req.env);
+    return watched.length === 0 ? { kind: "rejected", reason: "unknown_target" } : { kind: "ok", sites: watched };
   }
   const site = sites.find((s) => s.id === req.siteId);
   const env = site?.environments[req.env];
@@ -664,7 +683,7 @@ type Decided = Readonly<{ outcome: PrepareOutcome["outcome"]; rejectReason?: Rej
 export async function prepareRun(
   deps: Deps,
   req: PrepareRequest,
-  bundle: Pick<SitesBundle, "sites">,
+  bundle: Readonly<{ sites: readonly SiteConfig[] }>,
   imageDigest: string,
 ): Promise<PrepareResult> {
   // Workflows の入力検証が必須にしている値なので、ここに来るのは呼び出しの誤り（拒否にすると、誤った起動が拒否の投稿に見える）
@@ -789,6 +808,7 @@ function createRun(
     kind: req.kind,
     env: req.env,
     siteIds: sites.map((s) => s.id),
+    slots: Object.fromEntries(sites.map((s) => [s.id, s.slot])),
     shards: sites.map((s) => shardId(s.id, req.env)),
     workflowExecution: req.execId,
     idempotencyKey: idempotencyKeyOf(req.runId, req.siteId),
@@ -885,9 +905,10 @@ async function writeCaptureInput(deps: Deps, runId: string, execId: string, site
   };
   // 読む側（撮影ジョブ）と同じスキーマで書く前に確かめ、形の違う config.json を撮影ジョブで初めて拒否させない
   const bytes = captureInputBytes(captureInputSchema.parse(input));
-  const created = await deps.capture.createOnce(captureConfigPath(siteId, runId), bytes, "application/json");
+  const path = captureConfigPath(slotOf(run, siteId), runId);
+  const created = await deps.capture.createOnce(path, bytes, "application/json");
   if (created.kind === "exists" && !created.bytes.equals(bytes)) {
-    throw new Error(`${captureConfigPath(siteId, runId)} が既にあり、run から作った中身と違います`);
+    throw new Error(`${path} が既にあり、run から作った中身と違います`);
   }
   await deps.db.runTransaction(async (tx) => {
     const current = parseDoc(runDocSchema, await tx.get(runRef(deps.db, runId)));
@@ -1213,7 +1234,7 @@ async function resendOne(
   return { runId, result, error: sent };
 }
 
-const prodSiteIds = (sites: readonly SiteConfig[]): readonly string[] => sites.filter((s) => s.environments.prod !== undefined).map((s) => s.id);
+const prodSiteIds = (sites: readonly SiteConfig[]): readonly string[] => watchedSites(sites, "prod").map((s) => s.id);
 const isCompleted = (r: Pick<RunDoc, "state">): boolean => r.state === "finalized" || r.state === "notified";
 
 const dailyRunSummarySchema = z.object({ siteIds: z.array(z.string()), state: runStateSchema, startedAt: timestampSchema });

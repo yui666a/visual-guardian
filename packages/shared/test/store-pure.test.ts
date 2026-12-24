@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Timestamp } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
-import { parseSite } from "../src/config.ts";
-import { checkWorkflowLiveness, executionArgs, executionDone, runDocSchema, shortExecutionName, workflowLiveness, type JobExecution, type RunDoc, type WorkflowsApi } from "../src/store.ts";
+import { parseSite, type SiteState } from "../src/config.ts";
+import { checkWorkflowLiveness, executionArgs, executionDone, resolveTargets, runDocSchema, shortExecutionName, workflowLiveness, type JobExecution, type RunDoc, type WorkflowsApi } from "../src/store.ts";
 
 const DAY = 24 * 60 * 60 * 1000;
 const startedAt = new Date("2026-01-01T00:00:00Z");
@@ -76,8 +76,23 @@ test("実行の引数は、最初のコンテナの args から読み、無け�
   assert.equal(executionArgs(execution({})), undefined);
 });
 
+const siteIn = (id: string, slot: string, state: SiteState) =>
+  Result.unwrap(parseSite({ id, slot, state, name: id, kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: `https://${id}.example.com` } } }));
+const STATES = [siteIn("fresh", "s01", "onboarding"), siteIn("corp", "s02", "active"), siteIn("rest", "s03", "paused")];
+
+test("毎日の見守りは active のサイトだけを撮り、1 つも無ければ拒否する", () => {
+  const daily = { kind: "daily", env: "prod" } as const;
+  const got = resolveTargets(daily, STATES);
+  assert.deepEqual(got.kind === "ok" ? got.sites.map((s) => s.id) : got, ["corp"]);
+  assert.deepEqual(resolveTargets(daily, STATES.filter((s) => s.state !== "active")), { kind: "rejected", reason: "unknown_target" });
+});
+
+test("サイトを指した run は、onboarding でも paused でも撮る", () => {
+  for (const siteId of ["fresh", "rest"]) for (const kind of ["daily", "update-before"] as const) assert.equal(resolveTargets({ kind, env: "prod", siteId }, STATES).kind, "ok", `${siteId} ${kind}`);
+});
+
 test("run の文書は、Timestamp と、保存したサイト設定をそのまま読み戻せ、知らない欄があっても読める", () => {
-  const site = parseSite({ id: "s1", name: "サンプル", kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: "https://www.example.co.jp" } } });
+  const site = parseSite({ id: "s1", slot: "s01", name: "サンプル", kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: "https://www.example.co.jp" } } });
   assert.ok(Result.isSuccess(site));
   const doc = {
     kind: "daily", env: "prod", siteIds: ["s1"], shards: ["s1_prod"], workflowExecution: "e1", imageDigest: "sha256:0", configHashes: { s1: "h" },
@@ -88,6 +103,7 @@ test("run の文書は、Timestamp と、保存したサイト設定をそのま
   assert.deepEqual(parsed.configSnapshot, { s1: site.value });
   assert.equal(parsed.startedAt.toMillis(), startedAt.getTime());
   assert.throws(() => runDocSchema.parse({ ...doc, state: "unknown" }));
+  assert.throws(() => runDocSchema.parse({ ...doc, slots: { s1: "../s02" } }), "枠はジョブ名とパスの組み立てに使う");
 });
 
 test("「後」の run の文書は、比較元の「前」の beforeRunId を読める", () => {

@@ -5,7 +5,7 @@ import { parseSite, type SiteInput } from "@vg/shared/config";
 import { noProdText, pocSite } from "../../src/poc/site.ts";
 
 const site = Result.unwrap(parseSite({
-  id: "biz", name: "業務システム", kind: "app", dataClass: "confidential",
+  id: "biz", slot: "s01", name: "業務システム", kind: "app", dataClass: "confidential",
   environments: { stg: { baseUrl: "https://stg.example.co.jp", versionUrl: "/version.txt" }, prod: { baseUrl: "https://www.example.co.jp" } },
   pages: { include: ["/"] },
 } as const satisfies SiteInput));

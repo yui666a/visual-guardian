@@ -1,8 +1,11 @@
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { Result } from "@praha/byethrow";
-import { buildBundle, bundleErrorText, checkConfig, checkPassed, loadSiteById, MATTERMOST_USERS_PATH, siteErrorText, SITES_DIR, type ConfigCheck } from "@vg/shared/config";
+import { z } from "zod";
+import { checkConfig, checkPassed, checkUsers, envSchema, EXAMPLE_SITE_FILE, loadSiteById, MATTERMOST_USERS_PATH, secretName, siteErrorText, SITES_DIR, slotSchema, type ConfigCheck, type UsersCheck } from "@vg/shared/config";
+import { CONFIG_MAX_BYTES } from "@vg/shared/models";
+import { assignSlots, buildGeneration, generationErrorText, retiredSchema } from "@vg/shared/site-generation";
 import { buildMessage, exitCode, notify, notifyEnvErrorText, parseNotifyEnv } from "./notify.ts";
 import { RunId, runIdErrorText } from "./run-id.ts";
 import { runSite } from "./run.ts";
@@ -14,17 +17,29 @@ const USAGE = `使い方:
   pnpm vg adopt --site <id> [--run <runId>] その実行の新しいページと変化ありを基準画像にする（--run を省くと最新の run）
   pnpm vg config check [--sites <dir>] [--users <path>]
                                             サイト設定と Mattermost の対応表を検証する
-  pnpm vg config build --out <path> [--sites <dir>] [--users <path>]
-                                            検証して、本番の設定（sites.json）を書く
+  pnpm vg config rebuild --active <path> --slots <s01,s02,…> --out <path> [--users <path>]
+                                            今の世代のサイトと手元の対応表から、設定の新しい世代を書く（scripts/deploy.sh が使う）
+  pnpm vg config migrate --slots <s01,s02,…> --out <path> [--sites <dir>] [--users <path>]
+                                            サイト設定（YAML）に枠を割り当てて、最初の世代を書く（枠への移行と、新しい環境で使う）
   pnpm vg rediff --project <projectId> --run <runId> [--site <siteId>] [閾値のオプション]
                                             保存済みの画像を別の閾値で比べ直す（pnpm vg rediff で詳しい使い方）`;
 
 // rediff の引数は rediff.ts が自分の表で読む。ここの表に混ぜると、run・adopt に渡した閾値のオプションを黙って受け付けるため
 const rediffArgs = process.argv[2] === "rediff" ? process.argv.slice(3) : undefined;
-const { positionals, values } = parseArgs({ args: rediffArgs === undefined ? process.argv.slice(2) : [], allowPositionals: true, options: { site: { type: "string" }, run: { type: "string" }, sites: { type: "string" }, users: { type: "string" }, out: { type: "string" } } });
+const { positionals, values } = parseArgs({ args: rediffArgs === undefined ? process.argv.slice(2) : [], allowPositionals: true, options: { site: { type: "string" }, run: { type: "string" }, sites: { type: "string" }, users: { type: "string" }, out: { type: "string" }, active: { type: "string" }, slots: { type: "string" } } });
 const [command, subcommand] = positionals;
 // run と adopt で config のオプションを黙って無視しないのは、--sites で別の置き場所を読んだつもりでも config/sites を撮るため
-const configOptionGiven = values.sites !== undefined || values.users !== undefined || values.out !== undefined;
+const configOptionGiven = [values.sites, values.users, values.out, values.active, values.slots].some((v) => v !== undefined);
+
+const NO_USERS = "対応表のファイルがありません。空でよければ users: {} のファイルを置いてください";
+// sites を読まないのは、作り直すものなので、サイトの欄を消す・改名する版で、古い sites のためにデプロイが止まらないようにするため
+const rebuildInputSchema = z.object({ sources: z.array(z.unknown()).optional(), retired: z.array(retiredSchema).default([]) });
+const idSchema = z.looseObject({ id: z.string() });
+const slottedSchema = z.looseObject({ id: z.string(), slot: z.string() });
+const secretsSchema = z.looseObject({
+  environments: z.partialRecord(envSchema, z.looseObject({ basicAuthSecret: z.string().optional() })),
+  roles: z.array(z.looseObject({ secret: z.string() })).default([]),
+});
 
 // run のフォルダを作る前に止まったときは、途中で止まった run が無いので、やり直しの案内を出さない
 let runStarted = false;
@@ -78,15 +93,80 @@ async function main(): Promise<void> {
   } else if (command === "config" && positionals.length === 2 && subcommand === "check") {
     const check = await checkConfigAndPrint("対応表は空として扱います");
     process.exitCode = checkPassed(check) ? 0 : 1;
-  } else if (command === "config" && positionals.length === 2 && subcommand === "build" && values.out) {
-    const bundle = buildBundle(await checkConfigAndPrint("本番の設定は作りません"));
-    if (Result.isFailure(bundle)) return stop(bundleErrorText(bundle.error));
-    await writeFile(values.out, JSON.stringify(bundle.value, null, 2) + "\n");
-    console.log(`${values.out} に ${bundle.value.sites.length} サイトを書きました`);
+  } else if (command === "config" && positionals.length === 2 && subcommand === "rebuild" && values.active && values.slots && values.out) {
+    await rebuild(values.active, values.slots.split(","), values.out);
+  } else if (command === "config" && positionals.length === 2 && subcommand === "migrate" && values.slots && values.out) {
+    await migrate(values.slots.split(","), values.out);
   } else {
     console.error(USAGE);
     process.exitCode = 2;
   }
+}
+
+async function writeGeneration(out: string, input: Parameters<typeof buildGeneration>[0]): Promise<boolean> {
+  const built = buildGeneration(input);
+  if (Result.isFailure(built)) {
+    stop(generationErrorText(built.error));
+    return false;
+  }
+  const body = JSON.stringify(built.value, null, 2) + "\n";
+  // 読む側の上限を超える世代に切り替えると、撮影も画面も設定を読めなくなる
+  if (Buffer.byteLength(body) > CONFIG_MAX_BYTES) {
+    stop(`設定が大きすぎます（${Buffer.byteLength(body)} バイト）`);
+    return false;
+  }
+  await writeFile(out, body);
+  console.log(`${out} に ${built.value.sites.length} サイトを書きました`);
+  return true;
+}
+
+async function rebuild(activePath: string, slots: readonly string[], out: string): Promise<void> {
+  const { sources, retired } = rebuildInputSchema.parse(JSON.parse(await readFile(activePath, "utf8")));
+  if (sources === undefined) return stop("今の世代に sources がありません（枠への移行の前の形です）。docs/runbook.md の「枠に移す」の手順で移してください");
+  const users: UsersCheck = await checkUsers(values.users ?? MATTERMOST_USERS_PATH);
+  if (users.kind === "missing") return stop(NO_USERS);
+  if (users.kind === "ng") return stop(`対応表に誤りがあります\n${users.text}`);
+  await writeGeneration(out, { sources, mattermostUsers: users.users, retired, slots });
+}
+
+async function migrate(slots: readonly string[], out: string): Promise<void> {
+  const check = await checkConfigAndPrint("世代は作りません");
+  if (!checkPassed(check) || check.sites.kind !== "listed") return stop("検証が通らない設定があります");
+  // 対応表が無い・サイトが 0 件の世代を作らないのは、それを持たない端末からのデプロイで、対応表や全サイトの撮影が黙って消えるため
+  if (check.users.kind !== "ok") return stop(NO_USERS);
+  const before = check.sites.files.flatMap((f) => (f.kind === "ok" && basename(f.file) !== EXAMPLE_SITE_FILE ? [f.source] : []));
+  if (before.length === 0) return stop(`${EXAMPLE_SITE_FILE} のほかにサイト設定がありません`);
+  // 古いシークレット vg-<サイト id>- が、同じ名前の枠の撮影ジョブから読めてしまう
+  const confusing = before.map((s) => idSchema.parse(s).id).find((id) => slotSchema.safeParse(id).success);
+  if (confusing !== undefined) return stop(`サイト id ${confusing} は枠の名前と同じ形なので、枠に移せません。別の id にしてください`);
+  const sources = assignSlots(before);
+  const moves: string[] = [];
+  for (const source of sources) {
+    const { id, slot } = slottedSchema.parse(source);
+    moves.push(`枠   ${id} → ${slot}`);
+    const old = secretNames(before.find((s) => idSchema.parse(s).id === id));
+    // 同じ欄の順に並ぶので、位置で対応させる
+    const moved = new Map<string, string>();
+    for (const [i, name] of secretNames(source).entries()) {
+      const from = old[i];
+      if (from === undefined || from === name) continue;
+      const other = moved.get(name);
+      if (other !== undefined && other !== from) return stop(`${id} の別々のシークレット ${other} と ${from} が、同じ ${name} になります。ロールの側の用途の名前を変えてください`);
+      moved.set(name, from);
+      moves.push(name.endsWith("-prod-basic") ? `値だけ ${from} → ${name}（入れ物は Terraform が作る。apply の後に値を入れる）` : `作る ${from} → ${name}`);
+    }
+  }
+  if (await writeGeneration(out, { sources, mattermostUsers: check.users.users, retired: [], slots })) for (const line of moves) console.log(line);
+}
+
+/** サイトが使うシークレットの名前。環境ごとに、Basic 認証、ロールの順 */
+function secretNames(source: unknown): readonly string[] {
+  const { environments, roles } = secretsSchema.parse(source);
+  return envSchema.options.flatMap((env) => {
+    const e = environments[env];
+    if (e === undefined) return [];
+    return [...(e.basicAuthSecret === undefined ? [] : [e.basicAuthSecret]), ...roles.map((r) => secretName(r.secret, env))];
+  });
 }
 
 async function checkConfigAndPrint(whenUsersMissing: string): Promise<ConfigCheck> {

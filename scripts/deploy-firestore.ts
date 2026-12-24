@@ -237,7 +237,7 @@ export const check = async (deps: Deps): Promise<number> => {
   }
 
   if (lines.length === 0) return EXIT.ok;
-  deps.out("実行中の run か、組にできる「前」があります（docs/runbook.md）。");
+  deps.out("デプロイの前に確かめる run があります（docs/runbook.md）。");
   for (const line of lines) deps.out(line);
   return EXIT.found;
 };

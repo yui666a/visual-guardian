@@ -95,11 +95,11 @@ test("pageKey は、正規化できない URL で例外を投げる", () => {
 
 const page = { siteId: "corphp", env: "prod", role: "anon", viewport: "desktop", pageKey: "0123456789abcdef" } as const satisfies PageRef;
 
-// infra の managed folder（{siteId}/in/・{siteId}/out/）と、vg-cap-<siteId> への付与が、この形を前提にしている
-test("capture バケットは、入力を {siteId}/in/ に、撮影ジョブの出力を {siteId}/out/ の実行名とシャードの下に置く", () => {
-  assert.equal(captureConfigPath("corphp", "daily-20261207-1"), "corphp/in/runs/daily-20261207-1/config.json");
-  const out = captureOutDir("corphp", "daily-20261207-1", "vg-cap-corphp-abc12", "prod");
-  assert.equal(out, "corphp/out/runs/daily-20261207-1/vg-cap-corphp-abc12/corphp_prod/");
+// infra の managed folder（{枠}/in/・{枠}/out/）と、vg-cap-<枠> への付与が、この形を前提にしている
+test("capture のパスは枠で始まり、出力は実行名と、サイト id で決まるシャードの下に置く", () => {
+  assert.equal(captureConfigPath("s03", "daily-20261207-1"), "s03/in/runs/daily-20261207-1/config.json");
+  const out = captureOutDir("s03", "corphp", "daily-20261207-1", "vg-cap-s03-abc12", "prod");
+  assert.equal(out, "s03/out/runs/daily-20261207-1/vg-cap-s03-abc12/corphp_prod/");
 });
 
 // infra の lifecycle が、先頭の public/（90 日）と confidential/（30 日）で保存期間を分けている

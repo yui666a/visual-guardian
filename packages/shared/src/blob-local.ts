@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, open, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import type { BlobPurpose, BlobStore, BlobStores, CopyOnce } from "./blob.ts";
 import { isMissingFile } from "./missing-file.ts";
@@ -40,7 +40,7 @@ export function localBlobStore(root: string): BlobStore {
       if (size === undefined) return { kind: "not_found" };
       if (size > maxBytes) return { kind: "too_large" };
       const bytes = await readFile(full);
-      return version !== undefined && version !== versionOf(bytes) ? { kind: "not_found" } : { kind: "found", bytes };
+      return version !== undefined && version !== versionOf(bytes) ? { kind: "not_found" } : { kind: "found", bytes, version: versionOf(bytes) };
     },
     createOnce: async (path, bytes) => {
       try {
@@ -53,6 +53,16 @@ export function localBlobStore(root: string): BlobStore {
       }
     },
     write: (path, bytes) => put(path, bytes, "w"),
+    // ponytail: 版を比べてから置き換えるまでの間の書き換えは見逃す。開発用で、同時に設定を変える人がいないため。要るなら、ファイルのロックを取る
+    replaceIf: async (path, bytes, _contentType, ifVersion) => {
+      const full = pathIn(root, path);
+      const now = await readFile(full).catch(undefinedIfMissing);
+      if (now === undefined || versionOf(now) !== ifVersion) return "conflict";
+      const next = `${full}.${process.pid}.tmp`;
+      await writeFile(next, bytes);
+      await rename(next, full);
+      return "replaced";
+    },
     exists: async (path) => (await fileSize(pathIn(root, path))) !== undefined,
     open: async (path) => {
       const full = pathIn(root, path);

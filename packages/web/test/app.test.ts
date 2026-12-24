@@ -1358,7 +1358,7 @@ describe("リリース前チェックの画面と起動", () => {
   const KEY = "ui-0123abcd-0000-4000-8000-0123456789ab";
   const P = "a".repeat(40);
   const bizStg = Result.unwrap(parseSite({
-    id: "biz", name: "業務システム", kind: "app", dataClass: "confidential",
+    id: "biz", slot: "s02", name: "業務システム", kind: "app", dataClass: "confidential",
     environments: { stg: { baseUrl: "https://stg.biz.example.com", versionUrl: "/version.txt" } }, pages: { include: ["/dashboard"] },
   }));
   const withStg = [site, bizStg];

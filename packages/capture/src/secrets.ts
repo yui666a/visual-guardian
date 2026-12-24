@@ -16,11 +16,14 @@ const unreadableFrom = (name: string, e: unknown): Result.Result<never, SecretFa
   return Result.fail({ kind: "unreadable", name, ...(code === undefined ? {} : { code }) });
 };
 
-/** origins は、値を送ってよい origin の全て。annotation vg-origin がその全てに一致したときだけ値を返す */
+/** origins は、値を送ってよい origin の全て。annotation vg-origin と、値と一緒に置いた origin が、その全てに一致したときだけ値を返す */
 export type SecretSource = Readonly<{ read(name: string, origins: readonly string[]): Result.ResultAsync<Credentials, SecretFailure> }>;
 
 export const VG_ORIGIN = "vg-origin";
-const credentialsSchema = z.strictObject({ username: z.string().min(1), password: z.string().min(1) });
+const credentialsSchema = z.strictObject({ username: z.string().min(1), password: z.string().min(1), origin: z.string().optional() });
+// annotation だけで済ませないのは、送り先を値と一緒に固定し、送り先だけを差し替えられないようにするため。
+// ロールと STG で必須にしないのは、画面が書かず、デプロイ担当だけが値と annotation を一緒に作るため
+const ORIGIN_REQUIRED = /^vg-s[0-9]{2}-prod-basic$/;
 // パスに組み立てるので、/ や .. で別のシークレットやファイルを指させない（設定のスキーマの規約 vg-<サイト>-<環境>-<用途> の文字）
 const NAME = /^[a-z0-9-]{1,255}$/;
 
@@ -30,7 +33,7 @@ function boundTo(vgOrigin: string | undefined, origins: readonly string[]): bool
   return origins.every((o) => URL.parse(o)?.origin === bound.origin);
 }
 
-function parseValue(name: string, bytes: Uint8Array): Result.Result<Credentials, SecretFailure> {
+function parseValue(name: string, bytes: Uint8Array, origins: readonly string[]): Result.Result<Credentials, SecretFailure> {
   const invalid = Result.fail({ kind: "invalid_value", name } as const);
   let value: unknown;
   try {
@@ -39,7 +42,10 @@ function parseValue(name: string, bytes: Uint8Array): Result.Result<Credentials,
     return invalid;
   }
   const parsed = credentialsSchema.safeParse(value);
-  return parsed.success ? Result.succeed(parsed.data) : invalid;
+  if (!parsed.success) return invalid;
+  const { origin, ...credentials } = parsed.data;
+  if (origin === undefined) return ORIGIN_REQUIRED.test(name) ? invalid : Result.succeed(credentials);
+  return boundTo(origin, origins) ? Result.succeed(credentials) : Result.fail({ kind: "origin_mismatch", name });
 }
 
 /** Secret Manager のクライアント（SecretManagerServiceClient）のうち、使う 2 つの呼び出し */
@@ -70,13 +76,13 @@ export function secretManagerSource(api: SecretManagerApi, project: string): Sec
         return unreadableFrom(name, e);
       }
       if (data === null || data === undefined) return Result.fail({ kind: "invalid_value", name });
-      return parseValue(name, typeof data === "string" ? Buffer.from(data, "utf8") : data);
+      return parseValue(name, typeof data === "string" ? Buffer.from(data, "utf8") : data, origins);
     },
   };
 }
 
 /**
- * 手元用（VG_PLATFORM=local のとき、dir は <VG_LOCAL_DIR>/secrets）。dir/<name>.json に {"vg-origin": "...", "value": {"username", "password"}} を置く。
+ * 手元用（VG_PLATFORM=local のとき、dir は <VG_LOCAL_DIR>/secrets）。dir/<name>.json に {"vg-origin": "...", "value": {"username", "password", "origin"}} を置く（origin は vg-<枠>-prod-basic だけ必須）。
  * annotation と値が同じファイルなので「一致するまで値を読まない」は成り立たないが、手元には権限の境界が無いので、確かめる順だけをそろえる
  */
 export function fileSource(dir: string): SecretSource {
@@ -94,7 +100,7 @@ export function fileSource(dir: string): SecretSource {
         return unreadable;
       }
       if (!boundTo(file[VG_ORIGIN], origins)) return Result.fail({ kind: "origin_mismatch", name });
-      return parseValue(name, Buffer.from(JSON.stringify(file.value ?? null), "utf8"));
+      return parseValue(name, Buffer.from(JSON.stringify(file.value ?? null), "utf8"), origins);
     },
   };
 }

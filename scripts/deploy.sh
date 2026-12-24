@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # 本システムのデプロイ（docs/implementation-plan.md 10.2、docs/runbook.md）。デプロイ担当が手元で実行する。
-#   scripts/deploy.sh                 イメージのビルド、設定の新しい世代、terraform apply、設定の切り替え
-#   scripts/deploy.sh --config-only   設定の新しい世代と切り替えだけ
-#   scripts/deploy.sh --infra-only    今のイメージのまま terraform apply だけ（設定を検証してサイトの差を出し、実行中の run が終わるまで最大 60 分待つ）
+#   scripts/deploy.sh                 イメージのビルド、設定の作り直し、terraform apply、設定の切り替え
+#   scripts/deploy.sh --config-only   設定の作り直しと切り替えだけ（config/mattermost-users.yaml の反映）
+#   scripts/deploy.sh --config-only --migrate
+#                                     config/sites の YAML から最初の世代を作って切り替える（枠への移行と、新しい環境で 1 回だけ）
+#   scripts/deploy.sh --infra-only    今のイメージのまま terraform apply だけ（実行中の run が終わるまで最大 60 分待つ）
 #   scripts/deploy.sh --unlock        外れ損ねたデプロイのロックを、持ち主と取得時刻を確かめてから外す
 #   --force                           実行中の run や組にできる「前」があっても、一覧を出して続ける（通常と --config-only だけ）
 set -euo pipefail
@@ -12,12 +14,13 @@ die() {
   exit 1
 }
 usage() {
-  echo "使い方: scripts/deploy.sh [--config-only | --infra-only | --unlock] [--force]" >&2
+  echo "使い方: scripts/deploy.sh [--config-only [--migrate] | --infra-only | --unlock] [--force]" >&2
   exit 64
 }
 
 mode=full
 force=0
+migrate=0
 for arg in "$@"; do
   case $arg in
     --config-only | --infra-only | --unlock)
@@ -25,10 +28,12 @@ for arg in "$@"; do
       mode=${arg#--}
       ;;
     --force) force=1 ;;
+    --migrate) migrate=1 ;;
     *) usage ;;
   esac
 done
 if ((force)) && [[ $mode == infra-only || $mode == unlock ]]; then usage; fi
+if ((migrate)) && [[ $mode != config-only ]]; then usage; fi
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -140,6 +145,8 @@ untracked=$(git ls-files -z --others -- config/ | tr '\0' '\n' | { LC_ALL=C grep
 flagged=$(git ls-files -v | { LC_ALL=C grep -E '^([a-z]|S) ' || [[ $? == 1 ]]; })
 [[ -z $flagged ]] || die "skip-worktree か assume-unchanged の付いたファイルがあります: ${flagged//$'\n'/ }
 git update-index --no-skip-worktree --no-assume-unchanged で外し、変更は PR でレビューしてから実行してください"
+# 複製でない clone からの実行を、ビルドや apply の前に止めるため。設定を作り直さないモードでも見る
+[[ -f config/mattermost-users.yaml ]] || die "config/mattermost-users.yaml がありません。運用する組織の複製の clone から実行してください（docs/runbook.md の「運用する組織の複製」）。空でよければ users: {} のファイルを追跡します"
 tmp=$(mktemp -d)
 token=
 docker_logged_in=0
@@ -164,11 +171,7 @@ trap 'exec </dev/null >/dev/null 2>&1; exit 129' HUP
 # ロックを取る前に確かめるのは、ビルドの後に push で止まらないため
 [[ $mode != full ]] || "$root/scripts/push-image.sh" --check
 
-# ロックを取る前に作るのは、ビルドや 60 分の待ちの後に設定の誤りで止まらないため。check ではなく build にするのは、
-# check が通す対応表の欠けやサイトが 0 件の状態も、build なら弾くため
-pnpm vg config build --out "$tmp/sites.json"
-
-# --- 2. デプロイのロックと、実行中の run・組にできる「前」の確認 ---
+# --- 2. デプロイのロック、設定の作り直し、実行中の run・組にできる「前」の確認 ---
 token=$(uuidgen | tr '[:upper:]' '[:lower:]')
 set +e
 fs acquire "$token" "$holder"
@@ -190,6 +193,71 @@ still_mine() {
     *) die "デプロイのロックを確かめられませんでした。止めました" ;;
   esac
 }
+
+# gcloud storage のエラーの文が、対象が無いことを表しているか
+not_found() { grep -qiE 'not ?found|404|matched no objects' "$1"; }
+
+# 今の世代の名前を active_name に、generation を active_generation に読み、その世代を $1 に書く（無ければ空）
+read_active() {
+  local err=$tmp/active.err
+  if ! active_generation=$(gcloud storage objects describe "$config_bucket/sites/active" --format='value(generation)' 2>"$err"); then
+    not_found "$err" || {
+      cat "$err" >&2
+      die "sites/active を読めません"
+    }
+    active_generation=0
+    active_name=
+    : >"$1"
+    return
+  fi
+  [[ $active_generation =~ ^[0-9]+$ ]] || die "sites/active の generation を読めません: $active_generation"
+  active_name=$(gcloud storage cat "$config_bucket/sites/active") || die "sites/active を読めません"
+  gcloud storage cat "$config_bucket/sites/$active_name.json" >"$1" ||
+    die "今の設定の世代 $active_name を読めません。上の gcloud のエラーが、無いことを表していれば docs/runbook.md の「消えた設定を戻す」で戻し、通信や認証の失敗なら流し直してください"
+}
+
+json_or_empty() { if [[ -s $1 ]]; then jq -S . "$1"; else echo '{}'; fi; }
+
+# ロックを取ってから読むのは、その間は画面が設定の変更を断り、作り直しの元が変わらないため。
+# 切り替えもこの generation を条件にする。直前に読み直すと、ここから切り替えまでに入った変更を黙って消す
+read_active "$tmp/current.json"
+if [[ $active_generation == 0 ]]; then
+  config_state=none
+else
+  config_state=$(jq -r 'if has("sources") then "ready" else "before-slots" end' "$tmp/current.json") || die "今の設定の世代 $active_name を読めません"
+fi
+if ((migrate)); then
+  # 移行の後に YAML から作り直すと、画面からの変更が消える
+  [[ $config_state != ready ]] || die "枠への移行は済んでいます。サイトの設定は YAML から作り直せません"
+elif [[ $config_state == before-slots && $mode == infra-only ]]; then
+  # 今のイメージは枠を run に書かないので、枠の Terraform だけが当たると、全ての撮影が失敗する
+  die "枠への移行の前なので、--infra-only は使えません。docs/runbook.md の「枠に移す」の順に、通常のデプロイから行ってください"
+elif [[ $config_state != ready && $mode == config-only ]]; then
+  [[ $config_state == before-slots ]] ||
+    die "まだ枠の世代がありません（sites/active がありません）。移行を終えた環境なら、docs/runbook.md の「消えた設定を戻す」で戻してください。初めてなら docs/runbook.md の「枠に移す」の順に行い、--config-only --migrate を付けて実行してください"
+  die "今の設定は、枠への移行の前の世代です。移行の途中なら、docs/runbook.md の「枠に移す」の順に、--config-only --migrate を付けて実行してください。版は戻さず、設定だけを移行の前の世代に戻したのなら、sources のある世代に切り替え直してください（docs/runbook.md の「消えた設定を戻す」）"
+fi
+
+# ビルドや 60 分の待ちの前に作るのは、設定の誤りで止まるのを後にしないため
+built=0
+if [[ $mode != infra-only ]] && { ((migrate)) || [[ $config_state == ready ]]; }; then
+  gcloud run jobs list --region "$region" --format='value(metadata.name)' >"$tmp/jobs"
+  slots=$(sed -nE 's/^vg-cap-(s[0-9]{2})$/\1/p' "$tmp/jobs" | sort | paste -sd, -)
+  if ((migrate)); then
+    # 古いイメージは枠のある世代を読めない
+    [[ -n $slots ]] || die "枠の撮影ジョブがまだありません。先に通常のデプロイ（scripts/deploy.sh）を最後まで終えてください"
+    # 枠の撮影ジョブだけを見ないのは、apply が途中で止まると、撮影ジョブだけができて vg-ops が古いイメージのまま残りうるため
+    gcloud run jobs describe vg-ops --region "$region" --format=json >"$tmp/ops.json" || die "vg-ops を読めません。通常のデプロイ（scripts/deploy.sh）が途中で止まっていれば、最後まで終えてから流し直してください"
+    jq -e '[.. | .name? // empty] | index("VG_CAPTURE_SLOTS") != null' "$tmp/ops.json" >/dev/null ||
+      die "vg-ops がまだ枠の版ではありません。先に通常のデプロイ（scripts/deploy.sh）を最後まで終えてください"
+    pnpm vg config migrate --slots "$slots" --out "$tmp/sites.json"
+  else
+    [[ -n $slots ]] || die "枠の撮影ジョブが 1 つもありません。scripts/deploy.sh --infra-only で作ってから流し直してください"
+    pnpm vg config rebuild --active "$tmp/current.json" --slots "$slots" --out "$tmp/sites.json" ||
+      die "設定を作り直せませんでした。上に「枠 … はありません」と出ていれば、scripts/deploy.sh --infra-only で枠の撮影ジョブを作ってから流し直してください"
+  fi
+  built=1
+fi
 
 if [[ $mode == infra-only ]]; then
   set +e
@@ -216,26 +284,6 @@ else
   esac
 fi
 
-# 今の世代の名前を active_name に、generation を active_generation に読む。$1 があれば、その世代の sites.json を書く（無ければ空）
-read_active() {
-  local err=$tmp/active.err
-  if ! active_generation=$(gcloud storage objects describe "$config_bucket/sites/active" --format='value(generation)' 2>"$err"); then
-    grep -qiE 'not ?found|404|matched no objects' "$err" || {
-      cat "$err" >&2
-      die "sites/active を読めません"
-    }
-    active_generation=0
-    active_name=
-    [[ -z ${1:-} ]] || : >"$1"
-    return
-  fi
-  [[ $active_generation =~ ^[0-9]+$ ]] || die "sites/active の generation を読めません: $active_generation"
-  active_name=$(gcloud storage cat "$config_bucket/sites/active")
-  [[ -z ${1:-} ]] || gcloud storage cat "$config_bucket/sites/$active_name.json" >"$1"
-}
-
-json_or_empty() { if [[ -s $1 ]]; then jq -S . "$1"; else echo '{}'; fi; }
-
 # --- 3. イメージ ---
 if [[ $mode == full ]]; then
   docker_logged_in=1
@@ -253,29 +301,49 @@ if [[ $mode == full ]]; then
 fi
 
 # --- 4. 設定の新しい世代（まだ使わない） ---
-if [[ $mode != infra-only ]]; then
-  read_active "$tmp/current.json"
-  diff -u --label "今の設定（sites/active）" --label "手元の設定" <(json_or_empty "$tmp/current.json") <(jq -S . "$tmp/sites.json") || true
-  confirm "上の差で設定を置きます。知らない削除や変更があれば止めてください。" || die "設定を置かずに止めました"
-  gcloud storage cp --if-generation-match=0 "$tmp/sites.json" "$config_bucket/sites/$token.json"
+publish=0
+if ((built)); then
+  if [[ $(json_or_empty "$tmp/current.json") == "$(json_or_empty "$tmp/sites.json")" ]]; then
+    # 同じ中身の世代を増やさないのは、残す 20 個を使い切り、間違えた変更を戻す元が消えるため
+    echo "設定は今の世代と同じなので、切り替えません。" >&2
+  else
+    diff -u --label "今の設定（sites/active）" --label "新しい設定" <(json_or_empty "$tmp/current.json") <(json_or_empty "$tmp/sites.json") || true
+    # 止めないのは、最初の移行が世代を置いた後に失敗した環境でも、流し直せるようにするため
+    left=
+    if [[ $config_state == none ]] && ! left=$(gcloud storage ls "$config_bucket/sites/*.json" 2>"$tmp/left.err"); then
+      not_found "$tmp/left.err" || {
+        cat "$tmp/left.err" >&2
+        die "設定の世代が残っているかを確かめられません"
+      }
+    fi
+    if [[ -n $left ]]; then
+      echo "注意: sites/active が無いのに、設定の世代が残っています。移行を終えた環境なら yes を入力せずに止め、docs/runbook.md の「消えた設定を戻す」に進んでください（続けると、移行の後の変更が消えます）。" >&2
+    fi
+    confirm "上の差で設定を置きます。知らない削除や変更があれば止めてください。" || die "設定を置かずに止めました"
+    gcloud storage cp --if-generation-match=0 "$tmp/sites.json" "$config_bucket/sites/$token.json"
+    publish=1
+  fi
 fi
 
 # --- 5. terraform apply ---
 if [[ $mode != config-only ]]; then
   if [[ $mode == infra-only ]]; then
-    # sites/active と比べないのは、サイトの追加の途中（撮影ジョブを作った後、設定を切り替える前）に、知らない撮影ジョブの削除を見落とすため
-    gcloud run jobs list --region "$region" --format='value(metadata.name)' >"$tmp/jobs"
-    diff -u --label "今ある撮影ジョブのサイト" --label "手元の config/sites" \
-      <(sed -n 's/^vg-cap-//p' "$tmp/jobs" | sort) <(jq -r '.sites[].id' "$tmp/sites.json" | sort) || true
     image_of() { jq -r '[.. | .image? // empty | strings] | first // empty'; }
     capture_digest=$(gcloud run jobs describe vg-ops --region "$region" --format=json | image_of)
     web_digest=$(gcloud run services describe vg-web --region "$region" --format=json | image_of)
     capture_digest=${capture_digest##*@}
     web_digest=${web_digest##*@}
   fi
-  [[ $capture_digest =~ ^sha256:[0-9a-f]{64}$ && $web_digest =~ ^sha256:[0-9a-f]{64}$ ]] || die "イメージのダイジェストを読めません（capture: $capture_digest、web: $web_digest）"
+  [[ $capture_digest =~ ^sha256:[0-9a-f]{64}$ && $web_digest =~ ^sha256:[0-9a-f]{64}$ ]] || die "イメージのダイジェストを読めません（capture: ${capture_digest}、web: ${web_digest}）"
   tf init -input=false -backend-config="bucket=$project-tfstate"
   tf plan -input=false -var "capture_digest=$capture_digest" -var "web_digest=$web_digest" -out="$tmp/tfplan"
+  # 移行の前の世代では、サイトの数だけ s01 から要る（移行のコマンドと同じ割り当て）
+  if [[ $config_state != none ]]; then
+    jq -r 'if has("sources") then .sites[].slot else range(1; (.sites | length) + 1) | if . < 10 then "s0\(.)" else "s\(.)" end end' "$tmp/current.json" | sort >"$tmp/used"
+    tf show -json "$tmp/tfplan" | jq -r '.planned_values.root_module.resources[] | select(.type == "google_cloud_run_v2_job") | .values.name' | sed -n 's/^vg-cap-//p' | sort >"$tmp/planned"
+    missing=$(comm -23 "$tmp/used" "$tmp/planned" | paste -sd' ' -)
+    [[ -z $missing ]] || die "サイトが使う枠が、この plan の後に無くなります: ${missing}。infra/terraform.tfvars の capture_slots を増やしてください"
+  fi
   confirm "上の plan を apply します。" || die "apply せずに止めました"
   still_mine
   tf apply -input=false "$tmp/tfplan"
@@ -299,24 +367,42 @@ else
 fi
 gcloud run jobs execute vg-ops --region "$region" --args=--self-check --task-timeout=600s --wait || die "$self_check_failed"
 
-still_mine
-read_active
-previous=$active_name
-printf '%s' "$token" >"$tmp/active"
-gcloud storage cp --if-generation-match="$active_generation" "$tmp/active" "$config_bucket/sites/active"
-echo "sites/active を $token に切り替えました（直前の世代: ${previous:-無し}）。" >&2
+if ((!built)); then
+  next="docs/runbook.md の「枠に移す」の順に、scripts/deploy.sh --config-only --migrate を実行してください"
+  if [[ $config_state == none ]]; then
+    echo "設定は切り替えていません（sites/active がありません）。新しい環境なら、続けて${next}。移行を終えた環境なら、--migrate は使わず、docs/runbook.md の「消えた設定を戻す」に進んでください。" >&2
+  else
+    echo "設定は切り替えていません。続けて${next}。版は戻さず、設定だけを移行の前の世代に戻したのなら、--migrate は使わず、sources のある世代に切り替え直してください（docs/runbook.md の「消えた設定を戻す」）。" >&2
+  fi
+  exit 0
+fi
 
-# --- 7. 古い世代の削除（新しい世代と直前の世代を残す） ---
+using=$active_name
+if ((publish)); then
+  still_mine
+  printf '%s' "$token" >"$tmp/active"
+  if ! gcloud storage cp --if-generation-match="$active_generation" "$tmp/active" "$config_bucket/sites/active"; then
+    # 書けた後の応答だけが失敗していれば、切り替わっている
+    now=$(gcloud storage cat "$config_bucket/sites/active" 2>"$tmp/now.err") || not_found "$tmp/now.err" || {
+      cat "$tmp/now.err" >&2
+      die "sites/active が切り替わったかを確かめられません。中身が $token なら切り替わっています"
+    }
+    [[ $now == "$token" ]] || die "sites/active を切り替えられませんでした。デプロイの途中で設定が変わっていれば、流し直すと新しい設定から作り直します"
+  fi
+  using=$token
+  echo "sites/active を $token に切り替えました（直前の世代: ${active_name:-無し}）。" >&2
+fi
+
+# --- 7. 古い世代の削除（使っている世代を含めて、新しい順に 20 個を残す） ---
 # ここから先は失敗しても 0 で終える。切り替えは済んでいて、やり直すと新しい世代をもう 1 つ作るだけになるため。残った世代は次のデプロイが消す
 # --unlock の後に別の人が取り直していれば、その人がいま置いた世代を消さないよう、削除だけを飛ばす
 if ! shown=$(fs show) || ! grep -qF "token: $token" <<<"$shown"; then
   echo "deploy.sh: 切り替えは済んでいます。ロックが自分のものと確かめられないので、古い世代の削除だけを飛ばしました" >&2
-elif ! gcloud storage ls "$config_bucket/sites/*.json" | (
+elif ! gcloud storage ls -l "$config_bucket/sites/*.json" | awk '$3 ~ /\.json$/ {print $2, $3}' | sort -r |
+  awk -v using="$config_bucket/sites/$using.json" '$2 != using && ++n > 19 {print $2}' | (
   failed=0
   while read -r object; do
-    name=${object##*/}
-    name=${name%.json}
-    [[ $name == "$token" || $name == "$previous" ]] || gcloud storage rm "$object" || failed=1
+    gcloud storage rm "$object" || failed=1
   done
   exit "$failed"
 ); then

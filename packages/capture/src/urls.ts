@@ -1,6 +1,7 @@
 import { matchesGlob } from "node:path";
 import { Result } from "@praha/byethrow";
 import { assertNever } from "@vg/shared/assert-never";
+import { AUTO_SITEMAP, SITEMAP_CANDIDATES } from "@vg/shared/config";
 import type { ShootSite } from "./browser.ts";
 import { canonicalUrl } from "@vg/shared/models";
 import { MAX_URLS as V1_MAX_URLS } from "@vg/shared/manifest";
@@ -15,7 +16,12 @@ const SITEMAP_TIMEOUT_MS = 30_000;
 export type SitemapFailure =
   | Readonly<{ kind: "http_status"; url: string; status: number; location?: string }>
   | Readonly<{ kind: "too_many_urls"; url: string; count: number }>
-  | Readonly<{ kind: "network" | "too_large" | "not_sitemap" | "empty" | "too_many_sitemaps"; url: string }>;
+  | Readonly<{ kind: "network" | "too_large" | "empty" | "too_many_sitemaps"; url: string }>
+  /**
+   * badChild は、一覧は読めたが、中の子サイトマップの URL を読めなかったこと。その値を url に入れないのは、認証情報を含みうるため。
+   * cutOff は、本文が空か、一覧の途中で切れていること
+   */
+  | Readonly<{ kind: "not_sitemap"; url: string; badChild?: true; cutOff?: true }>;
 
 export type Collected = Readonly<{ all: string[]; selected: string[]; offOriginCount: number; skippedCount: number }>;
 
@@ -263,10 +269,32 @@ export async function fetchVersion(url: string, fetcher: Fetcher, basicAuth?: Ba
 
 const pathAndQuery = (href: string) => (URL.canParse(href) ? new URL(href).pathname + new URL(href).search : href);
 
+/** parseSitemap が読めなかった本文が、一覧でないのではなく、届き損ねた一覧らしいか */
+const isCutOff = (xml: string): boolean =>
+  xml.trim() === "" || /<(?:[\w.-]+:)?(?:urlset|sitemapindex)(?:[\s>]|$)/.test(xml) || (/^\s*</.test(xml) && !/<[A-Za-z_][\w.:-]*[\s/>]/.test(xml));
+
+/**
+ * 候補の場所に一覧が無いと分かる失敗。5xx・通信の失敗・途中で切れた一覧を含めないのは、一時的な失敗で別の一覧に切り替わると、
+ * その回だけ多くのページが見つからなくなったように見えるため
+ */
+const sitemapAbsent = (e: SitemapFailure, url: string): boolean =>
+  e.url === url && ((e.kind === "not_sitemap" && e.badChild !== true && e.cutOff !== true) || (e.kind === "http_status" && ((e.status >= 300 && e.status < 400) || e.status === 404 || e.status === 410)));
+
 /** サイトマップと include から URL を集め、除外と並べ替えをして maxPages 件を選ぶ（poc.md 3.2-1）。 */
 export async function collectUrls(
   site: ShootSite, baselineUrls: Set<string>, fetcher: Fetcher = fetch, mode: CollectMode = POC_COLLECT,
 ): Result.ResultAsync<Collected, SitemapFailure> {
+  if (site.pages.sitemap === AUTO_SITEMAP) {
+    const at = async (sitemap: string) => {
+      const got = await collectUrls({ ...site, pages: { ...site.pages, sitemap } }, baselineUrls, fetcher, mode);
+      return { got, absent: Result.isFailure(got) && sitemapAbsent(got.error, new URL(sitemap, site.baseUrl).href) };
+    };
+    const first = await at(SITEMAP_CANDIDATES[0]);
+    if (!first.absent) return first.got;
+    const second = await at(SITEMAP_CANDIDATES[1]);
+    // 2 つ目があるのに壊れているときは、その失敗を返す（1 つ目が正常な転送だけのことがあるため）
+    return Result.isFailure(second.got) && second.got.error.kind === "http_status" && second.absent ? first.got : second.got;
+  }
   const origin = new URL(site.baseUrl).origin;
   const found = new Set<string>();
   let offOriginCount = 0;
@@ -298,7 +326,7 @@ export async function collectUrls(
       const got = await fetchSitemap(url, fetcher);
       if (Result.isFailure(got)) return got;
       const parsed = parseSitemap(got.value);
-      if (!parsed) return Result.fail({ kind: "not_sitemap", url });
+      if (!parsed) return Result.fail({ kind: "not_sitemap", url, ...(isCutOff(got.value) ? { cutOff: true } : {}) });
       if (parsed.kind === "urlset") {
         if (parsed.locs.length === 0) return Result.fail({ kind: "empty", url });
         for (const loc of parsed.locs) {
@@ -315,7 +343,7 @@ export async function collectUrls(
         for (const loc of parsed.locs) {
           const child = sitemapUrl(loc, url);
           if (child === null) {
-            if (mode.failOnBadSitemapUrl) return Result.fail({ kind: "not_sitemap", url });
+            if (mode.failOnBadSitemapUrl) return Result.fail({ kind: "not_sitemap", url, badChild: true });
             continue;
           }
           if (new URL(child).origin !== origin) offOriginCount++;

@@ -38,5 +38,8 @@ deployers   = ["user:deployer-a@example.com", "user:deployer-b@example.com"]
 # vg-web の独自ドメイン。マッピングを手で作って確かめてから書く（docs/runbook.md 4 章「vg-web に独自ドメインを付ける」）。デプロイ担当 2 名とも手元の terraform.tfvars に書く
 # web_domain = "vg.example.com"
 
-# 撮影ジョブの通信を固定の IP から出すサイトの id。有効にする前の手順がある（docs/runbook.md 4 章「撮影ジョブの出口の IP を固定する」）。デプロイ担当 2 名とも手元の terraform.tfvars に書く
-# static_egress_sites = ["<サイト id>"]
+# 前もって作る枠の数（1〜50。既定は 10）。サイト 1 つが枠を 1 つ使う。使っていない枠の撮影ジョブは動かない。デプロイ担当 2 名とも手元の terraform.tfvars に書く
+# capture_slots = 10
+
+# 撮影ジョブの通信を固定の IP から出す枠の名前。有効にする前の手順がある（docs/runbook.md 4 章「撮影ジョブの出口の IP を固定する」）。デプロイ担当 2 名とも手元の terraform.tfvars に書く
+# static_egress_slots = ["<枠の名前>"]

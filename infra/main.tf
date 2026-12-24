@@ -2,13 +2,8 @@ locals {
   # 変数にしないのは、同じ値を持つ scripts/deploy.sh・build-base.sh と食い違わないようにするため
   region = "asia-northeast1"
 
-  sites_dir = "${path.module}/../config/sites"
-  # set ではなく id をキーにした map で組むのは、2 つのファイルが同じ id を書いたときに黙って 1 件にまとめず、エラーにするため
-  sites = {
-    for f in fileset(local.sites_dir, "*.yaml") : yamldecode(file("${local.sites_dir}/${f}")).id => f
-    if f != "example.yaml"
-  }
-  site_ids = toset(keys(local.sites))
+  # サイトを足す前に作っておく枠（s01〜）。サイトの設定から作らないのは、画面でサイトを足すたびに、Terraform の権限を持つ人の apply を要らなくするため
+  slots = toset([for i in range(1, var.capture_slots + 1) : format("s%02d", i)])
 
   project_number = var.create_project ? google_project.vg[0].number : data.google_project.vg[0].number
 
@@ -158,8 +153,9 @@ resource "google_storage_bucket" "config" {
   uniform_bucket_level_access = true
   public_access_prevention    = "enforced"
   force_destroy               = false
+  # 7 日間は戻せるようにするのは、世代がサイトの設定の唯一の正本で、消えると作り直せないため
   soft_delete_policy {
-    retention_duration_seconds = 0
+    retention_duration_seconds = 604800
   }
   depends_on = [google_project_service.apis]
 }
@@ -180,14 +176,14 @@ resource "google_storage_bucket" "tfstate" {
 }
 
 resource "google_storage_managed_folder" "capture_in" {
-  for_each      = local.site_ids
+  for_each      = local.slots
   bucket        = google_storage_bucket.capture.name
   name          = "${each.key}/in/"
   force_destroy = true
 }
 
 resource "google_storage_managed_folder" "capture_out" {
-  for_each      = local.site_ids
+  for_each      = local.slots
   bucket        = google_storage_bucket.capture.name
   name          = "${each.key}/out/"
   force_destroy = true

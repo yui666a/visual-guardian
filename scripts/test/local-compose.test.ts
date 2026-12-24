@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { describe, test } from "node:test";
-import { buildBundle, checkConfig } from "../../packages/shared/src/config.ts";
+import { checkConfig, checkPassed } from "../../packages/shared/src/config.ts";
 
 // yaml をルートの依存に足さないのは、ルートの package.json は開発の道具だけを持ち、yaml は packages/shared の依存にあるため
 const { parse } = createRequire(join(import.meta.dirname, "../../packages/shared/package.json"))("yaml") as { parse(src: string): unknown };
@@ -72,7 +72,7 @@ describe("手元の compose の組み立て", () => {
     assert.deepEqual([sh, flags], ["sh", "-ec"]);
     assert.deepEqual((script ?? "").trim().split("\n").map((l) => l.trim()), [
       "mkdir -p /data/config/sites /data/secrets",
-      "node packages/capture/src/poc/cli.ts config build --sites /config/sites --users /config/mattermost-users.yaml --out /data/config/sites/local.json",
+      "node packages/capture/src/poc/cli.ts config migrate --sites /config/sites --users /config/mattermost-users.yaml --slots \"$$(seq -f s%02g -s, 50)\" --out /data/config/sites/local.json",
       "echo local > /data/config/sites/active",
       "node packages/web/local/reset-stale.ts",
       "exec node packages/web/local/main.ts",
@@ -92,11 +92,10 @@ describe("手元の compose の組み立て", () => {
     assert.equal(node("local/Dockerfile"), node("packages/capture/Dockerfile"));
   });
 
-  test("固定サイトの設定は検証を通り、設定の世代を作れる", async () => {
-    const bundle = buildBundle(await checkConfig(join(root, "local/config/sites"), join(root, "local/config/mattermost-users.yaml")));
-    // byethrow をルートの依存に足さないよう、Result の形で見分ける
-    if (bundle.type !== "Success") assert.fail(JSON.stringify(bundle));
-    assert.deepEqual(bundle.value.sites.map((s) => [s.id, Object.keys(s.environments).sort()]), [["local", ["prod", "stg"]]]);
+  test("固定サイトの設定は検証を通る", async () => {
+    const check = await checkConfig(join(root, "local/config/sites"), join(root, "local/config/mattermost-users.yaml"));
+    assert.ok(checkPassed(check) && check.sites.kind === "listed" && check.users.kind === "ok", JSON.stringify(check));
+    assert.deepEqual(check.sites.files.map((f) => (f.kind === "ok" ? [f.site.id, Object.keys(f.site.environments).sort()] : f)), [["local", ["prod", "stg"]]]);
     assert.match(read("local/site/version.txt").trim(), /^[0-9a-f]{40}$/);
   });
 });

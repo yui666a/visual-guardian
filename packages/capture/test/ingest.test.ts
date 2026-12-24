@@ -33,7 +33,7 @@ function fakeBucket(initial: Readonly<Record<string, Buffer | string>> = {}): Fa
       if (failOn.has(path)) throw new Error(`偽の GCS の失敗: ${path}`);
       const o = objects.get(path);
       if (o === undefined) return { kind: "not_found" };
-      return o.bytes.length > maxBytes ? { kind: "too_large" } : { kind: "found", bytes: o.bytes };
+      return o.bytes.length > maxBytes ? { kind: "too_large" } : { kind: "found", bytes: o.bytes, version: "1" };
     },
     write: async (path, bytes, contentType) => {
       if (failOn.has(path)) throw new Error(`偽の GCS の失敗: ${path}`);
@@ -53,10 +53,12 @@ const SHA_B = "b".repeat(40);
 
 const baseUrlOf = (siteId: string) => `https://${siteId}.example.com`;
 
+const slotOf = (siteId: string): string => siteId.replace(/^s([0-9])$/, "s0$1");
+
 function siteConfig(siteId: string, over: Partial<SiteInput> = {}) {
   const env = over.kind === "app" ? { stg: { baseUrl: baseUrlOf(siteId), versionUrl: "/version.txt" }, prod: { baseUrl: baseUrlOf(siteId) } } : { prod: { baseUrl: baseUrlOf(siteId) }, stg: { baseUrl: baseUrlOf(siteId) } };
   return siteSchema.parse({
-    id: siteId, name: siteId, kind: "wordpress", dataClass: "public", environments: env, viewports: ["desktop"],
+    id: siteId, slot: slotOf(siteId), name: siteId, kind: "wordpress", dataClass: "public", environments: env, viewports: ["desktop"],
     ...(over.kind === "app" ? { pages: { include: ["/"] } } : {}),
     ...over,
   });
@@ -86,6 +88,7 @@ async function seed(db: Firestore, o: RunOver = {}): Promise<{ runId: string; en
     kind: o.kind ?? "daily",
     env,
     siteIds: sites,
+    slots: Object.fromEntries(sites.map((s) => [s, slotOf(s)])),
     shards,
     ...(o.ingestShards === null ? {} : { ingestShards: o.ingestShards ?? shards }),
     workflowExecution: EXEC,
@@ -106,7 +109,7 @@ async function seed(db: Firestore, o: RunOver = {}): Promise<{ runId: string; en
   return { runId, env };
 }
 
-const outDirOf = (siteId: string, runId = RUN, env: "prod" | "stg" = "prod", jobExec = `vg-cap-${siteId}-a`) => captureOutDir(siteId, runId, jobExec, env);
+const outDirOf = (siteId: string, runId = RUN, env: "prod" | "stg" = "prod", jobExec = `vg-cap-${siteId}-a`) => captureOutDir(slotOf(siteId), siteId, runId, jobExec, env);
 const manifestPathOf = (siteId: string, runId = RUN, env: "prod" | "stg" = "prod", jobExec?: string) => captureManifestPath(outDirOf(siteId, runId, env, jobExec));
 
 const emptyList = { items: [], total: 0 };

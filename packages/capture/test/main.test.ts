@@ -47,14 +47,14 @@ test("取り込みの依存は、capture・artifacts・baselines をそれぞれ
   const buckets = { capture: new FakeBucket(), artifacts: new FakeBucket(), baselines: new FakeBucket(), config: new FakeBucket() };
   for (const [purpose, b] of Object.entries(buckets)) b.put("who", purpose);
   const deps = ingestDeps(new Firestore({ projectId: "demo-vg-test" }), gcsBlobStores((purpose) => buckets[purpose]));
-  for (const purpose of ["capture", "artifacts", "baselines"] as const) assert.deepEqual(await deps[purpose].read("who", 100), { kind: "found", bytes: Buffer.from(purpose) });
+  for (const purpose of ["capture", "artifacts", "baselines"] as const) assert.partialDeepStrictEqual(await deps[purpose].read("who", 100), { kind: "found", bytes: Buffer.from(purpose) });
   await deps.artifacts.write("shot", Buffer.from("x"), "image/png");
   assert.ok(buckets.artifacts.objects.has("shot"));
   await deps.db.terminate();
 });
 
 test("VG_PLATFORM が知らない値なら、GCP につながずに、組み立ての失敗と同じ event を出して 1 で終わる", () => {
-  const env = { ...process.env, VG_PLATFORM: "aws", VG_SITE_ID: "t", VG_JOB_EXECUTION: "x1", GOOGLE_CLOUD_PROJECT: "vg-test", GOOGLE_APPLICATION_CREDENTIALS: "/nonexistent" };
+  const env = { ...process.env, VG_PLATFORM: "aws", VG_SLOT: "s01", VG_JOB_EXECUTION: "x1", GOOGLE_CLOUD_PROJECT: "vg-test", GOOGLE_APPLICATION_CREDENTIALS: "/nonexistent" };
   for (const [args, event] of [[["finalize", "r", "e"], "mode_failed"], [["ingest", "r", "e"], "mode_failed"], [["capture", "r", "e", "1"], "capture_failed"]] as const) {
     const r = run([...args], env);
     assert.match(r.stdout, new RegExp(`"event":"${event}"`), args.join(" "));
@@ -65,7 +65,7 @@ test("VG_PLATFORM が知らない値なら、GCP につながずに、組み立�
 
 test("手元用の設定があるのに VG_PLATFORM が無ければ、GCP につながずに 1 で終わる", () => {
   const { FIRESTORE_EMULATOR_HOST: _f, ...rest } = process.env;
-  const env = { ...rest, VG_SITE_ID: "t", VG_JOB_EXECUTION: "x1", GOOGLE_CLOUD_PROJECT: "vg-test", GOOGLE_APPLICATION_CREDENTIALS: "/nonexistent" };
+  const env = { ...rest, VG_SLOT: "s01", VG_JOB_EXECUTION: "x1", GOOGLE_CLOUD_PROJECT: "vg-test", GOOGLE_APPLICATION_CREDENTIALS: "/nonexistent" };
   for (const name of ["VG_LOCAL_DIR", "VG_CAPTURE_DIR", "FIRESTORE_EMULATOR_HOST"]) {
     const r = run(["capture", "r", "e", "1"], { ...env, [name]: "/tmp/x" });
     assert.match(r.stdout, new RegExp(`${name} は手元で動かすときの設定です`), name);
@@ -180,9 +180,9 @@ test("ブラウザのプロセスには、VG_ で始まる環境変数（投稿�
   assert.deepEqual(env, { PATH: "/bin", HOME: "/home/x", XVG_KEEP: "k" });
 });
 
-test("capture は、サイト id と実行名の環境変数が無ければ、使い方を出して 2 で終わる", () => {
+test("capture は、枠と実行名の環境変数が無ければ、使い方を出して 2 で終わる", () => {
   const { CLOUD_RUN_JOB: _j, CLOUD_RUN_EXECUTION: _e, ...env } = process.env;
-  for (const partial of [{}, { VG_SITE_ID: "t" }, { VG_JOB_EXECUTION: "x1" }, { VG_SITE_ID: "T/..", VG_JOB_EXECUTION: "x1" }, { CLOUD_RUN_JOB: `vg-cap-${"a".repeat(21)}`, CLOUD_RUN_EXECUTION: "x1" }]) {
+  for (const partial of [{}, { VG_SLOT: "s01" }, { VG_JOB_EXECUTION: "x1" }, { VG_SLOT: "S01/..", VG_JOB_EXECUTION: "x1" }, { CLOUD_RUN_JOB: "vg-cap-corp", CLOUD_RUN_EXECUTION: "x1" }]) {
     const r = run(["capture", "daily-20260101-1", "exec-1", "1"], { ...env, ...partial });
     assert.match(r.stderr, /^使い方:/, JSON.stringify(partial));
     assert.equal(r.status, 2, JSON.stringify(partial));
@@ -198,19 +198,19 @@ test("手元（VG_PLATFORM=local）の capture は、エミュレーターが無
   t.after(async () => { await fx.close(); await rm(dir, { recursive: true, force: true }); });
   const config = {
     runId: "daily-20260101-1", kind: "daily", env: "prod", imageDigest: "sha256:1", fixedTime: "2026-01-01T12:00:00+09:00", baselineUrls: [],
-    site: { id: "t", name: "t", kind: "app", dataClass: "public", environments: { prod: { baseUrl: fx.baseUrl } }, pages: { include: ["/"] }, viewports: ["desktop"] },
+    site: { id: "t", slot: "s01", name: "t", kind: "app", dataClass: "public", environments: { prod: { baseUrl: fx.baseUrl } }, pages: { include: ["/"] }, viewports: ["desktop"] },
   };
   const { capture } = localBlobStores(dir);
-  const { version } = await capture.createOnce("t/in/runs/daily-20260101-1/config.json", Buffer.from(JSON.stringify(config)), "application/json");
+  const { version } = await capture.createOnce("s01/in/runs/daily-20260101-1/config.json", Buffer.from(JSON.stringify(config)), "application/json");
   const { CLOUD_RUN_JOB: _j, CLOUD_RUN_EXECUTION: _e, FIRESTORE_EMULATOR_HOST: _f, ...rest } = process.env;
   const env = { ...rest, VG_IMAGE_DIGEST: "sha256:1", VG_PLATFORM: "local", VG_LOCAL_DIR: dir };
   const shoot = (generation: string, identity: Readonly<Record<string, string>>) => new Promise<number | null>((ok) => execFile(process.execPath, [main, "capture", "daily-20260101-1", "exec-1", generation], { env: { ...env, ...identity }, timeout: 60_000 }, (e) => ok(e ? (e.code as number) : 0)));
   // Cloud Run が入れる変数だけのとき（本番）と、VG_* で渡すとき（手元）
-  const identities = { "vg-cap-t-x1": { CLOUD_RUN_JOB: "vg-cap-t", CLOUD_RUN_EXECUTION: "vg-cap-t-x1" }, "local-1": { VG_SITE_ID: "t", VG_JOB_EXECUTION: "local-1" } };
+  const identities = { "vg-cap-s01-x1": { CLOUD_RUN_JOB: "vg-cap-s01", CLOUD_RUN_EXECUTION: "vg-cap-s01-x1" }, "local-1": { VG_SLOT: "s01", VG_JOB_EXECUTION: "local-1" } };
   assert.equal(await shoot("0".repeat(64), identities["local-1"]), 1, "別の版なら撮らずに失敗する");
   for (const [execution, identity] of Object.entries(identities)) {
     assert.equal(await shoot(version, identity), 0, execution);
-    const manifest = JSON.parse(await readFile(join(dir, `capture/t/out/runs/daily-20260101-1/${execution}/t_prod/manifest.json`), "utf8"));
+    const manifest = JSON.parse(await readFile(join(dir, `capture/s01/out/runs/daily-20260101-1/${execution}/t_prod/manifest.json`), "utf8"));
     assert.equal(manifest.status, "ok", execution);
     assert.equal(manifest.pages.length, 1, execution);
   }

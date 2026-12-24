@@ -46,7 +46,7 @@ describe("read", () => {
   test("大きさを確かめた世代を、展開せずに読む", async () => {
     const b = new FakeBucket();
     const { generation } = b.put("a", "abc");
-    assert.deepEqual(await gcsBlobStore(b).read("a", 3), { kind: "found", bytes: Buffer.from("abc") });
+    assert.partialDeepStrictEqual(await gcsBlobStore(b).read("a", 3), { kind: "found", bytes: Buffer.from("abc") });
     assert.deepEqual(b.calls, [{ op: "getMetadata", name: "a" }, { op: "download", name: "a", generation, options: { decompress: false } }]);
   });
 
@@ -72,7 +72,7 @@ describe("read", () => {
   test("版を渡すと、大きさも中身もその世代で確かめて読み、今の世代が違えば not_found", async () => {
     const b = new FakeBucket();
     const old = String(b.put("a", "old").generation);
-    assert.deepEqual(await gcsBlobStore(b).read("a", 5, old), { kind: "found", bytes: Buffer.from("old") });
+    assert.deepEqual(await gcsBlobStore(b).read("a", 5, old), { kind: "found", bytes: Buffer.from("old"), version: old });
     assert.deepEqual([b.opsOf("getMetadata"), b.opsOf("download")], [[`a@${old}`], [`a@${old}`]]);
     b.put("a", "new");
     assert.deepEqual(await gcsBlobStore(b).read("a", 5, old), { kind: "not_found" });
@@ -98,7 +98,7 @@ describe("read", () => {
 
   test("大きさを確かめてから読むまでに上書きされたら、1 回だけ読み直して新しい中身を返す", async () => {
     const b = replacing(1);
-    assert.deepEqual(await gcsBlobStore(b).read("sites/active", 100), { kind: "found", bytes: Buffer.from("g-1") });
+    assert.deepEqual(await gcsBlobStore(b).read("sites/active", 100), { kind: "found", bytes: Buffer.from("g-1"), version: String(b.objects.get("sites/active")?.generation) });
     assert.equal(b.opsOf("getMetadata").length, 2);
   });
 
@@ -115,11 +115,29 @@ describe("read", () => {
     assert.equal(b.opsOf("getMetadata").length, 1);
   });
 
+  test("replaceIf は、書けた後の応答が途切れて再試行が 412 になっても、今の中身が自分の書いたものなら replaced", async () => {
+    const b = new FakeBucket();
+    const read = String(b.put("sites/active", "g-1").generation);
+    b.before = (op, name) => {
+      if (op === "save") b.put(name, "g-2");
+    };
+    assert.equal(await gcsBlobStore(b).replaceIf("sites/active", Buffer.from("g-2"), "text/plain", read), "replaced");
+  });
+
+  test("replaceIf は、412 のほかの失敗を例外にする", async () => {
+    const b = new FakeBucket();
+    const read = String(b.put("sites/active", "g-1").generation);
+    b.before = (op) => {
+      if (op === "save") throw gcsError(403);
+    };
+    await assert.rejects(gcsBlobStore(b).replaceIf("sites/active", Buffer.from("g-2"), "text/plain", read), /403/);
+  });
+
   test("readRequired は、読めた中身を返し、無いか大きすぎれば場所と理由を付けて例外にする", async () => {
     const b = new FakeBucket();
     b.put("a", "abc");
     const store = gcsBlobStore(b);
-    assert.equal((await readRequired(store, "a", 3)).toString(), "abc");
+    assert.equal((await readRequired(store, "a", 3)).bytes.toString(), "abc");
     await assert.rejects(readRequired(store, "a", 2), /a を読めません（2 バイトを超えているか、Content-Encoding が付いています）/);
     await assert.rejects(readRequired(store, "b", 2), /b がありません/);
   });

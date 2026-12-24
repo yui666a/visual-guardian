@@ -8,7 +8,9 @@ import type { Browser } from "playwright";
 import { z } from "zod";
 import { readRequired, type BlobStore, type BlobStores } from "@vg/shared/blob";
 import { GCS_PUT_LIMIT_MS } from "@vg/shared/blob-gcs";
-import { envSchema, idSchema, siteSchema, type SitesBundle } from "@vg/shared/config";
+import { envSchema, slotSchema } from "@vg/shared/config";
+import { readActiveGeneration } from "@vg/shared/config-store";
+import type { Generation } from "@vg/shared/site-generation";
 import { resendAuditLogs } from "@vg/shared/approvals";
 import { bypassMessage, resendBypassPosts } from "@vg/shared/deployments";
 import { decodePng } from "@vg/shared/diff";
@@ -18,10 +20,10 @@ import { loadPlatformConfig, openPlatform, type Platform, type PlatformConfig } 
 import { taskIdentity } from "@vg/shared/runtime-env";
 import { notifierFromEnv, type Log, type Notifier, type PostMeta } from "@vg/shared/notifier";
 import { deployedSinceBefore } from "@vg/shared/release";
-import { captureConfigPath, CONFIG_ACTIVE_PATH, CONFIG_MAX_BYTES, configGenerationPath, dateOf, shardId, type RejectReason, type RunKind, type RunState } from "@vg/shared/models";
+import { captureConfigPath, CONFIG_MAX_BYTES, dateOf, shardId, type RejectReason, type RunKind, type RunState } from "@vg/shared/models";
 import {
   cleanupActiveRuns, cleanupRun, finalizeRun, markNotified, missingDailySites, prepareRun, repeatedFailures,
-  readChangedResults, readDeployLock, readLatestDeployment, readNotifyShards, readNotifySummary, readObservedVersion, readRun, resendNotifications, unlockSites, type CleanupOutcome, type Deps, type PrepareRequest, type RunDoc,
+  readChangedResults, readDeployLock, readLatestDeployment, readNotifyShards, readNotifySummary, readObservedVersion, readRun, resendNotifications, unlockSites, watchedSites, type CleanupOutcome, type Deps, type PrepareRequest, type RunDoc,
 } from "@vg/shared/store";
 import { launch } from "./browser.ts";
 import { waitForEgress } from "./egress.ts";
@@ -145,8 +147,8 @@ export function parseModeArgs(mode: string, args: readonly string[]): Result.Res
 export type ModeContext = Omit<Deps, "warn"> &
   Readonly<{
     log: Log;
-    /** 設定の世代の中身（JSON を読んだだけのもの）。runMode が bundleSchema で検証する */
-    loadBundle: () => Promise<unknown>;
+    /** 今の設定の世代 */
+    loadBundle: () => Promise<Pick<Generation, "sites" | "mattermostUsers">>;
     notifier: Notifier;
     /** 通知に添付する画像（results の images.notify）を読む artifacts バケット */
     artifacts: Pick<BlobStore, "read">;
@@ -167,9 +169,6 @@ const NOTIFY_IMAGES_MAX = 3;
 // 候補を全て試さないのは、画像が消えていると変化の数だけ GCS を順に呼び、集計の投稿を遅らせるため
 const NOTIFY_IMAGE_TRIES_MAX = 10;
 
-const bundleSchema = z.object({ sites: z.array(siteSchema), mattermostUsers: z.record(z.string(), z.string()) });
-export const parseBundle = (raw: unknown): SitesBundle => bundleSchema.parse(raw);
-
 export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number> {
   let orphan = false;
   const warn: Deps["warn"] = (event, fields) => {
@@ -177,8 +176,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
     ctx.log(event, { severity: ORPHAN_EVENTS.has(event) ? "ERROR" : "WARNING", ...fields });
   };
   const deps: Deps = { ...ctx, warn };
-  const { db, log, notifier } = ctx;
-  const loadBundle = async () => parseBundle(await ctx.loadBundle());
+  const { db, log, notifier, loadBundle } = ctx;
 
   // 失敗で終了コードを変えないのは、送り直さない投稿（§5.7。拒否は画面にも出る）で、ロックを外し終えたモードを処理の誤りに見せないため
   const send = async (meta: PostMeta, f: (meta: PostMeta) => Promise<void>): Promise<void> => {
@@ -313,7 +311,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
         if (rejected && result.rejectReason === "lock_check_failed") log("lock_check_failed", { severity: "ERROR", runId: req.runId });
         if (rejected && result.rejectReason !== undefined) {
           // 拒否の理由で決めないのは、通知を切ったサイトでも、環境や種類が合わないときは設定に無いサイトと同じ理由になるため
-          const targets = bundle.sites.filter((s) => (req.siteId === undefined ? s.environments[req.env] !== undefined : s.id === req.siteId));
+          const targets = req.siteId === undefined ? watchedSites(bundle.sites, req.env) : bundle.sites.filter((s) => s.id === req.siteId);
           await postRejection(req.runId, req.kind, result.rejectReason, req.triggeredBy, anyNotify(targets));
         }
         // 古い run の投稿に失敗しても 1 にしないのは、Workflows が新しい run を例外の経路で failed にしてしまうため（finished_post_failed は出る）
@@ -515,9 +513,6 @@ export const jsonLog: Log = (event, fields) => {
   process.stdout.write(`${JSON.stringify({ severity, ...(redact(rest) as object), event })}\n`);
 };
 
-// 世代の名前を検証するのは、sites/active の中身でパスを組み立てるため（deploy.sh が作る名前は UUID）
-const generationNameSchema = z.string().regex(/^[A-Za-z0-9_-]+$/);
-
 /** 成功した結果だけを覚える。失敗を覚えないのは、一時的な失敗で、同じ実行の後の手順まで「設定を読めません」にしないため */
 export function onceOnSuccess<T>(load: () => Promise<T>): () => Promise<T> {
   let cached: Promise<T> | undefined;
@@ -527,13 +522,6 @@ export function onceOnSuccess<T>(load: () => Promise<T>): () => Promise<T> {
       throw e;
     }));
 }
-export async function loadActiveBundle(config: Pick<BlobStore, "read">): Promise<unknown> {
-  const active = await readRequired(config, CONFIG_ACTIVE_PATH, CONFIG_MAX_BYTES);
-  const name = generationNameSchema.parse(active.toString("utf8").trim());
-  const bytes = await readRequired(config, configGenerationPath(name), CONFIG_MAX_BYTES);
-  return JSON.parse(bytes.toString("utf8"));
-}
-
 /** 設定の誤りも、クライアントを作る失敗と同じ event と終了コードで出すために投げる */
 function platformConfig(): PlatformConfig {
   const config = loadPlatformConfig(process.env);
@@ -545,7 +533,7 @@ function platformConfig(): PlatformConfig {
 export async function openOps(platform: Platform): Promise<ModeContext & Readonly<{ close: () => Promise<void> }>> {
   const db = platform.db();
   const stores = platform.blobs();
-  const loadBundle = onceOnSuccess(() => loadActiveBundle(stores.config));
+  const loadBundle = onceOnSuccess(async () => (await readActiveGeneration(stores.config)).generation);
   return {
     db,
     workflows: platform.workflows(),
@@ -555,7 +543,7 @@ export async function openOps(platform: Platform): Promise<ModeContext & Readonl
     sleep: (ms) => sleep(ms),
     log: jsonLog,
     loadBundle,
-    notifier: notifierFromEnv(process.env, { log: jsonLog, loadUsers: async () => parseBundle(await loadBundle()).mattermostUsers }),
+    notifier: notifierFromEnv(process.env, { log: jsonLog, loadUsers: async () => (await loadBundle()).mattermostUsers }),
     // 要求ごとの待ちの上限（撮影ジョブと同じ値）を付けて読むのは、応答の無い読み取りで集計の投稿と check-daily の残りの手順を止めないため
     artifacts: platform.blobs({ bounded: true }).artifacts,
     webOrigin: webOrigin(process.env),
@@ -635,13 +623,13 @@ async function shootBlankPage(browser: Browser): Promise<string> {
 }
 
 /**
- * 撮影ジョブ（計画 2.1-4）。サイト id と、出力フォルダの実行名は環境変数から取る（taskIdentity）。
+ * 撮影ジョブ（計画 2.1-4）。枠と、出力フォルダの実行名は環境変数から取る（taskIdentity）。
  */
 async function capture([runId, execId, generation]: string[]): Promise<void> {
-  const { siteId: rawSiteId, execution } = taskIdentity(process.env);
-  const siteId = idSchema.safeParse(rawSiteId).data;
-  if (runId === undefined || execId === undefined || generation === undefined || siteId === undefined || execution === undefined) {
-    console.error(`${USAGE}\ncapture は環境変数 VG_SITE_ID と VG_JOB_EXECUTION か、Cloud Run が入れる CLOUD_RUN_JOB（vg-cap-<siteId>）と CLOUD_RUN_EXECUTION も要ります`);
+  const { slot: rawSlot, execution } = taskIdentity(process.env);
+  const slot = slotSchema.safeParse(rawSlot).data;
+  if (runId === undefined || execId === undefined || generation === undefined || slot === undefined || execution === undefined) {
+    console.error(`${USAGE}\ncapture は環境変数 VG_SLOT と VG_JOB_EXECUTION か、Cloud Run が入れる CLOUD_RUN_JOB（vg-cap-<枠>）と CLOUD_RUN_EXECUTION も要ります`);
     process.exitCode = 2;
     return;
   }
@@ -659,11 +647,11 @@ async function capture([runId, execId, generation]: string[]): Promise<void> {
     const platform = await openPlatform(target);
     // 1 回の要求と再試行の合計に上限を付ける。put の全体の上限は blobSink が壁時計で当てる
     const store = platform.blobs({ bounded: true }).capture;
-    const config = await readRequired(store, captureConfigPath(siteId, runId), CONFIG_MAX_BYTES, generation);
+    const { bytes: config } = await readRequired(store, captureConfigPath(slot, runId), CONFIG_MAX_BYTES, generation);
     const openSink = (outDir: string) => blobSink(store, outDir, GCS_PUT_LIMIT_MS);
     const secrets = target.kind === "local" ? fileSource(join(target.dir, "secrets")) : secretManagerSource(new SecretManagerServiceClient(), platform.project);
-    captureLog("capture_started", { runId, execId, siteId, execution });
-    const done = await runCaptureJob({ runId, siteId, execution, imageDigest: process.env.VG_IMAGE_DIGEST, config, openSink, secrets, deadline, log: captureLog, writeLimitMs: GCS_PUT_LIMIT_MS, egressWait });
+    captureLog("capture_started", { runId, execId, slot, execution });
+    const done = await runCaptureJob({ runId, slot, execution, imageDigest: process.env.VG_IMAGE_DIGEST, config, openSink, secrets, deadline, log: captureLog, writeLimitMs: GCS_PUT_LIMIT_MS, egressWait });
     if (Result.isFailure(done)) {
       console.log(JSON.stringify({ severity: "ERROR", message: done.error.message, event: "capture_refused", reason: done.error.kind }));
       process.exitCode = 1;

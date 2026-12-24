@@ -10,10 +10,10 @@ import {
   runDocSchema, workflowsApi, type AuthorizedClient, type ExecutionsClientLike, type HttpRequest,
 } from "../src/store.ts";
 import { emulatorTest } from "./emulator.ts";
-import { fakeJobs, fakeWorkflows, running, seedLock, seedRun, testDeps } from "./store-fakes.ts";
+import { fakeJobs, fakeWorkflows, running, seedLock, seedRun, testDeps, testSlot } from "./store-fakes.ts";
 
 const site = (id: string, prod: boolean): SiteConfig => {
-  const parsed = parseSite({ id, name: id, kind: "wordpress", dataClass: "public", environments: prod ? { prod: { baseUrl: `https://${id}.example.co.jp` } } : { stg: { baseUrl: `https://stg.${id}.example.co.jp` } } });
+  const parsed = parseSite({ id, slot: testSlot(id), name: id, kind: "wordpress", dataClass: "public", environments: prod ? { prod: { baseUrl: `https://${id}.example.co.jp` } } : { stg: { baseUrl: `https://stg.${id}.example.co.jp` } } });
   assert.ok(Result.isSuccess(parsed));
   return parsed.value;
 };
@@ -34,9 +34,9 @@ test("JST の日の始まりは、UTC で前日の 15:00 になる", () => {
 emulatorTest("active のまま Workflows が終わった run を failed にしてロックを解放し、1 つの run の後始末の例外で他を止めない", async (db) => {
   await seedRun(db, "stuck", { workflowExecution: "exec-stuck" });
   await seedLock(db, "s1_prod", "stuck", "exec-stuck");
-  await seedRun(db, "broken", { workflowExecution: "exec-broken", siteIds: ["s2"], shards: ["s2_prod"], jobExecutions: { s2: "vg-cap-s2-a" } });
+  await seedRun(db, "broken", { workflowExecution: "exec-broken", siteIds: ["s2"], shards: ["s2_prod"], jobExecutions: { s2: "vg-cap-s02-a" } });
   await seedRun(db, "alive", { workflowExecution: "exec-alive", siteIds: ["s3"], shards: ["s3_prod"] });
-  const jobs = fakeJobs({ "vg-cap-s2": [running("vg-cap-s2-a", ["broken"])] }, false);
+  const jobs = fakeJobs({ "vg-cap-s02": [running("vg-cap-s02-a", ["broken"])] }, false);
   const workflows = fakeWorkflows({ "exec-stuck": { kind: "state", state: "FAILED" }, "exec-broken": { kind: "state", state: "FAILED" }, "exec-alive": { kind: "state", state: "ACTIVE" } });
   const reports = await cleanupActiveRuns(testDeps(db, { jobs: jobs.api, workflows }), "exec-check");
   const byRun = Object.fromEntries(reports.map((r) => [r.runId, "error" in r ? "error" : r.outcome.kind]));
@@ -112,6 +112,16 @@ emulatorTest("サイトマップの失敗とロールのログインの失敗が
   assert.deepEqual(await repeatedFailures(testDeps(db, { now: () => NOW }), SITES), { sitemapFailed: ["s1"], loginFailed: [{ siteId: "s2", roleId: "admin" }] });
 });
 
+emulatorTest("完了確認は、onboarding と paused のサイトを、揃いにも 3 日続きの失敗にも数えない", async (db) => {
+  for (const day of ["2026-01-08", "2026-01-09", "2026-01-10"]) await seedDay(db, day, { s1_prod: { status: "sitemap_failed" }, s2_prod: { status: "ok", ingest: "ok", loginFailedRoles: ["admin"] } });
+  const [s1, s2] = SITES;
+  assert.ok(s1 !== undefined && s2 !== undefined);
+  const stopped: readonly SiteConfig[] = [{ ...s1, state: "onboarding" }, { ...s2, state: "paused" }, { ...site("s4", true), state: "onboarding" }];
+  const deps = testDeps(db, { now: () => NOW });
+  assert.deepEqual(await repeatedFailures(deps, stopped), { sitemapFailed: [], loginFailed: [] });
+  assert.deepEqual(await missingDailySites(deps, stopped), []);
+});
+
 emulatorTest("同じ日に ops- で撮り直して直っていれば、その日は撮り直しの結果で見て、続いたとみなさない", async (db) => {
   const failing = { s1_prod: { status: "sitemap_failed" }, s2_prod: { status: "sitemap_failed" } };
   await seedDay(db, "2026-01-08", failing);
@@ -172,21 +182,21 @@ test("Cloud Run のアダプタは、一覧のページをたどり、ジョブ�
     return { status: 200, data: { name: "x/executions/a", createTime: "2026-01-01T00:00:00Z", conditions: [{ type: "Completed", state: "CONDITION_SUCCEEDED" }] } };
   };
   const jobs = cloudRunJobsApi({ project: "p", location: "asia-northeast1" }, request);
-  const listed = await jobs.list("vg-cap-s1");
+  const listed = await jobs.list("vg-cap-s01");
   assert.ok(listed.kind === "found");
   assert.deepEqual(listed.executions.map((e) => e.name), ["x/executions/a", "x/executions/b"]);
   assert.deepEqual(await jobs.list("gone"), { kind: "job_not_found" });
-  assert.deepEqual(await jobs.get("vg-cap-s1", "missing"), { kind: "not_found" });
-  assert.equal((await jobs.get("vg-cap-s1", "a")).kind, "found");
-  await jobs.cancel("vg-cap-s1", "a");
-  assert.ok(calls.includes("POST https://run.googleapis.com/v2/projects/p/locations/asia-northeast1/jobs/vg-cap-s1/executions/a:cancel"));
+  assert.deepEqual(await jobs.get("vg-cap-s01", "missing"), { kind: "not_found" });
+  assert.equal((await jobs.get("vg-cap-s01", "a")).kind, "found");
+  await jobs.cancel("vg-cap-s01", "a");
+  assert.ok(calls.includes("POST https://run.googleapis.com/v2/projects/p/locations/asia-northeast1/jobs/vg-cap-s01/executions/a:cancel"));
 });
 
 test("Cloud Run のアダプタは、404 以外の失敗を例外にする", async () => {
   const jobs = cloudRunJobsApi({ project: "p", location: "l" }, async () => ({ status: 403, data: { error: "PERMISSION_DENIED" } }));
-  await assert.rejects(jobs.list("vg-cap-s1"), /403/);
-  await assert.rejects(jobs.get("vg-cap-s1", "a"), /403/);
-  await assert.rejects(jobs.cancel("vg-cap-s1", "a"), /403/);
+  await assert.rejects(jobs.list("vg-cap-s01"), /403/);
+  await assert.rejects(jobs.get("vg-cap-s01", "a"), /403/);
+  await assert.rejects(jobs.cancel("vg-cap-s01", "a"), /403/);
 });
 
 emulatorTest("読めない run 文書は数えずに警告し、揃っていない側に倒す", async (db) => {

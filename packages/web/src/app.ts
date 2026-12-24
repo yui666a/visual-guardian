@@ -7,6 +7,7 @@ import {
   BATCH_MAX, decide, decideBatch, latestDecisions,
   type ApprovalDeps, type BatchItem, type BatchReport, type Decider, type DecisionError, type DecisionOutcome,
 } from "@vg/shared/approvals";
+import { readActiveGeneration } from "@vg/shared/config-store";
 import { idSchema, VIEWPORTS } from "@vg/shared/config";
 import { normalizeSha } from "@vg/shared/deployments";
 import { deployedSinceBefore } from "@vg/shared/release";
@@ -17,7 +18,7 @@ import { BEFORE_RUN_ID_PATTERN, isEndedState } from "@vg/shared/store";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
-  cachedSites, expiresAtOf, firestoreData, isCountableResult, loadActiveBundle, loadActiveSites,
+  cachedSites, expiresAtOf, firestoreData, isCountableResult,
   type BeforeDocsView, type Blobs, type ResultView, type RunPage, type RunView, type SummaryView, type WebData, type Warn,
 } from "./data.ts";
 import { releasePort, returnSha, type ReleasePort } from "./deploy.ts";
@@ -646,7 +647,8 @@ export async function openApp(config: PlatformConfig, login: Pick<AppDeps, "veri
     .then((p) => ({ platform: p, db: p.db() }))
     .catch((e: unknown) => fail(`GCP のプロジェクトか、手元のエミュレーターを決められません: ${e instanceof Error ? e.message : String(e)}`));
   const stores = platform.blobs();
-  const sites = cachedSites(() => loadActiveSites(stores.config), jsonLog);
+  const generation = async () => (await readActiveGeneration(stores.config)).generation;
+  const sites = cachedSites(async () => (await generation()).sites, jsonLog);
   const approvals: ApprovalDeps = {
     db,
     now: () => new Date(),
@@ -667,7 +669,7 @@ export async function openApp(config: PlatformConfig, login: Pick<AppDeps, "veri
       db,
       now: () => new Date(),
       newAuditId: randomUUID,
-      notifier: notifierFromEnv(process.env, { log: jsonLog, loadUsers: cachedUsers(() => loadActiveBundle(stores.config).then((b) => b.mattermostUsers)) }),
+      notifier: notifierFromEnv(process.env, { log: jsonLog, loadUsers: cachedUsers(async () => (await generation()).mattermostUsers) }),
       log: jsonLog,
       postCommitTimeoutMs: POST_COMMIT_TIMEOUT_MS,
     }),
