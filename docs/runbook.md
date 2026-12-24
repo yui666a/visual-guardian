@@ -316,7 +316,7 @@ unset T
 ### 段 E: ベースイメージと最初のデプロイ
 
 1. `scripts/build-base.sh` でベースイメージを作ります。出力された `ARG BASE_DIGEST=...` の行で `packages/capture/Dockerfile` の同じ行を置き換える PR を出し、レビューを経てマージします。
-2. main を取り、4 章の手順で `scripts/deploy.sh` を実行します。段 C の作成でロックが効かなかったときと、PR を 2 回に分けたとき（段 C。`locked = true` を戻す PR はこの手順の前にマージします）は、plan に `vg-audit` の `locked` の変更が出ます（知らない変更ではありません）。
+2. 複製で `config/mattermost-users.yaml` を追跡していることを確かめます（1 章。無いと `scripts/deploy.sh` が止まります）。main を取り、4 章の手順で `scripts/deploy.sh` を実行します。段 C の作成でロックが効かなかったときと、PR を 2 回に分けたとき（段 C。`locked = true` を戻す PR はこの手順の前にマージします）は、plan に `vg-audit` の `locked` の変更が出ます（知らない変更ではありません）。
 3. 監査ログのバケットがロックされたことを確かめます。
 
    ```sh
@@ -540,7 +540,7 @@ users:
 | skip-worktree か assume-unchanged の付いたファイルがあります | 手元だけの変更を `git status` に出さなくする印が、表示されたファイル（`config/` に限らず、`infra/`・`scripts/` なども見ます）に付いています。`git update-index --no-skip-worktree --no-assume-unchanged <ファイル>` で外し、手元の変更があれば PR でレビューしてから流し直します |
 | 環境変数 `GIT_...` があります | シェルに git の場所や設定を変える環境変数（`GIT_DIR` など）が残っていて、確認が別のリポジトリを調べるおそれがあります。`unset` してから実行し直します |
 | 別のデプロイがロックを持っている | 表示された持ち主に連絡します |
-| 実行中の run か組にできる「前」がある | 一覧の撮った人（`triggeredBy`）と最新の「後」を見て、本人に確かめます。デプロイで「前」が使えなくなってよければ `--force` を付けて実行し直します |
+| デプロイの前に確かめる run があります（実行中の run か、組にできる「前」が残っている） | 一覧の撮った人（`triggeredBy`）と最新の「後」を見て、本人に確かめます。デプロイで「前」が使えなくなってよければ `--force` を付けて実行し直します |
 | 実行中の run と「前」を確かめられない | `--force` でも続けません。時間をおいて実行し直します。最初の構築の直後は、Firestore の複合インデックスの作成が終わるまで（数分）この表示で止まることがあります |
 | 実行中の run が終わらない（`--infra-only`） | 60 分待っても終わらない run を確かめます（運用チームの `vg-run` の `unlock`） |
 | `--config-only` で、今のイメージの `vg-ops` が `--self-check` に失敗した | イメージは変えていません。今動いている版そのものが壊れているので、直した版をマージして `scripts/deploy.sh` を実行します |
@@ -694,6 +694,7 @@ P4 の変更が入った main をデプロイする前に、1〜3 を済ませ�
    A=<控えた世代の名前>
    G=$(gcloud storage objects describe gs://vg-example-123456-config/sites/active $I --format='value(generation)')
    [ -n "$A" ] && printf '%s' "$A" | gcloud storage cp --if-generation-match="$G" - gs://vg-example-123456-config/sites/active $I
+   gcloud storage cat gs://vg-example-123456-config/sites/active $I   # 控えた世代の名前になっていることを確かめてから、2 に進む
    ```
 
 2. 取り込みの merge を revert する PR をマージします（`git revert -m 1 <merge のコミット>`）。固定の IP を使っていれば、2 名の tfvars を `static_egress_sites` に書き戻します（戻さないと、plan が IP の削除で止まります）。

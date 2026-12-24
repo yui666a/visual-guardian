@@ -282,6 +282,7 @@ test("check は実行中の run と、24 時間以内に集計済みになった
   assert.equal(await check(d), EXIT.found);
   const text = out.join("\n");
   assert.match(text, /実行中 {2}act/);
+  assert.doesNotMatch(out[0] ?? "", /^(実行中|前)/, "手順書は行の始まりで見分けるので、見出しは run の行と紛れない");
   assert.match(text, /前 {2}rb .*dev@example\.com.*最新の後 ra2（failed）/);
   assert.match(text, /前 {2}ub-edge {2}update-before .*ops:z@example\.com.*最新の後 無し/, "ちょうど 24 時間前に集計済みになった「前」は一覧に入る");
   assert.doesNotMatch(text, /ub-old|ub-failed/);
