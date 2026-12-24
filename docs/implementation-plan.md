@@ -386,7 +386,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
   - `approvals`: `runId` + `at` desc
   - `deployments`: `siteId` + `recordedAt` desc
 
-### 3.2 GCS（どのバケットも非公開、UBLA、public access prevention、soft delete 0 日）
+### 3.2 GCS（どのバケットも非公開、UBLA、public access prevention、soft delete 0 日。config だけは 7 日）
 
 | バケット | パス | lifecycle |
 |---|---|---|
@@ -445,7 +445,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
 - **デプロイ担当**: `vg-tf-admin` を借りられる 2 名は、IAM を変えられ、撮影ジョブのイメージも差し替えられるので、Secret の値とデプロイ記録に届きます。デプロイ担当は、PR のレビューを経てマージされた main だけを、手元から `scripts/deploy.sh` でデプロイします（10 章）。
 - **撮影ジョブの隔離**: 撮影ジョブはサイトごとのサービスアカウントで動き、触れられるのは自サイトのシークレットと、capture バケットの自サイトのフォルダだけです。ブラウザの脆弱性を突かれても、届くのはそのサイトの認証情報と、そのサイトの撮影出力までです。撮影出力は `vg-ops` が検証してから取り込むので、偽の出力で変えられるのはそのサイトの撮影結果までです（§7）。Firestore の権限はデータベース単位でしか付けられないので、撮影ジョブには付けません（https://docs.cloud.google.com/iam/docs/roles-permissions/firestore ）。
 - **`vg-web` が侵害されたとき**: Firestore の IAM はデータベース単位でしか絞れず（https://docs.cloud.google.com/firestore/native/docs/security/iam ）、`vg-web` は承認・デプロイ記録・基準画像の CAS を書くので、`datastore.user` を外せません。baselines の `storage.objectAdmin` も、承認のトランザクションが失敗したときに作ったファイルを消すので要ります（3.2。狭める余地は #181）。そのため、今の設計では次の範囲まで届きます。
-  - 直接の権限: Firestore の全ての文書の読み書き（3.1 の全コレクション。承認・確認不要・デプロイ記録の偽造、`runSummaries.needsDecision` を書き換えた本番デプロイの判定の偽造、実行の記録の書き換え、ロックの外し・掛けっぱなし）、baselines の書き換えと削除（soft delete 0 日・versioning なしなので戻せない）、artifacts と config の読み取り、`mattermost-bot-token` の値（bot としての投稿・DM・履歴の読み取り）、webhook に送る環境では `notify-webhook-url` の値（通知チャンネルへの投稿）、`workflows.invoker` が含む `vg-run` の起動・全ての実行の取り消し・引数と結果の読み取り、監査ログへの偽の承認・デプロイ記録の行の追加（消すことはできない）
+  - 直接の権限: Firestore の全ての文書の読み書き（3.1 の全コレクション。承認・確認不要・デプロイ記録の偽造、`runSummaries.needsDecision` を書き換えた本番デプロイの判定の偽造、実行の記録の書き換え、ロックの外し・掛けっぱなし）、baselines の書き換えと削除（soft delete 0 日・versioning なしなので戻せない）、artifacts の読み取り、config の `sites/` の下の読み書きと削除（消しても 7 日間は戻せる）、枠のシークレット `vg-<枠>-prod-basic` の annotation の更新・版の追加と無効化・期限を付けた削除（値は読めない）、`mattermost-bot-token` の値（bot としての投稿・DM・履歴の読み取り）、webhook に送る環境では `notify-webhook-url` の値（通知チャンネルへの投稿）、`workflows.invoker` が含む `vg-run` の起動・全ての実行の取り消し・引数と結果の読み取り、監査ログへの偽の承認・デプロイ記録の行の追加（消すことはできない）
   - Firestore を読む主体を経て届きうるもの: `vg-ops`・`vg-launcher` が読む値（実行名、ロック、基準画像の URL）を通して、撮影ジョブと取り込みの実行の取り消しと、撮影するページの差し替え。ログイン情報が送り先の外へ出ないことは §6 の送り先の縛りに頼る。`vg-run` が撮影ジョブに上書きするのは args と taskCount だけなので、環境変数は差し込めない。ほかに何に届くかは確かめていない（#180）
   - （`vg-web` の範囲の外）`vg-ingest` は `vg-ops` の SA を共有するので、`vg-ingest` が侵害されたときの到達範囲は `vg-ops` と同じになる（#177）
 - **信頼境界の内側にいる主体**（§7「信頼境界」）: デプロイ担当の 2 名と、`vg-run` を起動できる主体（`vg-web`、`vg-scheduler`、運用チーム）と、upstream（公開のリポジトリ）にマージできる人です。upstream にマージできる人のコードは、取り込みを経て複製の CI とデプロイで動くので、複製の側では取り込みの差分を push の前に読んで防ぎます（runbook「運用する組織の複製」）。`vg-web` はさらに上の「`vg-web` が侵害されたとき」の範囲まで届きます。撮影ジョブは、上の「撮影ジョブの隔離」の範囲まで届きます。
