@@ -632,7 +632,7 @@ test("枠の Basic 認証のシークレットは入れ物だけを作り、vg-w
   assert.doesNotMatch(allTf(), /resource "google_secret_manager_secret_version"/);
 });
 
-test("vg-web は枠の Basic 認証のシークレットに書けるが、値を読む・作る・消す・付与を変える権限は持たない", () => {
+test("vg-web が枠の Basic 認証のシークレットに持つのは、annotation の更新と、版の追加・一覧・無効化だけで、値は読めない", () => {
   const slots = tf("slots.tf");
   const role = block(slots, 'resource "google_project_iam_custom_role" "web_site_secret_writer"');
   assert.deepEqual([...role.matchAll(/"(secretmanager\.[^"]+)"/g)].map((m) => m[1]).sort(), [
@@ -650,6 +650,7 @@ test("vg-web の config バケットへの権限は、sites/ の下だけに限�
   assert.match(grant, /^\s*role\s*=\s*"roles\/storage\.objectUser"$/m);
   assert.ok(grant.includes('expression = "resource.name.startsWith(\\"projects/_/buckets/${google_storage_bucket.config.name}/objects/sites/\\")"'));
   assert.match(block(tf("main.tf"), 'resource "google_storage_bucket" "config"'), /^\s*uniform_bucket_level_access\s*=\s*true$/m, "条件を付けるのに要る");
+  assert.match(block(tf("main.tf"), 'resource "google_storage_bucket" "config"'), /retention_duration_seconds = 604800/, "消された世代を戻せる");
 });
 
 test("枠の名前の一覧は vg-ops と vg-web に、固定の IP の枠は vg-web だけに、あるときだけ渡す", () => {

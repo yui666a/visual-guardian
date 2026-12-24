@@ -153,8 +153,9 @@ resource "google_storage_bucket" "config" {
   uniform_bucket_level_access = true
   public_access_prevention    = "enforced"
   force_destroy               = false
+  # 7 日間は戻せるようにするのは、世代がサイトの設定の唯一の正本で、vg-web が消す権限も持つため
   soft_delete_policy {
-    retention_duration_seconds = 0
+    retention_duration_seconds = 604800
   }
   depends_on = [google_project_service.apis]
 }

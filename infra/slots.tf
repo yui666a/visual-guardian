@@ -23,7 +23,8 @@ resource "google_secret_manager_secret" "slot_basic" {
   depends_on = [google_project_service.apis]
 }
 
-# 値を読む secretmanager.versions.access を含めない（画面が破られても、入っているパスワードは読めない）
+# 値を読む secretmanager.versions.access を含めない。annotation だけに絞れないので、secrets.update で期限を付けて消すことはできる
+# （受け入れる。入れ物は apply で、値は入れ直しで戻る）。送り先は撮影ジョブが版の中身でも確かめる（packages/capture/src/secrets.ts）
 resource "google_project_iam_custom_role" "web_site_secret_writer" {
   role_id = "vgWebSiteSecretWriter"
   title   = "vg: 枠の Basic 認証のシークレットの書き込み"
