@@ -157,7 +157,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 **Files:**
 - Modify: `infra/main.tf`（`local.sites`・`local.site_ids` を消し `local.slots` を作る）、`infra/iam.tf`、`infra/run.tf`、`infra/egress.tf`、`infra/variables.tf`、`infra/terraform.tfvars.example`
 - Create: `infra/slots.tf`（枠のシークレットと vg-web の付与）
-- Test: `scripts/test/infra.test.ts`
+- Test: `scripts/test/infra.test.ts`、`scripts/test/deploy-firestore.test.ts`（`infra/main.tf` のサンプルの除外を確かめている）
 
 **Interfaces:**
 - Produces:
@@ -199,7 +199,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 - Modify: `scripts/deploy.sh`（設定の世代の作り方、撮影ジョブとサイトの差の確認、古い世代の削除）、`packages/capture/src/poc/cli.ts`（`config build` を `config rebuild`・`config migrate` に替える）、`packages/shared/src/config.ts`（`SitesBundle`・`buildBundle`・`bundleErrorText` を消す。`SitesBundle` を使う `store.ts`・`capture/src/main.ts` とテストは `Generation` に替える）
 - Modify: `compose.yaml`（`config build` を `config migrate --slots s01,…` に替える）、`README.md`（`config build` の説明）、`infra/ci.tf`（`config build` を `config check` と対応表の有無の確認に替える）
 - Modify: `docs/runbook.md`（4 章のデプロイ。6 章「サイトを追加する・削除する」は、画面が入るまでサイトを変えないと書き、画面の手順は PR 2 で書く。YAML を直して `--config-only` で反映するほかの手順（ignore・閾値・`keepAllImages`・`too_many_urls` など）も、`config/sites` で検索して全て同じに直し、シークレット名の `vg-<サイト id>-` は枠に替える。「枠に移す」の節を足す）、`docs/spec.md`（設定の正本と枠）、`docs/development.md`
-- Test: `scripts/test/deploy-sh.test.ts`、`packages/capture/test/poc/cli.test.ts`、`scripts/test/local-compose.test.ts`、`packages/shared/test/config.test.ts`（後の 2 つは `config build`・`buildBundle` を使っている）
+- Test: `scripts/test/deploy-sh.test.ts`、`packages/capture/test/poc/cli.test.ts`、`scripts/test/local-compose.test.ts`、`packages/shared/test/config.test.ts`、`scripts/test/infra.test.ts`（後の 3 つは `config build`・`buildBundle` を使っている）
 
 **Interfaces:**
 - Consumes: Task 2・7。
@@ -227,8 +227,9 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
   - `siteIdFromUrl(url: string): string`（ホスト名から `www.` と TLD 以外の記号を除いた英小文字と数字。20 文字まで。例 `https://www.example-shop.co.jp/` → `exampleshop`）
   - `freeSlot(input: { slots: readonly string[]; staticEgressSlots: readonly string[]; generation: Generation; lockedSiteIds: ReadonlySet<string>; now: Date }): string | undefined`。使われている枠、固定の IP の枠、`retired` のうち `removedAt` から 7 日たっていないもの・`cleanupRequired && cleanedAt === undefined` のもの・`lockedSiteIds` にあるサイトの枠を除き、番号の小さい順の 1 つ目。
   - `addSiteSource(generation: Generation, source: SiteInput): readonly unknown[]`、`replaceSiteSource(generation, siteId, source, now: Date): { sources; retired }`（`slot` が変わったら、元の枠を `reason: "moved"` で `retired` に足す）、`removeSite(generation, siteId, now: Date, by: string): { sources; retired }`（`cleanupRequired` は下の規則）、`setSiteState(generation, siteId, state)`、`markCleaned(generation, slot, now, by)`
-  - `cleanupRequired` の規則: **変更の前の設定**に、`roles` が 1 つ以上か、`prod` 以外の `basicAuthSecret` があれば true。外すとき・枠を移すときで同じ関数を使う。PR 3（Task 11）までは画面から値を無効にできないので、`prod` の `basicAuthSecret` があるときも true にし、Task 11 で外す。
-  - 枠を変えずに、ロールか `prod` 以外の `basicAuthSecret` を減らす保存では、今の枠を `reason: "moved"`・`cleanupRequired: true` で `retired` に足す。後でその枠を離れたときに、消し忘れたシークレットが次のサイトから読めないようにするため（使っている間は、もともと割り当ての対象にならない）。
+  - `manualSecrets(source): readonly string[]`: デプロイ担当が片付けるシークレットの名前。ロールの `secret`（環境ごと）と、`prod` 以外の `basicAuthSecret`。Task 11 が入るまでは画面から値を無効にできないので、`prod` の `basicAuthSecret` も含める（Task 11 で外す）。
+  - `cleanupRequired` は、**変更の前の設定**の `manualSecrets` が 1 つ以上なら true。外すとき・枠を移すときで同じ。枠を変えない保存で `manualSecrets` のどれかが無くなるときも、今の枠を `reason: "moved"`・`cleanupRequired: true` で `retired` に足す（使っている間は割り当ての対象にならず、離れた後に効く）。
+  - `markCleaned` は、サイトが離れた枠にだけ使え、その枠の記録の全てに印を付ける。
 - [ ] **Step 1: 失敗するテストを書く** — 「枠を移すと、元の枠が moved で retired に載る」「ロールを消しながら枠を移しても cleanupRequired」「先にロールを消して保存し、後で外しても、片付けるまで枠は空きにならない」「固定の IP の枠を割り当てない」「外して 7 日たたない枠を割り当てない」「片付けが要って済んでいない枠を割り当てない」「ロックのあるサイトの枠を割り当てない」「空きが無ければ undefined」「ロールのあったサイトを外すと cleanupRequired」「siteIdFromUrl は www. と記号を除き 20 文字に切る」。
 - [ ] **Step 2〜4** — Run: `node --test packages/shared/test/site-edit.test.ts` / Expected: FAIL → 実装 → PASS
 - [ ] **Step 5: コミット** — `feat: 空き枠の選び方と、サイトの足す・直す・外すの計算を足す`
@@ -261,7 +262,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 
 **Files:**
 - Create: `packages/web/src/site-secrets.ts`
-- Modify: `packages/web/src/sites.ts`（足す・直すの処理から呼ぶ）、`packages/web/package.json`（`@google-cloud/secret-manager` 8.0.0）、`packages/shared/src/platform.ts`（手元では `VG_LOCAL_DIR/secrets/<name>.json` に書く実装）
+- Modify: `packages/shared/src/site-edit.ts`（`manualSecrets` から `prod` を外す。テストは `site-edit.test.ts`）、`packages/web/src/sites.ts`（足す・直すの処理から呼ぶ）、`packages/web/package.json`（`@google-cloud/secret-manager` 8.0.0）、`packages/shared/src/platform.ts`（手元では `VG_LOCAL_DIR/secrets/<name>.json` に書く実装）
 - Test: `packages/web/test/site-secrets.test.ts`
 
 **Interfaces:**
@@ -269,9 +270,9 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
   - `type SecretWriterApi`（`getSecret`・`updateSecret`（annotations だけ）・`addSecretVersion`・`listSecretVersions`・`disableSecretVersion` の 5 つ。テストで差し替える）
   - `setBasicAuth(api: SecretWriterApi, project: string, slot: string, origin: string, creds: { username: string; password: string }): Promise<Result.Result<void, SecretWriteError>>`: annotation `vg-origin` を `origin` にし、`{username, password}` の新しい版を足し、それより前の有効な版を無効にする。
   - `setBasicAuthOrigin(api, project, slot, origin)`: URL を直したときに annotation だけを書き直す。
-  - `clearBasicAuth(api, project, slot)`: 全ての版を無効にし、annotation を消す（外すときと、枠を移したときの元の枠）。
+  - `clearBasicAuth(api, project, slot)`: 全ての版を無効にし、annotation を消す（外すとき、枠を移したときの元の枠、**枠にサイトを割り当てる直前**のその枠）。割り当ての直前に失敗したら、世代を切り替えずに断る。離れたときの失敗は、画面に出すだけにする（割り当ての直前にもう一度行うため）。
   - サイトの設定には `environments.prod.basicAuthSecret: "vg-<枠>-prod-basic"` を足す（値は設定に書かない）。画面は「設定済み（日時・誰が）」を、最新の版の作成日時と監査の記録から出す。
-- [ ] **Step 1: 失敗するテストを書く** — 「足すと annotation と新しい版を書き、前の版を無効にする」「URL を直すと annotation を新しい origin に書き直す」（Review Focus 4）、「外すと全ての版を無効にし annotation を消す」「枠を移すと、元の枠の版を全て無効にし annotation を消す」「失敗はパスワードを含まない文で返す」「画面の HTML にパスワードが出ない」。
+- [ ] **Step 1: 失敗するテストを書く** — 「足すと annotation と新しい版を書き、前の版を無効にする」「URL を直すと annotation を新しい origin に書き直す」（Review Focus 4）、「外すと全ての版を無効にし annotation を消す」「枠を移すと、元の枠の版を全て無効にし annotation を消す」「割り当ての直前に枠の版を無効にし、失敗したら割り当てない」「本番の Basic 認証だけのサイトを外しても cleanupRequired にならない」「失敗はパスワードを含まない文で返す」「画面の HTML にパスワードが出ない」。
 - [ ] **Step 2〜4** — Run: `node --test packages/web/test/site-secrets.test.ts packages/web/test/sites.test.ts` / Expected: FAIL → 実装 → PASS
 - [ ] **Step 5: コミット** — `feat: Basic 認証のパスワードを画面から入れ、枠のシークレットに送り先と一緒に書く`
 
@@ -280,11 +281,11 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 **Files:**
 - Modify: `packages/web/src/sites.ts`、`site-views.ts`（`GET /sites` に片付け待ちの枠と、要る片付けの一覧）
 - Test: `packages/web/test/sites.test.ts`
-- Docs: `docs/runbook.md`（外した・枠を移したサイトの、元の枠のロールのシークレットを消して「片付けた」を押す手順）
+- Docs: `docs/runbook.md`（サイトが離れた枠の `vg-<枠>-` のシークレットのうち、今の設定が使っていないものを消して「片付けた」を押す手順。`vg-<枠>-prod-basic` は Terraform の管理なので消さず、有効な版を無効にして `vg-origin` を消す）
 
 **Interfaces:**
 - Consumes: Task 9 の `markCleaned`。
-- Produces: `POST /slots/:slot/cleaned`。`cleanupRequired` の枠だけ。監査に残す。
+- Produces: `POST /slots/:slot/cleaned`。`cleanupRequired` で、サイトが離れた枠だけ（一覧に出すのも同じ）。監査に残す。
 - [ ] **Step 1: 失敗するテストを書く** — 「片付けたを押すまで、ロールのあったサイトの枠は空きにならない」「7 日たつまでは、片付けた後も空きにならない」。
 - [ ] **Step 2〜4** — Run: `node --test packages/web/test/sites.test.ts` / Expected: FAIL → 実装 → PASS
 - [ ] **Step 5: コミット** — `feat: 外したサイトの片付けを記録し、枠を空きに戻す`
