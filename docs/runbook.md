@@ -669,8 +669,8 @@ P4 の変更が入った main をデプロイする前に、1〜3 を済ませ�
 
 3. 更新前後チェックとリリース前チェックの「前」を撮った人に、「後」まで終えてもらいます。撮影ジョブのイメージが変わるので、移す前の「前」は組にできません。まだ更新していない「前」は、6 の後に撮り直します。この版を取り込む PR をマージします。`vg-ci` は、動いているトリガーが古いコマンドを呼ぶので失敗します。想定どおりで、4 の apply で直ります（複製の main で `vg-ci` を必須のチェックにしていれば、このマージのあいだだけ外します）。
 4. `scripts/deploy.sh`（通常のデプロイ）を流します。
-   - 「実行中の run」の行が出て止まったら、終わるのを待って流し直します。`--force` で続けません（その run の撮影と取り込みが失敗します）
-   - 出たのが「前」の行だけなら、撮った人に「後」まで終えたか、6 の後に撮り直すことを確かめて、`--force` を付けて流し直します（「後」まで終えた「前」も、24 時間は一覧に出ます）。5 でも同じです
+   - `実行中` で始まる行が出て止まったら、終わるのを待って流し直します。`--force` で続けません（その run の撮影と取り込みが失敗します）
+   - `前` で始まる行だけなら、撮った人に「後」まで終えたか、6 の後に撮り直すことを確かめて、`--force` を付けて流し直します（「後」まで終えた「前」も、24 時間は一覧に出ます）。5 でも同じです
    - plan には、サイトごとの撮影ジョブ・サービスアカウント・フォルダの削除と、枠の分の作成、枠のシークレット `vg-<枠>-prod-basic` の作成、`vg-web` の付与の変更が出ます。`vg-egress` の IP の削除が出て止まったら、2 の tfvars の書き替えが漏れています
    - 最後に「設定は切り替えていません」と出れば成功です。設定は移す前の世代のままで、新しい版が 5 と同じ割り当てで読みます
    - apply が途中で失敗したら、最後まで成功するまで流し直します（作ったばかりのサービスアカウントへの付与は、反映が遅れて失敗することがあります）。5 には進みません。Workflows だけが新しくなっていると、全ての撮影が失敗します
@@ -680,6 +680,7 @@ P4 の変更が入った main をデプロイする前に、1〜3 を済ませ�
 7. 毎日の見守りが数日通ってから、`vg-<サイト id>-` のシークレットと、複製の `config/sites/` のサイトの YAML（`example.yaml` は残します）を消します。**ここから先は、移す前に戻せません。** 一覧を出し、消してよい名前だけであることを目で確かめてから、名前ごとに消します。
 
    ```sh
+   I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
    gcloud secrets list --project=vg-example-123456 $I --format='value(name.basename())' | grep -E '^vg-<サイト id>-'
    gcloud secrets delete <上の一覧の名前> --quiet --project=vg-example-123456 $I
    ```
@@ -692,7 +693,7 @@ P4 の変更が入った main をデプロイする前に、1〜3 を済ませ�
    I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
    A=<控えた世代の名前>
    G=$(gcloud storage objects describe gs://vg-example-123456-config/sites/active $I --format='value(generation)')
-   printf '%s' "${A:?}" | gcloud storage cp --if-generation-match="$G" - gs://vg-example-123456-config/sites/active $I
+   [ -n "$A" ] && printf '%s' "$A" | gcloud storage cp --if-generation-match="$G" - gs://vg-example-123456-config/sites/active $I
    ```
 
 2. 取り込みの merge を revert する PR をマージします（`git revert -m 1 <merge のコミット>`）。固定の IP を使っていれば、2 名の tfvars を `static_egress_sites` に書き戻します（戻さないと、plan が IP の削除で止まります）。

@@ -145,6 +145,8 @@ untracked=$(git ls-files -z --others -- config/ | tr '\0' '\n' | { LC_ALL=C grep
 flagged=$(git ls-files -v | { LC_ALL=C grep -E '^([a-z]|S) ' || [[ $? == 1 ]]; })
 [[ -z $flagged ]] || die "skip-worktree か assume-unchanged の付いたファイルがあります: ${flagged//$'\n'/ }
 git update-index --no-skip-worktree --no-assume-unchanged で外し、変更は PR でレビューしてから実行してください"
+# 複製でない clone からの実行を、ビルドや apply の前に止めるため。設定を作り直さないモードでも見る
+[[ -f config/mattermost-users.yaml ]] || die "config/mattermost-users.yaml がありません。運用する組織の複製の clone から実行してください（docs/runbook.md の「運用する組織の複製」）。空でよければ users: {} のファイルを追跡します"
 tmp=$(mktemp -d)
 token=
 docker_logged_in=0
@@ -345,6 +347,7 @@ gcloud run jobs execute vg-ops --region "$region" --args=--self-check --task-tim
 
 if ((!built)); then
   echo "設定は切り替えていません。続けて docs/runbook.md の「枠に移す」の順に、scripts/deploy.sh --config-only --migrate を実行してください。" >&2
+  [[ $config_state != none ]] || echo "移行を終えた環境なら sites/active が消えています。--migrate は使わず、docs/runbook.md の「消えた設定を戻す」に進んでください。" >&2
   exit 0
 fi
 

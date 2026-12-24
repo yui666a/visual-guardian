@@ -14,12 +14,14 @@ const WEB = `sha256:${"2".padStart(64, "0")}`;
 type Run = { status: number | null; stderr: string; stdout: string; log: string[]; root: string };
 
 // withoutCrane は、bin に crane を置かず、PATH を bin と /usr/bin:/bin に絞る（開発者の端末に入った本物の crane を拾わないため）
-type Options = { env?: Record<string, string>; input?: string; files?: Record<string, string>; withoutCrane?: boolean };
-const run = (script: string, args: string[], { env = {}, input = "yes\nyes\n", files = {}, withoutCrane = false }: Options = {}): Run => {
+type Options = { env?: Record<string, string>; input?: string; files?: Record<string, string>; withoutCrane?: boolean; withoutUsers?: boolean };
+const run = (script: string, args: string[], { env = {}, input = "yes\nyes\n", files = {}, withoutCrane = false, withoutUsers = false }: Options = {}): Run => {
   const root = mkdtempSync(join(tmpdir(), "vg-deploy-"));
   mkdirSync(join(root, "scripts"));
   mkdirSync(join(root, "infra"));
   mkdirSync(join(root, "bin"));
+  mkdirSync(join(root, "config"));
+  if (!withoutUsers) writeFileSync(join(root, "config", "mattermost-users.yaml"), "users: {}\n");
   for (const name of new Set([script, "push-image.sh"])) copyFileSync(join(SCRIPTS, name), join(root, "scripts", name));
   writeFileSync(join(root, "infra", "terraform.tfvars"), 'project_id      = "vg-example-123456"\n');
   for (const [path, body] of Object.entries(files)) writeFileSync(join(root, path), body);
@@ -117,6 +119,16 @@ test("設定が変わらないデプロイでも、使っている世代は、�
   assert.deepEqual(r.log.filter((l) => l.startsWith("gcloud storage rm ")).map((l) => l.split("/").at(-1)).sort(), ["g19.json", "g20.json"]);
 });
 
+test("対応表が無ければ（このリポジトリの clone など）、どのモードでも、ロックを取る前に止める", () => {
+  for (const args of [[], ["--config-only"], ["--config-only", "--migrate"], ["--infra-only"]]) {
+    const r = run("deploy.sh", args, { withoutUsers: true });
+    assert.equal(r.status, 1, args.join(" "));
+    assert.match(r.stderr, /config\/mattermost-users\.yaml がありません/);
+    assert.deepEqual(fsCalls(r), []);
+  }
+  assert.equal(run("deploy.sh", ["--unlock"], { withoutUsers: true }).status, 0, "ロックの復旧は止めない");
+});
+
 test("移行の後に枠の撮影ジョブが 1 つも無ければ、作り方を出して止める", () => {
   const r = deploy(["--config-only"], { STUB_ACTIVE: "old", STUB_CAP_JOBS: "" });
   assert.equal(r.status, 1);
@@ -141,6 +153,7 @@ test("移行の前（sources の無い世代）と、世代がまだ無い環境
     assert.ok(has(r, "terraform -chdir=infra apply") && has(r, "gcloud run jobs execute vg-ops"));
     assert.ok(!has(r, "pnpm ") && !has(r, "gcloud storage cp ") && !has(r, "gcloud storage rm "));
     assert.match(r.stderr, /--config-only --migrate/);
+    assert.equal(/消えた設定を戻す/.test(r.stderr), !env.STUB_ACTIVE, "sites/active が無いときだけ、消えた設定の戻し方も出す");
   }
 });
 
