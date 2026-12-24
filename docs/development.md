@@ -78,7 +78,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `capture/src/poc/store.ts` | `data/` の置き場所、基準画像、採用（adopt） | ファイルを読み書きする |
 | `capture/src/poc/report.ts` | 結果の画面（`report.html`）の組み立て | 無し |
 | `capture/src/poc/notify.ts` | 通知の文と終了コード、Mattermost への投稿 | 通信する、標準出力 |
-| `capture/src/poc/cli.ts` | コマンドの入口（`run`・`adopt`・`config check`・`config build`・`rediff`） | ファイルを読み書きする、ブラウザ、通信する、Firestore と GCS を読む、標準出力・標準エラー |
+| `capture/src/poc/cli.ts` | コマンドの入口（`run`・`adopt`・`config check`・`config rebuild`・`config migrate`・`rediff`） | ファイルを読み書きする、ブラウザ、通信する、Firestore と GCS を読む、標準出力・標準エラー |
 | `stub/stub.js` | 最初の構築で Cloud Run の Job と service を作るためのスタブ（イメージだけで使う） | 通信を受ける、標準出力 |
 | `web/src/app.ts` | 本番の画面の入口と、手元用の入口も使う組み立て（利用者を確かめた後に、トップ・チェック結果・比較・本番デプロイの判定の画面と画像の中継を返す。状態を変える要求の `Origin` の検査と、判断の記録・一括承認・「本番に出した」の受け口。`--self-check`） | 通信を受ける、Firestore、ストレージ（`blob.ts` の口）、通知先、標準出力 |
 | `web/local/reset-stale.ts` | docker compose の `vg` が画面より先に流す片付け。エミュレーターに run が無ければ、手元のフォルダの run のファイルを消す | Firestore を読む、ファイルを消す、標準出力・標準エラー |
@@ -96,7 +96,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 
 サイト設定は `config/sites/`、撮った画像と結果は `data/` に置く。
 どちらも顧客の名前や URL を含むので、git の管理から外している（`config/sites/example.yaml` だけを管理する）。
-社員のメールを含む Mattermost の対応表（`config/mattermost-users.yaml`）と、`vg config build` の出力をルートに置いたとき（`sites.json`）も外している。
+社員のメールを含む Mattermost の対応表（`config/mattermost-users.yaml`）と、`vg config migrate` の出力をルートに置いたとき（`sites.json`）も外している。
 
 ## 手元のフォルダで v1 のジョブを動かす
 
@@ -131,19 +131,23 @@ PoC のコマンド（`pnpm vg run`）は `VG_PLATFORM` を見ないので、`VG
 ```
 data/local/
   config/sites/active        今の設定の世代の名前
-  config/sites/<世代>.json   設定（pnpm vg config build の出力）
+  config/sites/<世代>.json   設定（pnpm vg config migrate の出力）
   capture/ artifacts/ baselines/
   secrets/<名前>.json        撮るサイトのログイン情報（形は capture/src/secrets.ts の fileSource）
 ```
 
 設定は次のように置く。
-`config build` には、自分のサイト設定（`config/sites/` の `example.yaml` のほかのファイル）と、対応表（`config/mattermost-users.yaml`。空なら `users: {}`）が要る。
+`config migrate` には、自分のサイト設定（`config/sites/` の `example.yaml` のほかのファイル）と、対応表（`config/mattermost-users.yaml`。空なら `users: {}`）が要る。
 
 ```sh
 mkdir -p data/local/config/sites data/local/secrets
-pnpm vg config build --out data/local/config/sites/g1.json
+pnpm vg config migrate --slots s01,s02,s03 --out data/local/config/sites/g1.json
 echo g1 > data/local/config/sites/active
 ```
+
+`config migrate` は、サイト id の順に `s01` から枠を割り当て、`枠   <サイト id> → <枠>` を出す。YAML を直したら、もう一度流す。
+ログイン情報のファイルの名前は、枠で始まるシークレットの名前にする（YAML に `vg-<サイト id>-stg-admin` と書いていても、`secrets/vg-<枠>-stg-admin.json`。対応は `作る <前> → <後>` に出る）。
+本番の Basic 認証（`vg-<枠>-prod-basic.json`）だけは、`value` に送り先の `origin` も書く（`{"vg-origin": "http://site", "value": {"username": "…", "password": "…", "origin": "http://site"}}`）。
 
 モードを順に呼ぶのは、次の節の実行役が行う。
 準備から承認と画像の表示までを通す例は `packages/web/test/local.test.ts` にある。
@@ -268,7 +272,7 @@ docker compose exec vg node packages/capture/src/local-run.ts '{"kind":"unlock",
 フォルダの形は `config/` と同じ（`sites/*.yaml` と `mattermost-users.yaml`。`example.yaml` は除かれる）で、読み取り専用でマウントされる。
 `mattermost-users.yaml` は clone に無いので、無ければ `users: {}` の 1 行で作る。
 PC で動かしている開発中のサイトを撮るときは、`baseUrl` に `localhost` を書かない（コンテナの中では、コンテナ自身を指す）。Docker Desktop と OrbStack では `host.docker.internal` を使う。
-ログイン情報は、環境変数や `compose.yaml` に書かず、コンテナの中のファイルとして置く（`docker compose cp` は使わない。置き先の持ち主が合わず、実行役が読めないことがある）。
+ログイン情報は、環境変数や `compose.yaml` に書かず、コンテナの中のファイルとして置く（ファイルの名前は枠で始まる。枠は `docker compose logs vg` の `枠   <サイト id> → <枠>` に出る。形は上の節と同じ。`docker compose cp` は使わない。置き先の持ち主が合わず、実行役が読めないことがある）。
 元のファイルは、リポジトリの外か、git が無視する `data/` に置き、入れた後に消す。
 
 ```sh

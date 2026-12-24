@@ -13,7 +13,7 @@ Node 24.12 以上（TypeScript を型ストリップで直接動かします）�
 
 ## サイトを登録する
 
-`config/sites/<id>.yaml` を作ります。項目と既定値は `docs/spec.md` の §4.1（v1 の書式）にあります（比較のしきい値の既定値は `docs/implementation-plan.md` の P1）。§4.1 に既定値の無い項目は、省くと `pages.maxPages` が 100、`viewports` が `[desktop, mobile]`、`include`・`exclude`・`ignore`・`allowPost`・`roles`・`block`・`apiOrigins`・`expectedErrors` が空、`keepAllImages` が false になります。ファイル名と `id` はそろえます。顧客の名前と URL が入るので、`config/sites/` は `example.yaml` 以外を git の管理から外しています。
+`config/sites/<id>.yaml` を作ります。使うのは、手元の POC と、最初の設定の世代を作るときです（世代を作った後の本番の設定は、YAML を直しても変わりません。`docs/runbook.md` 4 章「枠に移す」）。項目と既定値は `docs/spec.md` の §4.1（v1 の書式）にあります（比較のしきい値の既定値は `docs/implementation-plan.md` の P1）。§4.1 に既定値の無い項目は、省くと `pages.maxPages` が 100、`viewports` が `[desktop, mobile]`、`include`・`exclude`・`ignore`・`allowPost`・`roles`・`block`・`apiOrigins`・`expectedErrors` が空、`keepAllImages` が false になります。ファイル名と `id` はそろえます。顧客の名前と URL が入るので、`config/sites/` は `example.yaml` 以外を git の管理から外しています。
 
 ```sh
 pnpm check:config
@@ -21,7 +21,7 @@ pnpm check:config
 
 POC が撮るのは `environments.prod`（本番）だけです。基準画像をサイトごとに 1 組しか持たず、環境で分けていないためです。`prod` の無いサイトは、撮る前に止まります。v1 の項目のうち、`roles`（ログイン）、`basicAuthSecret`、`versionUrl`・`versionHeader`、`apiOrigins`・`expectedErrors`、`allowPost`、`keepAllImages`、`notify`、`dataClass` は、POC では使いません（`confidential` のサイトの画像も `data/` に残ります）。`roles` を書いたサイトも、ログインせずに撮ります。
 
-`example.yaml` はサンプルです。`pnpm check:config` では検証しますが、本番の設定（下の `config build` の出力）には入れません。そのため `example` はサイト id に使えません。
+`example.yaml` はサンプルです。`pnpm check:config` では検証しますが、本番の設定（`config migrate` の出力）には入れません。そのため `example` はサイト id に使えません。
 
 `pnpm check:config` は `pnpm vg config check` と同じです。`--sites <dir>` と `--users <path>` で、読む場所を変えられます。
 
@@ -34,7 +34,7 @@ users:
   someone@example.com: abcdefghijklmnopqrstuvwxyz   # Mattermost の利用者 ID（英小文字と数字 26 文字）
 ```
 
-対応表が無くても `pnpm check:config` は通ります。デプロイで使う `pnpm vg config build --out <path>` の出力には社員のメールと全サイトの設定が入るので、リポジトリの外（`mktemp` で作った場所など）に書きます（リポジトリのルートの `sites.json` は `.gitignore` で外しています）。`config build` は、対応表が無いと失敗します。対応表を持たない端末からデプロイして、本番の対応表が空に置き換わらないためです。空でよいときは `users: {}` と書いたファイルを置きます。
+対応表が無くても `pnpm check:config` は通ります。デプロイで使う `pnpm vg config rebuild`・`pnpm vg config migrate` の出力には、社員のメールと全サイトの設定が入るので、リポジトリの外（`mktemp` で作った場所など）に書きます。どちらも、対応表が無いと失敗します。対応表を持たない端末からデプロイして、本番の対応表が空に置き換わらないためです。空でよいときは `users: {}` と書いたファイルを置きます。
 
 ### POC の書式の設定を移す
 
