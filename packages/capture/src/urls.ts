@@ -16,7 +16,9 @@ const SITEMAP_TIMEOUT_MS = 30_000;
 export type SitemapFailure =
   | Readonly<{ kind: "http_status"; url: string; status: number; location?: string }>
   | Readonly<{ kind: "too_many_urls"; url: string; count: number }>
-  | Readonly<{ kind: "network" | "too_large" | "not_sitemap" | "empty" | "too_many_sitemaps"; url: string }>;
+  | Readonly<{ kind: "network" | "too_large" | "empty" | "too_many_sitemaps"; url: string }>
+  /** badChild は、一覧は読めたが、中の子サイトマップの URL を読めなかったこと。その値を url に入れないのは、認証情報を含みうるため */
+  | Readonly<{ kind: "not_sitemap"; url: string; badChild?: true }>;
 
 export type Collected = Readonly<{ all: string[]; selected: string[]; offOriginCount: number; skippedCount: number }>;
 
@@ -269,17 +271,21 @@ const pathAndQuery = (href: string) => (URL.canParse(href) ? new URL(href).pathn
  * その回だけ多くのページが見つからなくなったように見えるため
  */
 const sitemapAbsent = (e: SitemapFailure, url: string): boolean =>
-  e.url === url && (e.kind === "not_sitemap" || (e.kind === "http_status" && ((e.status >= 300 && e.status < 400) || e.status === 404 || e.status === 410)));
+  e.url === url && ((e.kind === "not_sitemap" && e.badChild !== true) || (e.kind === "http_status" && ((e.status >= 300 && e.status < 400) || e.status === 404 || e.status === 410)));
 
 /** サイトマップと include から URL を集め、除外と並べ替えをして maxPages 件を選ぶ（poc.md 3.2-1）。 */
 export async function collectUrls(
   site: ShootSite, baselineUrls: Set<string>, fetcher: Fetcher = fetch, mode: CollectMode = POC_COLLECT,
 ): Result.ResultAsync<Collected, SitemapFailure> {
   if (site.pages.sitemap === AUTO_SITEMAP) {
-    const [first, second] = SITEMAP_CANDIDATES;
-    const at = (sitemap: string) => collectUrls({ ...site, pages: { ...site.pages, sitemap } }, baselineUrls, fetcher, mode);
-    const got = await at(first);
-    return Result.isFailure(got) && sitemapAbsent(got.error, new URL(first, site.baseUrl).href) ? at(second) : got;
+    const at = async (sitemap: string) => {
+      const got = await collectUrls({ ...site, pages: { ...site.pages, sitemap } }, baselineUrls, fetcher, mode);
+      return { got, absent: Result.isFailure(got) && sitemapAbsent(got.error, new URL(sitemap, site.baseUrl).href) };
+    };
+    const first = await at(SITEMAP_CANDIDATES[0]);
+    if (!first.absent) return first.got;
+    const second = await at(SITEMAP_CANDIDATES[1]);
+    return second.absent ? first.got : second.got;
   }
   const origin = new URL(site.baseUrl).origin;
   const found = new Set<string>();
@@ -329,7 +335,7 @@ export async function collectUrls(
         for (const loc of parsed.locs) {
           const child = sitemapUrl(loc, url);
           if (child === null) {
-            if (mode.failOnBadSitemapUrl) return Result.fail({ kind: "not_sitemap", url });
+            if (mode.failOnBadSitemapUrl) return Result.fail({ kind: "not_sitemap", url, badChild: true });
             continue;
           }
           if (new URL(child).origin !== origin) offOriginCount++;

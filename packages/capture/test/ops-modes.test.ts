@@ -139,6 +139,7 @@ const prepareSiteNotify: readonly Readonly<{ name: string; sites: readonly SiteC
   { name: "設定に無いサイト", sites: [MUTED], req: { runId: "ops-gone-a", siteId: "gone" }, expected: true },
   { name: "一部だけ通知を切った全サイト", sites: [CORP, MUTED], req: {}, expected: true },
   { name: "通知を切ったサイトだけの全サイト", sites: [MUTED], req: {}, expected: false },
+  { name: "見守り中のサイトが通知を切っていて、止めたサイトは切っていない全サイト", sites: [{ ...CORP, state: "paused" }, MUTED], req: {}, expected: false },
   { name: "その環境を持つサイトが無い全サイト", sites: [MUTED], req: { env: "stg" }, expected: true },
 ];
 for (const c of prepareSiteNotify) {

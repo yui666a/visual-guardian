@@ -113,13 +113,21 @@ test("サイトマップの取得の失敗: 通信の失敗、10MB 超、XML で
   await failsWith({ sitemap: "/s.xml" }, { [BASE + "s.xml"]: new Response(urlset("https://example.co.jp/a")) }, { kind: "empty" });
 });
 
-test("auto は、/sitemap.xml に一覧が無ければ（404・転送・一覧でない中身）/wp-sitemap.xml を使う", async () => {
+test("auto は、/sitemap.xml に一覧が無ければ（404・410・転送・一覧でない中身）/wp-sitemap.xml を使う", async () => {
   const wp = { [BASE + "wp-sitemap.xml"]: new Response(urlset("/wp")) };
-  for (const absent of [undefined, new Response(null, { status: 301, headers: { location: "/x.xml" } }), new Response("<html>top</html>")]) {
+  for (const absent of [undefined, new Response("gone", { status: 410 }), new Response(null, { status: 301, headers: { location: "/x.xml" } }), new Response("<html>top</html>")]) {
     const { fetcher, requested } = fakeFetch({ ...wp, ...(absent === undefined ? {} : { [BASE + "sitemap.xml"]: absent }) });
     assert.deepEqual(Result.unwrap(await collectUrls(site({ sitemap: "auto" }), new Set(), fetcher)).all, [BASE + "wp"]);
     assert.deepEqual(requested, [BASE + "sitemap.xml", BASE + "wp-sitemap.xml"]);
   }
+});
+
+test("auto は、v1 の撮影で、一覧の中に読めない子サイトマップの URL があっても、別の一覧に切り替えない", async () => {
+  const { fetcher, requested } = fakeFetch({ [BASE + "sitemap.xml"]: new Response(index("mailto:x")), [BASE + "wp-sitemap.xml"]: new Response(urlset("/wp")) });
+  const r = await collectUrls(site({ sitemap: "auto" }), new Set(), fetcher, V1_COLLECT);
+  assert.ok(Result.isFailure(r));
+  assert.deepEqual(r.error, { kind: "not_sitemap", url: BASE + "sitemap.xml", badChild: true });
+  assert.deepEqual(requested, [BASE + "sitemap.xml"]);
 });
 
 test("auto は、/sitemap.xml が取れれば /wp-sitemap.xml を見ない", async () => {
@@ -133,7 +141,8 @@ test("auto は、一時的な失敗や子サイトマップの失敗では別の
   await failsWith({ sitemap: "auto" }, { ...wp, [BASE + "sitemap.xml"]: new Response("err", { status: 503 }) }, { kind: "http_status", status: 503 });
   await failsWith({ sitemap: "auto" }, { ...wp, [BASE + "sitemap.xml"]: new Error("ECONNRESET") }, { kind: "network" });
   await failsWith({ sitemap: "auto" }, { ...wp, [BASE + "sitemap.xml"]: new Response(index(BASE + "child.xml")) }, { kind: "http_status", status: 404, url: BASE + "child.xml" });
-  await failsWith({ sitemap: "auto" }, {}, { kind: "http_status", status: 404, url: BASE + "wp-sitemap.xml" });
+  // どちらにも無いときに 1 つ目の失敗を残すのは、壊れた /sitemap.xml を、無い /wp-sitemap.xml の 404 で隠さないため
+  await failsWith({ sitemap: "auto" }, { [BASE + "sitemap.xml"]: new Response("<html>top</html>") }, { kind: "not_sitemap", url: BASE + "sitemap.xml" });
 });
 
 test("サイトマップの取得の失敗: 51 件目のサイトマップ（50 件までは取得する）、5,001 件目の URL", async () => {
@@ -241,7 +250,7 @@ test("v1 の収集は、子サイトマップとページの相対の <loc> を�
 test("v1 の収集は、読めない子サイトマップを読み飛ばさずにサイトマップの失敗にする。% の壊れた子サイトマップは取得する", async () => {
   const bad = await v1({ sitemap: "/i.xml" }, { [BASE + "i.xml"]: new Response(index("/ok.xml", "http://[bad")), [BASE + "ok.xml"]: new Response(urlset("/a")) });
   assert.ok(Result.isFailure(bad));
-  assert.deepEqual(bad.error, { kind: "not_sitemap", url: BASE + "i.xml" }, "読めない子サイトマップが載っていたサイトマップを返す");
+  assert.deepEqual(bad.error, { kind: "not_sitemap", url: BASE + "i.xml", badChild: true }, "読めない子サイトマップが載っていたサイトマップを返す");
   const percent = await v1({ sitemap: "/i.xml" }, { [BASE + "i.xml"]: new Response(index("/s-%zz.xml")), [BASE + "s-%zz.xml"]: new Response(urlset("/a")) });
   assert.ok(Result.isSuccess(percent));
   assert.deepEqual(percent.value.all, [BASE + "a"]);
