@@ -202,6 +202,9 @@ test("sites/active の書き込みが失敗しても、自分の世代に切り�
   const lost = deploy(["--config-only"], env);
   assert.equal(lost.status, 1);
   assert.match(lost.stderr, /切り替えられませんでした/);
+  const first = deploy(["--config-only", "--migrate"], { STUB_GENERATIONS: TOKEN, STUB_CP_ACTIVE_RC: "1" });
+  assert.equal(first.status, 1);
+  assert.match(first.stderr, /切り替えられませんでした/, "sites/active がまだ無ければ、切り替わっていない");
   const unknown = deploy(["--config-only"], { ...env, STUB_ACTIVE_AFTER: "unreadable" });
   assert.equal(unknown.status, 1);
   assert.match(unknown.stderr, /切り替わったかを確かめられません/);

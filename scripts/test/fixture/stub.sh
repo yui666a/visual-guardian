@@ -124,6 +124,10 @@ case $cmd in
         ;;
       # 切り替えを試した後は STUB_ACTIVE_AFTER を返す（書けたのに、応答だけが失敗したとき）
       "storage cat "*/sites/active)
+        [[ -n ${STUB_ACTIVE:-}${STUB_ACTIVE_AFTER:-} ]] || {
+          echo "ERROR: (gcloud.storage.cat) The following URLs matched no objects or files" >&2
+          exit 1
+        }
         [[ ${STUB_ACTIVE_AFTER:-} != unreadable ]] || ! grep -q '^gcloud storage cp .*/sites/active$' "$STUB_LOG" || exit 1
         if grep -q '^gcloud storage cp .*/sites/active$' "$STUB_LOG"; then echo "${STUB_ACTIVE_AFTER-$STUB_ACTIVE}"; else echo "$STUB_ACTIVE"; fi
         ;;

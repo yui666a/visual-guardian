@@ -153,7 +153,7 @@ resource "google_storage_bucket" "config" {
   uniform_bucket_level_access = true
   public_access_prevention    = "enforced"
   force_destroy               = false
-  # 7 日間は戻せるようにするのは、世代がサイトの設定の唯一の正本のため
+  # 7 日間は戻せるようにするのは、世代がサイトの設定の唯一の正本で、消えると作り直せないため
   soft_delete_policy {
     retention_duration_seconds = 604800
   }

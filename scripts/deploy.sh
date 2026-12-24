@@ -244,7 +244,7 @@ if [[ $mode != infra-only ]] && { ((migrate)) || [[ $config_state == ready ]]; }
     # 古いイメージは枠のある世代を読めない
     [[ -n $slots ]] || die "枠の撮影ジョブがまだありません。先に通常のデプロイ（scripts/deploy.sh）を最後まで終えてください"
     # 枠の撮影ジョブだけを見ないのは、apply が途中で止まると、撮影ジョブだけができて vg-ops が古いイメージのまま残りうるため
-    gcloud run jobs describe vg-ops --region "$region" --format=json >"$tmp/ops.json" || die "vg-ops を読めません"
+    gcloud run jobs describe vg-ops --region "$region" --format=json >"$tmp/ops.json" || die "vg-ops を読めません。通常のデプロイ（scripts/deploy.sh）が途中で止まっていれば、最後まで終えてから流し直してください"
     jq -e '[.. | .name? // empty] | index("VG_CAPTURE_SLOTS") != null' "$tmp/ops.json" >/dev/null ||
       die "vg-ops がまだ枠の版ではありません。先に通常のデプロイ（scripts/deploy.sh）を最後まで終えてください"
     pnpm vg config migrate --slots "$slots" --out "$tmp/sites.json"
@@ -379,7 +379,10 @@ if ((publish)); then
   printf '%s' "$token" >"$tmp/active"
   if ! gcloud storage cp --if-generation-match="$active_generation" "$tmp/active" "$config_bucket/sites/active"; then
     # 書けた後の応答だけが失敗していれば、切り替わっている
-    now=$(gcloud storage cat "$config_bucket/sites/active") || die "sites/active が切り替わったかを確かめられません。中身が $token なら切り替わっています"
+    now=$(gcloud storage cat "$config_bucket/sites/active" 2>"$tmp/now.err") || not_found "$tmp/now.err" || {
+      cat "$tmp/now.err" >&2
+      die "sites/active が切り替わったかを確かめられません。中身が $token なら切り替わっています"
+    }
     [[ $now == "$token" ]] || die "sites/active を切り替えられませんでした。デプロイの途中で設定が変わっていれば、流し直すと新しい設定から作り直します"
   fi
   using=$token
