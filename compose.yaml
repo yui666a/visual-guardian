@@ -1,0 +1,64 @@
+# 手元で v1 の撮影から承認の画面までを動かす（docs/development.md「docker compose で動かす」）。
+# 先に local/build.sh で vg-local:dev を作る
+name: vg-local
+services:
+  firestore:
+    # .github/workflows/ci.yml と同じイメージ（scripts/test/local-compose.test.ts で固定）。
+    # ポートを公開しないのは、認証が無いため。ホストの実行役をここに向けない（実行役は落ちた実行を pid で見分け、別のコンテナの pid は見えない）
+    image: gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:17b4e7f940db19984c051a321c32f57bf679cb7148835fd16ddc7ce2908a70d8
+    command: gcloud emulators firestore start --host-port=0.0.0.0:8080
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "--max-time", "2", "http://localhost:8080/"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  site:
+    # nginx 1.30.9（stable-alpine。amd64 と arm64 の index）
+    image: nginx@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+    volumes:
+      - ./local/site:/usr/share/nginx/html:ro
+
+  # 実行役を別のサービスに分けないのは、落ちた実行を pid で見分けるので、画面の子と docker compose exec vg の実行役が同じコンテナに要るため
+  vg:
+    image: vg-local:dev
+    pull_policy: never
+    # 無いと、落ちた実行役の子（Chromium など）が、刈り取られないまま残る
+    init: true
+    depends_on:
+      # restart は、エミュレーターを起動し直したときに vg も起動し直し、前の回のファイルを片付ける（reset-stale.ts）ため
+      firestore: { condition: service_healthy, restart: true }
+      site: { condition: service_started }
+    environment:
+      VG_PLATFORM: local
+      VG_LOCAL_DIR: /data
+      FIRESTORE_EMULATOR_HOST: firestore:8080
+      VG_WEB_URL: http://localhost:${VG_PORT:-8080}
+      # コンテナの外から届くには、コンテナの中では全てのアドレスで待ち受ける必要がある。LAN に出さない守りは、下の ports の 127.0.0.1
+      VG_LOCAL_BIND: 0.0.0.0
+      PORT: "8080"
+    ports:
+      - 127.0.0.1:${VG_PORT:-8080}:8080
+    volumes:
+      - ./packages/web/local:/app/packages/web/local:ro
+      - ${VG_CONFIG_DIR:-./local/config}:/config:ro
+      - vg-data:/data
+    # 撮影は、非 root で sandbox 付きの Chromium を起動する。Docker の既定の seccomp はユーザー名前空間の作成を止めるので、既定のままでは起動しない。
+    # Playwright が配る seccomp のプロファイルを写して使わないのは、Docker の版が上がると、コンテナの起動そのものが落ちるため（1.64.1 のものは Docker 29 で落ちる）。
+    # Chromium の sandbox は外さず、コンテナの権限は逆に絞る
+    security_opt:
+      - seccomp=unconfined
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    command:
+      - sh
+      - -ec
+      - |
+        mkdir -p /data/config/sites /data/secrets
+        node packages/capture/src/poc/cli.ts config build --sites /config/sites --users /config/mattermost-users.yaml --out /data/config/sites/local.json
+        echo local > /data/config/sites/active
+        node packages/web/local/reset-stale.ts
+        exec node packages/web/local/main.ts
+
+volumes:
+  vg-data: {}

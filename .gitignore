@@ -6,3 +6,5 @@ config/*
 config/sites/*
 !config/sites/example.yaml
 /sites.json
+compose.override.y*ml
+.env

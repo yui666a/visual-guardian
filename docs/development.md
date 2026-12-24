@@ -33,6 +33,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 - `packages/shared`：撮影ジョブ・取り込み・画面で共通に使うもの
 - `packages/capture`：ブラウザを動かす撮影と、その出力の取り込み（`ingest.ts`。ブラウザは使わず Firestore と GCS を読み書きする）。`src/poc/` は POC のコマンド（`pnpm vg`）が使うもので、`poc/cli.ts` は v1 で運用チームが手元で使うコマンド（`vg config`・`vg rediff`）の入口も兼ねる
 - `packages/web`：画面
+- ルートの `local/` と `compose.yaml`：手元の docker compose で使うもの（イメージの Dockerfile とビルドのスクリプト、撮る対象の固定サイト、その設定）。本番のビルドとデプロイからは使わない（`scripts/test/local-compose.test.ts` で固定）
 - ルートの `scripts/`：デプロイ担当が手元で使う道具（`deploy.sh`・`build-base.sh` と、それが呼ぶ `deploy-firestore.ts`）。テストは `scripts/test/` に置く。パッケージではないので、道具は実行時に `@vg/shared` を import しない（型と、テストでの値の照合だけに使う）。パッケージの中の道具（計測など）は `packages/<名前>/scripts/` に置く
 
 各パッケージの中は、処理の段階ごとに 1 ファイルにしている。
@@ -80,6 +81,8 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `capture/src/poc/cli.ts` | コマンドの入口（`run`・`adopt`・`config check`・`config build`・`rediff`） | ファイルを読み書きする、ブラウザ、通信する、Firestore と GCS を読む、標準出力・標準エラー |
 | `stub/stub.js` | 最初の構築で Cloud Run の Job と service を作るためのスタブ（イメージだけで使う） | 通信を受ける、標準出力 |
 | `web/src/app.ts` | 本番の画面の入口と、手元用の入口も使う組み立て（利用者を確かめた後に、トップ・チェック結果・比較・本番デプロイの判定の画面と画像の中継を返す。状態を変える要求の `Origin` の検査と、判断の記録・一括承認・「本番に出した」の受け口。`--self-check`） | 通信を受ける、Firestore、ストレージ（`blob.ts` の口）、通知先、標準出力 |
+| `web/local/reset-stale.ts` | docker compose の `vg` が画面より先に流す片付け。エミュレーターに run が無ければ、手元のフォルダの run のファイルを消す | Firestore を読む、ファイルを消す、標準出力・標準エラー |
+| `web/local/bind.ts` | 手元用の画面が待ち受けるアドレスの決め方（`VG_LOCAL_BIND`）と、コンテナの中かの見分け | ファイルの有無を見る |
 | `web/local/main.ts` | 手元用の画面の入口。ログインが無く、固定の利用者と http で動く。本番のイメージに入れないよう `src/` の外に置き、`src/` からは import しない | `web/src/app.ts` と同じ（通知先を除く）、子プロセス（実行役の起動） |
 | `web/src/iap.ts` | 利用者を確かめる口の型と、IAP の JWT の検証、公開鍵の取得・キャッシュ | 通信する |
 | `web/src/data.ts` | 画面が読む Firestore・GCS・サイト設定の口と、読む欄のスキーマ | Firestore、ストレージ（`blob.ts` の口） |
@@ -99,6 +102,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 
 `VG_PLATFORM=local` にすると、vg-ops・撮影・取り込み（`capture/src/main.ts`）と画面（`web/local/main.ts`）が、Cloud Storage の代わりに手元のフォルダを、Firestore の代わりにエミュレーターを使う。
 `VG_PLATFORM` が無ければ GCP で動く。
+エミュレーターと撮る対象のサイトまでまとめて起動するなら、「docker compose で動かす」の節を使う。
 
 | 環境変数 | 値 |
 |---|---|
@@ -109,6 +113,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `VG_SITE_ID`・`VG_JOB_EXECUTION`・`VG_TASK_INDEX` | 撮影と取り込みが、自分のサイト id・実行名・task の番号として読む（Cloud Run では自動で入る値を使う） |
 | `VG_WEB_URL` | vg-ops だけ。通知の本文に付ける、結果画面へのリンクの origin（例: `http://localhost:8080`）。無ければリンクを付けない。http を受けるのは手元だけ |
 | `PORT` | 画面だけ。待ち受けるポート。無ければ 8080 |
+| `VG_LOCAL_BIND` | 手元用の画面だけ。待ち受けるアドレス。`127.0.0.1`（既定）か `0.0.0.0`。`0.0.0.0` は、コンテナの中（`/.dockerenv` か `/run/.containerenv` がある）でだけ受け付け、ホストの側で 127.0.0.1 にだけ公開して使う（`compose.yaml`）。コンテナの外では起動しない |
 | `VG_LOCAL_EXEC_SUFFIX` | 画面が、起動した実行役に渡す値（実行 ID の後ろの部分）。手で設定しない |
 | `VG_IAP_AUDIENCE`・`VG_IAP_PUBLIC_KEYS` | 本番の画面の入口（`web/src/app.ts`）を手元で試すときだけ。JWT の宛先（`/projects/<番号>/locations/<region>/services/<名前>` の形）と、確かめる公開鍵の JSON（`{"<kid>": "<PEM>"}`） |
 
@@ -150,7 +155,7 @@ VG_PLATFORM=local VG_LOCAL_DIR=data/local node packages/web/local/main.ts
 ```
 
 ログインは無く、判断は `dev@example.com`（記録の利用者 ID は `local:dev@example.com`）として記録される。
-待ち受けは 127.0.0.1 だけで、`localhost` か `127.0.0.1` のほかの名前で開くと 403 になる。
+待ち受けは、既定では 127.0.0.1 だけで、`localhost` か `127.0.0.1` のほかの名前で開くと 403 になる。
 画面からチェックを始めるボタンは、次の節の実行役を子プロセスで起動する。実行役のログは、画面のログに混ざって出る。
 画面を止めても、動いている実行役は止まらない（端末の Ctrl-C は実行役にも届く）。残った run の片付け方は、次の節にある。
 
@@ -199,6 +204,120 @@ Workflows と違うのは次の点である。
 | 実行が動いているかを Workflows に聞く | 実行 ID に入れた pid で見分ける | 使い回された pid は動作中とみなす（画面を起動し直した後は、古い実行の画面が「準備中」のままになることがある）。別のコンテナの pid は見えない |
 
 エミュレーターは複合インデックスを検査しないので、手元で通っても、本番でインデックスが足りないことがある。
+
+## docker compose で動かす
+
+`compose.yaml` は、Firestore のエミュレーター・撮る対象の固定サイト・画面と実行役（`vg`）を起動する。
+GCP のプロジェクトが無くても、撮影から承認の画面までを通して動かせる。
+
+前提は次のとおりである。
+
+- macOS の、コンテナを VM の中で動かす Docker（Docker Desktop・OrbStack）。Linux では Docker Engine 28.3.3 以上。
+  28.0.0 より前の Linux の Engine では、同じ LAN の隣の端末が、127.0.0.1 に公開したポートに届く。28.3.3 より前では、firewalld の再読み込みの後に、同じことが起きることがある（CVE-2025-54388）。この画面にはログインが無い。
+- ディスクの空き。イメージは合わせて 4 GB ほどになる（ベースのイメージ（OS・ブラウザ・フォント）が 2.6 GB、エミュレーターが 1.0 GB、残りが 0.2 GB）。
+- TLS を中継する CA の下の端末では、`NODE_EXTRA_CA_CERTS` にその CA のファイルを設定しておく（無いと、ビルドの中の依存の取得が証明書のエラーになる）。
+  撮影の Chromium は、その CA を信頼しない。中継される https のサイトは撮れない。
+
+Node と pnpm、`pnpm install` は要らない（依存はイメージの中で入れる）。
+確かめた環境は macOS の OrbStack（Docker Engine 29.8.2、Compose v5.5.0）だけである。Windows では確かめていない（`local/build.sh` は sh のスクリプトである）。
+
+```sh
+local/build.sh              # ベースのイメージと vg-local:dev を作る
+docker compose up -d
+docker compose logs -f vg   # 設定の検証の結果と、画面と、画面から起動した実行役のログ
+```
+
+`local/build.sh` を流す前に `up` すると、`vg-local:dev` が無いというエラーで止まる。
+
+`http://localhost:8080` を開く（ポートは `VG_PORT` で変えられる）。
+`vg` は起動のたびに、設定（既定は `local/config`）から設定の世代を作って `/data/config/sites/` に置き、エミュレーターに run が無ければ前の回のファイル（`capture/`・`artifacts/`・`baselines/`）を消してから、画面を起動する（`packages/web/local/reset-stale.ts`）。
+設定の検証に落ちると、`up -d` は成功するが画面は起動せず、ブラウザは接続できない。理由は `docker compose logs vg` に出る。設定を直して `docker compose up -d` を打ち直す。
+
+変えた後に打つものは、次のとおりである。打たなければ、エラーは出ずに古いもので動き続ける。
+
+| 変えたもの | 打つもの |
+|---|---|
+| `packages/*/src` | `local/build.sh && docker compose up -d` |
+| ブランチ | `local/build.sh && docker compose up -d && docker compose restart vg`（違いが設定や `packages/web/local` だけだと、`up -d` は `vg` を作り直さない） |
+| サイトの設定（`local/config` か `VG_CONFIG_DIR` の先）、`packages/web/local` | `docker compose restart vg` |
+| `local/site` | 何も要らない（撮り直す） |
+
+`VG_PORT` と `VG_CONFIG_DIR` は、付けた 1 回の `docker compose` にしか効かない。付けずに `up -d` を打つと、既定の値で `vg` が作り直される。続けて使うなら、ルートの `.env`（git の管理外）に書く。
+
+撮影は、画面の「更新前を撮る」「デプロイ前を撮る」か、次のコマンドで始める。
+実行役は `vg` のコンテナの中でだけ動かす（`docker compose exec` を使い、別のコンテナを作る `docker compose run` は使わない）。落ちた実行を pid で見分けるので、別のコンテナやホストの実行役とは、同じエミュレーターを使えない。
+
+```sh
+docker compose exec vg node packages/capture/src/local-run.ts '{"kind":"daily","env":"prod"}'
+docker compose exec vg node packages/capture/src/local-run.ts '{"kind":"daily","siteId":"local","env":"prod","idempotencyKey":"ops-try-1","triggeredBy":"ops:dev@example.com"}'
+```
+
+`docker compose exec` で動かした実行役のログは、打った端末にだけ出る（`docker compose logs` には出ない）。
+入力と終了コードは「手元の実行役」と同じである。
+撮影の途中で落ちた run は、動作中のまま残る。runId は、実行役のログの `runId` か、画面の URL（`/runs/<runId>`）で分かる。次のように片付ける。
+
+```sh
+docker compose exec vg node packages/capture/src/local-run.ts '{"kind":"unlock","runId":"<runId>"}'
+```
+
+コマンドの `daily` では、最初の撮影は全て「新しいページ」になる。結果の画面で承認すると基準の画像になり、`local/site/` のファイルを書き換えて撮り直す（2 つ目のコマンドの `idempotencyKey` を変える）と、違いが出る。
+画面から進めるなら、「更新前を撮る」→ `local/site/` のファイルを書き換える →「更新後を撮って比べる」の順に押すと、「後」の結果の画面に「変化あり」が出て、承認できる（「前」の結果には承認の操作が無い）。
+リリース前チェックの「デプロイ後を撮って比べる」は、`local/site/version.txt` を別の 40 桁の 16 進に書き換え、その値をリリース ID に入力して押す（「前」と同じ版では組にならず、入力と違う版では 10 分待って拒否される）。
+
+自分のサイトを撮るときは、設定のフォルダを `VG_CONFIG_DIR` で指す（`local/config` は git の管理下なので、自分のサイトの設定を置かない）。
+フォルダの形は `config/` と同じ（`sites/*.yaml` と `mattermost-users.yaml`。`example.yaml` は除かれる）で、読み取り専用でマウントされる。
+`mattermost-users.yaml` は clone に無いので、無ければ `users: {}` の 1 行で作る。
+PC で動かしている開発中のサイトを撮るときは、`baseUrl` に `localhost` を書かない（コンテナの中では、コンテナ自身を指す）。Docker Desktop と OrbStack では `host.docker.internal` を使う。
+ログイン情報は、環境変数や `compose.yaml` に書かず、コンテナの中のファイルとして置く（`docker compose cp` は使わない。置き先の持ち主が合わず、実行役が読めないことがある）。
+元のファイルは、リポジトリの外か、git が無視する `data/` に置き、入れた後に消す。
+
+```sh
+VG_CONFIG_DIR=./config docker compose up -d
+docker compose exec -T vg sh -c 'umask 077; cat > /data/secrets/<名前>.json' < <ファイル>
+```
+
+撮った結果と承認は、エミュレーターが止まるまでのものである。
+エミュレーターは止めると中身が消えるので、`down`・PC の再起動・`docker compose restart firestore` の後は、次の `vg` の起動で、撮った画像と基準の画像も消える（run の記録が無いのに画像だけが残ると、承認や準備が失敗するため）。最初の撮影からやり直しになる。
+残るのは、設定の世代と、置いたログイン情報だけである（名前付きボリューム `vg-local_vg-data`）。
+
+エミュレーターだけが落ちたとき（`docker compose ps -a` で `firestore` が止まっている）は、`docker compose up -d && docker compose restart vg` で戻す。`up -d` はエミュレーターを起こすだけで、`vg` を起動し直さない。
+`vg` を起動し直す前に撮ってしまうと、前の回の基準の画像が残ったままになり、承認が失敗する。そのときは `docker compose down` の後に `up -d` でやり直す。
+
+撮影の途中で `vg` を起動し直すと（`restart vg` など）、動いていた run が残る。起動し直した後は pid が振り直されるので、`unlock` が「持ち主が動いている」とみなして外さないことがある。そのときも `docker compose down` の後に `up -d` でやり直す。
+止めたコンテナを起こすときも、`docker compose start` ではなく `up -d` を使う（エミュレーターが応答するまで `vg` の起動を待つ）。
+
+片付けは次のとおりである。
+
+```sh
+docker compose down -v                                    # コンテナと、ログイン情報を含むボリュームを消す
+docker image rm vg-local:dev vg-capture-base:local        # 手元で作ったイメージ（下の手順で vg-capture:local を作ったなら、それも）
+docker system df                                          # 残りの使用量。作り直しでタグの外れたイメージは docker image prune で消える
+```
+
+エミュレーターと nginx のイメージも消すなら、`down -v` に `--rmi all` を付ける。
+ビルドキャッシュは `docker builder prune` で消える（ほかのプロジェクトのキャッシュも消える）。
+
+知っておく限界は次のとおりである。
+
+- `vg` は `seccomp=unconfined` で動く。撮影は、非 root で sandbox 付きの Chromium を起動し、Docker の既定の seccomp ではこれが起動しないためである。
+  Chromium の sandbox は本番と同じく有効で、コンテナの権限は `cap_drop: ALL` と `no-new-privileges` で絞っている。
+  Linux では、Chromium の sandbox を破られた後の守りが、既定より薄い（Docker Desktop と OrbStack では、コンテナの外は VM である）。信頼できないサイトを撮るなら、VM の中で動かす。
+- 自分だけが使う端末で動かす。画面にはログインが無く、同じ端末のほかの利用者も、承認と撮影の開始ができる。
+- `compose.override.yaml` で公開するポートを足さない。画面にはログインが無く、エミュレーターには認証が無い。`VG_LOCAL_BIND=0.0.0.0` は、コンテナの外では受け付けない。Docker と Podman の目印のファイルで見分けるので、目印を置かない基盤のコンテナでは `0.0.0.0` を使えず、ホストのブラウザからこの画面を開けない。目印は、ネットワークがホストと分かれていることまでは示さない。ホストのネットワークを共有するコンテナ（`network_mode: host` など）では `0.0.0.0` を使わない。
+- ポートを公開していないエミュレーターにも、ホストからは、コンテナの IP アドレスや名前で届く（Linux と OrbStack）。ホストの実行役やほかの道具を、そこに向けない。
+- Ubuntu 23.10 以降のように、AppArmor が権限の無いユーザー名前空間を止める Linux では、撮影の Chromium が起動しないことがある（確かめていない）。
+- `docker-container` ドライバーの builder を既定にしていると、`local/build.sh` の 2 つ目のビルドが、手元のベースのイメージを参照できないことがある。
+- 手元の入口（`packages/web/local`）は作業ツリーのもの、`src` はイメージのものが動く。ブランチを替えたら、上の表のとおりに打つ。
+- エミュレーターは複合インデックスを検査しない（「手元の実行役」の最後の段落）。
+
+本番の撮影のイメージ（`packages/capture/Dockerfile`）は、compose では使わない。
+このイメージを Artifact Registry 無しでビルドして確かめるときは、ベースを `BASE_IMAGE` で渡す。
+
+```sh
+docker build -f packages/capture/Dockerfile.base -t vg-capture-base:local packages/capture
+docker build -f packages/capture/Dockerfile --build-arg BASE_IMAGE=vg-capture-base:local -t vg-capture:local .   # CA の下では --secret id=ca,src="$NODE_EXTRA_CA_CERTS" を足す
+docker run --rm --security-opt seccomp=unconfined vg-capture:local node packages/capture/src/main.ts --self-check
+```
 
 ## 設計の規範
 

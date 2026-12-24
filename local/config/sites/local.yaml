@@ -1,0 +1,14 @@
+# compose.yaml の固定サイト（local/site）を撮る設定。stg も同じサイトを指すのは、リリース前チェックの画面も手元で開けるようにするため
+id: local
+name: 手元の固定サイト
+kind: app
+dataClass: public
+environments:
+  prod:
+    baseUrl: http://site
+  stg:
+    baseUrl: http://site
+    versionUrl: /version.txt
+pages:
+  include: ["/", "/about.html"]
+viewports: [desktop, mobile]

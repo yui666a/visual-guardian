@@ -6,6 +6,7 @@ import { Result } from "@praha/byethrow";
 import { loadPlatformConfig } from "@vg/shared/platform";
 import { fail, listen, openApp, portFromEnv } from "../src/app.ts";
 import type { IapUser } from "../src/iap.ts";
+import { inContainer, localBind } from "./bind.ts";
 
 const EMAIL = "dev@example.com";
 /** 監査ログに混ざっても IAP の利用者（accounts.google.com:）と見分けられる値にする */
@@ -15,11 +16,14 @@ const USER: IapUser = { sub: `local:${EMAIL}`, email: EMAIL };
 const LOCAL_HOST = /^(?:localhost|127\.0\.0\.1)(?::\d+)?$/;
 
 const port = portFromEnv(process.env);
+const bind = localBind(process.env["VG_LOCAL_BIND"], inContainer());
 const config = loadPlatformConfig(process.env);
-if (Result.isFailure(config)) fail(config.error);
+if (Result.isFailure(bind)) fail(bind.error);
+else if (Result.isFailure(config)) fail(config.error);
 else if (config.value.kind !== "local") fail("手元用の画面は VG_PLATFORM=local のときだけ動きます（ログインの無い画面を本物の Firestore につながないため）");
 else {
   const { app, db } = await openApp(config.value, { verify: async () => Result.succeed(USER), scheme: "http" });
   const onlyLocal = (req: Request) => (LOCAL_HOST.test(req.headers.get("host") ?? "") ? app.fetch(req) : new Response("localhost か 127.0.0.1 で開いてください", { status: 403, headers: { "content-type": "text/plain; charset=utf-8" } }));
-  listen(onlyLocal, { port, hostname: "127.0.0.1" }, db);
+  if (bind.value.warning !== undefined) console.error(bind.value.warning);
+  listen(onlyLocal, { port, hostname: bind.value.hostname }, db);
 }

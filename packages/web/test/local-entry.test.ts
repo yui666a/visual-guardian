@@ -8,6 +8,8 @@ import { networkInterfaces, tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { describe, test, type TestContext } from "node:test";
 import ts from "typescript";
+import { Result } from "@praha/byethrow";
+import { inContainer, localBind } from "../local/bind.ts";
 import { IAP_ISSUER, IAP_JWT_HEADER } from "../src/iap.ts";
 
 const root = resolve(import.meta.dirname, "../../..");
@@ -15,7 +17,7 @@ const LOCAL = join(root, "packages/web/local/main.ts");
 const PROD = join(root, "packages/web/src/app.ts");
 const AUDIENCE = "/projects/123/locations/asia-northeast1/services/vg-web";
 /** 届かないエミュレーター。ここで見るのは Firestore を読む前に決まる応答だけ */
-const env = { ...process.env, PORT: "0", VG_PLATFORM: "local", VG_LOCAL_DIR: join(tmpdir(), "vg-local-entry"), FIRESTORE_EMULATOR_HOST: "127.0.0.1:1", VG_IAP_AUDIENCE: AUDIENCE, VG_IAP_PUBLIC_KEYS: undefined, K_SERVICE: undefined };
+const env = { ...process.env, PORT: "0", VG_PLATFORM: "local", VG_LOCAL_DIR: join(tmpdir(), "vg-local-entry"), FIRESTORE_EMULATOR_HOST: "127.0.0.1:1", VG_IAP_AUDIENCE: AUDIENCE, VG_IAP_PUBLIC_KEYS: undefined, K_SERVICE: undefined, VG_LOCAL_BIND: undefined };
 
 async function start(t: TestContext, entry: string, over: Readonly<Record<string, string>> = {}): Promise<number> {
   const child = spawn(process.execPath, [entry], { env: { ...env, ...over }, stdio: ["ignore", "pipe", "inherit"] });
@@ -97,11 +99,77 @@ test("本番の入口は、VG_PLATFORM=local でも IAP の JWT と https の Or
   assert.equal(await post(port, `http://127.0.0.1:${port}`, jwt), 403);
 });
 
+describe("手元用の入口の待ち受け（VG_LOCAL_BIND）", () => {
+  test("127.0.0.1 と 0.0.0.0 のほかの値なら、待ち受けずに理由を出して 1 で終わる", () => {
+    for (const bind of ["", "localhost", "::", "0.0.0.0 ", "192.168.0.1"]) {
+      const r = spawnSync(process.execPath, [LOCAL], { encoding: "utf8", timeout: 10_000, env: { ...env, VG_LOCAL_BIND: bind } });
+      assert.match(r.stderr, /^VG_LOCAL_BIND/, JSON.stringify(bind));
+      assert.equal(r.status, 1, JSON.stringify(bind));
+      assert.doesNotMatch(r.stdout, /listening/);
+    }
+  });
+
+  /** 待ち受けを始めた後に止め、終わるまでに標準エラーに出たものを返す。止めてから読むのは、2 本のパイプの届く順が決まっていないため */
+  const stderrUntilListening = async (bind: string | undefined): Promise<string> => {
+    const child = spawn(process.execPath, [LOCAL], { env: { ...env, VG_LOCAL_BIND: bind }, stdio: ["ignore", "pipe", "pipe"] });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => (stderr += String(chunk)));
+    const closed = once(child, "close");
+    try {
+      const [line] = await Promise.race([once(child.stdout, "data"), closed.then(() => assert.fail(`待ち受ける前に終わった: ${stderr}`))]);
+      assert.match(String(line), /listening on \d+/);
+    } finally {
+      child.kill("SIGKILL");
+    }
+    await closed;
+    return stderr;
+  };
+
+  test("無いか 127.0.0.1 なら、警告を出さない", async () => {
+    for (const bind of [undefined, "127.0.0.1"]) assert.doesNotMatch(await stderrUntilListening(bind), /警告/, String(bind));
+  });
+
+  // コンテナの外には、公開する先を 127.0.0.1 に絞る層が無い。テストを流す場所で向きが変わるので、どちらで流しても、入口が見分けた結果を使っていることを片方が確かめる
+  test("0.0.0.0 は、コンテナの外では待ち受けずに理由を出して 1 で終わり、コンテナの中では警告を出して待ち受ける", async () => {
+    if (inContainer()) return assert.match(await stderrUntilListening("0.0.0.0"), /ログインの無い画面を、全てのアドレスで待ち受けています/);
+    const r = spawnSync(process.execPath, [LOCAL], { encoding: "utf8", timeout: 10_000, env: { ...env, VG_LOCAL_BIND: "0.0.0.0" } });
+    assert.match(r.stderr, /^VG_LOCAL_BIND=0\.0\.0\.0 は、コンテナの中で動かすときだけ使えます/);
+    assert.equal(r.status, 1);
+    assert.doesNotMatch(r.stdout, /listening/);
+  });
+});
+
 const outside = Object.values(networkInterfaces()).flat().find((a) => a?.family === "IPv4" && !a.internal)?.address;
 test("端末の外からは、本番の入口には届き、手元用の入口には届かない", { skip: outside === undefined && process.env["CI"] === undefined ? "ループバックでない IPv4 が無い" : false }, async (t) => {
   assert.ok(outside, "ループバックでない IPv4 が無い");
   assert.equal(await send({ port: await start(t, PROD), address: outside }), 401);
   await assert.rejects(send({ port: await start(t, LOCAL), address: outside }), { code: "ECONNREFUSED" });
+});
+
+describe("待ち受けるアドレスの決め方（VG_LOCAL_BIND）", () => {
+  test("無いか 127.0.0.1 なら、コンテナの中でも外でも 127.0.0.1 で、警告は無い", () => {
+    for (const container of [true, false]) for (const value of [undefined, "127.0.0.1"]) assert.deepEqual(localBind(value, container), Result.succeed({ hostname: "127.0.0.1" }));
+  });
+
+  test("0.0.0.0 は、コンテナの中でだけ使え、ホストの 127.0.0.1 にだけ公開するよう警告する", () => {
+    const inside = localBind("0.0.0.0", true);
+    assert.ok(Result.isSuccess(inside));
+    assert.equal(inside.value.hostname, "0.0.0.0");
+    assert.match(inside.value.warning ?? "", /ログインの無い画面を、全てのアドレスで待ち受けています.*127\.0\.0\.1 にだけ公開/);
+    const outsideContainer = localBind("0.0.0.0", false);
+    assert.ok(Result.isFailure(outsideContainer));
+    assert.match(outsideContainer.error, /コンテナの中で動かすときだけ/);
+  });
+
+  test("ほかの値は、コンテナの中でも外でも失敗する", () => {
+    for (const container of [true, false]) for (const value of ["", "localhost", "::", "::1", "0.0.0.0 ", "192.168.0.1"]) assert.ok(Result.isFailure(localBind(value, container)), JSON.stringify(value));
+  });
+
+  test("コンテナの中かは、Docker か Podman が置く目印のファイルで見分ける", () => {
+    assert.equal(inContainer((path) => path === "/.dockerenv"), true);
+    assert.equal(inContainer((path) => path === "/run/.containerenv"), true);
+    assert.equal(inContainer(() => false), false);
+  });
 });
 
 describe("手元用の入口は本番のイメージに入らない", () => {
