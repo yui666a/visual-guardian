@@ -694,8 +694,10 @@ P4 の変更が入った main をデプロイする前に、1〜3 を済ませ�
    A=<控えた世代の名前>
    G=$(gcloud storage objects describe gs://vg-example-123456-config/sites/active $I --format='value(generation)')
    [ -n "$A" ] && printf '%s' "$A" | gcloud storage cp --if-generation-match="$G" - gs://vg-example-123456-config/sites/active $I
-   gcloud storage cat gs://vg-example-123456-config/sites/active $I   # 控えた世代の名前になっていることを確かめてから、2 に進む
+   gcloud storage cat gs://vg-example-123456-config/sites/active $I
    ```
+
+   最後に出る名前が `A` に入れた世代と同じなら、戻っています。
 
 2. 取り込みの merge を revert する PR をマージします（`git revert -m 1 <merge のコミット>`）。固定の IP を使っていれば、2 名の tfvars を `static_egress_sites` に書き戻します（戻さないと、plan が IP の削除で止まります）。
 3. `scripts/deploy.sh` を流します。枠の撮影ジョブと、`vg-<枠>-prod-basic` が値ごと消え、サイトごとの撮影ジョブが戻ります。次の毎日の見守りまでに終えます。
@@ -713,10 +715,12 @@ P4 の変更が入った main をデプロイする前に、1〜3 を済ませ�
 
 ```sh
 I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
-gcloud storage ls -l gs://vg-example-123456-config/sites/ $I                                  # 残っている世代
-gcloud storage ls gs://vg-example-123456-config/sites/active --soft-deleted $I                # 消えた sites/active と世代番号
-gcloud storage restore "gs://vg-example-123456-config/sites/active#<世代番号>" $I             # 番号を省くと、直近の版が戻る
+gcloud storage ls -l gs://vg-example-123456-config/sites/ $I
+gcloud storage ls gs://vg-example-123456-config/sites/active --soft-deleted $I
+gcloud storage restore "gs://vg-example-123456-config/sites/active#<世代番号>" $I
 ```
+
+1 つ目で残っている世代を、2 つ目で消えた `sites/active` とその世代番号を確かめ、3 つ目で戻します（番号を省くと、直近の版が戻ります）。
 
 設定を前の世代に戻すだけなら、上の「戻すとき」の 1 と同じコマンドで、`A` に戻したい世代の名前（`.json` を除いたもの）を入れます。使っている世代を含めて、新しい順に 20 個が残っています。
 
