@@ -41,7 +41,9 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 
 | ファイル | 役割 | 入出力 |
 |---|---|---|
-| `shared/src/config.ts` | サイト設定と Mattermost の対応表のスキーマ、読み込み、本番の設定（`sites.json`）の組み立て | ファイルを読む |
+| `shared/src/config.ts` | サイト設定と Mattermost の対応表のスキーマ、YAML の読み込み、`slot` の無い設定への枠の割り当て | ファイルを読む |
+| `shared/src/site-generation.ts` | 設定の世代のスキーマと組み立て（id・枠の重複、無い枠、外した id を拒む）、移行の前の世代の読み替え | 無し |
+| `shared/src/config-store.ts` | 今の設定の世代の読み取りと、版を条件にした切り替え | `blob.ts` の口 |
 | `shared/src/models.ts` | Firestore の文書の型、時刻の形の検査と `Date` への変換、URL の正規化と `pageKey`、文書 ID と GCS のパスの組み立て（v1。計画 3 章） | 無し |
 | `shared/src/manifest.ts` | 撮影の出力（`manifest.json`）のスキーマと上限、一覧の切り方、書く前と取り込むときの検証（計画 2.1-4・2.1-5） | 無し |
 | `shared/src/diff.ts` | 2 枚の画像の比較と、変化の領域の算出 | 無し |
@@ -50,11 +52,11 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `shared/src/capture-input.ts` | 撮影ジョブへの入力（`config.json`）のスキーマとバイト列 | 無し |
 | `shared/src/run-input.ts` | `vg-run` の入力の検証と runId の組み立て（`vg-run.yaml` の `validate_input` と同じもの。手元の実行役が使い、画面はキーの形と runId の組み立てだけを使う） | 無し |
 | `shared/src/store.ts` | 実行の記録とロック（prepare・後始末・取り込みのフェンシング・finalize・完了確認）、通知と取り込みが読む文書、Workflows が直接行う読み書きと同じ条件の関数、Workflows・Cloud Run の差し替え口と本物の実装 | Firestore、Workflows・Cloud Run の API、`blob.ts` の口 |
-| `shared/src/blob.ts` | ストレージの口（読む・上書きしない作成・上書き・有無・中継・写し）の型。版の形は実装が決める | 無し |
+| `shared/src/blob.ts` | ストレージの口（読む・上書きしない作成・上書き・版を条件にした上書き・有無・中継・写し）の型。版の形は実装が決める | 無し |
 | `shared/src/blob-gcs.ts` | ストレージの口の Cloud Storage の実装。世代・412・404・再試行の扱いはここだけに置く | GCS |
 | `shared/src/blob-local.ts` | ストレージの口の手元のフォルダの実装（開発用） | ファイルを読み書きする |
 | `shared/src/platform.ts` | 基盤の選択（`VG_PLATFORM`）と、GCP のクライアントと手元の代わりの組み立て。プロジェクト ID・バケット名・region・Workflow の名前はここで決める。手元の Workflows の代わり（実行役の起動、実行 ID の形、pid での生存の確認）もここに置く | Firestore、GCS、Workflows・Cloud Run の API（クライアントを作る）、子プロセス（手元だけ） |
-| `shared/src/runtime-env.ts` | 撮影と取り込みが自分を見分ける値（サイト id・実行名・task の番号）を環境変数から取る関数 | 無し |
+| `shared/src/runtime-env.ts` | 撮影と取り込みが自分を見分ける値（枠・実行名・task の番号）を環境変数から取る関数 | 無し |
 | `shared/src/approvals.ts` | 承認・差し戻し・確認不要の判定（純粋関数）と記録（基準画像の CAS、ファイルの写し）、最新の判断、監査ログの 1 行と出し直し | Firestore、`blob.ts` の口、標準出力 |
 | `shared/src/release.ts` | 本番デプロイの判定と「前」「後」の組の条件（純粋関数） | 無し |
 | `shared/src/deployments.ts` | 本番デプロイの記録の部品（SHA の正規化、迂回の投稿の本文、迂回の投稿の送り直し） | Firestore |

@@ -237,7 +237,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
 - `vg-ops`（`args: [check-daily]`）は、次の順に行います。
   1. `active` のまま残った run を起点に、共通の後始末（2.2）を行います。`workflowExecution` が `ACTIVE` のものは、手順 1 でそのまま残ります。
   2. `finalized` のまま 1 時間以上たった run の通知を送り、`notified` にします。送るたびに `runSummaries/{runId}.notifyAttempts` を 1 増やし、3 回失敗したら `notifyFailed: true` を書いて送り直しをやめます（`notifyFailed` の run は手順 2 の対象から外す。アラートは `notify_post_failed` で届く）。迂回の投稿（`deployments` の `notifyPending: true`）も、`recordedAt` から 1 時間以上たったものを同じく 3 回まで送り直します（2.5。集計の通知の送り直しと例外を分け、片方の失敗でもう片方を止めない）。
-  3. 本番を持つ全サイトについて、今日の結果が揃っているかを確かめます。`kind: daily` で `startedAt` が JST の今日の run（運用チームの `ops-` キーでの撮り直しを含む）のうち `finalized` か `notified` のものを集め、その `siteIds` の和集合が、本番を持つ全サイトを含んでいれば揃っています。`ops-` で 1 サイトだけ撮り直しても、他のサイトが揃っていなければ揃っていません。揃っていなければ、`event="daily_overdue"` のログを出し、Mattermost に「今朝のチェックが完了していません」と投稿します。
+  3. 本番を持つ `active` の全サイトについて、今日の結果が揃っているかを確かめます。`kind: daily` で `startedAt` が JST の今日の run（運用チームの `ops-` キーでの撮り直しを含む）のうち `finalized` か `notified` のものを集め、その `siteIds` の和集合が、本番を持つ `active` の全サイトを含んでいれば揃っています。`ops-` で 1 サイトだけ撮り直しても、他のサイトが揃っていなければ揃っていません。揃っていなければ、`event="daily_overdue"` のログを出し、Mattermost に「今朝のチェックが完了していません」と投稿します。
   4. 本番を持つサイトごとに、直近 3 日の毎日の見守りでそのサイトのシャードが続けて `sitemap_failed` なら、`event="sitemap_failed_repeated"`（サイト id 付き）のログを出します（§7）。同じく、サイト・ロールごとに、直近 3 日の毎日の見守りでそのロールの全ページが `login_failed` なら、`event="login_failed_repeated"`（サイト id とロール id 付き）のログを出します。ロールごとの判定には、ingest が `shards/{shardId}.loginFailedRoles[]`（ページが 1 件以上あり、その全てが `login_failed` だったロール。ページが 0 件のロール（`sitemap_failed` のシャードなど）は入れない）に書いた値を使い、results は読みません。どちらも、直近 3 日は今日を含む JST の 3 日で、日は run の `startedAt` で決め（手順 3 と同じ）、日ごとに見るのはその日の集計済みの `kind: daily` の run のうち、そのサイトを含む最新のものです（`ops-` の撮り直しで直っていれば続いたとみなさない。集計済みの run が無い日は続いたとみなさない）。
   5. `approvals` と `deployments` のうち `auditPending: true` のものを、`reemitted: true` 付きで監査ログに出し直し、`auditPending` だけを外します（3.1「承認と監査ログ」、2.5）。出し直しは `vg-ops` のログとして出るので、監査ログのシンクは vg-web と vg-ops の両方のログを受け取ります（4 章）。形の崩れた文書は中身を出さずに `unreadable: true` の 1 行を出し、印を残します。失敗した 1 件ごとに `event="audit_resend_failed"`（コレクション、文書 ID、理由のコード。コレクションの問い合わせそのものの失敗は、文書 ID を `*`、理由を `query_failed` にして例外の文を添える）を出し、手順の失敗（`check_daily_step_failed` の `step: 5`）にします。
   6. 最後に、毎回 `event="check_daily_alive"` のログを出します。
@@ -780,6 +780,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
 
 ### P7 本番運用の開始（2 人日。依存: 試験運用の終了条件を満たし、P5・P6 が終わっている）
 
+- サイトの追加・変更・削除の手順、`delete-site.sh` が消すシークレットと capture のフォルダ（どちらも枠の単位）、それに関わる完了条件は、画面でサイトの設定を変えられる版に合わせて改めます。下の記述は、サイトごとの撮影ジョブと YAML を前提にしています
 - **作業**
   - `mattermost_channel_id` を、本運用のチャンネルに切り替える
   - `docs/runbook.md` を仕上げる（月 1 回の基盤更新、パスワードの 90 日ごとの更新、ロックの解放、「前」を撮れなかったときの戻し方、「本番に出した」は本番に出したらすぐ押すこと（押し忘れのあいだは、本番に出す前に撮った「前」が次のリリースにも使えてしまい、見逃しの方向にも倒れる。気づいたらその時点で押す）、サイトを取り違えて「本番に出した」を記録したとき（記録は消せない。正しいサイトで記録し直し、取り違えた側にも今の本番の SHA を記録し直し、その側の開発者に DM が誤りだったことを伝える。取り違えた側の区切りより前の「後」の未完了は、「リリースごとの承認の進み具合」の画面で目で確かめる）、サイト id は使い回さないこと、アラートの表（P4 で runbook の「アラートの表」に作ったもの）の全ての行の見直し（試験運用で実際に届いたアラートに合わせて、意味と最初に見るものを直す）、本運用の後に追加するサイトは試験運用のあいだ `notify: false` にすること、visual-guardian のデプロイを戻すとき（戻す変更の revert の PR を作り、レビューを経てマージしてから、通常のデプロイを行う。実行中の実行や組にできる「前」の一覧で止まったら、`--force` で続けるかをデプロイ担当が判断する。疎通確認（`--self-check`）で止まったときは、新しいイメージのジョブが古い世代の設定で動いている。3:00 までに revert をデプロイし、間に合わなければデプロイ担当が Scheduler の `vg-daily` を一時停止する。一時停止したときは、revert のデプロイの前に `vg-daily` を手で再開して `ENABLED` を確かめ、デプロイの後に `ops-` キーで全サイトを撮り直す）、利用者の追加・削除（IAP の利用者グループへのメンバーの追加・削除。開発者なら、Mattermost の対応表（`config/mattermost-users.yaml`。運用する組織の複製への PR）も更新する。`dm_unresolved` のアラートが来たら確かめる。更新は `--config-only` で同期する）、unlock の `assumeNotFoundEnded: true`（`gcloud workflows run vg-run` の入力に付ける。Workflows を削除して作り直したときなど、90 日以内の `NOT_FOUND` を終わったとみなす。運用チームが明示したときだけ使う）、サイトの削除（デプロイ担当が行う。運用する組織の複製で設定を消す PR をマージし、`scripts/deploy.sh --config-only` でそのサイトを設定から外してから（通常のデプロイは apply を先に行うので使わない。runbook の「サイトを追加する・削除する」）、`scripts/deploy.sh --infra-only` でジョブとサービスアカウントを消す。その後 `scripts/delete-site.sh <siteId> --dry-run` で消す対象を一覧して確かめてから（引数は `^[a-z0-9]+$` で検証し、`{siteId}_`・`{siteId}/`・`vg-{siteId}-` の形でだけ絞る。設定にまだ残るサイト id は拒否する）、`scripts/delete-site.sh <siteId>`（`vg-tf-admin` を impersonate し、Firestore のそのサイトの `baselines`・`locks`・`deploymentGuards`、GCS の baselines・capture のそのサイトのプレフィックス（artifacts はパスにサイトのプレフィックスが無いので対象にせず、lifecycle に任せる）、Secret Manager の `vg-<siteId>-` で始まるシークレットを消す）を実行する。運用チームの `vgSecretEditor` には削除の権限を足さない）、Mattermost の bot トークンの更新（デプロイ担当が行う。運用チームがシークレットに新しいバージョンを登録したら、そのバージョン番号を Terraform の変数 `mattermost_token_version` に入れる PR をマージし、`scripts/deploy.sh --infra-only` で Job と service の `secret_key_ref` を新しいバージョンに替える。イメージが変わらなくても Terraform に差分ができ、Job の定義と service のリビジョンが新しいバージョンに替わる。投稿が届くことを確かめた後に、Mattermost で古いトークンを取り消し、デプロイ担当が `vg-tf-admin` を impersonate して Secret Manager の古いバージョンを無効にする））
@@ -793,7 +794,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
 
 ## 6. 業務システムを追加するときの確認（STG の通信確認）
 
-§7「業務システムの追加時の確認」を、具体的な手順にしたものです。`docs/runbook.md` の「サイトを追加する・削除する」からはこの章を指します（STG の通信確認と導入時の記録の手順はここにだけ置きます。本番を足す PR の反映は runbook の手順で行います）。
+§7「業務システムの追加時の確認」を、具体的な手順にしたものです。`docs/runbook.md` の「サイトを追加する・削除する」からはこの章を指します（STG の通信確認と導入時の記録の手順はここにだけ置きます）。サイトの設定を変える所（PR で足す・直すと書いた手順）は、画面でサイトの設定を変えられる版が入るまで行えません。その版で、この章の手順も改めます。
 
 1. **開発者**が、`include` の URL ごとに「開いただけでデータが変わらない」ことを確かめ、運用する組織の複製の PR に、コメントで一覧を書きます（開発者には導入のあいだ複製の Read を付けます。runbook「運用する組織の複製」）。ログアウト、ダウンロード、エクスポート、確認メールの送信、既読化の URL は入れません。
 2. **開発者**が、撮影用アカウントに関わる STG のデータを記録しておきます。たとえば、主要テーブルの `max(updated_at)`、既読フラグの件数、操作ログの件数です。
@@ -942,14 +943,14 @@ GCP の認証を持ちません（`id-token: write` を付けない）。外部�
 1. 作業ツリーが main の最新と一致し、未コミットの変更が無いことを確かめる（違えば止める）。`config/` に追跡していない YAML（`git add -f` の付け忘れや、古い clone に残った設定）と、skip-worktree・assume-unchanged の印の付いたファイル（設定に限らない）があっても止める。レビューを経ない設定・Terraform・スクリプトがデプロイされないため
 2. デプロイごとに UUID を作り、Firestore の `systemLocks/deploy` をトランザクションで取る（`token` に UUID。別のロックがあれば、持ち主と取得時刻を表示して止める）。ロックに期限は無い（§5.5）。以後、prepare は新しい run を `deploying` で拒否する。スクリプトは終わりに（失敗しても `trap` で）、`token` が一致するときだけロックを消す。端末が落ちるなどで外れ損ねたら、デプロイ担当が `scripts/deploy.sh --unlock` で、持ち主と取得時刻を確かめてから消す。ロックを取ってから次の確認をするので、確認の後に新しい run が始まることはない（§5.5）。その上で Firestore を読み、`state: active` の run と、組の条件を満たす `release-before` と `update-before`（`finalized`・`notified`、`completedAt` から 24 時間以内、`failedShards` が空、`release-before` は `deployed_since_before` に当たらないもの）が無いことを確かめる。1 つの「前」は何度でも使えるので、組になったかどうかは問わない。デプロイでダイジェストや設定が変わると、その「前」はもう「後」の比較元に使えなくなりうるためである。どの「前」が影響を受けるかは割り出さず、一覧を出して止めるだけにする（`--force` で続けられる確認なので、判断はデプロイ担当に任せる）。あれば一覧を表示して止める。一覧には、撮った人（`triggeredBy`）と、その「前」を `beforeRunId` に持つ最新の「後」の有無と状態を出す。デプロイ担当が `--force` の前に、誰に確かめればよいかを判断できるようにするためである。一覧は `runs` を種類と `completedAt` の範囲で引き（既存のインデックス）、「最新の『後』」は `beforeRunId ==` の等価だけで引いて並べ替えはコードで行う（複合インデックスは要らない）。`--force` を付けると、一覧を表示したうえで続ける（§7）
 3. capture と web のイメージをビルドし、Artifact Registry に push してダイジェストを得る
-4. 手順 2 でロックを取った直後に `sites/active` とその世代を読み、`vg config rebuild` で、その世代の `sources` と手元の `config/mattermost-users.yaml` から新しい世代を作っておく（検査に落ちれば、ビルドの前に止まる）。ここで差を出して確認の入力を求め、`gs://<p>-config/sites/<世代>.json` として新しい名前で置く（世代はデプロイの UUID）。今の世代と同じなら、置かず、手順 6 の切り替えも行わない。この時点では、`sites/active` はまだ前の世代を指している。`sources` の無い世代（枠への移行の前）と、世代がまだ無い環境では、手順 4・6・7 を飛ばし、`--config-only --migrate`（YAML から最初の世代を作る。1 回だけ）を案内する
+4. 手順 2 でロックを取った直後に `sites/active` とその世代を読み、`vg config rebuild` で、その世代の `sources` と手元の `config/mattermost-users.yaml` から新しい世代を作っておく（検査に落ちれば、ビルドの前に止まる）。ここで差を出して確認の入力を求め、`gs://<p>-config/sites/<世代>.json` として新しい名前で置く（世代はデプロイの UUID）。今の世代と同じなら、置かず、手順 6 の切り替えも行わない。この時点では、`sites/active` はまだ前の世代を指している。`sources` の無い世代（枠への移行の前）と、世代がまだ無い環境では、手順 4・7 と、手順 6 の切り替えを飛ばし（疎通確認は行う）、`--config-only --migrate`（YAML から最初の世代を作る。1 回だけ）を案内する
 5. `terraform plan -var capture_digest=sha256:<d> -var web_digest=sha256:<d>` を表示し、サイトが使う枠が無くなる plan なら止め、確認の入力を求めてから同じ変数で `terraform apply`。Job と service のイメージと `VG_IMAGE_DIGEST` は Terraform だけが設定する（`gcloud run jobs update` と `ignore_changes` は使わない）。ダイジェストは `infra/terraform.tfvars` に残さず、手順 3 で得た値を渡す。イメージを変えずに Terraform だけを適用するとき（IAM や監視の変更）は `--infra-only` で、手順 1 のあと、Cloud Run の Job と service に今入っているダイジェストを読んで同じように渡す。Terraform の apply はいつも `scripts/deploy.sh` から行い、手で `terraform apply` しない（ダイジェストの変数を取り違えないため）
 6. apply と疎通確認（`vg-web` の最新のリビジョンが Ready でトラフィックの 100% を受け、`vg-ops` の `--self-check` が通る。`vg-web` は IAP の JWT が無い要求に 401 を返すので、応答のステータスでは確かめない）の後で、`sites/active` を手順 4 の世代に切り替える。切り替えは、作り直しの元を読んだとき（手順 4）の `sites/active` の generation を `ifGenerationMatch` に付けて書く（CAS）。apply か確認が失敗したら、`sites/active` は前の世代のまま残してロックを外す。新しい設定と古い Job・IAM が混ざった状態で撮影が動かないためである（https://docs.cloud.google.com/storage/docs/request-preconditions ）
 7. `gs://<p>-config/sites/` の世代を、`sites/active` が指すものを含めて新しい順に 20 個残し、残りを削除する（config バケットには lifecycle を付けないため。3.2）。間違えた変更を戻すときの元にするため
 
 サイトの追加・変更・削除では、Terraform を適用しません（枠を前もって作ってあるため）。枠を増やすときだけ、変数 `capture_slots` を変えて `--infra-only` で適用します。
 
-`--config-only` を付けると、手順 1、2、4、6（疎通確認は `vg-ops` の `--self-check` だけ）を行います（Terraform もイメージも触らない。手順 2 ではロックを取り、手順 2 と同じ確認をする）。サイト設定か `config/mattermost-users.yaml` だけを変えたときに使います。`--infra-only` は、手順 1、手順 2 のロックの取得、手順 5 を行います。ロックを取った後、`state: active` の run が 0 件になるまで待ちます（最大 60 分。超えたら止まる。リリース前チェックの「後」1 回が、版の待ち合わせを含めて 45 分前後かかるため）。撮影ジョブ・取り込みの Job・サービスアカウント・IAM を作り替えるので、実行中の run が途中で権限を失うためです（https://cloud.google.com/iam/docs/access-change-propagation ）。イメージが変わらないので、「前」の確認は行いません。runbook にも書きます。
+`--config-only` を付けると、手順 1、2、4、6（疎通確認は `vg-ops` の `--self-check` だけ）を行います（Terraform もイメージも触らない。手順 2 ではロックを取り、手順 2 と同じ確認をする）。`config/mattermost-users.yaml` だけを変えたときに使います。`--infra-only` は、手順 1、手順 2 のロックの取得、手順 5 を行います。ロックを取った後、`state: active` の run が 0 件になるまで待ちます（最大 60 分。超えたら止まる。リリース前チェックの「後」1 回が、版の待ち合わせを含めて 45 分前後かかるため）。撮影ジョブ・取り込みの Job・サービスアカウント・IAM を作り替えるので、実行中の run が途中で権限を失うためです（https://cloud.google.com/iam/docs/access-change-propagation ）。イメージが変わらないので、「前」の確認は行いません。runbook にも書きます。
 
 ### 10.3 ベースイメージ（月 1 回の基盤の更新のときだけ）
 
@@ -968,7 +969,7 @@ GCP の認証を持ちません（`id-token: write` を付けない）。外部�
 | 自動ロールバック | 対象外 | 本番を書き換えない原則と衝突する |
 | 月次レポート | v2 | データは v1 から Firestore に残る |
 | 表示の遅さ、差分の自然言語説明、傾向分析 | v2 | |
-| URL を入れるだけでサイトを追加 | 対象外 | 運用する組織の複製の設定ファイルへの PR で追加する |
+| URL を入れるだけでサイトを追加 | 対象外 | 画面幅・`dataClass`・Basic 認証なども要るため。サイトの追加は 4.1 のとおり |
 | チャットでの問い合わせ | 対象外 | |
 | 無視する領域を画面上で描いて指定 | 対象外 | CSS セレクタで指定する（画面幅が変わると座標がずれる） |
 | 権限の区分（閲覧のみ・承認者） | 対象外 | v1 は、IAP を通った全員が承認できる |

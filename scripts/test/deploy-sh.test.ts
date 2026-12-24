@@ -111,6 +111,19 @@ test("作り直した設定が今の世代と同じなら、世代を置かず�
   assert.ok(!has(r, "gcloud storage cp "));
 });
 
+test("設定が変わらないデプロイでも、使っている世代は、作成が一番古くても消さない", () => {
+  const r = deploy(["--config-only"], { STUB_ACTIVE: "old", STUB_CURRENT: '{"sources":[],"sites":[{"id":"a","slot":"s01"}],"mattermostUsers":{},"retired":[]}', STUB_GENERATIONS: `${MANY.join(" ")} old` }, "");
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.log.filter((l) => l.startsWith("gcloud storage rm ")).map((l) => l.split("/").at(-1)).sort(), ["g19.json", "g20.json"]);
+});
+
+test("移行の後に枠の撮影ジョブが 1 つも無ければ、作り方を出して止める", () => {
+  const r = deploy(["--config-only"], { STUB_ACTIVE: "old", STUB_CAP_JOBS: "" });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /--infra-only/);
+  assert.ok(!has(r, "pnpm "));
+});
+
 // ---- 枠への移行 ----
 
 test("設定は、今の世代と手元の対応表から、今ある枠の一覧を渡して作り直し、--migrate のほかでは config/sites を渡さない", () => {

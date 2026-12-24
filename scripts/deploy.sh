@@ -227,7 +227,7 @@ elif [[ $config_state == before-slots && $mode == infra-only ]]; then
   # 今のイメージは枠を run に書かないので、枠の Terraform だけが当たると、全ての撮影が失敗する
   die "枠への移行の前なので、--infra-only は使えません。docs/runbook.md の「枠に移す」の順に、通常のデプロイから行ってください"
 elif [[ $config_state != ready && $mode == config-only ]]; then
-  die "まだ枠の世代がありません。docs/runbook.md の「枠に移す」の順に行い、--config-only --migrate を付けて実行してください"
+  die "まだ枠の世代がありません。移行を終えた環境なら sites/active が消えています（docs/runbook.md の「消えた設定を戻す」）。初めてなら docs/runbook.md の「枠に移す」の順に行い、--config-only --migrate を付けて実行してください"
 fi
 
 # ビルドや 60 分の待ちの前に作るのは、設定の誤りで止まるのを後にしないため
@@ -240,6 +240,7 @@ if [[ $mode != infra-only ]] && { ((migrate)) || [[ $config_state == ready ]]; }
     [[ -n $slots ]] || die "枠の撮影ジョブがまだありません。先に通常のデプロイ（scripts/deploy.sh）を最後まで終えてください"
     pnpm vg config migrate --slots "$slots" --out "$tmp/sites.json"
   else
+    [[ -n $slots ]] || die "枠の撮影ジョブが 1 つもありません。scripts/deploy.sh --infra-only で作ってから流し直してください"
     pnpm vg config rebuild --active "$tmp/current.json" --slots "$slots" --out "$tmp/sites.json"
   fi
   built=1

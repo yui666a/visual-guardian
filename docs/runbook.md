@@ -11,7 +11,7 @@
 
 ## 1. 端末の準備
 
-デプロイ担当の端末に、次のものを用意します。作業するのは、運用する組織の private な複製の clone です（6 章「運用する組織の複製」。最初の構築では、段 A の前に複製を作ります）。clone は、その節の「自分の clone を作る」の手順で作ります（upstream へ push しない設定は clone ごとに要るため）。このリポジトリ（public）の clone からはデプロイしません（サイト設定を追跡していないので、`scripts/deploy.sh` が止まるか、サイトが 0 件で止まります）。
+デプロイ担当の端末に、次のものを用意します。作業するのは、運用する組織の private な複製の clone です（6 章「運用する組織の複製」。最初の構築では、段 A の前に複製を作ります）。clone は、その節の「自分の clone を作る」の手順で作ります（upstream へ push しない設定は clone ごとに要るため）。このリポジトリ（public）の clone からはデプロイしません（対応表 `config/mattermost-users.yaml` を追跡していないので、`scripts/deploy.sh` が止まります）。
 
 - コマンド: `terraform`（1.16 以上 2.0 未満）、`gcloud`、`docker`（buildx を含む）、`node`（`package.json` の `engines` の版。`.ts` をそのまま実行します）、`pnpm`、`jq`。OrbStack の Docker を使う端末では `crane`（`brew install crane`）も入れます。OrbStack の Docker からの `docker push` は大きなレイヤーが digest invalid で拒まれるので、`scripts/push-image.sh` が `docker save` した tar を crane で送ります（入っていなければ、通常の `scripts/deploy.sh`（`--config-only`・`--infra-only` は push しないので止まりません）と `scripts/build-base.sh` が、ロックやビルドの前に止まります）
 - 依存: リポジトリのルートで `pnpm install --frozen-lockfile`
@@ -290,8 +290,10 @@ gcloud workflows deploy vg-run --location=asia-northeast1 --project=vg-example-1
   --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
 rm "$stub"
 gcloud workflows execute vg-run --location=asia-northeast1 --project=vg-example-123456 \
-  --data='{"siteId":"<サイト id>","env":"prod","sleepSeconds":600}'
+  --data='{"siteId":"s01","env":"prod","sleepSeconds":600}'
 ```
+
+`siteId` に枠の名前（`s01`）を渡すのは、このスタブが撮影ジョブの名前を `vg-cap-<siteId>` で作り、今の環境には枠の撮影ジョブだけがあるためです。
 
 `execute` は実行を作ってすぐ戻るので、待っている 600 秒のあいだに、撮影ジョブの実行の引数、取り消し、Workflows の実行の `ACTIVE` を確かめます。
 
@@ -544,11 +546,12 @@ users:
 | `--config-only` で、今のイメージの `vg-ops` が `--self-check` に失敗した | イメージは変えていません。今動いている版そのものが壊れているので、直した版をマージして `scripts/deploy.sh` を実行します |
 | `terraform apply` が vg-web（`google_cloud_run_v2_service.web`）の更新で失敗し、vg-web のリビジョンのログに `VG_IAP_AUDIENCE は … の形で指定してください` | vg-web の Cloud Run に IAP の audience（`/projects/<番号>/locations/asia-northeast1/services/vg-web`）が渡っていません。Terraform の vg-web の `VG_IAP_AUDIENCE`（`infra/run.tf`）を確かめます。ログは `gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="vg-web"' --limit=20 --freshness=1d --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で見ます。全ての Job（`google_cloud_run_v2_job.jobs`）は vg-ops に渡す vg-web の URL（`VG_WEB_URL`）を参照して vg-web の後に更新されるので、前のイメージのまま残ります。vg-web は前のリビジョンが応答を続け、`sites/active` も前の世代のままです。vg-web にも Job にも依存しないリソース（`vg-run` の Workflow、IAM など）は新しくなっていることがあるので、次の毎日の見守り（3:00）までに、直した版をマージするか main でその変更を revert して、`scripts/deploy.sh` を実行し直します。P3・P4 の変更か、`VG_NOTIFY_KIND` を入れた変更を戻すときは、表の下の「P3・P4 の Terraform は戻さない」に従います。疎通確認で Ready でないと出たとき（apply は済んでいる）は下の行に従います |
 | vg-web が Ready でない、`vg-ops --self-check` が失敗した（通常のデプロイ） | apply は済んでいて、Job と service はもう新しいイメージで動いています（`sites/active` だけが前の世代のままです）。次の毎日の見守り（3:00）までに、main でその変更を revert するか直した版をマージして（upstream の取り込みの merge を戻すときは `git revert -m 1 <merge のコミット>` か GitHub の Revert。P3・P4 の Terraform か `VG_NOTIFY_KIND` を入れた変更を含むときは表の下の段落に従います）、`scripts/deploy.sh` を実行し直します（`--infra-only` は今のイメージ、つまり失敗した版のまま apply するので、戻すのには使えません）。P3・P4 の変更か、`VG_NOTIFY_KIND` を入れた変更を戻すときは、表の下の「P3・P4 の Terraform は戻さない」に従います |
-| まだ枠の世代がありません・枠への移行の前なので、--infra-only は使えません | 枠への移行の途中です。下の「枠に移す」の順に進めます |
+| まだ枠の世代がありません・枠への移行の前なので、--infra-only は使えません | 枠への移行の途中なら、下の「枠に移す」の順に進めます。移行を終えた環境で「まだ枠の世代がありません」と出たら、`sites/active` が消えています。`--migrate` で作り直さず（移行の後の変更が消えます）、「消えた設定を戻す」に進みます |
 | 枠の撮影ジョブがまだありません | `--migrate` の前に、通常のデプロイ（`scripts/deploy.sh`）を最後まで終えます。途中で失敗していたら流し直します |
 | 枠への移行は済んでいます | `--migrate` は使えません。YAML から作り直すと、移行の後の変更が消えるためです |
 | サイトが使う枠が、この plan の後に無くなります | 表示された枠をサイトが使っています（移行の前は、サイトの数だけ `s01` から使います）。2 名の tfvars の `capture_slots` を増やして流し直します。何も変えていません |
-| 枠 … はありません、サイトの設定に誤りがあります（`rebuild`） | 今の世代の `sources` が、新しい版の検査を通りません。表示された項目が、その版で変わった所です。版を戻すか、`sources` をそのまま受け付ける版に直します。設定も Job も変えていません |
+| 枠 … はありません（移行の後）、枠の撮影ジョブが 1 つもありません | サイトが使う枠の撮影ジョブ（`vg-cap-<枠>`）が、消えているか、apply の途中の失敗でできていません。`scripts/deploy.sh --infra-only` で作ってから流し直します |
+| … 番目のサイトの設定に誤りがあります | 今の世代の `sources` が、新しい版の検査を通りません。表示された項目が、その版で変わった所です。版を戻すか、`sources` をそのまま受け付ける版に直します。設定も Job も変えていません |
 | ロックが残りました | 下の「ロックを外す」 |
 | デプロイのロックが外されています・別の人が取り直しています | 誰かが `--unlock` しました。`sites/active` は前の世代のままです（通常のデプロイで apply の後なら、Job と service はもう新しいイメージです）。ロックの持ち主に確かめてから、`scripts/deploy.sh` を流し直します |
 | 切り替えは済んでいます。ロックが自分のものと確かめられないので、古い世代の削除だけを飛ばしました | デプロイは終わっています（終了コードは 0）。残った世代は次のデプロイが消します |
@@ -659,18 +662,20 @@ P4 の変更が入った main をデプロイする前に、1〜3 を済ませ�
    pnpm vg config migrate --slots s01,s02,s03,s04,s05,s06,s07,s08,s09,s10 --out /tmp/vg-migrate.json; rm -f /tmp/vg-migrate.json
    ```
 
-   - `枠   <サイト id> → <枠>`: サイトは id の順に `s01` から割り当てます。サイトが `capture_slots` より多ければ、2 名の tfvars の `capture_slots` を増やします（増やす前の確かめ方は 6 章「サイトを追加する・削除する」）
+   - `枠   <サイト id> → <枠>`: サイトは id の順に `s01` から割り当てます。サイトが `capture_slots` より多ければ、2 名の tfvars の `capture_slots` を増やします（増やす前の確かめ方は 6 章「サイトを追加する・削除する」）。多いときは「枠 … はありません」で止まり、対応は出ません。`--slots` にもサイトの数まで足して流し直します
    - `作る <前の名前> → <後の名前>`: 運用チームが、後の名前でシークレットを作ります（6 章「サイトのシークレット（ロールのログインと Basic 認証）」）。値と `vg-origin` は前のものと同じにします。値は運用チームにも読めないので、控えが無ければ、業務システムの側でパスワードを変えて新しい値を入れます
    - `値だけ <前の名前> → vg-<枠>-prod-basic`: **ここでは作りません。** 4 の Terraform が同じ名前で作るので、先にあると apply が失敗します
    - 固定の IP を使っていれば、2 名とも tfvars の `static_egress_sites = ["<サイト id>"]` を、`static_egress_slots = ["<そのサイトの枠>"]` に書き替えます
 
-3. 更新前後チェックとリリース前チェックの「前」を撮った人に、「後」まで終えてもらいます。撮影ジョブのイメージが変わるので、移す前の「前」は組にできません。まだ更新していない「前」は、6 の後に撮り直します。この版を取り込む PR をマージします。`vg-ci` は、動いているトリガーが古いコマンドを呼ぶので失敗します。想定どおりで、4 の apply で直ります。
-4. `scripts/deploy.sh`（通常のデプロイ）を流します。`--force` は使いません（実行中の run があれば、終わるのを待ちます）。
+3. 更新前後チェックとリリース前チェックの「前」を撮った人に、「後」まで終えてもらいます。撮影ジョブのイメージが変わるので、移す前の「前」は組にできません。まだ更新していない「前」は、6 の後に撮り直します。この版を取り込む PR をマージします。`vg-ci` は、動いているトリガーが古いコマンドを呼ぶので失敗します。想定どおりで、4 の apply で直ります（複製の main で `vg-ci` を必須のチェックにしていれば、このマージのあいだだけ外します）。
+4. `scripts/deploy.sh`（通常のデプロイ）を流します。
+   - 「実行中の run」の行が出て止まったら、終わるのを待って流し直します。`--force` で続けません（その run の撮影と取り込みが失敗します）
+   - 出たのが「前」の行だけなら、撮った人に「後」まで終えたか、6 の後に撮り直すことを確かめて、`--force` を付けて流し直します（「後」まで終えた「前」も、24 時間は一覧に出ます）。5 でも同じです
    - plan には、サイトごとの撮影ジョブ・サービスアカウント・フォルダの削除と、枠の分の作成、枠のシークレット `vg-<枠>-prod-basic` の作成、`vg-web` の付与の変更が出ます。`vg-egress` の IP の削除が出て止まったら、2 の tfvars の書き替えが漏れています
    - 最後に「設定は切り替えていません」と出れば成功です。設定は移す前の世代のままで、新しい版が 5 と同じ割り当てで読みます
    - apply が途中で失敗したら、最後まで成功するまで流し直します（作ったばかりのサービスアカウントへの付与は、反映が遅れて失敗することがあります）。5 には進みません。Workflows だけが新しくなっていると、全ての撮影が失敗します
    - 2 で `値だけ` と出たサイトがあれば、続けて `vg-<枠>-prod-basic` に値を入れます（6 章「本番の Basic 認証」）。入れるまで、そのサイトの撮影は失敗します
-5. `scripts/deploy.sh --config-only --migrate` を流します。差に、サイトごとの `slot`・`state`、`sources`、シークレット名の変更だけが出ることを確かめて `yes` を入力します。
+5. `scripts/deploy.sh --config-only --migrate` を流します。差に、サイトごとの `slot`・`state` の追加、`sources` と空の `retired` の追加、シークレット名の変更、WordPress のサイトの `pages.sitemap`（`/wp-sitemap.xml`。前の既定と同じ値）だけが出ることを確かめて `yes` を入力します。
 6. サイトを 1 つずつ撮り、通ることを確かめます（6 章「追加する」の 4 と同じコマンド。`idempotencyKey` は `ops-slots-<サイト id>-1` など新しいものにします）。撮るページと結果が、移す前と大きく変わらないことを見ます。
 7. 毎日の見守りが数日通ってから、`vg-<サイト id>-` のシークレットと、複製の `config/sites/` のサイトの YAML（`example.yaml` は残します）を消します。**ここから先は、移す前に戻せません。** 一覧を出し、消してよい名前だけであることを目で確かめてから、名前ごとに消します。
 
@@ -684,8 +689,10 @@ P4 の変更が入った main をデプロイする前に、1〜3 を済ませ�
 1. 設定の切り替え（5）の後なら、先に `sites/active` を 1 で控えた世代に戻します。古い版は、枠のある世代を読めないためです。
 
    ```sh
+   I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+   A=<控えた世代の名前>
    G=$(gcloud storage objects describe gs://vg-example-123456-config/sites/active $I --format='value(generation)')
-   printf '%s' "$A" | gcloud storage cp --if-generation-match="$G" - gs://vg-example-123456-config/sites/active $I
+   printf '%s' "${A:?}" | gcloud storage cp --if-generation-match="$G" - gs://vg-example-123456-config/sites/active $I
    ```
 
 2. 取り込みの merge を revert する PR をマージします（`git revert -m 1 <merge のコミット>`）。固定の IP を使っていれば、2 名の tfvars を `static_egress_sites` に書き戻します（戻さないと、plan が IP の削除で止まります）。
@@ -700,9 +707,10 @@ P4 の変更が入った main をデプロイする前に、1〜3 を済ませ�
 
 #### 消えた設定を戻す
 
-`config` バケットは、消したり上書きしたりしたものを 7 日間は戻せます。`sites/active` が指す世代のファイルが残っていれば、戻すのは `sites/active` だけです。
+`config` バケットは、消したり上書きしたりしたものを 7 日間は戻せます。`sites/active` が指す世代のファイルが残っていれば、戻すのは `sites/active` だけです。`scripts/deploy.sh --config-only --migrate` では作り直しません。古い YAML の内容に戻り、移行の後の変更と、外したサイトの記録が消えるためです。
 
 ```sh
+I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
 gcloud storage ls -l gs://vg-example-123456-config/sites/ $I                                  # 残っている世代
 gcloud storage ls gs://vg-example-123456-config/sites/active --soft-deleted $I                # 消えた sites/active と世代番号
 gcloud storage restore "gs://vg-example-123456-config/sites/active#<世代番号>" $I             # 番号を省くと、直近の版が戻る
