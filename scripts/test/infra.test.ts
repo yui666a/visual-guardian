@@ -636,6 +636,8 @@ test("vg-web は、設定の世代を読むだけで、設定とサイトのシ�
   assert.match(tf("iam.tf"), /"web\/config"\s*=\s*\{[^}]*google_storage_bucket\.config\.name[^}]*role = "roles\/storage\.objectViewer" \}/);
   assert.equal([...allTf().matchAll(/google_storage_bucket\.config\.name/g)].length, 2, "config バケットへの付与は vg-ops と vg-web の読み取りだけ");
   assert.doesNotMatch(allTf(), /secret_id\s*=\s*google_secret_manager_secret\.slot_basic/);
+  const roles = [...tf("iam.tf").matchAll(/^\s*"web\/[^"]+"\s*=\s*\{ member = [^}]*role = ([^}]+?) \}$/gm)].map((m) => m[1]);
+  assert.deepEqual(roles, ['"roles/datastore.user"', '"roles/workflows.invoker"'], "プロジェクト単位の付与");
 });
 
 test("config バケットは、消された世代を 7 日のあいだ戻せる", () => {

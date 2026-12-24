@@ -152,7 +152,7 @@ roles:                               # ログインが必要なサイトのみ
 threshold: { minRegionPx: 400, maxHeightPx: { desktop: 27000, mobile: 60000, tablet: 48000 } }   # 省略時は既定値
 ```
 
-- `kind: wordpress` は、`pages.sitemap`（既定は `auto`。子サイトマップを再帰的にたどる。`auto` は `/sitemap.xml`、`/wp-sitemap.xml` の順に探し、1 つ目に一覧が無いと分かるとき（3xx・404・410・一覧でない中身）だけ 2 つ目を使う。5xx や通信の失敗で 2 つ目に移らないのは、一時的な失敗で別の一覧に替わり、多くのページが見つからなくなったように見えるため）と `include` から URL を集め、`exclude` で除く
+- `kind: wordpress` は、`pages.sitemap`（既定は `auto`。子サイトマップを再帰的にたどる。`auto` は `/sitemap.xml`、`/wp-sitemap.xml` の順に探し、1 つ目に一覧が無いと分かるとき（3xx・404・410・一覧でない中身）だけ 2 つ目を使う。5xx・通信の失敗・空の本文・途中で切れた一覧で 2 つ目に移らないのは、一時的な失敗で別の一覧に替わり、多くのページが見つからなくなったように見えるため）と `include` から URL を集め、`exclude` で除く
 - `kind: app` は、サイトマップもリンクの巡回も使わず、`include` に書いた URL だけを撮る。`include` に書くのは、開発者が「開いただけでデータが変わらない」ことを確認した URL に限る。ログアウト・ダウンロード・エクスポート・確認メールの送信などの URL は書かない
 - ignore の `mode` は 2 つある。`mask`（既定）は要素の外接矩形を塗りつぶす。要素の大きさは残るので、要素の高さが変わると、その下の要素が全部ずれて差になる。新着一覧のように高さが毎日変わる要素は `remove` にする。`remove` は撮影のときに `display:none !important` を当てて、要素をレイアウトから外す（Playwright の screenshot の `style`。https://playwright.dev/docs/api/class-page#page-screenshot ）
 - サイト id とロール id は英小文字と数字だけ（`^[a-z0-9]+$`）で、20 文字までにする。ロール id は文書 ID と GCS のパスに入るため。`all` は「全サイト」を表す予約語なので、サイト id には使えない。`s01` のような枠の名前と同じ形の id は、`vg config migrate` が拒む（枠を使う前に作った `vg-<サイト id>-` のシークレットを、同じ名前の枠の撮影ジョブが読めてしまうため）。`anon` は「ログインしない」を表す予約語なので、ロール id には使えない。20 文字までにするのは、サイト id を含む実行 ID を 100 文字に収めるため（5.5）

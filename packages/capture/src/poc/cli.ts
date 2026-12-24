@@ -4,6 +4,7 @@ import { basename, join } from "node:path";
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import { checkConfig, checkPassed, checkUsers, envSchema, EXAMPLE_SITE_FILE, loadSiteById, MATTERMOST_USERS_PATH, secretName, siteErrorText, SITES_DIR, slotSchema, type ConfigCheck, type UsersCheck } from "@vg/shared/config";
+import { CONFIG_MAX_BYTES } from "@vg/shared/models";
 import { assignSlots, buildGeneration, generationErrorText, retiredSchema } from "@vg/shared/site-generation";
 import { buildMessage, exitCode, notify, notifyEnvErrorText, parseNotifyEnv } from "./notify.ts";
 import { RunId, runIdErrorText } from "./run-id.ts";
@@ -108,7 +109,13 @@ async function writeGeneration(out: string, input: Parameters<typeof buildGenera
     stop(generationErrorText(built.error));
     return false;
   }
-  await writeFile(out, JSON.stringify(built.value, null, 2) + "\n");
+  const body = JSON.stringify(built.value, null, 2) + "\n";
+  // 読む側の上限を超える世代に切り替えると、撮影も画面も設定を読めなくなる
+  if (Buffer.byteLength(body) > CONFIG_MAX_BYTES) {
+    stop(`設定が大きすぎます（${Buffer.byteLength(body)} バイト）`);
+    return false;
+  }
+  await writeFile(out, body);
   console.log(`${out} に ${built.value.sites.length} サイトを書きました`);
   return true;
 }

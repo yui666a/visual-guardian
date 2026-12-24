@@ -135,6 +135,13 @@ test("auto は、v1 の撮影で、一覧の中に読めない子サイトマッ
   assert.deepEqual(requested, [BASE + "sitemap.xml"]);
 });
 
+test("auto は、/sitemap.xml が空か、途中で切れた一覧なら、別の一覧に切り替えない", async () => {
+  const wp = { [BASE + "wp-sitemap.xml"]: new Response(urlset("/wp")) };
+  for (const body of ["", " \n", `<?xml version="1.0"?><urlset><url><loc>${BASE}a</loc></url><url><loc>https://e.te`, "<sm:sitemapindex><sm:sitemap><sm:loc>/c"]) {
+    await failsWith({ sitemap: "auto" }, { ...wp, [BASE + "sitemap.xml"]: new Response(body) }, { kind: "not_sitemap", url: BASE + "sitemap.xml" });
+  }
+});
+
 test("auto は、/sitemap.xml が取れれば /wp-sitemap.xml を見ない", async () => {
   const { fetcher, requested } = fakeFetch({ [BASE + "sitemap.xml"]: new Response(urlset("/a")), [BASE + "wp-sitemap.xml"]: new Response(urlset("/wp")) });
   assert.deepEqual(Result.unwrap(await collectUrls(site({ sitemap: "auto" }), new Set(), fetcher)).all, [BASE + "a"]);

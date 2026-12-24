@@ -211,8 +211,9 @@ read_active() {
     return
   fi
   [[ $active_generation =~ ^[0-9]+$ ]] || die "sites/active の generation を読めません: $active_generation"
-  active_name=$(gcloud storage cat "$config_bucket/sites/active")
-  gcloud storage cat "$config_bucket/sites/$active_name.json" >"$1"
+  active_name=$(gcloud storage cat "$config_bucket/sites/active") || die "sites/active を読めません"
+  gcloud storage cat "$config_bucket/sites/$active_name.json" >"$1" ||
+    die "今の設定の世代 $active_name を読めません。上の gcloud のエラーが、無いことを表していれば docs/runbook.md の「消えた設定を戻す」で戻し、通信や認証の失敗なら流し直してください"
 }
 
 json_or_empty() { if [[ -s $1 ]]; then jq -S . "$1"; else echo '{}'; fi; }
@@ -232,7 +233,9 @@ elif [[ $config_state == before-slots && $mode == infra-only ]]; then
   # 今のイメージは枠を run に書かないので、枠の Terraform だけが当たると、全ての撮影が失敗する
   die "枠への移行の前なので、--infra-only は使えません。docs/runbook.md の「枠に移す」の順に、通常のデプロイから行ってください"
 elif [[ $config_state != ready && $mode == config-only ]]; then
-  die "まだ枠の世代がありません。移行を終えた環境なら sites/active が消えています（docs/runbook.md の「消えた設定を戻す」）。初めてなら docs/runbook.md の「枠に移す」の順に行い、--config-only --migrate を付けて実行してください"
+  [[ $config_state == before-slots ]] ||
+    die "まだ枠の世代がありません（sites/active がありません）。移行を終えた環境なら、docs/runbook.md の「消えた設定を戻す」で戻してください。初めてなら docs/runbook.md の「枠に移す」の順に行い、--config-only --migrate を付けて実行してください"
+  die "今の設定は、枠への移行の前の世代です。移行の途中なら、docs/runbook.md の「枠に移す」の順に、--config-only --migrate を付けて実行してください。移行の後に前の世代へ戻したのなら、sources のある世代に切り替え直してください（docs/runbook.md の「消えた設定を戻す」）"
 fi
 
 # ビルドや 60 分の待ちの前に作るのは、設定の誤りで止まるのを後にしないため
@@ -250,7 +253,8 @@ if [[ $mode != infra-only ]] && { ((migrate)) || [[ $config_state == ready ]]; }
     pnpm vg config migrate --slots "$slots" --out "$tmp/sites.json"
   else
     [[ -n $slots ]] || die "枠の撮影ジョブが 1 つもありません。scripts/deploy.sh --infra-only で作ってから流し直してください"
-    pnpm vg config rebuild --active "$tmp/current.json" --slots "$slots" --out "$tmp/sites.json"
+    pnpm vg config rebuild --active "$tmp/current.json" --slots "$slots" --out "$tmp/sites.json" ||
+      die "設定を作り直せませんでした。上に「枠 … はありません」と出ていれば、scripts/deploy.sh --infra-only で枠の撮影ジョブを作ってから流し直してください"
   fi
   built=1
 fi

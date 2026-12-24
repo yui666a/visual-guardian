@@ -210,6 +210,15 @@ test("sites/active の書き込みが失敗しても、自分の世代に切り�
   assert.match(unknown.stderr, /切り替わったかを確かめられません/);
 });
 
+test("sites/active が指す世代を読めなければ、戻し方を出して、何も変えずに止める", () => {
+  for (const args of [[], ["--config-only"], ["--infra-only"]]) {
+    const r = deploy(args, { STUB_ACTIVE: "old", STUB_CURRENT: "missing" });
+    assert.equal(r.status, 1, args.join(" "));
+    assert.match(r.stderr, /世代 old を読めません.*消えた設定を戻す/);
+    assert.ok(!has(r, "terraform ") && !has(r, "docker build") && !has(r, "gcloud storage cp "));
+  }
+});
+
 test("移行の前は、--infra-only と、--migrate の無い --config-only を止める", () => {
   for (const [args, message] of [[["--infra-only"], /--infra-only/], [["--config-only"], /--migrate/]] as [string[], RegExp][]) {
     const r = deploy(args, { STUB_ACTIVE: "old", STUB_CURRENT: BEFORE_SLOTS });
@@ -218,6 +227,8 @@ test("移行の前は、--infra-only と、--migrate の無い --config-only を
     assert.ok(!has(r, "terraform ") && !has(r, "gcloud storage cp ") && !fsCalls(r).includes("wait-idle"));
   }
   assert.equal(deploy(["--infra-only"], {}, "yes\n").status, 0, "世代の無い新しい環境では流せる");
+  assert.doesNotMatch(deploy(["--config-only"], { STUB_ACTIVE: "old", STUB_CURRENT: BEFORE_SLOTS }).stderr, /sites\/active が(消えて|ありません)/, "sites/active はある");
+  assert.match(deploy(["--config-only"], {}).stderr, /sites\/active がありません/);
 });
 
 test("割り当て中の枠が無くなる plan は、確認を出さずに止める。移行の前は、サイトの数だけ枠が要る", () => {

@@ -133,6 +133,10 @@ case $cmd in
         ;;
       "storage cat "*)
         current=${STUB_CURRENT:-}
+        [[ $current != missing ]] || {
+          echo "ERROR: (gcloud.storage.cat) The following URLs matched no objects or files" >&2
+          exit 1
+        }
         [[ -n $current ]] || current='{"sources":[],"sites":[{"id":"a","slot":"s01"},{"id":"gone","slot":"s02"}],"mattermostUsers":{},"retired":[]}'
         echo "$current"
         ;;

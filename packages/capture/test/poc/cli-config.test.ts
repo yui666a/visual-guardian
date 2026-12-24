@@ -240,7 +240,7 @@ test("deploy.sh が渡す形の引数で、migrate の結果を rebuild で作�
   const deploySh = await readFile(new URL("../../../../scripts/deploy.sh", import.meta.url), "utf8");
   const files = { "corp1.yaml": yaml({ pages: {} }), "biz.yaml": JSON.stringify(biz) };
   const argsOf = (sub: string): string[] => {
-    const line = new RegExp(`pnpm vg config (${sub} .*)$`, "m").exec(deploySh)?.[1] ?? "";
+    const line = new RegExp(`pnpm vg config (${sub} .*?)(?: \\|\\|)?$`, "m").exec(deploySh)?.[1] ?? "";
     return line.replaceAll('"', "").replace("$slots", "s01,s02").replace("$tmp/current.json", "current.json").replace("$tmp/sites.json", "sites.json").split(" ");
   };
   const m = await vgConfig(t, argsOf("migrate"), { files, users: "users: {}\n" });

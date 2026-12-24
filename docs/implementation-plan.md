@@ -653,7 +653,7 @@ import の規約は次のとおりです。tsconfig の `paths` は使いませ�
   - スマホの条件: 390px、`isMobile`、`hasTouch`、deviceScaleFactor 1
   - Terraform: 監視、予算、Secret Manager の Data Access 監査ログ（4 章）、運用チームの `serviceusage.serviceUsageConsumer`（4.1。`vg rediff` のため）。Scheduler `vg-check-daily` は P1 で停止したまま作ってあり、`infra/main.tf` で `paused` を `true` に固定しているので、この固定を変数 `check_daily_paused`（既定 `true`）にし、`false` にして停止を外す（`gcloud scheduler jobs resume` で外すと、次のデプロイで止まり直すため。`vg-daily` は P3 で最初の撮影の結果を基準画像にした後に `daily_paused` で外してある）。動いている環境への入れ方は runbook の「P4（監視と予算）を動いている環境に入れる」
   - `vg rediff`（9 章）
-  - `docs/runbook.md`: アラートの表（4 章「監視」の全てのアラートと予算。意味と最初に見るもの）、P4（監視と予算）を動いている環境に入れる手順、毎日の見守りと完了確認を動かす・止める手順、Scheduler を止めて試し再開する手順、通知の先を替える手順、運用する組織の複製、シークレットの作り方（`vg-origin` を付ける）、サイトの追加（`deploy.sh --infra-only` でサイトの撮影ジョブとサービスアカウントを作ってから `--config-only`。その後 spec 7 章の手順 6 のコマンドで初回を撮る）、STG の通信確認（6 章）、パスワードの更新、基盤の更新、ロックの解放、試験運用の記録の付け方、ページが正当に半分以上減ったときの縮小の受け入れ（9 章の `acceptShrink` の撮り直し → 「見つからなくなったページ」を一括承認）、URL が 5,000 件を超えて `too_many_urls` になったサイトは `exclude` で絞ること、ignore や閾値を変える設定を同期したときの撮り直し（基準画像は旧設定で撮ったものなので、`deploy.sh --config-only` の後に `ops-` キーで毎日の見守りを撮り直し、出た変化を一括承認する）
+  - `docs/runbook.md`: アラートの表（4 章「監視」の全てのアラートと予算。意味と最初に見るもの）、P4（監視と予算）を動いている環境に入れる手順、毎日の見守りと完了確認を動かす・止める手順、Scheduler を止めて試し再開する手順、通知の先を替える手順、運用する組織の複製、シークレットの作り方（`vg-origin` を付ける）、サイトの追加（spec 7 章）、STG の通信確認（6 章）、パスワードの更新、基盤の更新、ロックの解放、試験運用の記録の付け方、ページが正当に半分以上減ったときの縮小の受け入れ（9 章の `acceptShrink` の撮り直し → 「見つからなくなったページ」を一括承認）、URL が 5,000 件を超えて `too_many_urls` になったサイトは `exclude` で絞ること、ignore や閾値を変える設定を同期したときの撮り直し（基準画像は旧設定で撮ったものなので、`deploy.sh --config-only` の後に `ops-` キーで毎日の見守りを撮り直し、出た変化を一括承認する）
   - 通知先を、変数 `mattermost_channel_id` で、運用チーム専用のチャンネルにする
   - public のサイトを `keepAllImages: true` にする（試験運用のあいだだけ）
 - **完了条件**
