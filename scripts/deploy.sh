@@ -309,7 +309,7 @@ if [[ $mode != config-only ]]; then
     capture_digest=${capture_digest##*@}
     web_digest=${web_digest##*@}
   fi
-  [[ $capture_digest =~ ^sha256:[0-9a-f]{64}$ && $web_digest =~ ^sha256:[0-9a-f]{64}$ ]] || die "イメージのダイジェストを読めません（capture: $capture_digest、web: $web_digest）"
+  [[ $capture_digest =~ ^sha256:[0-9a-f]{64}$ && $web_digest =~ ^sha256:[0-9a-f]{64}$ ]] || die "イメージのダイジェストを読めません（capture: ${capture_digest}、web: ${web_digest}）"
   tf init -input=false -backend-config="bucket=$project-tfstate"
   tf plan -input=false -var "capture_digest=$capture_digest" -var "web_digest=$web_digest" -out="$tmp/tfplan"
   # 移行の前の世代では、サイトの数だけ s01 から要る（移行のコマンドと同じ割り当て）
