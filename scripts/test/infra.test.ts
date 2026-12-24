@@ -535,7 +535,7 @@ test("撮影ジョブは、Terraform が渡す VG_STATIC_EGRESS=1 のときだ�
   assert.match(capture, /if \(target\.kind === "gcp" && egressWait && !\(await egressWait\(/, "手元では GCS を待たない");
   const order = [capture.indexOf("= platformConfig()"), wait, capture.indexOf("await openPlatform("), capture.indexOf("await readRequired(")];
   assert.ok(order.every((at, i) => at > (order[i - 1] ?? -1)), `設定の検査・待ち・プロジェクトの取得・読み取りの順: ${order.join(", ")}`);
-  assert.match(capture, /await readRequired\(store, captureConfigPath\(siteId, runId\), CONFIG_MAX_BYTES, generation\)/, "prepare が記録した世代だけを読む");
+  assert.match(capture, /await readRequired\(store, captureConfigPath\(slot, runId\), CONFIG_MAX_BYTES, generation\)/, "prepare が記録した世代だけを読む");
   assert.match(main, /runCaptureJob\(\{.*\begressWait\b.*\}\)/, "サイトへの待ちも runCaptureJob に渡す");
 });
 

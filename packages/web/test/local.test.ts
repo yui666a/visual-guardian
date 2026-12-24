@@ -35,7 +35,7 @@ test("手元のフォルダとエミュレーターだけで、準備・撮影�
   const siteId = `l${unique}`;
   const runId = `ops-${siteId}-1`;
   const execId = `exec-${unique}`;
-  const jobExecution = `vg-cap-${siteId}-a`;
+  const jobExecution = "vg-cap-s01-a";
   const env = { ...process.env, ...UNREACHABLE_NOTIFY, VG_PLATFORM: "local", VG_LOCAL_DIR: dir, VG_IMAGE_DIGEST: "sha256:1" };
   const run = (args: readonly string[], over: Readonly<Record<string, string>> = {}) =>
     new Promise<string>((resolve, reject) => execFile(process.execPath, [job, ...args], { env: { ...env, ...over }, timeout: 60_000 }, (e, stdout, stderr) => (e === null ? resolve(stdout) : reject(new Error(`${args[0]}: ${stdout}${stderr}`)))));
@@ -49,7 +49,7 @@ test("手元のフォルダとエミュレーターだけで、準備・撮影�
   const runRef = db.collection("runs").doc(runId);
   const generation: unknown = (await runRef.get()).get(`configGenerations.${siteId}`);
   assert.ok(typeof generation === "string");
-  await run(["capture", runId, execId, generation], { VG_SITE_ID: siteId, VG_JOB_EXECUTION: jobExecution });
+  await run(["capture", runId, execId, generation], { VG_SLOT: "s01", VG_JOB_EXECUTION: jobExecution });
   // 実行名と取り込むシャードの一覧は、本番では Workflows が書く
   await runRef.update({ [`jobExecutions.${siteId}`]: jobExecution, ingestShards: [`${siteId}_prod`], ingestExecution: "ingest-1" });
   await run(["ingest", runId, execId], { VG_TASK_INDEX: "0", VG_JOB_EXECUTION: "ingest-1" });

@@ -8,7 +8,7 @@ import type { Browser } from "playwright";
 import { z } from "zod";
 import { readRequired, type BlobStore, type BlobStores } from "@vg/shared/blob";
 import { GCS_PUT_LIMIT_MS } from "@vg/shared/blob-gcs";
-import { envSchema, idSchema, siteSchema, type SitesBundle } from "@vg/shared/config";
+import { envSchema, siteSchema, slotSchema, type SitesBundle } from "@vg/shared/config";
 import { resendAuditLogs } from "@vg/shared/approvals";
 import { bypassMessage, resendBypassPosts } from "@vg/shared/deployments";
 import { decodePng } from "@vg/shared/diff";
@@ -635,13 +635,13 @@ async function shootBlankPage(browser: Browser): Promise<string> {
 }
 
 /**
- * 撮影ジョブ（計画 2.1-4）。サイト id と、出力フォルダの実行名は環境変数から取る（taskIdentity）。
+ * 撮影ジョブ（計画 2.1-4）。枠と、出力フォルダの実行名は環境変数から取る（taskIdentity）。
  */
 async function capture([runId, execId, generation]: string[]): Promise<void> {
-  const { siteId: rawSiteId, execution } = taskIdentity(process.env);
-  const siteId = idSchema.safeParse(rawSiteId).data;
-  if (runId === undefined || execId === undefined || generation === undefined || siteId === undefined || execution === undefined) {
-    console.error(`${USAGE}\ncapture は環境変数 VG_SITE_ID と VG_JOB_EXECUTION か、Cloud Run が入れる CLOUD_RUN_JOB（vg-cap-<siteId>）と CLOUD_RUN_EXECUTION も要ります`);
+  const { slot: rawSlot, execution } = taskIdentity(process.env);
+  const slot = slotSchema.safeParse(rawSlot).data;
+  if (runId === undefined || execId === undefined || generation === undefined || slot === undefined || execution === undefined) {
+    console.error(`${USAGE}\ncapture は環境変数 VG_SLOT と VG_JOB_EXECUTION か、Cloud Run が入れる CLOUD_RUN_JOB（vg-cap-<枠>）と CLOUD_RUN_EXECUTION も要ります`);
     process.exitCode = 2;
     return;
   }
@@ -659,11 +659,11 @@ async function capture([runId, execId, generation]: string[]): Promise<void> {
     const platform = await openPlatform(target);
     // 1 回の要求と再試行の合計に上限を付ける。put の全体の上限は blobSink が壁時計で当てる
     const store = platform.blobs({ bounded: true }).capture;
-    const config = await readRequired(store, captureConfigPath(siteId, runId), CONFIG_MAX_BYTES, generation);
+    const config = await readRequired(store, captureConfigPath(slot, runId), CONFIG_MAX_BYTES, generation);
     const openSink = (outDir: string) => blobSink(store, outDir, GCS_PUT_LIMIT_MS);
     const secrets = target.kind === "local" ? fileSource(join(target.dir, "secrets")) : secretManagerSource(new SecretManagerServiceClient(), platform.project);
-    captureLog("capture_started", { runId, execId, siteId, execution });
-    const done = await runCaptureJob({ runId, siteId, execution, imageDigest: process.env.VG_IMAGE_DIGEST, config, openSink, secrets, deadline, log: captureLog, writeLimitMs: GCS_PUT_LIMIT_MS, egressWait });
+    captureLog("capture_started", { runId, execId, slot, execution });
+    const done = await runCaptureJob({ runId, slot, execution, imageDigest: process.env.VG_IMAGE_DIGEST, config, openSink, secrets, deadline, log: captureLog, writeLimitMs: GCS_PUT_LIMIT_MS, egressWait });
     if (Result.isFailure(done)) {
       console.log(JSON.stringify({ severity: "ERROR", message: done.error.message, event: "capture_refused", reason: done.error.kind }));
       process.exitCode = 1;

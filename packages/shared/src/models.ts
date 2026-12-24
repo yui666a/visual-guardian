@@ -43,6 +43,8 @@ export type Run = Readonly<{
   kind: RunKind;
   env: Env;
   siteIds: readonly string[];
+  /** サイトの枠。枠に移す前の run には無い */
+  slots?: Readonly<Record<string, string>>;
   shards?: readonly string[];
   ingestShards?: readonly string[];
   workflowExecution: string;
@@ -275,9 +277,8 @@ export const baselineUrlChunkId = (siteId: string, n: number): string => `${site
 export const deploymentId = (siteId: string, uiKey: string): string => `${siteId}_${uiKey.slice("ui-".length)}`;
 export const DEPLOY_LOCK_PATH = "systemLocks/deploy";
 
-export const captureConfigPath = (siteId: string, runId: string): string => `${siteId}/in/runs/${runId}/config.json`;
-// shardId を引数で受けないのは、別のサイトのシャードを自サイトの managed folder の下に組み立てられないようにするため
-export const captureOutDir = (siteId: string, runId: string, jobExecution: string, env: Env): string => `${siteId}/out/runs/${runId}/${jobExecution}/${shardId(siteId, env)}/`;
+export const captureConfigPath = (slot: string, runId: string): string => `${slot}/in/runs/${runId}/config.json`;
+export const captureOutDir = (slot: string, siteId: string, runId: string, jobExecution: string, env: Env): string => `${slot}/out/runs/${runId}/${jobExecution}/${shardId(siteId, env)}/`;
 export const captureManifestPath = (outDir: string): string => `${outDir}manifest.json`;
 export const captureRequestsPath = (outDir: string): string => `${outDir}requests.ndjson`;
 export const captureImagePath = (outDir: string, p: Pick<PageRef, "pageKey" | "role" | "viewport">): string => `${outDir}${p.pageKey}_${p.role}_${p.viewport}.png`;

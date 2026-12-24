@@ -110,7 +110,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `VG_LOCAL_DIR` | 手元のフォルダ。ログイン情報と撮影画像が入るので、git が無視する `data/local` を使う |
 | `FIRESTORE_EMULATOR_HOST` | Firestore のエミュレーター。`packages/shared/scripts/firestore-emulator.sh <コマンド>` が設定する |
 | `VG_IMAGE_DIGEST` | 撮影のイメージの識別子。手元では何でもよいが、準備と撮影で同じ値にする（違うと撮らない） |
-| `VG_SITE_ID`・`VG_JOB_EXECUTION`・`VG_TASK_INDEX` | 撮影と取り込みが、自分のサイト id・実行名・task の番号として読む（Cloud Run では自動で入る値を使う） |
+| `VG_SLOT`・`VG_JOB_EXECUTION`・`VG_TASK_INDEX` | 撮影と取り込みが、自分の枠・実行名・task の番号として読む（Cloud Run では自動で入る値を使う） |
 | `VG_WEB_URL` | vg-ops だけ。通知の本文に付ける、結果画面へのリンクの origin（例: `http://localhost:8080`）。無ければリンクを付けない。http を受けるのは手元だけ |
 | `PORT` | 画面だけ。待ち受けるポート。無ければ 8080 |
 | `VG_LOCAL_BIND` | 手元用の画面だけ。待ち受けるアドレス。`127.0.0.1`（既定）か `0.0.0.0`。`0.0.0.0` は、コンテナの中（`/.dockerenv` か `/run/.containerenv` がある）でだけ受け付け、ホストの側で 127.0.0.1 にだけ公開して使う（`compose.yaml`）。コンテナの外では起動しない |

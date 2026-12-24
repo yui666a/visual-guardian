@@ -34,9 +34,9 @@ test("JST の日の始まりは、UTC で前日の 15:00 になる", () => {
 emulatorTest("active のまま Workflows が終わった run を failed にしてロックを解放し、1 つの run の後始末の例外で他を止めない", async (db) => {
   await seedRun(db, "stuck", { workflowExecution: "exec-stuck" });
   await seedLock(db, "s1_prod", "stuck", "exec-stuck");
-  await seedRun(db, "broken", { workflowExecution: "exec-broken", siteIds: ["s2"], shards: ["s2_prod"], jobExecutions: { s2: "vg-cap-s2-a" } });
+  await seedRun(db, "broken", { workflowExecution: "exec-broken", siteIds: ["s2"], shards: ["s2_prod"], jobExecutions: { s2: "vg-cap-s02-a" } });
   await seedRun(db, "alive", { workflowExecution: "exec-alive", siteIds: ["s3"], shards: ["s3_prod"] });
-  const jobs = fakeJobs({ "vg-cap-s2": [running("vg-cap-s2-a", ["broken"])] }, false);
+  const jobs = fakeJobs({ "vg-cap-s02": [running("vg-cap-s02-a", ["broken"])] }, false);
   const workflows = fakeWorkflows({ "exec-stuck": { kind: "state", state: "FAILED" }, "exec-broken": { kind: "state", state: "FAILED" }, "exec-alive": { kind: "state", state: "ACTIVE" } });
   const reports = await cleanupActiveRuns(testDeps(db, { jobs: jobs.api, workflows }), "exec-check");
   const byRun = Object.fromEntries(reports.map((r) => [r.runId, "error" in r ? "error" : r.outcome.kind]));
@@ -172,21 +172,21 @@ test("Cloud Run のアダプタは、一覧のページをたどり、ジョブ�
     return { status: 200, data: { name: "x/executions/a", createTime: "2026-01-01T00:00:00Z", conditions: [{ type: "Completed", state: "CONDITION_SUCCEEDED" }] } };
   };
   const jobs = cloudRunJobsApi({ project: "p", location: "asia-northeast1" }, request);
-  const listed = await jobs.list("vg-cap-s1");
+  const listed = await jobs.list("vg-cap-s01");
   assert.ok(listed.kind === "found");
   assert.deepEqual(listed.executions.map((e) => e.name), ["x/executions/a", "x/executions/b"]);
   assert.deepEqual(await jobs.list("gone"), { kind: "job_not_found" });
-  assert.deepEqual(await jobs.get("vg-cap-s1", "missing"), { kind: "not_found" });
-  assert.equal((await jobs.get("vg-cap-s1", "a")).kind, "found");
-  await jobs.cancel("vg-cap-s1", "a");
-  assert.ok(calls.includes("POST https://run.googleapis.com/v2/projects/p/locations/asia-northeast1/jobs/vg-cap-s1/executions/a:cancel"));
+  assert.deepEqual(await jobs.get("vg-cap-s01", "missing"), { kind: "not_found" });
+  assert.equal((await jobs.get("vg-cap-s01", "a")).kind, "found");
+  await jobs.cancel("vg-cap-s01", "a");
+  assert.ok(calls.includes("POST https://run.googleapis.com/v2/projects/p/locations/asia-northeast1/jobs/vg-cap-s01/executions/a:cancel"));
 });
 
 test("Cloud Run のアダプタは、404 以外の失敗を例外にする", async () => {
   const jobs = cloudRunJobsApi({ project: "p", location: "l" }, async () => ({ status: 403, data: { error: "PERMISSION_DENIED" } }));
-  await assert.rejects(jobs.list("vg-cap-s1"), /403/);
-  await assert.rejects(jobs.get("vg-cap-s1", "a"), /403/);
-  await assert.rejects(jobs.cancel("vg-cap-s1", "a"), /403/);
+  await assert.rejects(jobs.list("vg-cap-s01"), /403/);
+  await assert.rejects(jobs.get("vg-cap-s01", "a"), /403/);
+  await assert.rejects(jobs.cancel("vg-cap-s01", "a"), /403/);
 });
 
 emulatorTest("読めない run 文書は数えずに警告し、揃っていない側に倒す", async (db) => {

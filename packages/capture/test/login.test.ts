@@ -193,12 +193,12 @@ async function run(o: Run) {
     site: { id: "t", slot: "s01", name: "t", kind: "app", dataClass: "confidential", environments: { prod: { baseUrl: fx.baseUrl } }, pages: { include: o.include }, viewports, roles: o.roles },
   }));
   const result = await runCaptureJob({
-    runId: "daily-20260101-1", siteId: "t", execution: EXEC, imageDigest: DIGEST, config,
+    runId: "daily-20260101-1", slot: "s01", execution: EXEC, imageDigest: DIGEST, config,
     openSink: (outDir) => (o.wrapSink ?? ((s) => s))(blobSink(localBlobStore(dir), outDir, 60_000)), deadline: Date.now() + 10 * 60_000, writeLimitMs: 0,
     log: (event, fields) => events.push({ event, fields }), secrets: o.secrets ?? fakeSecrets().secrets,
     loginTimeouts: { pageMs: 10_000, stepMs: 3_000 }, limits: { loginCheckMs: 1_000 }, ...o.extra,
   });
-  const out = join(dir, "t/out/runs/daily-20260101-1", EXEC, "t_prod");
+  const out = join(dir, "s01/out/runs/daily-20260101-1", EXEC, "t_prod");
   const files = (await readdir(out).catch(() => [] as string[])).sort();
   const manifest = files.includes("manifest.json") ? JSON.parse(await readFile(join(out, "manifest.json"), "utf8")) as Manifest : undefined;
   const requestsText = files.includes("requests.ndjson") ? await readFile(join(out, "requests.ndjson"), "utf8") : "";

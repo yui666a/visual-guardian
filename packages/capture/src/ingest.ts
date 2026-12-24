@@ -12,7 +12,7 @@ import {
   type ArtifactImage, type PageRef, type ResultDoc, type RunKind, type Shard, type ShardError, type Timestamp, type UnconfirmedReason,
 } from "@vg/shared/models";
 import {
-  fencedCreateResult, fencedWriteShard, findCarrySource, manifestExpect, readBaselines, readBefore, readPrevResult, readRunChecked, shortExecutionName, waitIngestExecution,
+  fencedCreateResult, fencedWriteShard, findCarrySource, manifestExpect, readBaselines, readBefore, readPrevResult, readRunChecked, shortExecutionName, slotOf, waitIngestExecution,
   type BaselineEntry, type BeforeResult, type CarrySource, type IngestedShard, type IngestFence, type PageAxis, type RunDoc, type VisualDecision,
 } from "@vg/shared/store";
 import { z } from "zod";
@@ -349,7 +349,7 @@ async function ingestShard(deps: IngestDeps, ctx: ShardContext): Promise<Result.
   if (expect === undefined) return shardFailure("ingest_failed", `${siteId} の設定に ${run.env} がありません`);
   const jobExecution = run.jobExecutions?.[siteId];
   if (jobExecution === undefined) return shardFailure("no_manifest", `jobExecutions.${siteId} がありません`);
-  const outDir = captureOutDir(siteId, runId, shortExecutionName(jobExecution), run.env);
+  const outDir = captureOutDir(slotOf(run, siteId), siteId, runId, shortExecutionName(jobExecution), run.env);
   const manifestPath = captureManifestPath(outDir);
   const read = await deps.capture.read(manifestPath, MANIFEST_MAX_BYTES);
   if (read.kind === "not_found") return shardFailure("no_manifest", `${manifestPath} がありません`);

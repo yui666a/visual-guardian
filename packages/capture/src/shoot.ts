@@ -644,7 +644,7 @@ export type JobLog = (event: string, fields?: Readonly<Record<string, unknown>>)
 
 export type CaptureJobArgs = Readonly<{
   runId: string;
-  siteId: string;
+  slot: string;
   execution: string;
   imageDigest: string | undefined;
   config: Uint8Array;
@@ -672,7 +672,7 @@ export type CaptureJobArgs = Readonly<{
 
 /** 撮らずに終える理由。manifest を書かないので、そのシャードは「撮影ジョブの失敗」になる。 */
 export type CaptureRefusal = Readonly<{
-  kind: "invalid_config" | "run_mismatch" | "site_mismatch" | "digest_mismatch" | "fixed_time_mismatch" | "unknown_env" | "unsupported" | "basic_auth_failed";
+  kind: "invalid_config" | "run_mismatch" | "slot_mismatch" | "digest_mismatch" | "fixed_time_mismatch" | "unknown_env" | "unsupported" | "basic_auth_failed";
   message: string;
 }>;
 
@@ -683,7 +683,7 @@ function checkInput(a: CaptureJobArgs, input: CaptureInput): CaptureRefusal | un
   // パスの組み立てに使うので、/ や .. を含む値を通さない
   if (!ID.test(a.runId) || !ID.test(a.execution)) return refuse("run_mismatch", "runId か実行名が不正です");
   if (input.runId !== a.runId) return refuse("run_mismatch", "config.json の runId が引数と違います");
-  if (input.site.id !== a.siteId) return refuse("site_mismatch", "config.json のサイトがこのジョブのサイトと違います");
+  if (input.site.slot !== a.slot) return refuse("slot_mismatch", "config.json のサイトの枠がこのジョブの枠と違います");
   if (a.imageDigest === undefined || input.imageDigest !== a.imageDigest) return refuse("digest_mismatch", "VG_IMAGE_DIGEST が config.json の imageDigest と違います");
   if (Date.parse(input.fixedTime) !== Date.parse(FIXED_TIME)) return refuse("fixed_time_mismatch", "config.json の fixedTime が撮影の固定の日時と違います");
   const env = input.site.environments[input.env];
@@ -857,8 +857,8 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
     }
     credentials = read.value;
   }
-  const sink = a.openSink(captureOutDir(a.siteId, a.runId, a.execution, input.env));
-  const head = { runId: input.runId, shardId: shardId(a.siteId, input.env), imageDigest: input.imageDigest };
+  const sink = a.openSink(captureOutDir(a.slot, input.site.id, a.runId, a.execution, input.env));
+  const head = { runId: input.runId, shardId: shardId(input.site.id, input.env), imageDigest: input.imageDigest };
   const writeManifest = async (m: Manifest) => {
     const encoded = encodeManifest(m);
     if (Result.isFailure(encoded)) throw new Error(`manifest.json が契約に合いません: ${encoded.error.issues.join(" / ")}`);

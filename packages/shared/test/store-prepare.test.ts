@@ -104,15 +104,15 @@ emulatorTest("2 つの run が同時に同じシャードのロックを取り�
 });
 
 emulatorTest("持ち主の run が active でなければ、Workflows API を呼ばずに撮影ジョブを取り消してからロックを取る", async (db) => {
-  await seedRun(db, "owner", { state: "failed", workflowExecution: "exec-owner", jobExecutions: { s1: "vg-cap-s1-o" } });
+  await seedRun(db, "owner", { state: "failed", workflowExecution: "exec-owner", jobExecutions: { s1: "vg-cap-s01-o" } });
   await seedLock(db, "s1_prod", "owner", "exec-owner");
   await seedRun(db, "me", { workflowExecution: "exec-me" });
-  const jobs = fakeJobs({ "vg-cap-s1": [running("vg-cap-s1-o", ["owner"])] });
+  const jobs = fakeJobs({ "vg-cap-s01": [running("vg-cap-s01-o", ["owner"])] });
   const workflows = fakeWorkflows({});
   const locked = await acquireShardLock(testDeps(db, { jobs: jobs.api, workflows }), "me", "exec-me", "s1_prod");
   assert.deepEqual(locked, { kind: "acquired", released: [{ runId: "owner", outcome: { kind: "done", state: "failed", transitioned: false } }] });
   assert.deepEqual(workflows.calls, []);
-  assert.deepEqual(jobs.cancelled, ["vg-cap-s1/vg-cap-s1-o"]);
+  assert.deepEqual(jobs.cancelled, ["vg-cap-s01/vg-cap-s01-o"]);
   assert.deepEqual(await lockOf(db, "s1_prod"), { runId: "me", workflowExecution: "exec-me" });
 });
 
@@ -151,10 +151,10 @@ emulatorTest("持ち主の実行が NOT_FOUND でも、run の開始から 90 �
 });
 
 emulatorTest("持ち主の後始末が例外になれば lock_check_failed にする", async (db) => {
-  await seedRun(db, "owner", { state: "failed", workflowExecution: "exec-owner", jobExecutions: { s1: "vg-cap-s1-o" } });
+  await seedRun(db, "owner", { state: "failed", workflowExecution: "exec-owner", jobExecutions: { s1: "vg-cap-s01-o" } });
   await seedLock(db, "s1_prod", "owner", "exec-owner");
   await seedRun(db, "me", { workflowExecution: "exec-me" });
-  const jobs = fakeJobs({ "vg-cap-s1": [running("vg-cap-s1-o", ["owner"])] }, false);
+  const jobs = fakeJobs({ "vg-cap-s01": [running("vg-cap-s01-o", ["owner"])] }, false);
   assert.equal((await acquireShardLock(testDeps(db, { jobs: jobs.api }), "me", "exec-me", "s1_prod")).kind, "lock_check_failed");
 });
 
@@ -168,9 +168,9 @@ emulatorTest("run の無いロックは取れ、自分のロックを取り直�
   await seedLock(db, "s1_prod", "gone");
   await seedRun(db, "me", { workflowExecution: "exec-me" });
   assert.deepEqual(await acquireShardLock(testDeps(db), "me", "exec-me", "s1_prod"), { kind: "acquired", released: [] });
-  await db.doc("locks/s1_prod").update({ jobExecution: "vg-cap-s1-a" });
+  await db.doc("locks/s1_prod").update({ jobExecution: "vg-cap-s01-a" });
   assert.deepEqual(await acquireShardLock(testDeps(db), "me", "exec-me", "s1_prod"), { kind: "acquired", released: [] });
-  assert.deepEqual(await lockOf(db, "s1_prod"), { runId: "me", workflowExecution: "exec-me", jobExecution: "vg-cap-s1-a" });
+  assert.deepEqual(await lockOf(db, "s1_prod"), { runId: "me", workflowExecution: "exec-me", jobExecution: "vg-cap-s01-a" });
 });
 
 // ---- prepare ----
@@ -191,12 +191,13 @@ emulatorTest("prepare は run を作り、ロックを取り、基準画像が�
 
   const run = await readRun(db, "ops-s1-redo");
   assert.deepEqual([run.kind, run.env, run.siteIds, run.shards, run.workflowExecution, run.idempotencyKey], ["daily", "prod", ["s1"], ["s1_prod"], "exec-1", "ops-redo"]);
+  assert.deepEqual(run.slots, { s1: "s01" });
   assert.equal(run.acceptShrink, true);
   assert.ok(Math.abs(run.startedAt.toMillis() - Date.now()) < 60_000, "startedAt はサーバーの時刻");
   assert.equal(run.baselineUrlCount["s1"], 2);
   assert.deepEqual(await lockOf(db, "s1_prod"), { runId: "ops-s1-redo", workflowExecution: "exec-1" });
 
-  const stored = capture.objects.get("s1/in/runs/ops-s1-redo/config.json");
+  const stored = capture.objects.get("s01/in/runs/ops-s1-redo/config.json");
   assert.ok(stored !== undefined);
   assert.equal(run.configGenerations?.["s1"], stored.version);
   const input = parseCaptureInput(stored.bytes);
@@ -234,25 +235,25 @@ emulatorTest("同じ execId の prepare を 2 つ同時に動かしても、run�
   assert.equal(a.outcome, "created");
   assert.equal((await db.collection("runs").get()).size, 1);
   assert.equal((await db.collection("prepareOutcomes").get()).size, 1);
-  assert.deepEqual([...capture.objects.keys()].sort(), ["s1/in/runs/daily-20260101-1/config.json", "s2/in/runs/daily-20260101-1/config.json"]);
+  assert.deepEqual([...capture.objects.keys()].sort(), ["s01/in/runs/daily-20260101-1/config.json", "s02/in/runs/daily-20260101-1/config.json"]);
   const run = await readRun(db);
-  assert.equal(run.configGenerations?.["s1"], capture.objects.get("s1/in/runs/daily-20260101-1/config.json")?.version);
+  assert.equal(run.configGenerations?.["s1"], capture.objects.get("s01/in/runs/daily-20260101-1/config.json")?.version);
 });
 
 emulatorTest("同じ execId の 2 つ目の prepare は、あいだに基準画像が足されても、記録した一覧から同じ config.json を作ってその世代を使う", async (db) => {
   await seedBaseline(db, "s1_prod_anon_desktop_aaaa", "https://s1.example.co.jp/a");
   const capture = fakeCapture();
   await prepareRun(testDeps(db, { capture }), daily({ siteId: "s1", runId: "ops-s1-x" }), bundle, DIGEST);
-  const first = capture.objects.get("s1/in/runs/ops-s1-x/config.json");
+  const first = capture.objects.get("s01/in/runs/ops-s1-x/config.json");
   await seedBaseline(db, "s1_prod_anon_desktop_bbbb", "https://s1.example.co.jp/b");
   await db.doc("runs/ops-s1-x").update({ configGenerations: {} });
   assert.equal((await prepareRun(testDeps(db, { capture }), daily({ siteId: "s1", runId: "ops-s1-x" }), bundle, DIGEST)).outcome, "created");
-  assert.equal(capture.objects.get("s1/in/runs/ops-s1-x/config.json"), first);
+  assert.equal(capture.objects.get("s01/in/runs/ops-s1-x/config.json"), first);
   assert.equal((await readRun(db, "ops-s1-x")).configGenerations?.["s1"], first?.version);
 });
 
 emulatorTest("config.json が既にあって中身が違えば、prepare は例外で終わる", async (db) => {
-  const capture = fakeCapture({ "s1/in/runs/ops-s1-x/config.json": "{}" });
+  const capture = fakeCapture({ "s01/in/runs/ops-s1-x/config.json": "{}" });
   await assert.rejects(prepareRun(testDeps(db, { capture }), daily({ siteId: "s1", runId: "ops-s1-x" }), bundle, DIGEST), /中身と違います/);
 });
 
@@ -290,7 +291,7 @@ emulatorTest("毎日の見守りは、ロックの取れないシャードだけ
   assert.equal((await db.doc("runs/daily-20260101-1/shards/s2_prod").get()).exists, false);
   assert.equal((await lockOf(db, "s1_prod"))?.["runId"], "owner");
   assert.equal((await lockOf(db, "s2_prod"))?.["runId"], "daily-20260101-1");
-  assert.deepEqual([...capture.objects.keys()], ["s2/in/runs/daily-20260101-1/config.json"]);
+  assert.deepEqual([...capture.objects.keys()], ["s02/in/runs/daily-20260101-1/config.json"]);
 
   // 持ち主が終わった後に同じ execId の prepare が遅れて動いても、busy と決めたシャードのロックは取らない
   await prepareRun(testDeps(db, { capture, ...liveOwner({ kind: "state", state: "SUCCEEDED" }) }), daily(), bundle, DIGEST);
@@ -435,7 +436,7 @@ emulatorTest("update-after は、組の条件を満たす「前」と組にな�
   const run = await readRun(db, "ui-s1-update-after-1");
   assert.equal(run.beforeRunId, "b1");
   assert.equal(run.releaseId, undefined);
-  const stored = capture.objects.get("s1/in/runs/ui-s1-update-after-1/config.json");
+  const stored = capture.objects.get("s01/in/runs/ui-s1-update-after-1/config.json");
   assert.ok(stored !== undefined);
   const input = parseCaptureInput(stored.bytes);
   assert.ok(Result.isSuccess(input));
@@ -532,7 +533,7 @@ emulatorTest("release-after は組になると、releaseId と「前」の版を
   await seedReleaseBefore(db, "rb1");
   const capture = fakeCapture();
   assert.equal((await prepareRun(testDeps(db, { capture }), releaseAfter("ui-biz-release-after-1", "rb1"), bundle, DIGEST)).state, "active");
-  const stored = capture.objects.get("biz/in/runs/ui-biz-release-after-1/config.json");
+  const stored = capture.objects.get("s09/in/runs/ui-biz-release-after-1/config.json");
   assert.ok(stored !== undefined);
   const input = parseCaptureInput(stored.bytes);
   assert.ok(Result.isSuccess(input));
@@ -602,7 +603,7 @@ emulatorTest("kind: app のサイトの「前」の config.json も、保存し�
   const capture = fakeCapture();
   const rel = { kind: "release-before", runId: "ui-biz-release-before-y", siteId: "biz", env: "stg", execId: "exec-y", triggeredBy: "a@example.co.jp" } as const satisfies PrepareRequest;
   assert.equal((await prepareRun(testDeps(db, { capture }), rel, bundle, DIGEST)).state, "active");
-  const stored = capture.objects.get("biz/in/runs/ui-biz-release-before-y/config.json");
+  const stored = capture.objects.get("s09/in/runs/ui-biz-release-before-y/config.json");
   assert.ok(stored !== undefined);
   const input = parseCaptureInput(stored.bytes);
   assert.ok(Result.isSuccess(input));
@@ -659,7 +660,7 @@ emulatorTest("同じ execId の別の prepare が先にロックを取ってい�
   const result = await prepareRun(testDeps(db, { jobs, capture }), rel, bundle, DIGEST);
   assert.equal(result.state, "active");
   assert.equal((await lockOf(db, "biz_stg"))?.["runId"], rel.runId);
-  assert.ok(capture.objects.has(`biz/in/runs/${rel.runId}/config.json`));
+  assert.ok(capture.objects.has(`s09/in/runs/${rel.runId}/config.json`));
 });
 
 emulatorTest("記録した基準画像の URL の一覧は、文書 ID の辞書順ではなく n の順で読み戻し、件数かハッシュが合わなければ例外にする", async (db) => {
@@ -671,7 +672,7 @@ emulatorTest("記録した基準画像の URL の一覧は、文書 ID の辞書
   for (const [n, url] of urls.entries()) await db.doc(`runs/${runId}/baselineUrlChunks/s1_${n}`).set({ siteId: "s1", n, urls: [url] });
   const capture = fakeCapture();
   await prepareRun(testDeps(db, { capture }), daily({ siteId: "s1", runId, execId: "exec-c" }), bundle, DIGEST);
-  const input = parseCaptureInput(capture.objects.get(`s1/in/runs/${runId}/config.json`)?.bytes ?? Buffer.from(""));
+  const input = parseCaptureInput(capture.objects.get(`s01/in/runs/${runId}/config.json`)?.bytes ?? Buffer.from(""));
   assert.ok(Result.isSuccess(input));
   assert.deepEqual(input.value.baselineUrls, urls);
 

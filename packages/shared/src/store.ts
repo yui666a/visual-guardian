@@ -137,6 +137,7 @@ export const runDocSchema = z.object({
   kind: runKindSchema,
   env: envSchema,
   siteIds: z.array(z.string()),
+  slots: z.record(z.string(), z.string()).optional(),
   shards: z.array(z.string()),
   ingestShards: z.array(z.string()).optional(),
   workflowExecution: z.string(),
@@ -223,7 +224,18 @@ export type Deps = Readonly<{
   warn: (event: string, fields: Readonly<Record<string, unknown>>) => void;
 }>;
 
-export const captureJobName = (siteId: string): string => `vg-cap-${siteId}`;
+export const captureJobName = (slot: string): string => `vg-cap-${slot}`;
+
+/**
+ * run に記録した、サイトの枠。slots の無い run（枠に移す前のもの）を例外にしないのは、その撮影ジョブとフォルダはサイト id の名前で作られていて、
+ * 後始末が止まるとロックが残るため
+ */
+export function slotOf(run: Pick<RunDoc, "slots">, siteId: string): string {
+  if (run.slots === undefined) return siteId;
+  const slot = run.slots[siteId];
+  if (slot === undefined) throw new Error(`run に ${siteId} の枠がありません`);
+  return slot;
+}
 export const INGEST_JOB_NAME = "vg-ingest";
 const CANCEL_POLL_MS = 5_000;
 const CANCEL_POLL_ATTEMPTS = 60;
@@ -303,7 +315,7 @@ async function cancelCaptureJobs(deps: Deps, runId: string, run: RunDoc, sites: 
   const startedAt = run.startedAt.toMillis();
   const targets: JobRef[] = [];
   for (const siteId of sites) {
-    const job = captureJobName(siteId);
+    const job = captureJobName(slotOf(run, siteId));
     const recorded = run.jobExecutions?.[siteId];
     const names = new Set<string>();
     if (recorded !== undefined && !(await jobExecutionDone(deps, job, shortExecutionName(recorded)))) names.add(shortExecutionName(recorded));
@@ -324,7 +336,7 @@ async function cancelDuplicates(deps: Deps, runId: string, run: RunDoc, sites: r
   const recordedJobs = [
     ...sites.flatMap((siteId) => {
       const recorded = run.jobExecutions?.[siteId];
-      return recorded === undefined ? [] : [{ job: captureJobName(siteId), recorded: shortExecutionName(recorded) }];
+      return recorded === undefined ? [] : [{ job: captureJobName(slotOf(run, siteId)), recorded: shortExecutionName(recorded) }];
     }),
     ...(run.ingestExecution === undefined ? [] : [{ job: INGEST_JOB_NAME, recorded: shortExecutionName(run.ingestExecution) }]),
   ];
@@ -383,7 +395,7 @@ async function prerejectReason(deps: Deps, runId: string, run: RunDoc): Promise<
   const [siteId] = run.siteIds;
   const execution = siteId === undefined ? undefined : run.jobExecutions?.[siteId];
   if (!run.kind.startsWith("release-") || run.shards.length !== 1 || siteId === undefined || execution === undefined) return undefined;
-  const path = captureManifestPath(captureOutDir(siteId, runId, shortExecutionName(execution), run.env));
+  const path = captureManifestPath(captureOutDir(slotOf(run, siteId), siteId, runId, shortExecutionName(execution), run.env));
   // 読めないときを例外にしないのは、GCS の一時的な失敗で後始末全体が止まり、run とロックが残り続けないため（拒否ではなく失敗にする）
   const read = await deps.capture.read(path, MANIFEST_MAX_BYTES).catch((e: unknown) => {
     deps.warn("manifest_unreadable", { path, error: messageOf(e) });
@@ -446,7 +458,7 @@ async function cancelOrphanCaptures(deps: Deps, runId: string, run: RunDoc): Pro
   try {
     const others = await otherActiveJobExecutions(deps.db, runId);
     for (const siteId of run.siteIds) {
-      const job = captureJobName(siteId);
+      const job = captureJobName(slotOf(run, siteId));
       for (const e of await listExecutions(deps, job)) {
         const name = shortExecutionName(e.name);
         if (executionDone(e) || others.has(name)) continue;
@@ -789,6 +801,7 @@ function createRun(
     kind: req.kind,
     env: req.env,
     siteIds: sites.map((s) => s.id),
+    slots: Object.fromEntries(sites.map((s) => [s.id, s.slot])),
     shards: sites.map((s) => shardId(s.id, req.env)),
     workflowExecution: req.execId,
     idempotencyKey: idempotencyKeyOf(req.runId, req.siteId),
@@ -885,9 +898,10 @@ async function writeCaptureInput(deps: Deps, runId: string, execId: string, site
   };
   // 読む側（撮影ジョブ）と同じスキーマで書く前に確かめ、形の違う config.json を撮影ジョブで初めて拒否させない
   const bytes = captureInputBytes(captureInputSchema.parse(input));
-  const created = await deps.capture.createOnce(captureConfigPath(siteId, runId), bytes, "application/json");
+  const path = captureConfigPath(slotOf(run, siteId), runId);
+  const created = await deps.capture.createOnce(path, bytes, "application/json");
   if (created.kind === "exists" && !created.bytes.equals(bytes)) {
-    throw new Error(`${captureConfigPath(siteId, runId)} が既にあり、run から作った中身と違います`);
+    throw new Error(`${path} が既にあり、run から作った中身と違います`);
   }
   await deps.db.runTransaction(async (tx) => {
     const current = parseDoc(runDocSchema, await tx.get(runRef(deps.db, runId)));
