@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     "./config": "./src/config.ts",
+    "./site-generation": "./src/site-generation.ts",
     "./models": "./src/models.ts",
     "./manifest": "./src/manifest.ts",
     "./diff": "./src/diff.ts",
