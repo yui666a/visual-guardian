@@ -188,14 +188,26 @@ variable "web_domain" {
   }
 }
 
-variable "static_egress_sites" {
-  description = "撮影ジョブの外への通信を Cloud NAT の固定の IP から出すサイトの id（docs/runbook.md 4 章「撮影ジョブの出口の IP を固定する」）。空なら何も作らない"
+variable "capture_slots" {
+  description = "前もって作る枠（撮影ジョブ・サービスアカウント・フォルダ・Basic 認証のシークレットの組）の数。サイト 1 つが枠を 1 つ使う。減らすと番号の大きい枠から消える"
+  type        = number
+  nullable    = false
+  default     = 10
+  validation {
+    # 50 までにするのは、枠 1 つがプロジェクトのポリシーに条件付きの付与を 2 つ足し、1 つのポリシーに 100 個までが推奨のため（https://docs.cloud.google.com/iam/docs/conditions-overview ）
+    condition     = var.capture_slots >= 1 && var.capture_slots <= 50 && floor(var.capture_slots) == var.capture_slots
+    error_message = "capture_slots は 1〜50 の整数で書いてください。"
+  }
+}
+
+variable "static_egress_slots" {
+  description = "撮影ジョブの外への通信を Cloud NAT の固定の IP から出す枠の名前（docs/runbook.md 4 章「撮影ジョブの出口の IP を固定する」）。空なら何も作らない"
   type        = set(string)
   nullable    = false
   default     = []
   validation {
-    # 無い id を無視しないのは、書き間違えたサイトが共用の IP から出続けることに気づけないため
-    condition     = length(setsubtract(var.static_egress_sites, local.site_ids)) == 0
-    error_message = "static_egress_sites には config/sites にあるサイトの id だけを書いてください。"
+    # 無い枠を無視しないのは、書き間違えた枠のサイトが共用の IP から出続けることに気づけないため
+    condition     = length(setsubtract(var.static_egress_slots, local.slots)) == 0
+    error_message = "static_egress_slots には、作ってある枠の名前（s01 から capture_slots の数まで）だけを書いてください。"
   }
 }

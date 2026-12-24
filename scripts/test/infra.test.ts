@@ -50,7 +50,7 @@ test("Data Access 監査ログは IAM API と Secret Manager の DATA_READ だ�
   assert.equal([...allTf().matchAll(/resource "google_project_iam_audit_config"/g)].length, 2);
 });
 
-test("撮影ジョブは自サイトの in/ を読むだけで、out/ には読み取りと作成だけを持つ", () => {
+test("撮影ジョブは自分の枠の in/ を読むだけで、out/ には読み取りと作成だけを持つ", () => {
   const iam = tf("iam.tf");
   const roles = (src: string) => [...src.matchAll(/role\s*=\s*"([^"]+)"/g)].map((m) => m[1]);
   const members = (src: string) => [...src.matchAll(/members\s*=\s*\[(.*)\]$/gm)].map((m) => m[1]);
@@ -497,25 +497,25 @@ test("Terraform・tfvars の例・push-image.sh が案内する runbook の節�
   for (const name of names) assert.ok(headings.has(name), name);
 });
 
-test("static_egress_sites は既定が空で、サイト設定に無い id を拒み、空なら出口のリソースを 1 つも作らない", () => {
-  const variable = block(tf("variables.tf"), 'variable "static_egress_sites"');
+test("static_egress_slots は既定が空で、作っていない枠を拒み、空なら出口のリソースを 1 つも作らない", () => {
+  const variable = block(tf("variables.tf"), 'variable "static_egress_slots"');
   assert.match(variable, /^\s*type\s*=\s*set\(string\)$/m);
   assert.match(variable, /^\s*default\s*=\s*\[\]$/m);
   assert.match(variable, /^\s*nullable\s*=\s*false$/m);
-  assert.match(variable, /^\s*condition\s*=\s*length\(setsubtract\(var\.static_egress_sites, local\.site_ids\)\) == 0$/m);
+  assert.match(variable, /^\s*condition\s*=\s*length\(setsubtract\(var\.static_egress_slots, local\.slots\)\) == 0$/m);
   const egress = tf("egress.tf");
-  assert.match(egress, /^\s*egress_count\s*=\s*length\(var\.static_egress_sites\) == 0 \? 0 : 1$/m);
+  assert.match(egress, /^\s*egress_count\s*=\s*length\(var\.static_egress_slots\) == 0 \? 0 : 1$/m);
   const headers = [...egress.matchAll(/^resource "[^"]+" "[^"]+"/gm)].map((m) => m[0]);
   assert.equal(headers.length, 6);
   for (const h of headers) assert.match(block(egress, h), /^\s*count\s*=\s*local\.egress_count$/m, h);
   assert.equal([...allTf().matchAll(/"compute\.googleapis\.com"/g)].length, 1, "Compute Engine の API は、使う環境でだけ有効にする");
 });
 
-test("固定の IP から出るのは static_egress_sites に書いたサイトの撮影ジョブだけで、全ての通信を VPC に通し、NAT ができてから切り替える", () => {
+test("固定の IP から出るのは static_egress_slots に書いた枠の撮影ジョブだけで、全ての通信を VPC に通し、NAT ができてから切り替える", () => {
   const run = tf("run.tf");
   assert.match(run, /^\s*"vg-ops" = \{.*\begress = false \}$/m);
   assert.match(run, /^\s*"vg-ingest" = \{.*\begress = false \}$/m);
-  assert.match(run, /"vg-cap-\$\{s\}" => \{.*\begress = contains\(var\.static_egress_sites, s\) \}/);
+  assert.match(run, /"vg-cap-\$\{s\}" => \{.*\begress = contains\(var\.static_egress_slots, s\) \}/);
   const jobs = block(run, 'resource "google_cloud_run_v2_job" "jobs"');
   assert.match(
     jobs,
@@ -595,4 +595,69 @@ test("出口のリソースと既定の SA の editor の削除は、Compute Eng
     assert.match(block(tf("egress.tf"), `resource "${name}" "egress"`), /^\s*depends_on\s*=\s*\[google_project_service\.compute\]$/m, name);
   }
   assert.match(block(tf("iam.tf"), 'resource "google_project_iam_member_remove" "compute_default_editor"'), /^\s*depends_on\s*=\s*\[[^\]]*\bgoogle_project_service\.compute\b[^\]]*\]$/m);
+});
+
+// ---- 枠 ----
+
+test("撮影ジョブ・サービスアカウント・フォルダ・シークレットは、サイトの設定を読まずに、枠ごとに作る", () => {
+  const all = allTf();
+  assert.doesNotMatch(all, /local\.site_ids|local\.sites\b|fileset\(|yamldecode\(|static_egress_sites/);
+  assert.match(tf("main.tf"), /^\s*slots\s*=\s*toset\(\[for i in range\(1, var\.capture_slots \+ 1\) : format\("s%02d", i\)\]\)$/m);
+  for (const header of [
+    'resource "google_service_account" "cap"', 'resource "google_storage_managed_folder" "capture_in"', 'resource "google_storage_managed_folder" "capture_out"',
+    'resource "google_storage_managed_folder_iam_policy" "cap_in"', 'resource "google_storage_managed_folder_iam_policy" "cap_out"',
+    'resource "google_secret_manager_secret" "slot_basic"', 'resource "google_secret_manager_secret_iam_member" "web_slot_basic"',
+  ]) assert.match(block(all, header), /^\s*for_each\s*=\s*local\.slots$/m, header);
+  assert.match(tf("run.tf"), /for s in local\.slots : "vg-cap-\$\{s\}"/);
+});
+
+test("枠の数は 1〜50 の整数で、既定は 10", () => {
+  const variable = block(tf("variables.tf"), 'variable "capture_slots"');
+  assert.match(variable, /^\s*default\s*=\s*10$/m);
+  assert.match(variable, /^\s*nullable\s*=\s*false$/m);
+  assert.match(variable, /^\s*condition\s*=\s*var\.capture_slots >= 1 && var\.capture_slots <= 50 && floor\(var\.capture_slots\) == var\.capture_slots$/m);
+});
+
+test("撮影ジョブが読めるのは、自分の枠の名前で始まるシークレットだけ", () => {
+  const grant = block(tf("iam.tf"), 'resource "google_project_iam_member" "cap_secrets"');
+  assert.match(grant, /setproduct\(local\.slots, \["roles\/secretmanager\.secretAccessor", "roles\/secretmanager\.viewer"\]\)/);
+  assert.ok(grant.includes('expression = "resource.name.startsWith(\\"projects/${local.project_number}/secrets/vg-${each.value.slot}-\\")"'));
+});
+
+test("枠の Basic 認証のシークレットは入れ物だけを作り、vg-web とデプロイ担当が書く annotation の差を無視する", () => {
+  const secret = block(tf("slots.tf"), 'resource "google_secret_manager_secret" "slot_basic"');
+  assert.match(secret, /^\s*secret_id\s*=\s*"vg-\$\{each\.key\}-prod-basic"$/m);
+  assert.match(secret, /user_managed \{\s*replicas \{\s*location = local\.region/);
+  assert.match(secret, /^\s*ignore_changes\s*=\s*\[annotations\]$/m);
+  assert.doesNotMatch(allTf(), /resource "google_secret_manager_secret_version"/);
+});
+
+test("vg-web は枠の Basic 認証のシークレットに書けるが、値を読む・作る・消す・付与を変える権限は持たない", () => {
+  const slots = tf("slots.tf");
+  const role = block(slots, 'resource "google_project_iam_custom_role" "web_site_secret_writer"');
+  assert.deepEqual([...role.matchAll(/"(secretmanager\.[^"]+)"/g)].map((m) => m[1]).sort(), [
+    "secretmanager.secrets.get", "secretmanager.secrets.update", "secretmanager.versions.add", "secretmanager.versions.disable", "secretmanager.versions.list",
+  ]);
+  const grant = block(slots, 'resource "google_secret_manager_secret_iam_member" "web_slot_basic"');
+  assert.match(grant, /^\s*secret_id\s*=\s*google_secret_manager_secret\.slot_basic\[each\.key\]\.secret_id$/m);
+  assert.match(grant, /^\s*role\s*=\s*google_project_iam_custom_role\.web_site_secret_writer\.id$/m);
+  assert.equal([...allTf().matchAll(/google_project_iam_custom_role\.web_site_secret_writer\.id/g)].length, 1, "プロジェクト全体には付けない");
+});
+
+test("vg-web の config バケットへの権限は、sites/ の下だけに限る", () => {
+  assert.doesNotMatch(tf("iam.tf"), /"web\/config"/);
+  const grant = block(tf("slots.tf"), 'resource "google_storage_bucket_iam_member" "web_config"');
+  assert.match(grant, /^\s*role\s*=\s*"roles\/storage\.objectUser"$/m);
+  assert.ok(grant.includes('expression = "resource.name.startsWith(\\"projects/_/buckets/${google_storage_bucket.config.name}/objects/sites/\\")"'));
+  assert.match(block(tf("main.tf"), 'resource "google_storage_bucket" "config"'), /^\s*uniform_bucket_level_access\s*=\s*true$/m, "条件を付けるのに要る");
+});
+
+test("枠の名前の一覧は vg-ops と vg-web に、固定の IP の枠は vg-web だけに、あるときだけ渡す", () => {
+  const run = tf("run.tf");
+  const [jobs, web] = [block(run, 'resource "google_cloud_run_v2_job" "jobs"'), block(run, 'resource "google_cloud_run_v2_service" "web"')];
+  assert.match(jobs, /for_each = each\.key == "vg-ops" \? \[1\] : \[\]\s*content \{\s*name\s*=\s*"VG_CAPTURE_SLOTS"\s*value\s*=\s*local\.slots_env/);
+  assert.match(web, /name\s*=\s*"VG_CAPTURE_SLOTS"\s*value\s*=\s*local\.slots_env/);
+  assert.match(web, /for_each = length\(var\.static_egress_slots\) == 0 \? \[\] : \[1\]\s*content \{\s*name\s*=\s*"VG_STATIC_EGRESS_SLOTS"/);
+  assert.match(run, /^\s*slots_env\s*=\s*join\(",", sort\(local\.slots\)\)$/m);
+  assert.equal([...allTf().matchAll(/"VG_STATIC_EGRESS_SLOTS"/g)].length, 1);
 });

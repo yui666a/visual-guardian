@@ -7,6 +7,8 @@ locals {
 
   web_name = "vg-web"
 
+  slots_env = join(",", sort(local.slots))
+
   common_env = {
     VG_IMAGE_DIGEST          = var.capture_digest
     TZ                       = "Asia/Tokyo"
@@ -28,7 +30,7 @@ locals {
       # Cloud Run は parallelism が task_count を超える定義を受け付けない。起動のたびに ingestShards の件数で上書きするので、定義の値は使わない
       "vg-ingest" = { sa = google_service_account.ops.email, parallelism = 5, tasks = 5, timeout = "5400s", token = false, egress = false }
     },
-    { for s in local.site_ids : "vg-cap-${s}" => { sa = google_service_account.cap[s].email, parallelism = 1, tasks = 1, timeout = "10800s", token = false, egress = contains(var.static_egress_sites, s) } },
+    { for s in local.slots : "vg-cap-${s}" => { sa = google_service_account.cap[s].email, parallelism = 1, tasks = 1, timeout = "10800s", token = false, egress = contains(var.static_egress_slots, s) } },
   )
 }
 
@@ -36,7 +38,7 @@ resource "google_cloud_run_v2_job" "jobs" {
   for_each = local.jobs
   name     = each.key
   location = local.region
-  # vg-cap-<siteId> はサイトを外すと消すので守らない。vg-ops と vg-ingest は消す理由が無い
+  # vg-cap-<枠> は枠を減らすと消すので守らない。vg-ops と vg-ingest は消す理由が無い
   deletion_protection = startswith(each.key, "vg-cap-") ? false : true
 
   template {
@@ -81,6 +83,14 @@ resource "google_cloud_run_v2_job" "jobs" {
           content {
             name  = "VG_STATIC_EGRESS"
             value = "1"
+          }
+        }
+
+        dynamic "env" {
+          for_each = each.key == "vg-ops" ? [1] : []
+          content {
+            name  = "VG_CAPTURE_SLOTS"
+            value = local.slots_env
           }
         }
 
@@ -143,6 +153,20 @@ resource "google_cloud_run_v2_service" "web" {
       env {
         name  = "VG_CAPTURE_IMAGE_DIGEST"
         value = var.capture_digest
+      }
+
+      env {
+        name  = "VG_CAPTURE_SLOTS"
+        value = local.slots_env
+      }
+
+      # 画面の自動の割り当てから外すため。固定の IP の許可を、関係の無いサイトのページに広げない
+      dynamic "env" {
+        for_each = length(var.static_egress_slots) == 0 ? [] : [1]
+        content {
+          name  = "VG_STATIC_EGRESS_SLOTS"
+          value = join(",", sort(var.static_egress_slots))
+        }
       }
 
       # プロジェクト ID で書かないのは、IAP が aud をプロジェクト番号で入れ、ID では検証が一致しないため（https://docs.cloud.google.com/iap/docs/signed-headers-howto ）

@@ -5,18 +5,10 @@ resource "google_service_account" "ops" {
 }
 
 resource "google_service_account" "cap" {
-  for_each     = local.site_ids
+  for_each     = local.slots
   account_id   = "vg-cap-${each.key}"
-  display_name = "vg-cap-${each.key}（${each.key} の撮影）"
+  display_name = "vg-cap-${each.key}（枠 ${each.key} の撮影）"
   depends_on   = [google_project_service.apis]
-
-  lifecycle {
-    # 手で apply する最初の構築（docs/runbook.md の段 C）は vg config check を通らないので、ここでも確かめる。ハイフンを許すと vg-<id>- の接頭辞が別のサイトのシークレットにも一致する
-    precondition {
-      condition     = can(regex("^[a-z0-9]{1,20}$", each.key)) && each.key != "all"
-      error_message = "サイト id は英小文字と数字の 20 文字までにし、予約語の all は使わないでください: ${each.key}"
-    }
-  }
 }
 
 resource "google_service_account" "launcher" {
@@ -116,16 +108,16 @@ resource "google_project_iam_member" "project" {
 # シークレットごとに付けないのは、シークレットを Terraform の外で手で作るため
 resource "google_project_iam_member" "cap_secrets" {
   for_each = {
-    for pair in setproduct(local.site_ids, ["roles/secretmanager.secretAccessor", "roles/secretmanager.viewer"]) :
-    "${pair[0]}/${pair[1]}" => { site = pair[0], role = pair[1] }
+    for pair in setproduct(local.slots, ["roles/secretmanager.secretAccessor", "roles/secretmanager.viewer"]) :
+    "${pair[0]}/${pair[1]}" => { slot = pair[0], role = pair[1] }
   }
   project = var.project_id
-  member  = google_service_account.cap[each.value.site].member
+  member  = google_service_account.cap[each.value.slot].member
   role    = each.value.role
   condition {
-    title = "vg-${each.value.site} のシークレットだけ"
+    title = "vg-${each.value.slot} のシークレットだけ"
     # 条件の resource.name はプロジェクト番号で書く（プロジェクト ID では一致しない）
-    expression = "resource.name.startsWith(\"projects/${local.project_number}/secrets/vg-${each.value.site}-\")"
+    expression = "resource.name.startsWith(\"projects/${local.project_number}/secrets/vg-${each.value.slot}-\")"
   }
 }
 
@@ -184,7 +176,6 @@ locals {
     "ops/baselines" = { bucket = google_storage_bucket.baselines.name, member = google_service_account.ops.member, role = "roles/storage.objectAdmin" }
     "ops/config"    = { bucket = google_storage_bucket.config.name, member = google_service_account.ops.member, role = "roles/storage.objectViewer" }
     "web/artifacts" = { bucket = google_storage_bucket.artifacts.name, member = google_service_account.web.member, role = "roles/storage.objectViewer" }
-    "web/config"    = { bucket = google_storage_bucket.config.name, member = google_service_account.web.member, role = "roles/storage.objectViewer" }
     "web/baselines" = { bucket = google_storage_bucket.baselines.name, member = google_service_account.web.member, role = "roles/storage.objectAdmin" }
   }
 }
@@ -196,10 +187,10 @@ resource "google_storage_bucket_iam_member" "buckets" {
   role     = each.value.role
 }
 
-# 撮影ジョブは自サイトのフォルダだけ。in/ に作成を付けないのは、侵害された撮影ジョブが予測できる runId の config.json を先に置けないようにするため。
+# 撮影ジョブは自分の枠のフォルダだけ。in/ に作成を付けないのは、侵害された撮影ジョブが予測できる runId の config.json を先に置けないようにするため。
 # out/ に objectAdmin を付けないのは、上書き（objects.delete）をさせないため
 data "google_iam_policy" "cap_in" {
-  for_each = local.site_ids
+  for_each = local.slots
   binding {
     role    = "roles/storage.objectViewer"
     members = [google_service_account.cap[each.key].member]
@@ -207,7 +198,7 @@ data "google_iam_policy" "cap_in" {
 }
 
 data "google_iam_policy" "cap_out" {
-  for_each = local.site_ids
+  for_each = local.slots
   binding {
     role    = "roles/storage.objectViewer"
     members = [google_service_account.cap[each.key].member]
@@ -218,16 +209,16 @@ data "google_iam_policy" "cap_out" {
   }
 }
 
-# _member にしないのは、managed folder は Policy Analyzer の分析の対象外で、Terraform の外の付与（別のサイトの in/ への objectCreator など）を apply で外すしかないため
+# _member にしないのは、managed folder は Policy Analyzer の分析の対象外で、Terraform の外の付与（別の枠の in/ への objectCreator など）を apply で外すしかないため
 resource "google_storage_managed_folder_iam_policy" "cap_in" {
-  for_each       = local.site_ids
+  for_each       = local.slots
   bucket         = google_storage_bucket.capture.name
   managed_folder = google_storage_managed_folder.capture_in[each.key].name
   policy_data    = data.google_iam_policy.cap_in[each.key].policy_data
 }
 
 resource "google_storage_managed_folder_iam_policy" "cap_out" {
-  for_each       = local.site_ids
+  for_each       = local.slots
   bucket         = google_storage_bucket.capture.name
   managed_folder = google_storage_managed_folder.capture_out[each.key].name
   policy_data    = data.google_iam_policy.cap_out[each.key].policy_data

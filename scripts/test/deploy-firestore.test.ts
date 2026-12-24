@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { EXAMPLE_SITE_FILE } from "../../packages/shared/src/config.ts";
 import { DEPLOY_LOCK_PATH } from "../../packages/shared/src/models.ts";
 import { BEFORE_VALID_MS, deployedSinceBefore as sharedDeployedSinceBefore } from "../../packages/shared/src/release.ts";
 import {
@@ -438,9 +437,4 @@ test("deployedSinceBefore は、組の条件の deployedSinceBefore と同じ入
       assert.equal(deployedSinceBefore(b, l), shared, JSON.stringify({ b, l }));
     }
   }
-});
-
-test("Terraform が撮影ジョブを作らないサンプルのファイル名は、vg config build が除く EXAMPLE_SITE_FILE と同じ", () => {
-  const main = readFileSync(join(import.meta.dirname, "..", "..", "infra", "main.tf"), "utf8");
-  assert.ok(main.includes(`if f != "${EXAMPLE_SITE_FILE}"`));
 });

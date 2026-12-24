@@ -1,11 +1,11 @@
-# 撮影ジョブの出口の IP の固定（spec 7 章、docs/runbook.md 4 章「撮影ジョブの出口の IP を固定する」）。static_egress_sites が空なら何も作らない。
+# 撮影ジョブの出口の IP の固定（spec 7 章、docs/runbook.md 4 章「撮影ジョブの出口の IP を固定する」）。static_egress_slots が空なら何も作らない。
 # この VPC にほかのリソース・受信を許すファイアウォールの規則・ピアリングを足さないのは、撮影ジョブの Node の要求には
 # ブラウザの Local Network Access が効かず、届く内部の宛先がそのまま攻撃の対象になるため（spec 5.3）。
 # create_before_destroy を外せないのは、外すと、やめるときに撮影ジョブを VPC から離すより先に NAT とサブネットを消し、
 # 使用中のサブネットの削除が失敗して、外へ出られないジョブが残るため。名前が固定なので、作り直しになる変更は同名の作成で失敗する。
 # そういう変更は、runbook の手順で一度やめてから行う
 locals {
-  egress_count = length(var.static_egress_sites) == 0 ? 0 : 1
+  egress_count = length(var.static_egress_slots) == 0 ? 0 : 1
 }
 
 resource "google_project_service" "compute" {
@@ -99,6 +99,6 @@ resource "google_compute_router_nat" "egress" {
 }
 
 output "static_egress_ip" {
-  description = "撮影ジョブの出口の固定の IP。static_egress_sites が空なら null"
+  description = "撮影ジョブの出口の固定の IP。static_egress_slots が空なら null"
   value       = one(google_compute_address.egress[*].address)
 }
