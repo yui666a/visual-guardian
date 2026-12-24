@@ -21,6 +21,7 @@ export async function readActiveGeneration(config: Pick<BlobStore, "read">): Pro
 
 /**
  * 新しい世代を置いて切り替える。base を読んだ後に別の切り替えがあれば、何も変えずに conflict。
+ * 例外のときは、切り替わったかどうかが分からない。呼び出し側は、今の世代を読み直してから案内する。
  * 置いた世代を conflict のときに消さないのは、消す権限と失敗の扱いを増やさないため（古い世代と一緒に scripts/deploy.sh が消す）
  */
 export async function publishGeneration(
@@ -29,8 +30,12 @@ export async function publishGeneration(
   next: Generation,
 ): Promise<Result.Result<{ name: string }, "conflict">> {
   const name = randomUUID();
-  const made = await config.createOnce(configGenerationPath(name), Buffer.from(JSON.stringify(next)), "application/json");
-  if (made.kind === "exists") throw new Error(`${configGenerationPath(name)} が既にあります`);
+  const body = Buffer.from(JSON.stringify(next));
+  // 読む側の上限を超える世代に切り替えると、画面も読めなくなり、画面からは戻せない
+  if (body.length > CONFIG_MAX_BYTES) throw new Error(`設定が大きすぎます（${body.length} バイト）`);
+  const made = await config.createOnce(configGenerationPath(name), body, "application/json");
+  // 中身が同じなら、書けた後の応答が途切れて再試行した自分の書き込み
+  if (made.kind === "exists" && !made.bytes.equals(body)) throw new Error(`${configGenerationPath(name)} が既にあります`);
   const switched = await config.replaceIf(CONFIG_ACTIVE_PATH, Buffer.from(name), "text/plain", base.activeVersion);
   return switched === "replaced" ? Result.succeed({ name }) : Result.fail("conflict");
 }

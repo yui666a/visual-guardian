@@ -78,6 +78,14 @@ test("publish は、読んだときの版のままなら、新しい名前の世
   assert.ok(bucket.objects.has("sites/g-1.json"), "前の世代は残す");
 });
 
+test("世代を置いた後の応答が途切れて、再試行が「既にある」になっても、切り替えまで進む", async () => {
+  const { store } = bucketWith("g-1", { "g-1": generation(source("corp", "s01")) });
+  const next = generation(source("shop", "s02"));
+  const retried: typeof store.createOnce = async (path, bytes, type) => (await store.createOnce(path, bytes, type), store.createOnce(path, bytes, type));
+  assert.ok(Result.isSuccess(await publishGeneration({ ...store, createOnce: retried }, await readActiveGeneration(store), next)));
+  assert.deepEqual((await readActiveGeneration(store)).generation, next);
+});
+
 test("間に別の publish があれば conflict を返し、先に切り替えた人の設定を変えない", async () => {
   const { store } = bucketWith("g-1", { "g-1": generation(source("corp", "s01")) });
   const base = await readActiveGeneration(store);
