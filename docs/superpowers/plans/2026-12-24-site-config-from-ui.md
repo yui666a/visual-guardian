@@ -76,7 +76,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 
 - [ ] **Step 2: 失敗を確かめる** — Run: `node --test packages/shared/test/config.test.ts` / Expected: 上の 5 件が FAIL
 
-- [ ] **Step 3: 実装する** — `isSecretFor(name, slot, env)` は接頭辞を `vg-${slot}-${env}-` にする（`superRefine` の 2 か所の呼び出しと文言も枠に替える）。`"auto"` は origin の比較（`differsFrom`）から外す。既存の `DEFAULT_SITEMAP` は撮影ジョブの探索の 1 つ目として残す（Task 4）。
+- [ ] **Step 3: 実装する** — `isSecretFor(name, slot, env)` は接頭辞を `vg-${slot}-${env}-` にする（`superRefine` の 2 か所の呼び出しと文言も枠に替える）。`"auto"` は origin の比較（`differsFrom`）から外す。撮影ジョブが探す順は `SITEMAP_CANDIDATES`（`/sitemap.xml`、`/wp-sitemap.xml`）に置く（Task 4）。`slot` の無い設定に枠を割り当てる `assignSlot(source, slot)` を置く。シークレット名の `vg-<サイト id>-` を `vg-<枠>-` に替え、`kind: wordpress` で省いた sitemap を `/wp-sitemap.xml` と書く。手元の YAML の読み込みもこれを通す。`configHash` は、シークレット名の枠もサイト id に読み替えて計算する。
 
 - [ ] **Step 4: 通ることを確かめる** — Run: `node --test packages/shared/test/config.test.ts` / Expected: PASS
 
@@ -187,10 +187,10 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 - Produces:
   - `BlobStore.replaceIf(path: string, bytes: Uint8Array, contentType: string, ifVersion: BlobVersion): Promise<"replaced" | "conflict">`。Cloud Storage は `ifGenerationMatch`、手元のフォルダは版の比較と rename。
   - `type ActiveGeneration = Readonly<{ name: string; activeVersion: BlobVersion; generation: Generation }>`
-  - `readActiveGeneration(config: Pick<BlobStore, "read">): Promise<ActiveGeneration>`
+  - `readActiveGeneration(config: Pick<BlobStore, "read">): Promise<ActiveGeneration>`。どのサイトにも `slot` が無い世代（移行の前）は、`config migrate` と共有する `assignSlots(sources)`（id の順に `s01` から `assignSlot` を当てる）を通して読む。一部のサイトにだけ `slot` がある世代は拒む。この読み替えは移行の後に消す（コメントと PR の残す作業に書く）。
   - `publishGeneration(config: Pick<BlobStore, "createOnce" | "replaceIf">, base: ActiveGeneration, next: Generation): Promise<Result.Result<{ name: string }, "conflict">>`。新しい名前は UUID。世代を `createOnce` で置き、`sites/active` を `base.activeVersion` を条件に `replaceIf` で替える。
 
-- [ ] **Step 1: 失敗するテストを書く** — `blob-contract.test.ts` に「replaceIf は版が違えば書かずに conflict」を Cloud Storage の偽物と手元の実装の両方に当てる。`config-store.test.ts`: 「publish は今の版のときだけ切り替える」「間に別の publish があれば conflict を返し、sites/active を変えない」「古い形の世代（sources が無い）も読める」。
+- [ ] **Step 1: 失敗するテストを書く** — `blob-contract.test.ts` に「replaceIf は版が違えば書かずに conflict」を Cloud Storage の偽物と手元の実装の両方に当てる。`config-store.test.ts`: 「publish は今の版のときだけ切り替える」「間に別の publish があれば conflict を返し、sites/active を変えない」「移行の前の世代（どのサイトにも slot が無い）は、`config migrate` と同じ枠の割り当てで読む」「一部のサイトにだけ slot がある世代を拒む」。
 - [ ] **Step 2〜4** — Run: `node --test packages/shared/test/blob-contract.test.ts packages/shared/test/config-store.test.ts` / Expected: FAIL → 実装 → PASS
 - [ ] **Step 5: コミット** — `feat: 設定の世代を、版を条件にして切り替える口を足す`
 
@@ -198,6 +198,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 
 **Files:**
 - Modify: `scripts/deploy.sh`（設定の世代の作り方、撮影ジョブとサイトの差の確認、古い世代の削除）、`packages/capture/src/poc/cli.ts`（`config build` を `config rebuild`・`config migrate` に替える）
+- Modify: `compose.yaml`（`config build` を `config migrate` に替える）、`infra/ci.tf`（`config build` を `config check` と対応表の有無の確認に替える）
 - Modify: `docs/runbook.md`（4 章のデプロイ、6 章「サイトを追加する・削除する」を画面の手順に書き替え、「枠に移す」の節を足す）、`docs/spec.md`（設定の正本と枠）、`docs/development.md`
 - Test: `scripts/test/deploy-sh.test.ts`、`packages/capture/test/poc/cli.test.ts`
 
@@ -205,11 +206,11 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 - Consumes: Task 2・7。
 - Produces:
   - `pnpm vg config rebuild --active <path> --users config/mattermost-users.yaml --slots <csv> --out <path>`: 今の世代の `sources`・`retired` と手元の宛先の表から、`buildGeneration` で新しい世代を作る。`sources` が無い世代（移行の前）では止まる。
-  - `pnpm vg config migrate --sites config/sites --users config/mattermost-users.yaml --slots <csv> --out <path>`: YAML をサイト id の順に `s01` から枠に割り当て、`state: "active"` を足し、`basicAuthSecret` とロールの `secret` を `vg-<枠>-<env>-…` に書き替えた世代を作る。書き替えたシークレット名の対応（前 → 後）を標準出力に出す（デプロイ担当が作り直すため）。
-  - `deploy.sh`: 世代は `config rebuild` で作る。「今ある撮影ジョブのサイトと手元の config/sites の差」の確認を、「割り当て中の枠が `capture_slots` の外に出る plan を止める」に替える。古い世代は、`sites/active` が指すものを含めて新しい順に 20 個を残す。
-- runbook の「枠に移す」の手順（1 回だけ）: (1) `config migrate` の出力のとおりにシークレットを `vg-<枠>-` で作り直す（Basic 認証の `vg-origin` の annotation も写す）。`static_egress_sites` を `static_egress_slots` に書き替える。(2) この PR をマージして通常のデプロイ。plan では、サイトごとの撮影ジョブ・サービスアカウントの削除と、枠の作成が出る。(3) `config migrate` の世代を置いて切り替える（`deploy.sh --config-only --migrate`）。(4) そのサイトを 1 つずつ撮り、通ることを確かめる。(5) `vg-<サイト id>-` のシークレットを消す。
+  - `pnpm vg config migrate --sites config/sites --users config/mattermost-users.yaml --slots <csv> --out <path>`: 生の YAML に Task 7 の `assignSlots` を当て（省いた sitemap は `/wp-sitemap.xml` と書かれる）、サイト id の順に `s01` から枠に割り当て、`state: "active"` を足し、`basicAuthSecret` とロールの `secret` を `vg-<枠>-<env>-…` に書き替えた世代を作る。書き替えたシークレット名の対応（前 → 後）を標準出力に出す（デプロイ担当が作り直すため）。
+  - `deploy.sh`: 世代は `config rebuild` で作る。今の世代に `sources` が無ければ（移行の前）、通常のデプロイは apply と疎通確認までを行い、世代の作成と切り替えを飛ばして、次に `--config-only --migrate` を実行するよう出す。「今ある撮影ジョブのサイトと手元の config/sites の差」の確認を、「割り当て中の枠が `capture_slots` の外に出る plan を止める」に替える。古い世代は、`sites/active` が指すものを含めて新しい順に 20 個を残す。
+- runbook の「枠に移す」の手順（1 回だけ）: (1) `config migrate` の出力のとおりに、`vg-<枠>-prod-basic` を除くシークレットを `vg-<枠>-` で作り直す（`vg-origin` の annotation も写す。`vg-<枠>-prod-basic` は (2) の Terraform が作るので、先に作ると apply が失敗する）。`static_egress_sites` を `static_egress_slots` に書き替える。(2) この PR をマージして通常のデプロイ。plan では、サイトごとの撮影ジョブ・サービスアカウントの削除と、枠の作成が出る。設定は切り替わらない。続けて、本番の Basic 認証の値と `vg-origin` を `vg-<枠>-prod-basic` に入れる（入れるまで、そのサイトの撮影は失敗する）。(3) `config migrate` の世代を置いて切り替える（`deploy.sh --config-only --migrate`）。(4) そのサイトを 1 つずつ撮り、通ることを確かめる。(5) `vg-<サイト id>-` のシークレットを消す。
 
-- [ ] **Step 1: 失敗するテストを書く** — `cli.test.ts`: 「migrate は id の順に枠を割り当て、シークレット名を枠に書き替え、対応を出す」「rebuild は sources の無い世代で止まる」。`deploy-sh.test.ts`: 「deploy.sh は config/sites を読まない」「割り当て中の枠を消す plan で止まる」。
+- [ ] **Step 1: 失敗するテストを書く** — `cli.test.ts`: 「migrate は id の順に枠を割り当て、シークレット名を枠に書き替え、対応を出す」「rebuild は sources の無い世代で止まる」。`deploy-sh.test.ts`: 「deploy.sh は config/sites を読まない」「割り当て中の枠を消す plan で止まる」「sources の無い世代では、apply まで行い、世代を作らず切り替えない」「`--config-only --migrate` は移行の世代を置いて切り替える」。
 - [ ] **Step 2〜4** — Run: `node --test packages/capture/test/poc/cli.test.ts scripts/test/deploy-sh.test.ts` / Expected: FAIL → 実装 → PASS
 - [ ] **Step 5: コミット** — `feat: サイトの設定を YAML から作るのをやめ、枠への移行のコマンドを足す`
 
