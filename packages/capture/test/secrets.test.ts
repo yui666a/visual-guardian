@@ -55,6 +55,30 @@ test("vg-origin が送り先の全ての origin に一致すれば、最新の�
   }
 });
 
+const BASIC = "vg-s03-prod-basic";
+
+test("枠の本番の Basic 認証は、値と一緒に置いた origin も送り先の全てに一致するときだけ、username と password を返す", async () => {
+  const annotations = { "vg-origin": ORIGIN };
+  const cases: readonly (readonly [string, unknown, Awaited<ReturnType<SecretSource["read"]>>])[] = [
+    ["一致", { ...VALUE, origin: ORIGIN }, Result.succeed(VALUE)],
+    ["書き方だけが違う", { ...VALUE, origin: "https://STG.biz.example.com:443/" }, Result.succeed(VALUE)],
+    ["違う origin", { ...VALUE, origin: "https://other.example.com" }, Result.fail({ kind: "origin_mismatch", name: BASIC })],
+    ["読めない origin", { ...VALUE, origin: "x" }, Result.fail({ kind: "origin_mismatch", name: BASIC })],
+    ["origin が無い", VALUE, Result.fail({ kind: "invalid_value", name: BASIC })],
+  ];
+  for (const [what, value, expected] of cases) {
+    for (const { label, source } of await sources(BASIC, { annotations, data: json(value) })) assert.deepEqual(await source.read(BASIC, [ORIGIN]), expected, `${label} ${what}`);
+  }
+});
+
+test("ロールと STG のシークレットは、値に origin が無くてもよく、あれば確かめる", async () => {
+  for (const name of ["vg-s03-prod-admin", "vg-s03-stg-basic"]) {
+    for (const { label, source } of await sources(name, { annotations: { "vg-origin": ORIGIN }, data: json(VALUE) })) assert.deepEqual(await source.read(name, [ORIGIN]), Result.succeed(VALUE), `${label} ${name}`);
+    const { api } = fakeApi({ annotations: { "vg-origin": ORIGIN }, data: json({ ...VALUE, origin: "https://other.example.com" }) });
+    assert.deepEqual(await secretManagerSource(api, "p").read(name, [ORIGIN]), Result.fail({ kind: "origin_mismatch", name }), name);
+  }
+});
+
 test("vg-origin の書き方（ホストの大文字、既定のポート、末尾の /）が違っても、同じ origin なら値を返す", async () => {
   const { api } = fakeApi({ annotations: { "vg-origin": "https://STG.biz.example.com:443/" }, data: json(VALUE) });
   assert.deepEqual(await secretManagerSource(api, "p").read("vg-biz-stg-admin", [ORIGIN]), Result.succeed(VALUE));
