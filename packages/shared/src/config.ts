@@ -254,10 +254,14 @@ export function assignSlot(source: unknown, slot: string): unknown {
     const name = isRecord(holder) ? holder[key] : undefined;
     return isRecord(holder) && typeof name === "string" && name.startsWith(oldPrefix) ? { ...holder, [key]: `vg-${slot}-${name.slice(oldPrefix.length)}` } : holder;
   };
+  // 用途の名前を引き継がないのは、本番の Basic 認証の入れ物を Terraform が vg-<枠>-prod-basic の名前で作るため
+  const prodPrefix = `vg-${slot}-prod-`;
+  const fixedProdBasic = (e: unknown): unknown =>
+    isRecord(e) && typeof e["basicAuthSecret"] === "string" && e["basicAuthSecret"].startsWith(prodPrefix) ? { ...e, basicAuthSecret: `${prodPrefix}basic` } : e;
   return {
     ...source,
     slot,
-    ...(isRecord(environments) ? { environments: Object.fromEntries(Object.entries(environments).map(([env, e]) => [env, moved(e, "basicAuthSecret")])) } : {}),
+    ...(isRecord(environments) ? { environments: Object.fromEntries(Object.entries(environments).map(([env, e]) => [env, env === "prod" ? fixedProdBasic(moved(e, "basicAuthSecret")) : moved(e, "basicAuthSecret")])) } : {}),
     ...(Array.isArray(roles) ? { roles: roles.map((r) => moved(r, "secret")) } : {}),
     ...(source["kind"] === "wordpress" && isRecord(pages) && pages["sitemap"] === undefined ? { pages: { ...pages, sitemap: WORDPRESS_SITEMAP } } : {}),
   };

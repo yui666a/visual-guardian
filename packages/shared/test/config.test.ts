@@ -113,6 +113,13 @@ test("slot の無い設定に枠を割り当てると、シークレット名の
   assert.deepEqual([biz.roles[0]?.secret, biz.pages.sitemap], ["vg-s08-{env}-admin", undefined]);
 });
 
+test("枠の割り当ては、本番の Basic 認証だけを、枠に決まった名前にする", () => {
+  const { slot: _, ...noSlot } = app;
+  const environments = { stg: { ...app.environments.stg, basicAuthSecret: "vg-biz-stg-auth" }, prod: { ...app.environments.prod, basicAuthSecret: "vg-biz-prod-auth" } };
+  const s = Result.unwrap(parseSite(assignSlot({ ...noSlot, environments }, "s07")));
+  assert.deepEqual([s.environments.stg?.basicAuthSecret, s.environments.prod?.basicAuthSecret], ["vg-s07-stg-auth", "vg-s07-prod-basic"]);
+});
+
 test("slot のある設定と、オブジェクトでない値には、割り当ては何もしない", () => {
   for (const v of [minimal, null, "x", ["a"]]) assert.equal(assignSlot(v, "s07"), v);
 });
@@ -125,7 +132,7 @@ test("slot の無い YAML も読める", async (t) => {
 test("シークレットのあるサイトも、枠を移しただけでは configHash は変わらず、別のシークレットに替えれば変わる", () => {
   const { slot: _, ...noSlot } = withRole({ secret: "vg-biz-{env}-admin" });
   const at = (slot: string, use: string) => {
-    const environments = { ...app.environments, prod: { ...app.environments.prod, basicAuthSecret: `vg-biz-prod-${use}` } };
+    const environments = { ...app.environments, stg: { ...app.environments.stg, basicAuthSecret: `vg-biz-stg-${use}` } };
     return configHash(Result.unwrap(parseSite(assignSlot({ ...noSlot, environments }, slot))));
   };
   assert.equal(at("s02", "basic"), at("s03", "basic"));
