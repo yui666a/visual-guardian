@@ -10,10 +10,10 @@ import {
   runDocSchema, workflowsApi, type AuthorizedClient, type ExecutionsClientLike, type HttpRequest,
 } from "../src/store.ts";
 import { emulatorTest } from "./emulator.ts";
-import { fakeJobs, fakeWorkflows, running, seedLock, seedRun, testDeps } from "./store-fakes.ts";
+import { fakeJobs, fakeWorkflows, running, seedLock, seedRun, testDeps, testSlot } from "./store-fakes.ts";
 
 const site = (id: string, prod: boolean): SiteConfig => {
-  const parsed = parseSite({ id, name: id, kind: "wordpress", dataClass: "public", environments: prod ? { prod: { baseUrl: `https://${id}.example.co.jp` } } : { stg: { baseUrl: `https://stg.${id}.example.co.jp` } } });
+  const parsed = parseSite({ id, slot: testSlot(id), name: id, kind: "wordpress", dataClass: "public", environments: prod ? { prod: { baseUrl: `https://${id}.example.co.jp` } } : { stg: { baseUrl: `https://stg.${id}.example.co.jp` } } });
   assert.ok(Result.isSuccess(parsed));
   return parsed.value;
 };

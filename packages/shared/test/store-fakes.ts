@@ -2,6 +2,9 @@ import { Timestamp, type Firestore } from "@google-cloud/firestore";
 import type { Deps, JobExecution, JobsApi, RunDoc, WorkflowExecutionState, WorkflowsApi } from "../src/store.ts";
 import { shortExecutionName } from "../src/store.ts";
 
+/** テストのサイトの枠（s1 → s01）。番号の無い id は s09 */
+export const testSlot = (siteId: string): string => (/^s[0-9]$/.test(siteId) ? `s0${siteId.slice(1)}` : "s09");
+
 export const STARTED_AT = new Date("2026-01-01T00:00:00Z");
 
 export type FakeJobs = Readonly<{

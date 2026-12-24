@@ -10,7 +10,7 @@ import {
   type Deps, type PrepareRequest, type WorkflowExecutionState,
 } from "../src/store.ts";
 import { emulatorTest } from "./emulator.ts";
-import { fakeCapture, fakeJobs, fakeWorkflows, running, seedLock, seedRun, testDeps, type RunSeed } from "./store-fakes.ts";
+import { fakeCapture, fakeJobs, fakeWorkflows, running, seedLock, seedRun, testDeps, testSlot, type RunSeed } from "./store-fakes.ts";
 
 const site = (input: SiteInput): SiteConfig => {
   const parsed = parseSite(input);
@@ -18,9 +18,9 @@ const site = (input: SiteInput): SiteConfig => {
   return parsed.value;
 };
 const wp = (id: string, envs: SiteInput["environments"] = { prod: { baseUrl: `https://${id}.example.co.jp` } }) =>
-  site({ id, name: id, kind: "wordpress", dataClass: "public", environments: envs });
+  site({ id, slot: testSlot(id), name: id, kind: "wordpress", dataClass: "public", environments: envs });
 const app = (id: string) =>
-  site({ id, name: id, kind: "app", dataClass: "confidential", environments: { stg: { baseUrl: `https://stg.${id}.example.co.jp`, versionUrl: "/version.txt" } }, pages: { include: ["/"] } });
+  site({ id, slot: testSlot(id), name: id, kind: "app", dataClass: "confidential", environments: { stg: { baseUrl: `https://stg.${id}.example.co.jp`, versionUrl: "/version.txt" } }, pages: { include: ["/"] } });
 // スキーマは app の stg に versionUrl を必須にしているので、通った設定から外して、prepare の確かめだけを試す
 const withoutVersionUrl = (s: SiteConfig): SiteConfig => {
   const { stg } = s.environments;

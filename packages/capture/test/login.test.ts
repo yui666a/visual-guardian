@@ -165,7 +165,7 @@ const DIGEST = "sha256:0123";
 const EXEC = "vg-cap-t-abc12";
 type Role = NonNullable<SiteInput["roles"]>[number];
 const role = (id: string, login: Partial<Role["login"]> = {}): Role => ({
-  id, label: id, secret: `vg-t-{env}-${id}`,
+  id, label: id, secret: `vg-s01-{env}-${id}`,
   login: { url: "/login", postUrl: "/session", username: "#email", password: "#password", submit: "button[type=submit]", success: ".user-menu", ...login },
 });
 
@@ -190,7 +190,7 @@ async function run(o: Run) {
   const viewports = o.viewports ?? ["desktop"];
   const config = Buffer.from(JSON.stringify({
     runId: "daily-20260101-1", kind: "daily", env: "prod", imageDigest: DIGEST, fixedTime: FIXED_TIME, baselineUrls: [],
-    site: { id: "t", name: "t", kind: "app", dataClass: "confidential", environments: { prod: { baseUrl: fx.baseUrl } }, pages: { include: o.include }, viewports, roles: o.roles },
+    site: { id: "t", slot: "s01", name: "t", kind: "app", dataClass: "confidential", environments: { prod: { baseUrl: fx.baseUrl } }, pages: { include: o.include }, viewports, roles: o.roles },
   }));
   const result = await runCaptureJob({
     runId: "daily-20260101-1", siteId: "t", execution: EXEC, imageDigest: DIGEST, config,
@@ -246,11 +246,11 @@ test("最初のログインに失敗したら、そのロールは他の画面�
 });
 
 test("vg-origin が合わないロールは、ログインを送らずに login_failed にし、他のロールは撮る。送り先は baseUrl・ログイン URL・送信先の origin", async () => {
-  const { secrets, calls } = fakeSecrets({ "vg-t-prod-admin": "origin_mismatch" });
+  const { secrets, calls } = fakeSecrets({ "vg-s01-prod-admin": "origin_mismatch" });
   const { manifest, events } = await run({ include: ["/dashboard"], roles: [role("admin"), role("viewer")], secrets });
   assert.deepEqual(outcome(manifest), [["/dashboard", "admin", "desktop", "login_failed"], ["/dashboard", "viewer", "desktop", "ok"]]);
   const origin = new URL(fx.baseUrl).origin;
-  assert.deepEqual(calls, [{ name: "vg-t-prod-admin", origins: [origin, origin, origin] }, { name: "vg-t-prod-viewer", origins: [origin, origin, origin] }]);
+  assert.deepEqual(calls, [{ name: "vg-s01-prod-admin", origins: [origin, origin, origin] }, { name: "vg-s01-prod-viewer", origins: [origin, origin, origin] }]);
   assert.equal(sessionPosts(), 1, "viewer の 1 回だけ");
   assert.ok(events.some((e) => e.event === "login_failed" && e.fields?.role === "admin" && e.fields?.kind === "origin_mismatch"));
 });
@@ -451,7 +451,7 @@ test("締め切りの後は、ログインに失敗すると分かっている�
   assert.deepEqual(outcome(manifest).map(([, r, v, o]) => [r, v, o]), [
     ["admin", "desktop", "login_failed"], ["admin", "mobile", "login_failed"], ["viewer", "desktop", "timeout"], ["viewer", "mobile", "timeout"],
   ]);
-  assert.deepEqual(calls, ["vg-t-prod-admin"], "締め切りの後に viewer のシークレットを読まない");
+  assert.deepEqual(calls, ["vg-s01-prod-admin"], "締め切りの後に viewer のシークレットを読まない");
 });
 
 test("締め切りを過ぎてから始まった撮影は、全てのロールと画面幅のページを timeout にし、manifest は取り込みの検査を通る", async () => {

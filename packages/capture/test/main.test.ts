@@ -198,7 +198,7 @@ test("手元（VG_PLATFORM=local）の capture は、エミュレーターが無
   t.after(async () => { await fx.close(); await rm(dir, { recursive: true, force: true }); });
   const config = {
     runId: "daily-20260101-1", kind: "daily", env: "prod", imageDigest: "sha256:1", fixedTime: "2026-01-01T12:00:00+09:00", baselineUrls: [],
-    site: { id: "t", name: "t", kind: "app", dataClass: "public", environments: { prod: { baseUrl: fx.baseUrl } }, pages: { include: ["/"] }, viewports: ["desktop"] },
+    site: { id: "t", slot: "s01", name: "t", kind: "app", dataClass: "public", environments: { prod: { baseUrl: fx.baseUrl } }, pages: { include: ["/"] }, viewports: ["desktop"] },
   };
   const { capture } = localBlobStores(dir);
   const { version } = await capture.createOnce("t/in/runs/daily-20260101-1/config.json", Buffer.from(JSON.stringify(config)), "application/json");

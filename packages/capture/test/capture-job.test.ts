@@ -127,7 +127,7 @@ const EXEC = "vg-cap-t-abc12";
 type Overrides = { site?: Partial<SiteInput>; env?: Record<string, unknown>; config?: Record<string, unknown> };
 const config = (o: Overrides = {}) => Buffer.from(JSON.stringify({
   runId: "daily-20260101-1", kind: "daily", env: "prod", imageDigest: DIGEST, fixedTime: FIXED_TIME, baselineUrls: [],
-  site: { id: "t", name: "t", kind: "app", dataClass: "public", environments: { prod: { baseUrl: fx.baseUrl, ...o.env } }, pages: { include: ["/a"] }, viewports: ["desktop"], ...o.site },
+  site: { id: "t", slot: "s01", name: "t", kind: "app", dataClass: "public", environments: { prod: { baseUrl: fx.baseUrl, ...o.env } }, pages: { include: ["/a"] }, viewports: ["desktop"], ...o.site },
   ...o.config,
 }));
 
@@ -258,7 +258,7 @@ test("集めた URL が 5,000 件を超えたら、撮らずに too_many_urls �
 
 // versionHeader は kind: app の stg にだけ書ける（設定のスキーマ）
 const stg = (env: Record<string, unknown>): Overrides => ({
-  config: { env: "stg", kind: "update-before", site: { id: "t", name: "t", kind: "app", dataClass: "public", environments: { stg: { baseUrl: fx.baseUrl, versionUrl: "/v", ...env } }, pages: { include: ["/a"] }, viewports: ["desktop"] } },
+  config: { env: "stg", kind: "update-before", site: { id: "t", slot: "s01", name: "t", kind: "app", dataClass: "public", environments: { stg: { baseUrl: fx.baseUrl, versionUrl: "/v", ...env } }, pages: { include: ["/a"] }, viewports: ["desktop"] } },
 });
 
 test("撮らずに終える条件では、何も書かずに理由を返す", async (t) => {
@@ -294,11 +294,11 @@ test("Basic 認証の環境では、シークレットを baseUrl の origin で
   basicSeen.length = 0;
   const { secrets, calls } = fakeSecrets(Result.succeed(BASIC_CREDS));
   const { result, manifest } = await run({
-    env: { basicAuthSecret: "vg-t-prod-basic" },
+    env: { basicAuthSecret: "vg-s01-prod-basic" },
     site: { kind: "wordpress", pages: { sitemap: "/basic-sitemap.xml" }, allowPost: [{ path: "/basic-post", form: { field: "action", values: ["search"] } }] },
   }, { secrets });
   assert.deepEqual(result, Result.succeed("ok"));
-  assert.deepEqual(calls, [{ name: "vg-t-prod-basic", origins: [new URL(fx.baseUrl).origin] }]);
+  assert.deepEqual(calls, [{ name: "vg-s01-prod-basic", origins: [new URL(fx.baseUrl).origin] }]);
   assert.deepEqual(okPages(manifest).map((p) => [new URL(p.url).pathname, p.httpStatus, p.unconfirmedReason]), [["/basic", 200, undefined]]);
   const basic = `Basic ${Buffer.from("shooter:pw-basic").toString("base64")}`;
   assert.ok(basicSeen.some((s) => s.path === "/basic-sitemap.xml" && s.authorization === basic), "サイトマップに認証が付く");
@@ -311,14 +311,14 @@ test("Basic 認証の環境では、シークレットを baseUrl の origin で
 
 test("Basic 認証のシークレットが読めない・vg-origin が合わない・口が無いときは、何も書かずに basic_auth_failed を返し、値をログに出さない", async (t) => {
   const cases: [string, Partial<CaptureJobArgs>][] = [
-    ["vg-origin が合わない", { secrets: fakeSecrets(Result.fail({ kind: "origin_mismatch", name: "vg-t-prod-basic" })).secrets }],
-    ["読めない", { secrets: fakeSecrets(Result.fail({ kind: "unreadable", name: "vg-t-prod-basic" })).secrets }],
-    ["値の形が違う", { secrets: fakeSecrets(Result.fail({ kind: "invalid_value", name: "vg-t-prod-basic" })).secrets }],
+    ["vg-origin が合わない", { secrets: fakeSecrets(Result.fail({ kind: "origin_mismatch", name: "vg-s01-prod-basic" })).secrets }],
+    ["読めない", { secrets: fakeSecrets(Result.fail({ kind: "unreadable", name: "vg-s01-prod-basic" })).secrets }],
+    ["値の形が違う", { secrets: fakeSecrets(Result.fail({ kind: "invalid_value", name: "vg-s01-prod-basic" })).secrets }],
     ["口が無い", {}],
   ];
   for (const [name, extra] of cases) {
     await t.test(name, async () => {
-      const { result, files, events } = await run({ env: { basicAuthSecret: "vg-t-prod-basic" } }, extra);
+      const { result, files, events } = await run({ env: { basicAuthSecret: "vg-s01-prod-basic" } }, extra);
       assert.ok(Result.isFailure(result));
       assert.equal(result.error.kind, "basic_auth_failed");
       assert.deepEqual(files, []);
@@ -331,7 +331,7 @@ test("Basic 認証のシークレットが読めない・vg-origin が合わな�
 test("Basic 認証の値は通るが、アプリ自身が Basic 以外の 401 を返す baseUrl なら、止めずに撮る", async () => {
   appUnauthorized = true;
   try {
-    const { result } = await run({ env: { basicAuthSecret: "vg-t-prod-basic" } }, { secrets: fakeSecrets(Result.succeed(BASIC_CREDS)).secrets });
+    const { result } = await run({ env: { basicAuthSecret: "vg-s01-prod-basic" } }, { secrets: fakeSecrets(Result.succeed(BASIC_CREDS)).secrets });
     assert.deepEqual(result, Result.succeed("ok"));
   } finally {
     appUnauthorized = false;
@@ -341,8 +341,8 @@ test("Basic 認証の値は通るが、アプリ自身が Basic 以外の 401 �
 test("Basic 認証の値が通らない（401）なら、サイトの種類によらず、サイトマップを取る前に何も書かずに basic_auth_failed を返す", async (t) => {
   const wrong = fakeSecrets(Result.succeed({ username: "shooter", password: "expired" })).secrets;
   const cases: [string, Overrides][] = [
-    ["kind: app", { env: { basicAuthSecret: "vg-t-prod-basic" } }],
-    ["kind: wordpress", { env: { basicAuthSecret: "vg-t-prod-basic" }, site: { kind: "wordpress", pages: { sitemap: "/basic-sitemap.xml" } } }],
+    ["kind: app", { env: { basicAuthSecret: "vg-s01-prod-basic" } }],
+    ["kind: wordpress", { env: { basicAuthSecret: "vg-s01-prod-basic" }, site: { kind: "wordpress", pages: { sitemap: "/basic-sitemap.xml" } } }],
   ];
   for (const [name, o] of cases) {
     await t.test(name, async () => {
@@ -456,7 +456,7 @@ test("最後の URL で書き込みの期限を過ぎたら、その画面幅か
 const releaseRun = (kind: "release-before" | "release-after" | "update-before", env: Record<string, unknown> = {}, include = ["/a"]): Overrides => ({
   config: {
     env: "stg", kind, ...(kind === "release-after" ? { releaseId: P, stgVersionBefore: Q } : {}),
-    site: { id: "t", name: "t", kind: "app", dataClass: "public", environments: { stg: { baseUrl: fx.baseUrl, versionUrl: "/v", ...env } }, pages: { include }, viewports: ["desktop"] },
+    site: { id: "t", slot: "s01", name: "t", kind: "app", dataClass: "public", environments: { stg: { baseUrl: fx.baseUrl, versionUrl: "/v", ...env } }, pages: { include }, viewports: ["desktop"] },
   },
 });
 const fastWait = { versionWait: { intervalMs: 10, holdMs: 500, timeoutMs: 5_000 } };
@@ -632,7 +632,7 @@ test("固定の IP から出すサイトは、baseUrl につながるのを待�
 test("固定の IP から出すサイトは、Basic 認証の情報を読む前に待つ", async () => {
   const order: string[] = [];
   await run(
-    { env: { basicAuthSecret: "vg-t-prod-basic" } },
+    { env: { basicAuthSecret: "vg-s01-prod-basic" } },
     {
       egressWait: async () => { order.push("wait"); return true; },
       secrets: { read: async (name) => { order.push("secret"); return Result.fail({ kind: "unreadable", name }); } },

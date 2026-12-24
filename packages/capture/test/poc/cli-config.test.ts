@@ -8,9 +8,9 @@ import { fileURLToPath } from "node:url";
 import { parseSite, type SiteInput } from "@vg/shared/config";
 
 const script = fileURLToPath(new URL("../../src/poc/cli.ts", import.meta.url));
-const site = { id: "corp1", name: "会社 HP", kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: "https://www.example.co.jp" } }, pages: { sitemap: "/wp-sitemap.xml" } } as const satisfies SiteInput;
+const site = { id: "corp1", name: "会社 HP", kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: "https://www.example.co.jp" } }, pages: { sitemap: "/wp-sitemap.xml" } } as const satisfies Omit<SiteInput, "slot">;
 const valid = JSON.stringify(site);
-const invalid = JSON.stringify({ ...site, id: "corp00", environments: { prod: { baseUrl: "https://www.example.co.jp/sub/" } } } as const satisfies SiteInput);
+const invalid = JSON.stringify({ ...site, id: "corp00", environments: { prod: { baseUrl: "https://www.example.co.jp/sub/" } } } as const satisfies Omit<SiteInput, "slot">);
 
 type Setup = { files?: Record<string, string>; broken?: string[]; users?: string };
 
@@ -55,7 +55,7 @@ test("全ての設定が正しければ終了コード 0", async (t) => {
 test("誤りのある設定を全て挙げ、正しい設定も検証したうえで終了コード 1", async (t) => {
   // 誤りと正しい設定をどちらも 1 つにしないのは、それが最後に読まれると、そこで検証をやめる壊れ方に気づけないため。
   // 正しい設定を最後の名前にしないと、終了コードが最後の 1 件だけで決まる壊れ方に気づけない
-  const r = await checkConfig(t, { "corp0.yaml": valid, "corp00.yaml": invalid, "corp1.yaml": valid, "corp2.yaml": JSON.stringify({ ...site, id: "corp2" } as const satisfies SiteInput) });
+  const r = await checkConfig(t, { "corp0.yaml": valid, "corp00.yaml": invalid, "corp1.yaml": valid, "corp2.yaml": JSON.stringify({ ...site, id: "corp2" } as const satisfies Omit<SiteInput, "slot">) });
   assert.match(r.stderr, /^NG   config[\\/]sites[\\/]corp0\.yaml\ncorp0\.yaml の id が corp1 になっています$/m);
   assert.match(r.stderr, /^NG   config[\\/]sites[\\/]corp00\.yaml\n[\s\S]*http\(s\) の origin/m);
   assert.match(r.stdout, /^ok   config[\\/]sites[\\/]corp1\.yaml$/m);
@@ -64,7 +64,7 @@ test("誤りのある設定を全て挙げ、正しい設定も検証したう�
 });
 
 test("読めない設定があっても、残りの設定を検証したうえで終了コード 1", async (t) => {
-  const r = await checkConfig(t, { "corp1.yaml": valid, "corp2.yaml": JSON.stringify({ ...site, id: "corp2" } as const satisfies SiteInput) }, ["corp0.yaml", "corp00.yaml"]);
+  const r = await checkConfig(t, { "corp1.yaml": valid, "corp2.yaml": JSON.stringify({ ...site, id: "corp2" } as const satisfies Omit<SiteInput, "slot">) }, ["corp0.yaml", "corp00.yaml"]);
   // 読めない設定を 1 つにしないのは、それが最後に読まれると、そこで検証をやめる壊れ方に気づけないため
   for (const id of ["corp0", "corp00"]) assert.match(r.stderr, new RegExp(`^NG   config[\\\\/]sites[\\\\/]${id}\\.yaml\\nENOENT`, "m"));
   assert.match(r.stdout, /^ok   config[\\/]sites[\\/]corp1\.yaml$/m);
@@ -95,7 +95,7 @@ test("対応表はメールと Mattermost の利用者 ID（英小文字と数�
 test("check と build は、--sites と --users で読む場所を変えられる", async (t) => {
   const { cwd } = await vgConfig(t, ["check"], { files: { "corp1.yaml": valid } });
   await mkdir(join(cwd, "other"));
-  await writeFile(join(cwd, "other/corp2.yaml"), JSON.stringify({ ...site, id: "corp2" } as const satisfies SiteInput));
+  await writeFile(join(cwd, "other/corp2.yaml"), JSON.stringify({ ...site, id: "corp2" } as const satisfies Omit<SiteInput, "slot">));
   await writeFile(join(cwd, "users.yaml"), "users: {}\n");
   const r = spawnSync(process.execPath, [script, "config", "check", "--sites", "other", "--users", "users.yaml"], { cwd, encoding: "utf8" });
   assert.equal(r.stdout, "ok   other/corp2.yaml\nok   users.yaml\n");
@@ -106,7 +106,7 @@ test("check と build は、--sites と --users で読む場所を変えられ�
 });
 
 test("build は example.yaml を除いたサイトを id の順に、既定値を補って、対応表をメールの順に書く", async (t) => {
-  const files = { "example.yaml": JSON.stringify({ ...site, id: "example" } as const satisfies SiteInput), "corp2.yaml": JSON.stringify({ ...site, id: "corp2" } as const satisfies SiteInput), "corp1.yaml": valid };
+  const files = { "example.yaml": JSON.stringify({ ...site, id: "example" } as const satisfies Omit<SiteInput, "slot">), "corp2.yaml": JSON.stringify({ ...site, id: "corp2" } as const satisfies Omit<SiteInput, "slot">), "corp1.yaml": valid };
   const { cwd, status, stdout } = await vgConfig(t, ["build", "--out", "sites.json"], { files, users: `users:\n  b@example.com: ${ID_B}\n  a@example.com: ${ID_A}\n` });
   assert.equal(status, 0);
   assert.match(stdout, /^sites\.json に 2 サイトを書きました$/m);
@@ -122,7 +122,7 @@ test("build は example.yaml を除いたサイトを id の順に、既定値�
 test("build は、対応表が無い・example.yaml のほかにサイトが無い・検証が通らないときは書かずに終了コード 1", async (t) => {
   const cases: [string, Setup, RegExp][] = [
     ["対応表が無い", { files: { "corp1.yaml": valid } }, /対応表のファイルがありません/],
-    ["example だけ", { files: { "example.yaml": JSON.stringify({ ...site, id: "example" } as const satisfies SiteInput) }, users: "users: {}\n" }, /example\.yaml のほかにサイト設定がありません/],
+    ["example だけ", { files: { "example.yaml": JSON.stringify({ ...site, id: "example" } as const satisfies Omit<SiteInput, "slot">) }, users: "users: {}\n" }, /example\.yaml のほかにサイト設定がありません/],
     [".yml のサイトがある", { files: { "corp1.yaml": valid, "corp2.yml": valid }, users: "users: {}\n" }, /検証が通らない設定があります/],
     ["検証が通らない", { files: { "corp1.yaml": valid, "corp00.yaml": invalid }, users: "users: {}\n" }, /検証が通らない設定があります/],
     ["対応表が壊れている", { files: { "corp1.yaml": valid }, users: "users: [" }, /検証が通らない設定があります/],

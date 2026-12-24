@@ -142,7 +142,7 @@ emulatorTest("撮影ジョブを取り消すあいだに run が集計済みに�
 
 const manifestAt = (runId: string, execution = "vg-cap-s1-a") => `s1/out/runs/${runId}/${execution}/s1_stg/manifest.json`;
 const appSite = (() => {
-  const parsed = parseSite({ id: "s1", name: "s1", kind: "app", dataClass: "confidential", environments: { stg: { baseUrl: "https://stg.s1.example.co.jp", versionUrl: "/version.txt" } }, pages: { include: ["/"] } });
+  const parsed = parseSite({ id: "s1", slot: "s01", name: "s1", kind: "app", dataClass: "confidential", environments: { stg: { baseUrl: "https://stg.s1.example.co.jp", versionUrl: "/version.txt" } }, pages: { include: ["/"] } });
   assert.ok(Result.isSuccess(parsed));
   return parsed.value;
 })();

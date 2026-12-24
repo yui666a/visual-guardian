@@ -23,7 +23,7 @@ import { startFixture } from "./fixture/server.ts";
 // ---- 流れ（vg-ops は本物の runMode、撮影と取り込みの子プロセスは偽物） ----
 
 const EXEC = `local-${process.pid}-abc`;
-const site = (id: string) => Result.unwrap(parseSite({ id, name: id, kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: `https://${id}.example.com` } } }));
+const site = (id: string) => Result.unwrap(parseSite({ id, slot: "s01", name: id, kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: `https://${id}.example.com` } } }));
 const RUN = "ops-all-1";
 const daily: CaptureRunInput = { kind: "daily", runId: RUN, env: "prod", triggeredBy: "ops:dev@example.com" };
 
@@ -362,7 +362,7 @@ test("入口から 1 つのサイトを撮って集計まで進み、同じ入�
   const key = randomBytes(6).toString("hex");
   const siteId = `r${key}`;
   const stores = platform.blobs();
-  const siteInput = { id: siteId, name: siteId, kind: "app", dataClass: "public", environments: { prod: { baseUrl: fx.baseUrl } }, pages: { include: ["/"] }, viewports: ["desktop"] };
+  const siteInput = { id: siteId, slot: "s01", name: siteId, kind: "app", dataClass: "public", environments: { prod: { baseUrl: fx.baseUrl } }, pages: { include: ["/"] }, viewports: ["desktop"] };
   await stores.config.write("sites/g-1.json", Buffer.from(JSON.stringify({ sites: [siteInput], mattermostUsers: {} })), "application/json");
   await stores.config.write("sites/active", Buffer.from("g-1\n"), "text/plain");
   const { VG_IMAGE_DIGEST: _i, ...rest } = process.env;

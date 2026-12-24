@@ -56,7 +56,7 @@ const baseUrlOf = (siteId: string) => `https://${siteId}.example.com`;
 function siteConfig(siteId: string, over: Partial<SiteInput> = {}) {
   const env = over.kind === "app" ? { stg: { baseUrl: baseUrlOf(siteId), versionUrl: "/version.txt" }, prod: { baseUrl: baseUrlOf(siteId) } } : { prod: { baseUrl: baseUrlOf(siteId) }, stg: { baseUrl: baseUrlOf(siteId) } };
   return siteSchema.parse({
-    id: siteId, name: siteId, kind: "wordpress", dataClass: "public", environments: env, viewports: ["desktop"],
+    id: siteId, slot: "s01", name: siteId, kind: "wordpress", dataClass: "public", environments: env, viewports: ["desktop"],
     ...(over.kind === "app" ? { pages: { include: ["/"] } } : {}),
     ...over,
   });

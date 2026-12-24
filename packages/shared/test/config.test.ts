@@ -4,20 +4,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Result } from "@praha/byethrow";
-import { buildBundle, loadSite, loadSiteById, parseSite, secretName, siteErrorText, type ConfigCheck, type LoadSiteByIdError, type SiteConfig, type SiteInput } from "../src/config.ts";
+import { assignSlot, buildBundle, configHash, loadSite, loadSiteById, parseSite, secretName, siteErrorText, type ConfigCheck, type LoadSiteByIdError, type SiteConfig, type SiteInput } from "../src/config.ts";
 
 const BASE = "https://www.example.co.jp";
-const minimal = { id: "corphp", name: "会社 HP", kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: BASE } } } as const satisfies SiteInput;
+const minimal = { id: "corphp", slot: "s01", name: "会社 HP", kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: BASE } } } as const satisfies SiteInput;
 const STG = "https://stg.biz.example.co.jp";
 const app = {
-  id: "biz", name: "業務システム", kind: "app", dataClass: "confidential",
+  id: "biz", slot: "s02", name: "業務システム", kind: "app", dataClass: "confidential",
   environments: { stg: { baseUrl: STG, versionUrl: "/version.txt" }, prod: { baseUrl: "https://biz.example.co.jp" } },
   pages: { include: ["/dashboard"] },
 } as const satisfies SiteInput;
 type Env = NonNullable<SiteInput["environments"]["prod"]>;
 const withProd = (e: Partial<Env>) => ({ ...minimal, environments: { prod: { baseUrl: BASE, ...e } } }) as const satisfies SiteInput;
 const withStg = (e: Partial<Env>) => ({ ...app, environments: { ...app.environments, stg: { ...app.environments.stg, ...e } } }) as const satisfies SiteInput;
-const role = { id: "admin", label: "管理者", secret: "vg-biz-{env}-admin", login: { url: "/login", username: "#email", password: "#password", submit: "button", success: "nav" } } as const;
+const role = { id: "admin", label: "管理者", secret: "vg-s02-{env}-admin", login: { url: "/login", username: "#email", password: "#password", submit: "button", success: "nav" } } as const;
 type Role = NonNullable<SiteInput["roles"]>[number];
 const withRole = (r: Partial<Omit<Role, "login">> & { login?: Partial<Role["login"]> }) => ({ ...app, roles: [{ ...role, ...r, login: { ...role.login, ...r.login } }] }) as const satisfies SiteInput;
 
@@ -39,10 +39,10 @@ const failsWith = async (loaded: Result.ResultAsync<SiteConfig, LoadSiteByIdErro
 };
 
 const specExample = {
-  id: "biz", name: "業務システム", kind: "app", dataClass: "confidential",
+  id: "biz", slot: "s02", name: "業務システム", kind: "app", dataClass: "confidential",
   environments: {
     stg: {
-      baseUrl: STG, basicAuthSecret: "vg-biz-stg-basic", versionUrl: "/version.txt", versionHeader: "X-App-Version",
+      baseUrl: STG, basicAuthSecret: "vg-s02-stg-basic", versionUrl: "/version.txt", versionHeader: "X-App-Version",
       apiOrigins: [{ origin: "https://api.stg.biz.example.co.jp", versionHeader: "X-Api-Version" }],
       expectedErrors: [{ origin: "https://api.stg.biz.example.co.jp", method: "GET", path: "/api/notifications", status: 404 }],
     },
@@ -54,7 +54,7 @@ const specExample = {
   allowPost: [{ path: "/graphql", graphql: { operations: ["SearchCustomers", "ListOrders"] } }, { path: "/api/search", form: { field: "action", values: ["search"] } }],
   block: { hosts: ["stats.example.co.jp"], paths: ["/wp-json/analytics/"] },
   keepAllImages: false, notify: true, fixedClock: true,
-  roles: [{ id: "admin", label: "管理者", secret: "vg-biz-{env}-admin", login: { url: "/login", postUrl: "/session", username: "#email", password: "#password", submit: "button[type=submit]", success: "nav .user-menu" } }],
+  roles: [{ id: "admin", label: "管理者", secret: "vg-s02-{env}-admin", login: { url: "/login", postUrl: "/session", username: "#email", password: "#password", submit: "button[type=submit]", success: "nav .user-menu" } }],
   threshold: { minRegionPx: 400, maxHeightPx: { desktop: 27000, mobile: 60000, tablet: 48000 } },
 } as const satisfies SiteInput;
 
@@ -62,9 +62,9 @@ test("§4.1 の例の設定が通る", () => {
   accepts(specExample);
 });
 
-test("省略した項目に既定値を補い、wordpress のサイトマップの既定は /wp-sitemap.xml", () => {
+test("省略した項目に既定値を補い、wordpress のサイトマップの既定は auto", () => {
   const s = parsed(minimal);
-  assert.deepEqual(s.pages, { sitemap: "/wp-sitemap.xml", include: [], exclude: [], maxPages: 100 });
+  assert.deepEqual(s.pages, { sitemap: "auto", include: [], exclude: [], maxPages: 100 });
   assert.deepEqual(s.viewports, ["desktop", "mobile"]);
   assert.deepEqual(s.ignore, []);
   assert.deepEqual(s.allowPost, []);
@@ -81,6 +81,49 @@ test("省略した項目に既定値を補い、wordpress のサイトマップ�
 test("既定値を補った後の設定をもう一度通すと、同じ値になる", () => {
   const rich = { ...minimal, threshold: { maxHeightPx: 20000 }, environments: { prod: { baseUrl: BASE, apiOrigins: ["https://api.example.co.jp", { origin: "https://api2.example.co.jp" }] } } } as const satisfies SiteInput;
   for (const input of [minimal, app, withRole({}), specExample, rich] as const) assert.deepEqual(parsed(parsed(input)), parsed(input));
+});
+
+test("シークレット名は、サイト id ではなく枠の名前で始める", () => {
+  accepts(withProd({ basicAuthSecret: "vg-s01-prod-basic" }));
+  rejectsAt(withProd({ basicAuthSecret: "vg-corphp-prod-basic" }), "environments.prod.basicAuthSecret");
+});
+
+test("枠の名前は s と 2 桁の数で、省けない", () => {
+  for (const slot of ["s1", "s001", "S01", "slot1", undefined]) rejectsAt({ ...minimal, slot }, "slot");
+});
+
+test("state は onboarding・active・paused のどれかで、書かなければ active", () => {
+  assert.equal(parsed(minimal).state, "active");
+  for (const state of ["onboarding", "active", "paused"] as const) assert.equal(parsed({ ...minimal, state }).state, state);
+  rejectsAt({ ...minimal, state: "stopped" }, "state");
+});
+
+test("止めた・枠を移しただけでは configHash は変わらず、撮り方を変えれば変わる", () => {
+  assert.equal(configHash(parsed(minimal)), configHash(parsed({ ...minimal, slot: "s02", state: "paused" })));
+  assert.notEqual(configHash(parsed(minimal)), configHash(parsed({ ...minimal, viewports: ["desktop"] })));
+});
+
+test("slot の無い設定に枠を割り当てると、シークレット名の接頭辞が枠に替わり、撮るサイトマップは変わらない", () => {
+  const { slot: _, ...noSlot } = minimal;
+  const wp = { ...noSlot, environments: { prod: { baseUrl: BASE, basicAuthSecret: "vg-corphp-prod-basic" } } };
+  const site = Result.unwrap(parseSite(assignSlot(wp, "s07")));
+  assert.deepEqual([site.slot, site.state, site.environments.prod?.basicAuthSecret, site.pages.sitemap], ["s07", "active", "vg-s07-prod-basic", "/wp-sitemap.xml"]);
+  const { slot: _s, ...noSlotApp } = app;
+  const biz = Result.unwrap(parseSite(assignSlot({ ...noSlotApp, roles: [{ ...role, secret: "vg-biz-{env}-admin" }] }, "s08")));
+  assert.deepEqual([biz.roles[0]?.secret, biz.pages.sitemap], ["vg-s08-{env}-admin", undefined]);
+});
+
+test("slot のある設定と、オブジェクトでない値には、割り当ては何もしない", () => {
+  for (const v of [minimal, null, "x", ["a"]]) assert.equal(assignSlot(v, "s07"), v);
+});
+
+test("slot の無い YAML も読める", async (t) => {
+  const { slot: _, ...noSlot } = minimal;
+  assert.equal(Result.unwrap(await loadSite(await siteFile(t, JSON.stringify({ ...noSlot, id: "corp2" })))).id, "corp2");
+});
+
+test("sitemap の auto は、環境が 2 つあっても書ける", () => {
+  accepts({ ...minimal, environments: { stg: { baseUrl: "https://stg.example.co.jp" }, prod: { baseUrl: BASE } }, pages: { sitemap: "auto" } });
 });
 
 test("name は空にできない", () => {
@@ -192,16 +235,16 @@ test("expectedErrors は baseUrl か apiOrigins の origin の、HTTP メソッ�
   rejectsAt({ ...minimal, environments: { prod: { baseUrl: BASE, expectedErrors: [{ method: "get", path: "/a", status: 404 }] } } }, "environments.prod.expectedErrors.0.method");
 });
 
-test("basicAuthSecret は vg-<サイト id>-<環境>- で始まる", () => {
-  accepts(withStg({ basicAuthSecret: "vg-biz-stg-basic" }));
-  for (const name of ["vg-biz-prod-basic", "vg-other-stg-basic", "vg-biz-stg-", "vg-biz-{env}-basic", "vg-biz-stg-Basic"]) rejectsAt(withStg({ basicAuthSecret: name }), "environments.stg.basicAuthSecret");
+test("basicAuthSecret は vg-<枠>-<環境>- で始まる", () => {
+  accepts(withStg({ basicAuthSecret: "vg-s02-stg-basic" }));
+  for (const name of ["vg-s02-prod-basic", "vg-s01-stg-basic", "vg-s02-stg-", "vg-s02-{env}-basic", "vg-s02-stg-Basic"]) rejectsAt(withStg({ basicAuthSecret: name }), "environments.stg.basicAuthSecret");
 });
 
 test("roles[].secret は {env} を各環境に置き換えて確かめ、{env} を書かないと別の環境で弾く", () => {
-  assert.equal(secretName("vg-biz-{env}-admin", "prod"), "vg-biz-prod-admin");
+  assert.equal(secretName("vg-s02-{env}-admin", "prod"), "vg-s02-prod-admin");
   accepts(withRole({}));
-  rejectsAt(withRole({ secret: "vg-biz-stg-admin" }), "roles.0.secret");
-  accepts({ ...withRole({ secret: "vg-biz-stg-admin" }), environments: { stg: app.environments.stg } });
+  rejectsAt(withRole({ secret: "vg-s02-stg-admin" }), "roles.0.secret");
+  accepts({ ...withRole({ secret: "vg-s02-stg-admin" }), environments: { stg: app.environments.stg } });
 });
 
 test("ロール id は英小文字と数字だけで 20 文字まで、予約語の anon は使えず、重複しない", () => {

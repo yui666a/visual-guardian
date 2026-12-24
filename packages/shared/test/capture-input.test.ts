@@ -6,6 +6,7 @@ import { canonicalJson, configHash, parseSite, type SiteInput } from "../src/con
 
 const siteInput = {
   id: "s1",
+  slot: "s01",
   name: "サンプル",
   kind: "wordpress",
   dataClass: "public",
@@ -15,6 +16,7 @@ const siteInput = {
 // 既定値・union・変換を通る項目を一通り持つ設定。出力を読み直しても同じ値になることを確かめるため
 const richAppInput = {
   id: "123",
+  slot: "s02",
   name: "業務システム",
   kind: "app",
   dataClass: "confidential",
@@ -29,7 +31,7 @@ const richAppInput = {
   pages: { include: ["/dashboard"] },
   ignore: [{ selector: ".a" }, { selector: ".b", mode: "remove" }],
   allowPost: [{ path: "/graphql", graphql: { operations: ["Q"] } }],
-  roles: [{ id: "admin", label: "管理者", secret: "vg-123-{env}-admin", login: { url: "/login", username: "#u", password: "#p", submit: "button", success: { desktop: "nav", mobile: "header" } } }],
+  roles: [{ id: "admin", label: "管理者", secret: "vg-s02-{env}-admin", login: { url: "/login", username: "#u", password: "#p", submit: "button", success: { desktop: "nav", mobile: "header" } } }],
   threshold: { maxHeightPx: 20000 },
 } as const satisfies SiteInput;
 

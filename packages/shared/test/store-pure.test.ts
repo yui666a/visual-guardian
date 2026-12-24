@@ -77,7 +77,7 @@ test("実行の引数は、最初のコンテナの args から読み、無け�
 });
 
 test("run の文書は、Timestamp と、保存したサイト設定をそのまま読み戻せ、知らない欄があっても読める", () => {
-  const site = parseSite({ id: "s1", name: "サンプル", kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: "https://www.example.co.jp" } } });
+  const site = parseSite({ id: "s1", slot: "s01", name: "サンプル", kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: "https://www.example.co.jp" } } });
   assert.ok(Result.isSuccess(site));
   const doc = {
     kind: "daily", env: "prod", siteIds: ["s1"], shards: ["s1_prod"], workflowExecution: "e1", imageDigest: "sha256:0", configHashes: { s1: "h" },

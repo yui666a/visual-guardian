@@ -26,12 +26,19 @@ export const VIEWPORTS = {
   tablet: { width: 820, height: 1180, mobile: true },
 } as const satisfies Record<Viewport, { width: number; height: number; mobile: boolean }>;
 
-const DEFAULT_SITEMAP = "/wp-sitemap.xml";
+/** 撮影のときに SITEMAP_CANDIDATES を順に試す */
+export const AUTO_SITEMAP = "auto";
+const WORDPRESS_SITEMAP = "/wp-sitemap.xml";
+export const SITEMAP_CANDIDATES = ["/sitemap.xml", WORDPRESS_SITEMAP] as const;
 const HTTP_METHODS = ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"] as const;
 
 const positiveInt = z.number().int().positive();
 const nonEmpty = z.string().min(1);
 export const idSchema = z.string().regex(/^[a-z0-9]+$/).max(20);
+/** 撮影ジョブ・サービスアカウント・シークレットの組。Terraform（infra/slots.tf）が前もって作る */
+export const slotSchema = z.string().regex(/^s[0-9]{2}$/, "枠の名前は s01 の形（s と 2 桁の数）で書いてください");
+export const siteStateSchema = z.enum(["onboarding", "active", "paused"]);
+export type SiteState = z.infer<typeof siteStateSchema>;
 const pathSchema = z.string().startsWith("/");
 const headerNameSchema = z.string().regex(/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/);
 
@@ -95,8 +102,8 @@ export const thresholdSchema = z
 
 export const secretName = (template: string, env: Env): string => template.replaceAll("{env}", env);
 
-function isSecretFor(name: string, siteId: string, env: Env): boolean {
-  const prefix = `vg-${siteId}-${env}-`;
+function isSecretFor(name: string, slot: string, env: Env): boolean {
+  const prefix = `vg-${slot}-${env}-`;
   return name.startsWith(prefix) && /^[a-z0-9-]+$/.test(name.slice(prefix.length));
 }
 
@@ -104,6 +111,8 @@ export const siteSchema = z
   .strictObject({
     id: idSchema.refine((id) => id !== ALL_SITES, `${ALL_SITES} は予約語なのでサイト id に使えません`),
     name: nonEmpty,
+    slot: slotSchema,
+    state: siteStateSchema.default("active"),
     kind: z.enum(["wordpress", "app"]),
     dataClass: z.enum(["public", "confidential"]),
     environments: z
@@ -156,7 +165,7 @@ export const siteSchema = z
       if (e.versionHeader !== undefined && !releaseEnv) issue(["environments", env, "versionHeader"], "versionHeader は kind: app の stg にだけ書けます");
       if (s.pages.sitemap !== undefined && differsFrom(s.pages.sitemap, e.baseUrl)) issue(["pages", "sitemap"], `sitemap は ${env} の baseUrl と同じ origin にしてください`);
       if (e.versionUrl !== undefined && differsFrom(e.versionUrl, e.baseUrl)) issue(["environments", env, "versionUrl"], "versionUrl は baseUrl と同じ origin にしてください");
-      if (e.basicAuthSecret !== undefined && !isSecretFor(e.basicAuthSecret, s.id, env)) issue(["environments", env, "basicAuthSecret"], `シークレット名は vg-${s.id}-${env}- で始めてください`);
+      if (e.basicAuthSecret !== undefined && !isSecretFor(e.basicAuthSecret, s.slot, env)) issue(["environments", env, "basicAuthSecret"], `シークレット名は vg-${s.slot}-${env}- で始めてください`);
       const origins = new Set(URL.canParse(e.baseUrl) ? [new URL(e.baseUrl).origin] : []);
       e.apiOrigins.forEach((a, i) => {
         if (typeof a === "string") {
@@ -172,7 +181,7 @@ export const siteSchema = z
         }
       });
       s.roles.forEach((r, i) => {
-        if (!isSecretFor(secretName(r.secret, env), s.id, env)) issue(["roles", i, "secret"], `${env} のシークレット名が vg-${s.id}-${env}- で始まりません（環境は {env} と書けます）`);
+        if (!isSecretFor(secretName(r.secret, env), s.slot, env)) issue(["roles", i, "secret"], `${env} のシークレット名が vg-${s.slot}-${env}- で始まりません（環境は {env} と書けます）`);
         for (const key of ["url", "postUrl"] as const) {
           const v = r.login[key];
           if (v !== undefined && differsFrom(v, e.baseUrl)) issue(["roles", i, "login", key], `${env} の baseUrl と同じ origin にしてください`);
@@ -196,7 +205,7 @@ export const siteSchema = z
       }
     }
   })
-  .transform((s) => (s.kind === "wordpress" && s.pages.sitemap === undefined ? { ...s, pages: { ...s.pages, sitemap: DEFAULT_SITEMAP } } : s));
+  .transform((s) => (s.kind === "wordpress" && s.pages.sitemap === undefined ? { ...s, pages: { ...s.pages, sitemap: AUTO_SITEMAP } } : s));
 
 export type SiteInput = z.input<typeof siteSchema>;
 export type SiteConfig = z.output<typeof siteSchema>;
@@ -221,7 +230,31 @@ function canonicalPart(value: unknown): string | undefined {
   return `{${fields.join(",")}}`;
 }
 
-export const configHash = (site: SiteConfig): string => createHash("sha256").update(canonicalJson(site)).digest("hex");
+// slot と state を含めないのは、枠を移しても、止めて再開しても、撮る中身は変わらないため
+export const configHash = ({ slot: _slot, state: _state, ...site }: SiteConfig): string => createHash("sha256").update(canonicalJson(site)).digest("hex");
+
+const isRecord = (v: unknown): v is Readonly<Record<string, unknown>> => v !== null && typeof v === "object" && !Array.isArray(v);
+
+/**
+ * slot の無い設定（サイトごとの撮影ジョブで動いていた形）を枠に割り当てる。slot があればそのまま返す。
+ * wordpress で省いた sitemap を auto に任せないのは、/sitemap.xml が別の一覧を返すサイトで、撮るページが割り当ての前後で変わるため
+ */
+export function assignSlot(source: unknown, slot: string): unknown {
+  if (!isRecord(source) || source["slot"] !== undefined) return source;
+  const { id, environments, roles, pages = {} } = source;
+  const oldPrefix = `vg-${String(id)}-`;
+  const moved = (holder: unknown, key: string): unknown => {
+    const name = isRecord(holder) ? holder[key] : undefined;
+    return isRecord(holder) && typeof name === "string" && name.startsWith(oldPrefix) ? { ...holder, [key]: `vg-${slot}-${name.slice(oldPrefix.length)}` } : holder;
+  };
+  return {
+    ...source,
+    slot,
+    ...(isRecord(environments) ? { environments: Object.fromEntries(Object.entries(environments).map(([env, e]) => [env, moved(e, "basicAuthSecret")])) } : {}),
+    ...(Array.isArray(roles) ? { roles: roles.map((r) => moved(r, "secret")) } : {}),
+    ...(source["kind"] === "wordpress" && isRecord(pages) && pages["sitemap"] === undefined ? { pages: { ...pages, sitemap: WORDPRESS_SITEMAP } } : {}),
+  };
+}
 
 export type InvalidSite = Readonly<{ kind: "invalid_site"; issues: readonly z.core.$ZodIssue[] }>;
 type BrokenYaml = Readonly<{ kind: "broken_yaml"; message: string }>;
@@ -262,9 +295,12 @@ const parseYaml = (text: string): Result.Result<unknown, BrokenYaml> => Result.t
   catch: (e): BrokenYaml => ({ kind: "broken_yaml", message: e instanceof Error ? e.message : String(e) }),
 });
 
+// 手元の PoC と検証は枠を使わないので、slot の無い YAML はどの枠でもよい
+const LOCAL_SLOT = "s01";
+
 /** ファイル名（拡張子を除く）と id が一致しない設定は弾く。--site で指定した id とファイルが食い違わないため。 */
 export async function loadSite(path: string): Result.ResultAsync<SiteConfig, LoadSiteError> {
-  const site = Result.pipe(parseYaml(await readFile(path, "utf8")), Result.andThen(parseSite));
+  const site = Result.pipe(parseYaml(await readFile(path, "utf8")), Result.andThen((source) => parseSite(assignSlot(source, LOCAL_SLOT))));
   if (Result.isFailure(site)) return site;
   if (basename(path, ".yaml") !== site.value.id) return Result.fail({ kind: "site_id_mismatch", file: basename(path), id: site.value.id });
   return site;

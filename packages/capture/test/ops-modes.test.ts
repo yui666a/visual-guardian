@@ -17,7 +17,7 @@ type Posted = Readonly<{ to: string; message: string; images?: number }>;
 type LogLine = Readonly<{ event: string; fields: Readonly<Record<string, unknown>> }>;
 
 const site = (input: Partial<SiteInput> & Pick<SiteInput, "id">): SiteConfig =>
-  Result.unwrap(parseSite({ name: input.id, kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: `https://${input.id}.example.com` } }, ...input }));
+  Result.unwrap(parseSite({ slot: "s01", name: input.id, kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: `https://${input.id}.example.com` } }, ...input }));
 const CORP = site({ id: "corp", name: "会社HP" });
 
 const workflows = (states: Readonly<Record<string, WorkflowExecutionState>>): WorkflowsApi => ({
