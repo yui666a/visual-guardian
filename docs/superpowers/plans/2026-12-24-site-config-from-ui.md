@@ -247,11 +247,12 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
   - `GET /sites`: サイトの一覧（名前・URL・状態・枠）と「空き枠 n / 全部」。空きが 0 のとき、足すボタンを出さず「エンジニアに枠の追加を頼んでください」。
   - `GET /sites/new`・`POST /sites/new`: 欄は 名前・URL・Basic 認証の要否と値・画面の幅（既定 PC とスマホ）・`dataClass`（「ログインした人しか見られない情報（個人情報など）が写るか」、既定「写らない」）・詳細（YAML の文字列）。サイト id は `siteIdFromUrl` を初期値にし、直せる。保存は `state: "onboarding"`、`freeSlot` の枠。続けて最初の撮影（そのサイトだけの daily、`ui-` のキー）を起動し、その run の画面へ移る。
   - `GET /sites/:siteId/settings`・`POST /sites/:siteId/settings`: 名前・画面の幅・詳細の YAML を直す。`slot` は詳細の欄でだけ、空いている枠に替えられる（そのサイトの run が動いているときと、片付け待ちの枠は断る。固定の IP の枠は選べる）。`id` と `dataClass` は変えられない。
-  - `POST /sites/:siteId/state`（`state=active|paused`）: 「見守りを始める」「見守りを止める」
+  - `POST /sites/:siteId/state`（`state=active|paused`）: 「見守りを始める」「見守りを止める」。`onboarding` から `paused` への変更は 409 で断る。
+  - 直す保存は今の `state` を引き継ぐ（枠を移したときだけ `onboarding`）。詳細の YAML に `state` があれば 400。枠を移す保存の画面には、「見守りを始める」をもう一度押すまで毎朝の撮影が止まることを出す。
   - `POST /sites/:siteId/remove`: Task 9 の `removeSite`。確認の画面を挟み、「戻せません」と、同じ id では足し直せないことを書く。
   - どの POST も、`publishGeneration` が `conflict` なら 409 で「先に別の変更が入りました。開き直してください」。デプロイのロックがあれば 409 で「デプロイ中です。終わってからやり直してください」。設定の検査に落ちたら 400 で項目ごとの文（`generationErrorText`）。
   - 監査: 足す・直す・状態・外す・片付けたを、デプロイの記録と同じ形（Firestore の文書に `auditPending: true` で書き、トランザクションの後にログの 1 行を出して外す。`approvals.ts` の出し直しの対象に足す）で、`event: "site_config_changed"`、誰が・いつ・何を（`sources` の前後の差。Basic 認証の値は含めない）を残す。
-- [ ] **Step 1: 失敗するテストを書く** — `sites.test.ts`: 「足すと onboarding で空き枠に載り、最初の撮影を起動する」「空き枠が無ければ足すボタンを出さない」「間に別の変更があれば 409 と文」「デプロイ中は 409」「外すと retired に載り、同じ id では足せない」「詳細の YAML の誤りは 400 と項目の文」「監査の行にパスワードが無い」。`app.test.ts` の e2e: 「画面から足して最初の撮影の run の画面へ移る」。
+- [ ] **Step 1: 失敗するテストを書く** — `sites.test.ts`: 「足すと onboarding で空き枠に載り、最初の撮影を起動する」「onboarding のサイトは paused にできない」「直す保存は state を変えず、詳細の YAML の state を断る」「空き枠が無ければ足すボタンを出さない」「間に別の変更があれば 409 と文」「デプロイ中は 409」「外すと retired に載り、同じ id では足せない」「詳細の YAML の誤りは 400 と項目の文」「監査の行にパスワードが無い」。`app.test.ts` の e2e: 「画面から足して最初の撮影の run の画面へ移る」。
 - [ ] **Step 2〜4** — Run: `packages/shared/scripts/firestore-emulator.sh node --test packages/web/test/sites.test.ts packages/web/test/app.test.ts` / Expected: FAIL → 実装 → PASS
 - [ ] **Step 5: 画面を実物で確かめる** — 手元の compose（`docs/development.md`）で、`example.com` 系の撮る対象のサイトを足し、最初の撮影・一括承認・見守りを始める・止める・外すまでを通し、PC とスマホの幅の画面写しを撮る（リポジトリには入れない）。
 - [ ] **Step 6: コミット** — `feat: サイトを画面から足す・直す・止める・外せるようにする`
@@ -262,7 +263,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 
 **Files:**
 - Create: `packages/web/src/site-secrets.ts`
-- Modify: `packages/shared/src/site-edit.ts`（`manualSecrets` から `prod` を外す。テストは `site-edit.test.ts`）、`packages/web/src/sites.ts`（足す・直すの処理から呼ぶ）、`packages/web/package.json`（`@google-cloud/secret-manager` 8.0.0）、`packages/shared/src/platform.ts`（手元では `VG_LOCAL_DIR/secrets/<name>.json` に書く実装）
+- Modify: `packages/shared/src/site-edit.ts`（`manualSecrets` から `prod` を外す。テストは `site-edit.test.ts`）、`packages/web/src/sites.ts`（足す・直すの処理から呼ぶ。準備のやり直しのルート）、`packages/web/src/site-views.ts`（やり直しのボタン）、`packages/web/src/app.ts`（`deps.launch` を、準備の確認で包む）、`packages/web/package.json`（`@google-cloud/secret-manager` 8.0.0）、`packages/shared/src/platform.ts`（手元では `VG_LOCAL_DIR/secrets/<name>.json` に書く実装）
 - Test: `packages/web/test/site-secrets.test.ts`
 
 **Interfaces:**
@@ -271,10 +272,11 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
   - `setBasicAuth(api: SecretWriterApi, project: string, slot: string, origin: string, creds: { username: string; password: string }): Promise<Result.Result<void, SecretWriteError>>`: annotation `vg-origin` を `origin` にし、`{username, password}` の新しい版を足し、それより前の有効な版を無効にする。
   - `setBasicAuthOrigin(api, project, slot, origin)`: URL を直したときに annotation だけを書き直す。
   - `clearBasicAuth(api, project, slot)`: 全ての版を無効にし、annotation の `vg-origin` と `vg-site` を消す（外すときと、枠を移したときの元の枠）。失敗は画面に出すだけにする（次の割り当ての準備でもう一度行うため）。
-  - `prepareSlot(api, project, slot, siteId, basicAuth?: { origin; creds })`: 割り当てた枠の準備（設計 7 節の 4）。`basicAuth` があれば `setBasicAuth`、無ければ `clearBasicAuth` を行い、**最後に** annotation `vg-site` に `siteId` を書く。`publishGeneration` が成功した後にだけ呼ぶ。`setBasicAuth` は `vg-site` を変えない。
-  - `slotPrepared(api, project, slot, siteId): Promise<boolean>`: `vg-site` が `siteId` と一致するか。`onboarding` のサイトの撮影の起動と「見守りを始める」の前に確かめ、false なら断って準備のやり直しを求める。`active`・`paused` のサイトでは確かめない（移行したサイトは印を持たないため）。
+  - `prepareSlot(api, project, slot, siteId, basicAuth?: { origin; creds })`: 割り当てた枠の準備（設計 7 節の 4）。Basic 認証の無いサイトでも必ず呼ぶ。最初に `vg-site` を消し（前に使った枠へ戻したときに、古い印で確認を通さないため）、`basicAuth` があれば `setBasicAuth`、無ければ `clearBasicAuth` を行い、**最後に** annotation `vg-site` に `siteId` を書く。`publishGeneration` が成功した後にだけ呼ぶ。`setBasicAuth` は `vg-site` を変えない。
+  - `POST /sites/:siteId/prepare`: `onboarding` のサイトだけ。世代を変えずに、今の枠で `prepareSlot` だけをやり直す。Basic 認証を使うサイトでは、ユーザー名とパスワードを受ける。`onboarding` の間のパスワードの入れ直しも、このルートで行う。監査に残す（値は含めない）。
+  - `slotPrepared(api, project, slot, siteId): Promise<boolean>`: `vg-site` が `siteId` と一致するか。`onboarding` のサイトの撮影の起動と「見守りを始める」の前に確かめ、false なら断って、やり直しのボタンを出す。撮影の側は、画面からの起動が全て通る `deps.launch` を包んで 1 か所で確かめる（最初の撮影のほか、今ある更新前後チェックとリリース前チェックの起動も通る）。`active`・`paused` のサイトでは確かめない（移行したサイトは印を持たないため）。
   - サイトの設定には `environments.prod.basicAuthSecret: "vg-<枠>-prod-basic"` を足す（値は設定に書かない）。画面は「設定済み（日時・誰が）」を、最新の版の作成日時と監査の記録から出す。
-- [ ] **Step 1: 失敗するテストを書く** — 「足すと annotation と新しい版を書き、前の版を無効にする」「URL を直すと annotation を新しい origin に書き直す」（Review Focus 4）、「外すと全ての版を無効にし annotation を消す」「枠を移すと、元の枠の版を全て無効にし annotation を消す」「割り当てた枠の前からある版を無効にし、最後に vg-site を書く」「同じ枠を取り合って 409 になった人は、シークレットに触らない」「準備が途中で失敗したサイトは、撮影も見守りも始められず、やり直すと始められる」「本番の Basic 認証だけのサイトを外しても cleanupRequired にならない」「失敗はパスワードを含まない文で返す」「画面の HTML にパスワードが出ない」。
+- [ ] **Step 1: 失敗するテストを書く** — 「足すと annotation と新しい版を書き、前の版を無効にする」「URL を直すと annotation を新しい origin に書き直す」（Review Focus 4）、「外すと全ての版を無効にし annotation を消す」「枠を移すと、元の枠の版を全て無効にし annotation を消す」「割り当てた枠の前からある版を無効にし、最後に vg-site を書く」「同じ枠を取り合って 409 になった人は、シークレットに触らない」「準備が途中で失敗したサイトは、どの起動（最初の撮影・更新前後・リリース前）も見守りも始められず、やり直すと始められる」「Basic 認証の無いサイトでも、前の値を無効にして vg-site を書く」「前に使った枠へ戻して準備に失敗すると、古い vg-site では通らない」「PR 2 の間に足した onboarding のサイトも、やり直しで進める」「本番の Basic 認証だけのサイトを外しても cleanupRequired にならない」「失敗はパスワードを含まない文で返す」「画面の HTML にパスワードが出ない」。
 - [ ] **Step 2〜4** — Run: `node --test packages/web/test/site-secrets.test.ts packages/web/test/sites.test.ts packages/shared/test/site-edit.test.ts` / Expected: FAIL → 実装 → PASS
 - [ ] **Step 5: コミット** — `feat: Basic 認証のパスワードを画面から入れ、枠のシークレットに送り先と一緒に書く`
 
@@ -283,7 +285,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 **Files:**
 - Modify: `packages/web/src/sites.ts`、`site-views.ts`（`GET /sites` に片付け待ちの枠と、要る片付けの一覧）
 - Test: `packages/web/test/sites.test.ts`
-- Docs: `docs/runbook.md`（サイトが離れた枠の `vg-<枠>-` のシークレットのうち、今の設定が使っていないものを消して「片付けた」を押す手順。`vg-<枠>-prod-basic` は Terraform の管理なので消さず、有効な版を無効にして `vg-origin` を消す）
+- Docs: `docs/runbook.md`（サイトが離れた枠の `vg-<枠>-` のシークレットのうち、今の設定が使っていないものを消して「片付けた」を押す手順。`vg-<枠>-prod-basic` は Terraform の管理なので消さず、有効な版を無効にして `vg-origin` と `vg-site` を消す）
 
 **Interfaces:**
 - Consumes: Task 9 の `markCleaned`。
