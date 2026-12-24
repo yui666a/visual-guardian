@@ -465,7 +465,7 @@ test("複製の CI は PR のコードを vg-ci-build で動かし、vg-ci-build
   assert.match(trigger, /service_account\s*=\s*google_service_account\.ci\[0\]\.id/);
   assert.match(trigger, /logging\s*=\s*"GCS_ONLY"/);
   assert.match(trigger, /logs_bucket\s*=\s*"gs:\/\/\$\{google_storage_bucket\.ci_logs\[0\]\.name\}"/);
-  assert.match(trigger, /pnpm vg config build/);
+  assert.match(trigger, /^\s*test -f config\/mattermost-users\.yaml\n\s*pnpm vg config check$/m);
   const grants = [...allTf().matchAll(/google_service_account\.ci(\[0\])?\.(member|email)/g)];
   assert.equal(grants.length, 1, "vg-ci-build への付与はログのバケットの 1 か所だけ");
   const logGrant = block(src, 'resource "google_storage_bucket_iam_member" "ci_logs"');

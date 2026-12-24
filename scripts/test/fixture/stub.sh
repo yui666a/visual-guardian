@@ -60,8 +60,8 @@ case $cmd in
   uuidgen) echo ABCDEF-0001 ;;
   pnpm)
     sites=${STUB_SITES:-}
-    [[ -n $sites ]] || sites='{"sites":[{"id":"a"}],"mattermostUsers":{}}'
-    [[ "$*" == "vg config build --out "* ]] && echo "$sites" >"${!#}"
+    [[ -n $sites ]] || sites='{"sources":[],"sites":[{"id":"a","slot":"s01"}],"mattermostUsers":{},"retired":[]}'
+    [[ "$*" == "vg config "*" --out "* ]] && echo "$sites" >"${!#}"
     exit "${STUB_PNPM_RC:-0}"
     ;;
   docker)
@@ -80,6 +80,13 @@ case $cmd in
     ;;
   terraform)
     [[ "$*" == *" apply "* ]] && exit "${STUB_APPLY_RC:-0}"
+    if [[ "$*" == *" show -json "* ]]; then
+      for s in ops ${STUB_PLANNED_SLOTS-s01 s02}; do
+        n=vg-$s
+        [[ $s == ops ]] || n=vg-cap-$s
+        printf '{"type":"google_cloud_run_v2_job","values":{"name":"%s"}}\n' "$n"
+      done | jq -s '{planned_values: {root_module: {resources: .}}}'
+    fi
     exit 0
     ;;
   node)
@@ -116,11 +123,23 @@ case $cmd in
         echo "${gens[$((n - 1))]:-${gens[${#gens[@]} - 1]}}"
         ;;
       "storage cat "*/sites/active) echo "$STUB_ACTIVE" ;;
-      "storage cat "*) echo '{"sites":[{"id":"a"},{"id":"gone"}],"mattermostUsers":{}}' ;;
-      "storage ls "*) for g in ${STUB_GENERATIONS:-}; do echo "gs://vg-example-123456-config/sites/$g.json"; done ;;
+      "storage cat "*)
+        current=${STUB_CURRENT:-}
+        [[ -n $current ]] || current='{"sources":[],"sites":[{"id":"a","slot":"s01"},{"id":"gone","slot":"s02"}],"mattermostUsers":{},"retired":[]}'
+        echo "$current"
+        ;;
+      # 実物と同じ形（大きさ・作成時刻・URL と、最後の合計の行）。STUB_GENERATIONS は新しい順
+      "storage ls -l "*)
+        i=59
+        for g in ${STUB_GENERATIONS:-}; do
+          printf '      1234  2026-12-06T10:%02d:00Z  gs://vg-example-123456-config/sites/%s.json\n' "$i" "$g"
+          i=$((i - 1))
+        done | sort -k3
+        echo "TOTAL: 3 objects, 3702 bytes (3.62kiB)"
+        ;;
       "storage rm "*) exit "${STUB_RM_RC:-0}" ;;
       "storage cp "*/sites/active) exit "${STUB_CP_ACTIVE_RC:-0}" ;;
-      "run jobs list "*) printf 'vg-ops\nvg-ingest\nvg-cap-a\nvg-cap-gone\n' ;;
+      "run jobs list "*) printf '%s\n' vg-ops vg-ingest ${STUB_CAP_JOBS-vg-cap-s01 vg-cap-s02} ;;
       "run services describe "*)
         echo "{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"image\":\"r/vg-web@$(digest 4)\"}]}}},\"status\":{\"conditions\":[{\"type\":\"Ready\",\"status\":\"${STUB_WEB_READY:-True}\"}],\"latestReadyRevisionName\":\"r2\",\"latestCreatedRevisionName\":\"${STUB_WEB_CREATED:-r2}\",\"traffic\":[{\"latestRevision\":true,\"percent\":${STUB_WEB_PERCENT:-100}}]}}"
         ;;
