@@ -129,7 +129,7 @@ test("slot の無い YAML も読める", async (t) => {
   assert.equal(Result.unwrap(await loadSite(await siteFile(t, JSON.stringify({ ...noSlot, id: "corp2" })))).id, "corp2");
 });
 
-test("シークレットのあるサイトも、枠を移しただけでは configHash は変わらず、別のシークレットに替えれば変わる", () => {
+test("シークレット名の用途が同じなら、枠が違っても configHash は変わらず、用途が違えば変わる", () => {
   const { slot: _, ...noSlot } = withRole({ secret: "vg-biz-{env}-admin" });
   const at = (slot: string, use: string) => {
     const environments = { ...app.environments, stg: { ...app.environments.stg, basicAuthSecret: `vg-biz-stg-${use}` } };
