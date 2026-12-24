@@ -129,6 +129,13 @@ test("対応表が無ければ（このリポジトリの clone など）、ど�
   assert.equal(run("deploy.sh", ["--unlock"], { withoutUsers: true }).status, 0, "ロックの復旧は止めない");
 });
 
+test("設定を作り直せなければ、枠の撮影ジョブの作り方を添えて、何も変えずに止める", () => {
+  const r = deploy([], { STUB_ACTIVE: "old", STUB_PNPM_RC: "1" });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /設定を作り直せませんでした.*--infra-only/);
+  assert.ok(!has(r, "docker build") && !has(r, "terraform ") && !has(r, "gcloud storage cp "));
+});
+
 test("移行の後に枠の撮影ジョブが 1 つも無ければ、作り方を出して止める", () => {
   const r = deploy(["--config-only"], { STUB_ACTIVE: "old", STUB_CAP_JOBS: "" });
   assert.equal(r.status, 1);
@@ -153,7 +160,8 @@ test("移行の前（sources の無い世代）と、世代がまだ無い環境
     assert.ok(has(r, "terraform -chdir=infra apply") && has(r, "gcloud run jobs execute vg-ops"));
     assert.ok(!has(r, "pnpm ") && !has(r, "gcloud storage cp ") && !has(r, "gcloud storage rm "));
     assert.match(r.stderr, /--config-only --migrate/);
-    assert.equal(/消えた設定を戻す/.test(r.stderr), !env.STUB_ACTIVE, "sites/active が無いときだけ、消えた設定の戻し方も出す");
+    assert.match(r.stderr, /消えた設定を戻す/);
+    assert.equal(/sites\/active がありません/.test(r.stderr), !env.STUB_ACTIVE, "sites/active が無いときだけ、無いと出す");
   }
 });
 

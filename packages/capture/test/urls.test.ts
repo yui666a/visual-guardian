@@ -137,9 +137,14 @@ test("auto は、v1 の撮影で、一覧の中に読めない子サイトマッ
 
 test("auto は、/sitemap.xml が空か、途中で切れた一覧なら、別の一覧に切り替えない", async () => {
   const wp = { [BASE + "wp-sitemap.xml"]: new Response(urlset("/wp")) };
-  for (const body of ["", " \n", `<?xml version="1.0"?><urlset><url><loc>${BASE}a</loc></url><url><loc>https://e.te`, "<sm:sitemapindex><sm:sitemap><sm:loc>/c"]) {
+  for (const body of ["", " \n", `<?xml version="1.0"?><urlset><url><loc>${BASE}a</loc></url><url><loc>https://e.te`, "<sm:sitemapindex><sm:sitemap><sm:loc>/c", '<?xml version="1.0"?>\n', '<?xml version="1.0"?>\n<urls']) {
     await failsWith({ sitemap: "auto" }, { ...wp, [BASE + "sitemap.xml"]: new Response(body) }, { kind: "not_sitemap", url: BASE + "sitemap.xml" });
   }
+});
+
+test("auto は、XML 宣言のある HTML のページ（XHTML の 404 など）では、/wp-sitemap.xml を使う", async () => {
+  const { fetcher } = fakeFetch({ [BASE + "sitemap.xml"]: new Response('<?xml version="1.0"?><!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml"></html>'), [BASE + "wp-sitemap.xml"]: new Response(urlset("/wp")) });
+  assert.deepEqual(Result.unwrap(await collectUrls(site({ sitemap: "auto" }), new Set(), fetcher)).all, [BASE + "wp"]);
 });
 
 test("auto は、/sitemap.xml が取れれば /wp-sitemap.xml を見ない", async () => {

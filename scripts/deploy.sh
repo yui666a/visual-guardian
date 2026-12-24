@@ -372,7 +372,7 @@ if ((!built)); then
   if [[ $config_state == none ]]; then
     echo "設定は切り替えていません（sites/active がありません）。新しい環境なら、続けて${next}。移行を終えた環境なら、--migrate は使わず、docs/runbook.md の「消えた設定を戻す」に進んでください。" >&2
   else
-    echo "設定は切り替えていません。続けて${next}。" >&2
+    echo "設定は切り替えていません。続けて${next}。移行の後に前の世代へ戻したのなら、--migrate は使わず、sources のある世代に切り替え直してください（docs/runbook.md の「消えた設定を戻す」）。" >&2
   fi
   exit 0
 fi
