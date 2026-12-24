@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Timestamp, type CollectionReference, type Firestore, type WhereFilterOp } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
-import { parseSite, type SiteConfig, type SiteInput, type SitesBundle } from "@vg/shared/config";
+import { parseSite, type SiteConfig, type SiteInput } from "@vg/shared/config";
 import type { BlobStore } from "@vg/shared/blob";
 import type { JobsApi, WorkflowExecutionState, WorkflowsApi } from "@vg/shared/store";
 import { emulatorTest } from "../../shared/test/emulator.ts";
@@ -43,7 +43,7 @@ const capture: ModeContext["capture"] = {
 
 type World = Readonly<{ ctx: ModeContext; posts: Posted[]; metas: PostMeta[]; siteNotifies: boolean[]; logs: LogLine[] }>;
 
-function world(db: Firestore, over: Partial<ModeContext> & Readonly<{ failPosts?: boolean; escape?: Notifier["escape"]; bundle?: SitesBundle | Error }> = {}): World {
+function world(db: Firestore, over: Partial<ModeContext> & Readonly<{ failPosts?: boolean; escape?: Notifier["escape"]; bundle?: Awaited<ReturnType<ModeContext["loadBundle"]>> | Error }> = {}): World {
   const posts: Posted[] = [];
   const metas: PostMeta[] = [];
   const siteNotifies: boolean[] = [];

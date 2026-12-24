@@ -5,7 +5,7 @@ import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import type { BlobStore } from "./blob.ts";
 import { captureInputBytes, captureInputSchema, FIXED_TIME, runKindSchema, type CaptureInput } from "./capture-input.ts";
-import { ALL_SITES, ANON_ROLE, canonicalJson, configHash, envSchema, siteSchema, viewportSchema, type Env, type SiteConfig, type SitesBundle, type Viewport } from "./config.ts";
+import { ALL_SITES, ANON_ROLE, canonicalJson, configHash, envSchema, siteSchema, viewportSchema, type Env, type SiteConfig, type Viewport } from "./config.ts";
 import { MANIFEST_MAX_BYTES, parseManifest, RELEASE_SHA, type ManifestExpect } from "./manifest.ts";
 import { beforeCondition, pairCondition } from "./release.ts";
 import {
@@ -683,7 +683,7 @@ type Decided = Readonly<{ outcome: PrepareOutcome["outcome"]; rejectReason?: Rej
 export async function prepareRun(
   deps: Deps,
   req: PrepareRequest,
-  bundle: Pick<SitesBundle, "sites">,
+  bundle: Readonly<{ sites: readonly SiteConfig[] }>,
   imageDigest: string,
 ): Promise<PrepareResult> {
   // Workflows の入力検証が必須にしている値なので、ここに来るのは呼び出しの誤り（拒否にすると、誤った起動が拒否の投稿に見える）

@@ -261,6 +261,7 @@ export function assignSlot(source: unknown, slot: string): unknown {
   return {
     ...source,
     slot,
+    state: source["state"] ?? "active",
     ...(isRecord(environments) ? { environments: Object.fromEntries(Object.entries(environments).map(([env, e]) => [env, env === "prod" ? fixedProdBasic(moved(e, "basicAuthSecret")) : moved(e, "basicAuthSecret")])) } : {}),
     ...(Array.isArray(roles) ? { roles: roles.map((r) => moved(r, "secret")) } : {}),
     ...(source["kind"] === "wordpress" && isRecord(pages) && pages["sitemap"] === undefined ? { pages: { ...pages, sitemap: WORDPRESS_SITEMAP } } : {}),
@@ -311,10 +312,17 @@ const LOCAL_SLOT = "s01";
 
 /** ファイル名（拡張子を除く）と id が一致しない設定は弾く。--site で指定した id とファイルが食い違わないため。 */
 export async function loadSite(path: string): Result.ResultAsync<SiteConfig, LoadSiteError> {
-  const site = Result.pipe(parseYaml(await readFile(path, "utf8")), Result.andThen((source) => parseSite(assignSlot(source, LOCAL_SLOT))));
+  return Result.pipe(await loadSource(path), Result.map(({ site }) => site));
+}
+
+/** source は、利用者が書いたまま（枠の割り当ても既定値も無い）の形 */
+async function loadSource(path: string): Result.ResultAsync<Readonly<{ source: unknown; site: SiteConfig }>, LoadSiteError> {
+  const source = parseYaml(await readFile(path, "utf8"));
+  if (Result.isFailure(source)) return source;
+  const site = parseSite(assignSlot(source.value, LOCAL_SLOT));
   if (Result.isFailure(site)) return site;
   if (basename(path, ".yaml") !== site.value.id) return Result.fail({ kind: "site_id_mismatch", file: basename(path), id: site.value.id });
-  return site;
+  return Result.succeed({ source: source.value, site: site.value });
 }
 
 /** サイト設定の置き場所。example.yaml 以外は .gitignore で git の管理から外している。 */
@@ -341,7 +349,7 @@ const mattermostUsersSchema = z.strictObject({
 });
 export type MattermostUsers = Readonly<Record<string, string>>;
 
-export type SiteFileCheck = Readonly<{ kind: "ok"; file: string; site: SiteConfig } | { kind: "ng"; file: string; text: string }>;
+export type SiteFileCheck = Readonly<{ kind: "ok"; file: string; source: unknown; site: SiteConfig } | { kind: "ng"; file: string; text: string }>;
 export type UsersCheck = Readonly<{ kind: "ok"; users: MattermostUsers } | { kind: "missing" } | { kind: "ng"; text: string }>;
 export type SitesCheck = Readonly<{ kind: "unreadable"; text: string } | { kind: "listed"; files: readonly SiteFileCheck[] }>;
 export type ConfigCheck = Readonly<{ sites: SitesCheck; users: UsersCheck }>;
@@ -355,7 +363,7 @@ export async function checkConfig(sitesDir: string, usersPath: string): Promise<
 async function checkSites(dir: string): Promise<SitesCheck> {
   const names = await readdir(dir).catch((e: unknown) => errorText(e));
   if (typeof names === "string") return { kind: "unreadable", text: names };
-  // .yaml 以外の拡張子の YAML を数えずに済ませないのは、build でそのサイトが黙って本番の世代から消えるため
+  // .yaml 以外の拡張子の YAML を数えずに済ませないのは、移行のコマンドでそのサイトが黙って世代から消えるため
   const misnamed = names
     .filter((f) => /\.ya?ml$/i.test(f) && !f.endsWith(".yaml"))
     .map((f) => ({ kind: "ng", file: join(dir, f), text: "拡張子は .yaml にしてください" }) as const);
@@ -365,20 +373,20 @@ async function checkSites(dir: string): Promise<SitesCheck> {
 
 async function checkSiteFile(file: string): Promise<SiteFileCheck> {
   try {
-    const site = await loadSite(file);
-    return Result.isSuccess(site) ? { kind: "ok", file, site: site.value } : { kind: "ng", file, text: siteErrorText(site.error) };
+    const loaded = await loadSource(file);
+    return Result.isSuccess(loaded) ? { kind: "ok", file, ...loaded.value } : { kind: "ng", file, text: siteErrorText(loaded.error) };
   } catch (e) {
     // 例外のまま投げないのは、読めないファイルが 1 つあるだけで、残りの設定を検証できなくなるため
     return { kind: "ng", file, text: errorText(e) };
   }
 }
 
-async function checkUsers(path: string): Promise<UsersCheck> {
+export async function checkUsers(path: string): Promise<UsersCheck> {
   let text: string;
   try {
     text = await readFile(path, "utf8");
   } catch (e) {
-    // リンク切れを「無い」としないのは、build の「users: {} のファイルを置く」の案内で、リンクを置き換えさせないため
+    // リンク切れを「無い」としないのは、「users: {} のファイルを置く」の案内で、リンクを置き換えさせないため
     const exists = await lstat(path).then(() => true, () => false);
     return isMissingFile(e) && !exists ? { kind: "missing" } : { kind: "ng", text: errorText(e) };
   }
@@ -392,33 +400,3 @@ async function checkUsers(path: string): Promise<UsersCheck> {
 // 対応表が無いことは問わない。CI の端末には対応表が無いため
 export const checkPassed = (c: ConfigCheck): boolean =>
   c.sites.kind === "listed" && c.sites.files.length > 0 && c.sites.files.every((s) => s.kind === "ok") && c.users.kind !== "ng";
-
-export type SitesBundle = Readonly<{ sites: readonly SiteConfig[]; mattermostUsers: MattermostUsers }>;
-
-export type BundleError = Readonly<{ kind: "check_failed" } | { kind: "users_missing" } | { kind: "no_sites" }>;
-
-export function bundleErrorText(e: BundleError): string {
-  switch (e.kind) {
-    case "check_failed":
-      return "検証が通らない設定があります";
-    case "users_missing":
-      return "対応表のファイルがありません。空でよければ users: {} のファイルを置いてください";
-    case "no_sites":
-      return `${EXAMPLE_SITE_FILE} のほかにサイト設定がありません`;
-    default:
-      return assertNever(e);
-  }
-}
-
-// 対応表が無い・サイトが 0 件の世代を作らないのは、それを持たない端末からのデプロイで、本番の対応表や全サイトの撮影が黙って消えるため
-export function buildBundle(c: ConfigCheck): Result.Result<SitesBundle, BundleError> {
-  if (!checkPassed(c)) return Result.fail({ kind: "check_failed" });
-  if (c.users.kind !== "ok") return Result.fail({ kind: "users_missing" });
-  const sites = (c.sites.kind === "listed" ? c.sites.files : []).flatMap((s) => (s.kind === "ok" && basename(s.file) !== EXAMPLE_SITE_FILE ? [s.site] : []));
-  if (sites.length === 0) return Result.fail({ kind: "no_sites" });
-  const byKey = <T>(entries: [string, T][]) => entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  return Result.succeed({
-    sites: [...sites].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
-    mattermostUsers: Object.fromEntries(byKey(Object.entries(c.users.users))),
-  });
-}

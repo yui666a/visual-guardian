@@ -8,8 +8,9 @@ import type { Browser } from "playwright";
 import { z } from "zod";
 import { readRequired, type BlobStore, type BlobStores } from "@vg/shared/blob";
 import { GCS_PUT_LIMIT_MS } from "@vg/shared/blob-gcs";
-import { envSchema, slotSchema, type SitesBundle } from "@vg/shared/config";
+import { envSchema, slotSchema } from "@vg/shared/config";
 import { readActiveGeneration } from "@vg/shared/config-store";
+import type { Generation } from "@vg/shared/site-generation";
 import { resendAuditLogs } from "@vg/shared/approvals";
 import { bypassMessage, resendBypassPosts } from "@vg/shared/deployments";
 import { decodePng } from "@vg/shared/diff";
@@ -147,7 +148,7 @@ export type ModeContext = Omit<Deps, "warn"> &
   Readonly<{
     log: Log;
     /** 今の設定の世代 */
-    loadBundle: () => Promise<SitesBundle>;
+    loadBundle: () => Promise<Pick<Generation, "sites" | "mattermostUsers">>;
     notifier: Notifier;
     /** 通知に添付する画像（results の images.notify）を読む artifacts バケット */
     artifacts: Pick<BlobStore, "read">;

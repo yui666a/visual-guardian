@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { Timestamp, type Firestore } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { parseCaptureInput } from "../src/capture-input.ts";
-import { canonicalJson, configHash, parseSite, type SiteConfig, type SiteInput, type SitesBundle } from "../src/config.ts";
+import { canonicalJson, configHash, parseSite, type SiteConfig, type SiteInput } from "../src/config.ts";
 import {
   acquireShardLock, chunkUrls, idempotencyKeyOf, prepareRun, readBaselineUrls, resolveTargets, runDocSchema,
   type Deps, type PrepareRequest, type WorkflowExecutionState,
@@ -30,7 +30,7 @@ const withoutVersionUrl = (s: SiteConfig): SiteConfig => {
 const S1 = wp("s1");
 const S2 = wp("s2");
 const STG_ONLY = wp("s3", { stg: { baseUrl: "https://stg.s3.example.co.jp" } });
-const bundle = { sites: [S1, S2, STG_ONLY, app("biz"), withoutVersionUrl(app("biz2"))] } as const satisfies Pick<SitesBundle, "sites">;
+const bundle = { sites: [S1, S2, STG_ONLY, app("biz"), withoutVersionUrl(app("biz2"))] };
 
 const daily = (over: Partial<PrepareRequest> = {}): PrepareRequest => ({
   kind: "daily", runId: "daily-20260101-1", env: "prod", execId: "exec-1", triggeredBy: "system:scheduler", ...over,
