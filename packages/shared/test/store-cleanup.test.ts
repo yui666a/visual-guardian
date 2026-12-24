@@ -163,9 +163,13 @@ emulatorTest("枠を記録していない run（枠に移す前のもの）は�
   assert.equal(await lockExists(db, "s1_prod"), false);
 });
 
-emulatorTest("枠の記録に無いサイトがある run の後始末は、別のジョブを取り消さずに例外で終わる", async (db) => {
-  await seedRun(db, R, { slots: { s2: "s02" } });
-  await assert.rejects(cleanupRun(testDeps(db), { runId: R, execId: "exec-run", steps: "all" }), /s1 の枠/);
+emulatorTest("一部のサイトの枠だけが欠けた run の後始末は、枠のあるサイトの撮影ジョブを取り消し、全てのロックを外す", async (db) => {
+  await seedRun(db, R, { siteIds: ["s1", "s2"], shards: ["s1_prod", "s2_prod"], slots: { s2: "s02" } });
+  for (const shard of ["s1_prod", "s2_prod"]) await seedLock(db, shard, R);
+  const jobs = fakeJobs({ "vg-cap-s02": [running("vg-cap-s02-a", ["capture", R])] });
+  assert.equal((await cleanupRun(testDeps(db, { jobs: jobs.api }), { runId: R, execId: "exec-run", steps: "all" })).kind, "done");
+  assert.deepEqual(jobs.cancelled, ["vg-cap-s02/vg-cap-s02-a"]);
+  for (const shard of ["s1_prod", "s2_prod"]) assert.equal(await lockExists(db, shard), false, shard);
 });
 
 emulatorTest("シャードが 1 つの release-* で、記録した実行名のフォルダの manifest が取り込みと同じ検証を通る版の確認による拒否なら、run を rejected にする", async (db) => {

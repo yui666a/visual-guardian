@@ -294,11 +294,14 @@ async function cancelAndWait(deps: Pick<Deps, "jobs" | "warn" | "sleep">, target
 }
 
 /**
- * run の撮影ジョブ。枠に移す前の run（slots が無い）のサイトごとのジョブを返さないのは、枠への切り替えのデプロイで付与ごと消えていて、
- * 参照が 403 で失敗すると、後始末が止まってロックが残るため
+ * run の撮影ジョブ。枠の無いサイトを例外にしないのは、後始末が止まるとロックが残るため（Workflows は、枠が無ければ撮影ジョブを起動しない）。
+ * 枠に移す前の run のサイトごとのジョブも、枠への切り替えのデプロイで付与ごと消えていて、参照が 403 で失敗するので返さない
  */
 const captureJobsOf = (run: RunDoc, sites: readonly string[]): readonly Readonly<{ siteId: string; job: string }>[] =>
-  run.slots === undefined ? [] : sites.map((siteId) => ({ siteId, job: captureJobName(slotOf(run, siteId)) }));
+  sites.flatMap((siteId) => {
+    const slot = run.slots?.[siteId];
+    return slot === undefined ? [] : [{ siteId, job: captureJobName(slot) }];
+  });
 
 const hasRunArg = (e: JobExecution, runId: string): boolean | undefined => executionArgs(e)?.includes(runId);
 
@@ -396,7 +399,7 @@ export function manifestExpect(runId: string, run: RunDoc, siteId: string): Mani
 async function prerejectReason(deps: Deps, runId: string, run: RunDoc): Promise<"version_mismatch" | "bad_version" | undefined> {
   const [siteId] = run.siteIds;
   const execution = siteId === undefined ? undefined : run.jobExecutions?.[siteId];
-  if (!run.kind.startsWith("release-") || run.shards.length !== 1 || siteId === undefined || execution === undefined || run.slots === undefined) return undefined;
+  if (!run.kind.startsWith("release-") || run.shards.length !== 1 || siteId === undefined || execution === undefined || run.slots?.[siteId] === undefined) return undefined;
   const path = captureManifestPath(captureOutDir(slotOf(run, siteId), siteId, runId, shortExecutionName(execution), run.env));
   // 読めないときを例外にしないのは、GCS の一時的な失敗で後始末全体が止まり、run とロックが残り続けないため（拒否ではなく失敗にする）
   const read = await deps.capture.read(path, MANIFEST_MAX_BYTES).catch((e: unknown) => {
