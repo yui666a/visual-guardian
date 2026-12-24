@@ -170,7 +170,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
   - `static_egress_sites` を `static_egress_slots`（`slotSchema` の形の文字列の一覧）に替える。vg-web に `VG_STATIC_EGRESS_SLOTS` を渡す（自動の割り当てから外すため）
 
 - [ ] **Step 1: 失敗するテストを書く** — `infra.test.ts`: 「撮影ジョブとサービスアカウントは local.slots で作る」（`local.site_ids` が `*.tf` に無い）、「枠の Basic 認証のシークレットは annotation の差を無視し、版を作らない」、「vg-web のシークレットの権限に versions.access が無い」、「vg-web の config の付与は sites/ に限る」、「config/sites を読まない」（`fileset(` と `yamldecode(` が `*.tf` に無い）。
-- [ ] **Step 2〜4** — Run: `node --test scripts/test/infra.test.ts && terraform -chdir=infra fmt -check && terraform -chdir=infra init -backend=false && terraform -chdir=infra validate` / Expected: FAIL → 実装 → PASS
+- [ ] **Step 2〜4** — Run: `node --test scripts/test/infra.test.ts scripts/test/deploy-firestore.test.ts && terraform -chdir=infra fmt -check && terraform -chdir=infra init -backend=false && terraform -chdir=infra validate` / Expected: FAIL → 実装 → PASS
 - [ ] **Step 5: コミット** — `feat: 撮影ジョブ・サービスアカウント・シークレットを、前もって作る枠の単位で用意する`
 
 ### Task 7: 設定の世代を読む・切り替える口を shared に 1 つ置く
@@ -199,7 +199,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 - Modify: `scripts/deploy.sh`（設定の世代の作り方、撮影ジョブとサイトの差の確認、古い世代の削除）、`packages/capture/src/poc/cli.ts`（`config build` を `config rebuild`・`config migrate` に替える）、`packages/shared/src/config.ts`（`SitesBundle`・`buildBundle`・`bundleErrorText` を消す。`SitesBundle` を使う `store.ts`・`capture/src/main.ts` とテストは `Generation` に替える）
 - Modify: `compose.yaml`（`config build` を `config migrate --slots s01,…` に替える）、`README.md`（`config build` の説明）、`infra/ci.tf`（`config build` を `config check` と対応表の有無の確認に替える）
 - Modify: `docs/runbook.md`（4 章のデプロイ。6 章「サイトを追加する・削除する」は、画面が入るまでサイトを変えないと書き、画面の手順は PR 2 で書く。YAML を直して `--config-only` で反映するほかの手順（ignore・閾値・`keepAllImages`・`too_many_urls` など）も、`config/sites` で検索して全て同じに直し、シークレット名の `vg-<サイト id>-` は枠に替える。「枠に移す」の節を足す）、`docs/spec.md`（設定の正本と枠）、`docs/development.md`
-- Test: `scripts/test/deploy-sh.test.ts`、`packages/capture/test/poc/cli.test.ts`、`scripts/test/local-compose.test.ts`、`packages/shared/test/config.test.ts`、`scripts/test/infra.test.ts`（後の 3 つは `config build`・`buildBundle` を使っている）
+- Test: `scripts/test/deploy-sh.test.ts`、`packages/capture/test/poc/cli.test.ts`、`packages/capture/test/poc/cli-config.test.ts`、`scripts/test/local-compose.test.ts`、`packages/shared/test/config.test.ts`、`scripts/test/infra.test.ts`（後の 4 つは `config build`・`buildBundle` を使っている）
 
 **Interfaces:**
 - Consumes: Task 2・7。
@@ -210,7 +210,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 - runbook の「枠に移す」の手順（1 回だけ）: (1) `config migrate` の出力のとおりに、`vg-<枠>-prod-basic` を除くシークレットを `vg-<枠>-` で作り直す（`vg-origin` の annotation も写す。`vg-<枠>-prod-basic` は (2) の Terraform が作るので、先に作ると apply が失敗する）。`static_egress_sites` を `static_egress_slots` に書き替える。(2) この PR をマージして通常のデプロイ。plan では、サイトごとの撮影ジョブ・サービスアカウントの削除と、枠の作成が出る。設定は切り替わらない。続けて、本番の Basic 認証の値と `vg-origin` を `vg-<枠>-prod-basic` に入れる（入れるまで、そのサイトの撮影は失敗する）。(3) `config migrate` の世代を置いて切り替える（`deploy.sh --config-only --migrate`）。(4) そのサイトを 1 つずつ撮り、通ることを確かめる。(5) 毎日の見守りが数日通ってから、`vg-<サイト id>-` のシークレットと、複製の `config/sites` のサイトの YAML を消す（ここから先は戻せない）。あわせて次を書く: 始める前に YAML と今の世代のサイトの一覧が同じことを確かめること、(1) を流す checkout（この PR を取り込むブランチ）と `--slots` の値、取り込む PR の `vg-ci` はトリガーが古い `config build` を呼ぶので失敗し、(2) の apply で直ること、apply が途中で失敗したら毎日の見守りの前に流し直すこと、戻し方（`sites/active` を戻すコマンド、main の revert、`static_egress_sites` の書き戻し、`vg-<枠>-prod-basic` は値ごと消えること）、移行の前に撮った更新前後チェックの「前」は撮り直すこと。
 
 - [ ] **Step 1: 失敗するテストを書く** — `cli.test.ts`: 「migrate は example.yaml を除き、id の順に枠を割り当て、シークレット名を枠に書き替え、対応を出す」「migrate はサイトが 0 件か宛先の表が無ければ止まる」「rebuild は sources の無い世代で止まる」。`deploy-sh.test.ts`: 「deploy.sh は `--migrate` のほかでは config/sites を読まない」「割り当て中の枠を消す plan で止まる」「sources の無い世代では、apply まで行い、世代を作らず切り替えない」「`--config-only --migrate` は移行の世代を置いて切り替える」「移行の後と、枠のデプロイの前の `--migrate` を止める」「移行の前の `--infra-only` を止める」。
-- [ ] **Step 2〜4** — Run: `node --test packages/capture/test/poc/cli.test.ts scripts/test/deploy-sh.test.ts` / Expected: FAIL → 実装 → PASS
+- [ ] **Step 2〜4** — Run: `node --test packages/capture/test/poc/cli.test.ts packages/capture/test/poc/cli-config.test.ts scripts/test/deploy-sh.test.ts scripts/test/local-compose.test.ts scripts/test/infra.test.ts packages/shared/test/config.test.ts` / Expected: FAIL → 実装 → PASS
 - [ ] **Step 5: コミット** — `feat: サイトの設定を YAML から作るのをやめ、枠への移行のコマンドを足す`
 
 **PR 1 はここまで。** PR の本文の「GCP で確かめること」に、runbook の「枠に移す」の (2)〜(4) を書く。
@@ -226,11 +226,11 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 - Produces:
   - `siteIdFromUrl(url: string): string`（ホスト名から `www.` と TLD 以外の記号を除いた英小文字と数字。20 文字まで。例 `https://www.example-shop.co.jp/` → `exampleshop`）
   - `freeSlot(input: { slots: readonly string[]; staticEgressSlots: readonly string[]; generation: Generation; lockedSiteIds: ReadonlySet<string>; now: Date }): string | undefined`。使われている枠、固定の IP の枠、`retired` のうち `removedAt` から 7 日たっていないもの・`cleanupRequired && cleanedAt === undefined` のもの・`lockedSiteIds` にあるサイトの枠を除き、番号の小さい順の 1 つ目。
-  - `addSiteSource(generation: Generation, source: SiteInput): readonly unknown[]`、`replaceSiteSource(generation, siteId, source, now: Date): { sources; retired }`（`slot` が変わったら、元の枠を `reason: "moved"` で `retired` に足す）、`removeSite(generation, siteId, now: Date, by: string): { sources; retired }`（`cleanupRequired` は下の規則）、`setSiteState(generation, siteId, state)`、`markCleaned(generation, slot, now, by)`
+  - `addSiteSource(generation: Generation, source: SiteInput): readonly unknown[]`、`replaceSiteSource(generation, siteId, source, now: Date): { sources; retired }`（`slot` が変わったら、元の枠を `reason: "moved"` で `retired` に足し、サイトの `state` を `onboarding` にする）、`removeSite(generation, siteId, now: Date, by: string): { sources; retired }`（`cleanupRequired` は下の規則）、`setSiteState(generation, siteId, state)`、`markCleaned(generation, slot, now, by)`
   - `manualSecrets(source): readonly string[]`: デプロイ担当が片付けるシークレットの名前。ロールの `secret`（環境ごと）と、`prod` 以外の `basicAuthSecret`。Task 11 が入るまでは画面から値を無効にできないので、`prod` の `basicAuthSecret` も含める（Task 11 で外す）。
   - `cleanupRequired` は、**変更の前の設定**の `manualSecrets` が 1 つ以上なら true。外すとき・枠を移すときで同じ。枠を変えない保存で `manualSecrets` のどれかが無くなるときも、今の枠を `reason: "moved"`・`cleanupRequired: true` で `retired` に足す（使っている間は割り当ての対象にならず、離れた後に効く）。
   - `markCleaned` は、サイトが離れた枠にだけ使え、その枠の記録の全てに印を付ける。
-- [ ] **Step 1: 失敗するテストを書く** — 「枠を移すと、元の枠が moved で retired に載る」「ロールを消しながら枠を移しても cleanupRequired」「先にロールを消して保存し、後で外しても、片付けるまで枠は空きにならない」「固定の IP の枠を割り当てない」「外して 7 日たたない枠を割り当てない」「片付けが要って済んでいない枠を割り当てない」「ロックのあるサイトの枠を割り当てない」「空きが無ければ undefined」「ロールのあったサイトを外すと cleanupRequired」「siteIdFromUrl は www. と記号を除き 20 文字に切る」。
+- [ ] **Step 1: 失敗するテストを書く** — 「枠を移すと、元の枠が moved で retired に載り、サイトは onboarding になる」「使用中の枠には markCleaned を使えない」「markCleaned はその枠の記録の全てに印を付ける」「ロールを消しながら枠を移しても cleanupRequired」「先にロールを消して保存し、後で外しても、片付けるまで枠は空きにならない」「固定の IP の枠を割り当てない」「外して 7 日たたない枠を割り当てない」「片付けが要って済んでいない枠を割り当てない」「ロックのあるサイトの枠を割り当てない」「空きが無ければ undefined」「ロールのあったサイトを外すと cleanupRequired」「siteIdFromUrl は www. と記号を除き 20 文字に切る」。
 - [ ] **Step 2〜4** — Run: `node --test packages/shared/test/site-edit.test.ts` / Expected: FAIL → 実装 → PASS
 - [ ] **Step 5: コミット** — `feat: 空き枠の選び方と、サイトの足す・直す・外すの計算を足す`
 
@@ -270,10 +270,12 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
   - `type SecretWriterApi`（`getSecret`・`updateSecret`（annotations だけ）・`addSecretVersion`・`listSecretVersions`・`disableSecretVersion` の 5 つ。テストで差し替える）
   - `setBasicAuth(api: SecretWriterApi, project: string, slot: string, origin: string, creds: { username: string; password: string }): Promise<Result.Result<void, SecretWriteError>>`: annotation `vg-origin` を `origin` にし、`{username, password}` の新しい版を足し、それより前の有効な版を無効にする。
   - `setBasicAuthOrigin(api, project, slot, origin)`: URL を直したときに annotation だけを書き直す。
-  - `clearBasicAuth(api, project, slot)`: 全ての版を無効にし、annotation を消す（外すとき、枠を移したときの元の枠、**枠にサイトを割り当てる直前**のその枠）。割り当ての直前に失敗したら、世代を切り替えずに断る。離れたときの失敗は、画面に出すだけにする（割り当ての直前にもう一度行うため）。
+  - `clearBasicAuth(api, project, slot)`: 全ての版を無効にし、annotation の `vg-origin` と `vg-site` を消す（外すときと、枠を移したときの元の枠）。失敗は画面に出すだけにする（次の割り当ての準備でもう一度行うため）。
+  - `prepareSlot(api, project, slot, siteId, basicAuth?: { origin; creds })`: 割り当てた枠の準備（設計 7 節の 4）。`basicAuth` があれば `setBasicAuth`、無ければ `clearBasicAuth` を行い、**最後に** annotation `vg-site` に `siteId` を書く。`publishGeneration` が成功した後にだけ呼ぶ。`setBasicAuth` は `vg-site` を変えない。
+  - `slotPrepared(api, project, slot, siteId): Promise<boolean>`: `vg-site` が `siteId` と一致するか。`onboarding` のサイトの撮影の起動と「見守りを始める」の前に確かめ、false なら断って準備のやり直しを求める。`active`・`paused` のサイトでは確かめない（移行したサイトは印を持たないため）。
   - サイトの設定には `environments.prod.basicAuthSecret: "vg-<枠>-prod-basic"` を足す（値は設定に書かない）。画面は「設定済み（日時・誰が）」を、最新の版の作成日時と監査の記録から出す。
-- [ ] **Step 1: 失敗するテストを書く** — 「足すと annotation と新しい版を書き、前の版を無効にする」「URL を直すと annotation を新しい origin に書き直す」（Review Focus 4）、「外すと全ての版を無効にし annotation を消す」「枠を移すと、元の枠の版を全て無効にし annotation を消す」「割り当ての直前に枠の版を無効にし、失敗したら割り当てない」「本番の Basic 認証だけのサイトを外しても cleanupRequired にならない」「失敗はパスワードを含まない文で返す」「画面の HTML にパスワードが出ない」。
-- [ ] **Step 2〜4** — Run: `node --test packages/web/test/site-secrets.test.ts packages/web/test/sites.test.ts` / Expected: FAIL → 実装 → PASS
+- [ ] **Step 1: 失敗するテストを書く** — 「足すと annotation と新しい版を書き、前の版を無効にする」「URL を直すと annotation を新しい origin に書き直す」（Review Focus 4）、「外すと全ての版を無効にし annotation を消す」「枠を移すと、元の枠の版を全て無効にし annotation を消す」「割り当てた枠の前からある版を無効にし、最後に vg-site を書く」「同じ枠を取り合って 409 になった人は、シークレットに触らない」「準備が途中で失敗したサイトは、撮影も見守りも始められず、やり直すと始められる」「本番の Basic 認証だけのサイトを外しても cleanupRequired にならない」「失敗はパスワードを含まない文で返す」「画面の HTML にパスワードが出ない」。
+- [ ] **Step 2〜4** — Run: `node --test packages/web/test/site-secrets.test.ts packages/web/test/sites.test.ts packages/shared/test/site-edit.test.ts` / Expected: FAIL → 実装 → PASS
 - [ ] **Step 5: コミット** — `feat: Basic 認証のパスワードを画面から入れ、枠のシークレットに送り先と一緒に書く`
 
 ### Task 12: 片付け待ちの枠を空きに戻す
@@ -286,7 +288,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 **Interfaces:**
 - Consumes: Task 9 の `markCleaned`。
 - Produces: `POST /slots/:slot/cleaned`。`cleanupRequired` で、サイトが離れた枠だけ（一覧に出すのも同じ）。監査に残す。
-- [ ] **Step 1: 失敗するテストを書く** — 「片付けたを押すまで、ロールのあったサイトの枠は空きにならない」「7 日たつまでは、片付けた後も空きにならない」。
+- [ ] **Step 1: 失敗するテストを書く** — 「使用中の枠は片付けの一覧に出ず、片付けたを断る」「片付けたを押すまで、ロールのあったサイトの枠は空きにならない」「7 日たつまでは、片付けた後も空きにならない」。
 - [ ] **Step 2〜4** — Run: `node --test packages/web/test/sites.test.ts` / Expected: FAIL → 実装 → PASS
 - [ ] **Step 5: コミット** — `feat: 外したサイトの片付けを記録し、枠を空きに戻す`
 
