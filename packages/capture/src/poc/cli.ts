@@ -5,7 +5,7 @@ import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import { canonicalJson, checkConfig, checkPassed, checkUsers, credentialUse, credentialUseHash, envSchema, EXAMPLE_SITE_FILE, isProdBasicSecret, loadSiteById, MATTERMOST_USERS_PATH, parseSite, secretName, siteErrorText, SITES_DIR, slotSchema, type ConfigCheck, type Env, type SiteConfig, type UsersCheck } from "@vg/shared/config";
 import { CONFIG_MAX_BYTES } from "@vg/shared/models";
-import { restoreErrorText, restoreSources, secretNames } from "@vg/shared/site-edit";
+import { needsCleanup, recordStraySecrets, restoreErrorText, restoreSources, secretNames, type EditResult } from "@vg/shared/site-edit";
 import { assignSlots, buildGeneration, generationErrorText, generationSchema, parseGeneration } from "@vg/shared/site-generation";
 import { buildMessage, exitCode, notify, notifyEnvErrorText, parseNotifyEnv } from "./notify.ts";
 import { RunId, runIdErrorText } from "./run-id.ts";
@@ -18,9 +18,10 @@ const USAGE = `使い方:
   pnpm vg adopt --site <id> [--run <runId>] その実行の新しいページと変化ありを基準画像にする（--run を省くと最新の run）
   pnpm vg config check [--sites <dir>] [--users <path>]
                                             サイト設定と Mattermost の対応表を検証する
-  pnpm vg config rebuild --active <path> --slots <s01,s02,…> --out <path> [--users <path>] [--sources-from <path>]
+  pnpm vg config rebuild --active <path> --slots <s01,s02,…> --out <path> [--users <path>] [--sources-from <path>] [--stray-slots <s01,s02,…> --by <メール>]
                                             今の世代のサイトと手元の対応表から、設定の新しい世代を書く（scripts/deploy.sh が使う）。
-                                            --sources-from を付けると、サイトの設定をその世代に戻す（見守りの状態と外した記録は今のまま）
+                                            --sources-from を付けると、サイトの設定をその世代に戻す（見守りの状態と外した記録は今のまま）。
+                                            --stray-slots は、シークレットの残っている枠。サイトの離れたほかの枠を、片付け済みにする
   pnpm vg config migrate --slots <s01,s02,…> --out <path> [--sites <dir>] [--users <path>]
                                             サイト設定（YAML）に枠を割り当てて、最初の世代を書く（枠への移行と、新しい環境で使う）
   pnpm vg config pin --active <path> --site <id> --env <stg|prod>
@@ -30,10 +31,10 @@ const USAGE = `使い方:
 
 // rediff の引数は rediff.ts が自分の表で読む。ここの表に混ぜると、run・adopt に渡した閾値のオプションを黙って受け付けるため
 const rediffArgs = process.argv[2] === "rediff" ? process.argv.slice(3) : undefined;
-const { positionals, values } = parseArgs({ args: rediffArgs === undefined ? process.argv.slice(2) : [], allowPositionals: true, options: { site: { type: "string" }, run: { type: "string" }, sites: { type: "string" }, users: { type: "string" }, out: { type: "string" }, active: { type: "string" }, slots: { type: "string" }, "sources-from": { type: "string" }, env: { type: "string" } } });
+const { positionals, values } = parseArgs({ args: rediffArgs === undefined ? process.argv.slice(2) : [], allowPositionals: true, options: { site: { type: "string" }, run: { type: "string" }, sites: { type: "string" }, users: { type: "string" }, out: { type: "string" }, active: { type: "string" }, slots: { type: "string" }, "sources-from": { type: "string" }, "stray-slots": { type: "string" }, by: { type: "string" }, env: { type: "string" } } });
 const [command, subcommand] = positionals;
 // run と adopt で config のオプションを黙って無視しないのは、--sites で別の置き場所を読んだつもりでも config/sites を撮るため
-const configOptionGiven = [values.sites, values.users, values.out, values.active, values.slots, values["sources-from"], values.env].some((v) => v !== undefined);
+const configOptionGiven = [values.sites, values.users, values.out, values.active, values.slots, values["sources-from"], values["stray-slots"], values.by, values.env].some((v) => v !== undefined);
 
 const pinEnv = envSchema.safeParse(values.env);
 
@@ -136,13 +137,23 @@ async function rebuild(activePath: string, slots: readonly string[], out: string
   const users: UsersCheck = await checkUsers(values.users ?? MATTERMOST_USERS_PATH);
   if (users.kind === "missing") return stop(NO_USERS);
   if (users.kind === "ng") return stop(`対応表に誤りがあります\n${users.text}`);
-  const from = values["sources-from"];
-  if (from === undefined) return void (await writeGeneration(out, { sources, mattermostUsers: users.users, retired, activated, slots }));
+  const { "sources-from": from, "stray-slots": strayText, by } = values;
+  // 片方だけを無視しないのは、確かめたつもりで、枠が片付け待ちのまま残るため
+  if ((strayText === undefined) !== !by) return stop("--stray-slots と --by は一緒に指定してください");
+  const stray = z.array(slotSchema).safeParse((strayText ?? "").split(",").filter((s) => s !== ""));
+  if (!stray.success) return stop("--stray-slots は、枠の名前をカンマで区切って指定してください");
+  const write = async (edit: EditResult): Promise<void> => {
+    const checked = by === undefined ? edit.retired : recordStraySecrets(edit, new Set(stray.data), new Date(), by);
+    if (!(await writeGeneration(out, { ...edit, retired: checked, mattermostUsers: users.users, slots }))) return;
+    const cleaned = new Set(checked.filter((r, i) => !needsCleanup(r) && edit.retired[i] !== undefined && needsCleanup(edit.retired[i])).map((r) => r.slot));
+    if (cleaned.size > 0) console.log(`片付け済みにした枠: ${[...cleaned].join("、")}`);
+  };
+  if (from === undefined) return write({ sources, retired, activated });
   const old = sourcesSchema.safeParse(JSON.parse(await readFile(from, "utf8")));
   if (!old.success) return stop("戻す先の世代に sources がありません（枠への移行の前の形です）");
   const restored = restoreSources({ sources, retired, activated }, old.data, new Date());
   if (Result.isFailure(restored)) return stop(restoreErrorText(restored.error));
-  await writeGeneration(out, { ...restored.value, mattermostUsers: users.users, slots });
+  await write(restored.value);
 }
 
 async function migrate(slots: readonly string[], out: string): Promise<void> {

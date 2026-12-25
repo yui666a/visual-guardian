@@ -107,6 +107,10 @@ case $cmd in
     fi
     case "$*" in
       "auth print-access-token") echo access-token ;;
+      "secrets list "*)
+        [[ -z ${STUB_SECRETS_RC:-} ]] || exit "$STUB_SECRETS_RC"
+        printf '%s\n' ${STUB_SECRETS:-}
+        ;;
       "artifacts docker images describe "*vg-capture*) digest 1 ;;
       "artifacts docker images describe "*) digest 2 ;;
       "storage objects describe "*)

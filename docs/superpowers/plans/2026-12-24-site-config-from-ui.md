@@ -388,7 +388,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 
 **Interfaces:**
 - Consumes: Task 9 の `recordStraySecrets`。
-- Produces: 通常と `--config-only` のデプロイは、世代を作り直す前に `gcloud secrets list` で `vg-s<2 桁>-` のシークレットを一覧し、`vg-<枠>-prod-basic` のほかが残る枠を `--stray-slots` で渡す。一覧に失敗したら止める（空とみなすと、残っているのに片付け済みになるため）。`rebuild` は `recordStraySecrets` を当て、片付け済みにした枠を出す。残っているシークレットの名前は `deploy.sh` が出す。
+- Produces: 通常と `--config-only` のデプロイは、世代を作り直す前に `gcloud secrets list` で `vg-s<2 桁>-` のシークレットを一覧し、`vg-<枠>-prod-basic` のほかが残る枠を `--stray-slots` で渡す。一覧に失敗したら止める（空とみなすと、残っているのに片付け済みになるため）。残りが無いときも空の `--stray-slots` を渡し、渡さなければ `rebuild` は記録を変えない。`rebuild` は `recordStraySecrets` を当て、片付け済みにした枠を出す。残っているシークレットの名前は `deploy.sh` が出す。
 - [ ] **Step 1: 失敗するテストを書く** — 「ロールのシークレットが残る枠は、片付け済みにならない」「消してからデプロイすると、片付け済みになり、9 日たっていれば空きに戻る」「使用中の枠のシークレットは、片付けの対象に出ない」「一覧に失敗したら止まる」。
 - [ ] **Step 2〜4** — Run: `node --test scripts/test/deploy-sh.test.ts packages/capture/test/poc/cli-config.test.ts` / Expected: FAIL → 実装 → PASS
 - [ ] **Step 5: コミット** — `feat: 離れた枠のシークレットが残っていないことをデプロイで確かめ、枠を空きに戻す`

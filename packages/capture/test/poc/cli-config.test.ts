@@ -93,7 +93,7 @@ test("対応表はメールと Mattermost の利用者 ID（英小文字と数�
   }
 });
 
-type Generation = Readonly<{ sources: Record<string, unknown>[]; sites: Record<string, unknown>[]; mattermostUsers: Record<string, string>; retired: unknown[]; activated: Record<string, string> }>;
+type Generation = Readonly<{ sources: Record<string, unknown>[]; sites: Record<string, unknown>[]; mattermostUsers: Record<string, string>; retired: Record<string, unknown>[]; activated: Record<string, string> }>;
 const yaml = (over: Readonly<Record<string, unknown>>) => JSON.stringify({ ...site, ...over });
 const SLOTS = ["--slots", "s01,s02,s03"];
 const generationIn = async (cwd: string): Promise<Generation> => JSON.parse(await readFile(join(cwd, "g.json"), "utf8"));
@@ -157,11 +157,11 @@ test("migrate は、サイトが 0 件か、対応表が無いか、検証が通
 // ---- デプロイでの作り直し ----
 
 const active = { sources: [{ ...site, slot: "s02" }], sites: [{ id: "corp1", droppedLater: true }], mattermostUsers: { "old@example.com": ID_B }, retired: [{ siteId: "gone", slot: "s01", reason: "removed", removedAt: "2026-01-01T00:00:00Z", cleanupRequired: false }], activated: { corp1: "2026-01-02T00:00:00Z" } };
-const rebuild = async (t: TestContext, current: unknown, users: string | null = `users:\n  a@example.com: ${ID_A}\n`, old?: unknown) => {
+const rebuild = async (t: TestContext, current: unknown, users: string | null = `users:\n  a@example.com: ${ID_A}\n`, old?: unknown, more: readonly string[] = []) => {
   const { cwd } = await vgConfig(t, ["check"], { files: { "corp9.yaml": yaml({ id: "corp9" }) }, ...(users === null ? {} : { users }) });
   await writeFile(join(cwd, "active.json"), JSON.stringify(current));
   if (old !== undefined) await writeFile(join(cwd, "old.json"), JSON.stringify(old));
-  return { cwd, ...spawnSync(process.execPath, [script, "config", "rebuild", "--active", "active.json", "--out", "g.json", ...SLOTS, ...(old === undefined ? [] : ["--sources-from", "old.json"])], { cwd, encoding: "utf8" }) };
+  return { cwd, ...spawnSync(process.execPath, [script, "config", "rebuild", "--active", "active.json", "--out", "g.json", ...SLOTS, ...(old === undefined ? [] : ["--sources-from", "old.json"]), ...more], { cwd, encoding: "utf8" }) };
 };
 
 test("rebuild は、今のスキーマに通らない sites があっても sources から作り直し、対応表だけを手元のものに替え、retired と activated を引き継ぐ。YAML のサイトは読まない", async (t) => {
@@ -198,6 +198,28 @@ test("rebuild --sources-from は、今のスキーマに通らない sites が�
     const r = await rebuild(t, now, undefined, old);
     assert.match(r.stderr, reason);
     assert.equal(r.status, 1);
+    assert.ok(!(await readdir(r.cwd)).includes("g.json"));
+  }
+});
+
+test("rebuild は、サイトの離れた枠のうち、シークレットの残る枠を片付け待ちに、残らない枠を片付け済みにして、済んだ枠を出す。使用中の枠には触らない", async (t) => {
+  const gone = (slot: string, cleanupRequired: boolean) => ({ siteId: `gone${slot}`, slot, reason: "removed", removedAt: "2026-01-01T00:00:00Z", cleanupRequired });
+  const now = { ...active, retired: [gone("s01", true), gone("s02", true), gone("s03", false)] };
+  const r = await rebuild(t, now, undefined, undefined, ["--stray-slots", "s02,s03", "--by", "dev@example.com"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^片付け済みにした枠: s01$/m);
+  const [s01, ...rest] = (await generationIn(r.cwd)).retired;
+  assert.deepEqual([s01?.["slot"], s01?.["cleanedBy"], typeof s01?.["cleanedAt"]], ["s01", "dev@example.com", "string"]);
+  assert.deepEqual(rest, [gone("s02", true), gone("s03", true)]);
+  const none = await rebuild(t, now, undefined, undefined, ["--stray-slots", "", "--by", "dev@example.com"]);
+  assert.match(none.stdout, /^片付け済みにした枠: s01$/m, "残りが無ければ空で渡す。s02 は使用中");
+  assert.deepEqual((await generationIn((await rebuild(t, now)).cwd)).retired, now.retired, "渡さなければ変えない");
+});
+
+test("rebuild は、--stray-slots と --by の片方だけか、枠の形でない名前では、書かずに止まる", async (t) => {
+  for (const more of [["--stray-slots", "s01"], ["--by", "dev@example.com"], ["--stray-slots", "s1", "--by", "dev@example.com"]]) {
+    const r = await rebuild(t, active, undefined, undefined, more);
+    assert.equal(r.status, 1, more.join(" "));
     assert.ok(!(await readdir(r.cwd)).includes("g.json"));
   }
 });
@@ -370,7 +392,7 @@ test("deploy.sh が渡す形の引数で、migrate の結果を rebuild で作�
   const files = { "corp1.yaml": yaml({ pages: {} }), "biz.yaml": JSON.stringify(biz) };
   const argsOf = (sub: string): string[] => {
     const line = new RegExp(`pnpm vg config (${sub} .*?)(?: \\|\\|)?$`, "m").exec(deploySh)?.[1] ?? "";
-    return line.replace(/ \$\{restore_args\S*\}/, "").replaceAll('"', "").replace("$slots", "s01,s02").replace("$tmp/current.json", "current.json").replace("$tmp/sites.json", "sites.json").split(" ");
+    return line.replace(/ \$\{restore_args\S*\}/, "").replaceAll('"', "").replace("$slots", "s01,s02").replace("$stray", "s01").replace("$holder", "dev@example.com").replace("$tmp/current.json", "current.json").replace("$tmp/sites.json", "sites.json").split(" ");
   };
   const m = await vgConfig(t, argsOf("migrate"), { files, users: "users: {}\n" });
   assert.equal(m.status, 0, m.stderr);

@@ -282,8 +282,16 @@ if [[ $mode != infra-only ]] && { ((migrate)) || [[ $config_state == ready ]]; }
       gcloud storage cat "$config_bucket/sites/$restore.json" >"$tmp/restore.json" || die "戻す先の世代 $restore を読めません"
       restore_args=(--sources-from "$tmp/restore.json")
     fi
-    pnpm vg config rebuild --active "$tmp/current.json" --slots "$slots" ${restore_args[@]+"${restore_args[@]}"} --out "$tmp/sites.json" ||
+    # 一覧に失敗したら止めるのは、空とみなすと、シークレットの残る枠を片付け済みにして、次のサイトの撮影ジョブに読ませるため
+    gcloud secrets list --format='value(name)' >"$tmp/secrets" || die "シークレットの一覧を読めません。枠を空きに戻してよいかを確かめられないので止めました"
+    sed -nE 's#^(.*/)?(vg-s[0-9]{2}-[A-Za-z0-9_-]+)$#\2#p' "$tmp/secrets" | { grep -vE '^vg-s[0-9]{2}-prod-basic$' || true; } | sort >"$tmp/slot-secrets"
+    stray=$(sed -E 's/^vg-(s[0-9]{2})-.*/\1/' "$tmp/slot-secrets" | sort -u | paste -sd, -)
+    pnpm vg config rebuild --active "$tmp/current.json" --slots "$slots" ${restore_args[@]+"${restore_args[@]}"} --stray-slots "$stray" --by "$holder" --out "$tmp/sites.json" ||
       die "設定を作り直せませんでした。上に「枠 … はありません」と出ていれば、scripts/deploy.sh --infra-only で枠の撮影ジョブを作ってから流し直してください"
+    jq -r '[.sources[].slot] as $used | [.retired[] | select(.cleanupRequired and .cleanedAt == null) | .slot | select(IN($used[]) | not)] | unique[] | select(test("^s[0-9]{2}$")) | "vg-\(.)-"' "$tmp/sites.json" >"$tmp/waiting" ||
+      die "作り直した設定から、片付け待ちの枠を読めません"
+    remaining=$(grep -Ff "$tmp/waiting" "$tmp/slot-secrets" || true)
+    [[ -z $remaining ]] || printf 'サイトの離れた枠に、次のシークレットが残っています。消してからもう一度流すまで、枠は空きに戻りません（docs/runbook.md の「離れた枠を片付ける」）:\n%s\n' "$remaining" >&2
   fi
   built=1
 fi
