@@ -329,10 +329,10 @@ test("check は何も無ければ何も出さずに 0 を返す", async () => {
   assert.deepEqual(out, []);
 });
 
-test("active-slots は、動いている run の枠を、重ねずに 1 行ずつ出す。枠の記録の無い run は飛ばす", async () => {
+test("active-slots は、動いている run の枠を、重ねずに 1 行ずつ出す。枠の記録の無い run と、枠の形でない値は飛ばす", async () => {
   const fake = fakeFirestore({
     "runs/a": { state: "active", slots: { corp: "s02", shop: "s01" } },
-    "runs/b": { state: "active", slots: { corp: "s02" } },
+    "runs/b": { state: "active", slots: { corp: "s02", odd: "s01\u001b[31m" } },
     "runs/old": { state: "active" },
     "runs/done": { state: "finalized", slots: { corp: "s03" } },
   });

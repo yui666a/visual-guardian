@@ -559,7 +559,7 @@ users:
 | ロックが残りました | 下の「ロックを外す」 |
 | デプロイのロックが外されています・別の人が取り直しています | 誰かが `--unlock` しました。`sites/active` は前の世代のままです（通常のデプロイで apply の後なら、Job と service はもう新しいイメージです）。ロックの持ち主に確かめてから、`scripts/deploy.sh` を流し直します |
 | 切り替えは済んでいます。ロックが自分のものと確かめられないので、古い世代の削除だけを飛ばしました | デプロイは終わっています（終了コードは 0）。残った世代は次のデプロイが消します |
-| sites/active が切り替わったかを確かめられません | 書き込みの後に通信が切れました。`gcloud storage cat gs://vg-example-123456-config/sites/active --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` の中身が、表示された名前なら切り替わっています。違えば、同じモードで流し直します |
+| sites/active が切り替わったかを確かめられません | 書き込みの後に通信が切れました。`gcloud storage cat gs://vg-example-123456-config/sites/active --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com ｜ grep -Fx '<表示された名前>'`（`｜` は半角の縦線）が名前を出せば、切り替わっています。違えば、同じモードで流し直します |
 | `sites/active` の書き込みで `412`（Precondition Failed）などのエラーが出て、「切り替えられませんでした」で止まった | 設定を作り直した後に、別の書き込みがありました。`sites/active` は前の世代のままです（通常のデプロイなら apply は済んでいて、Job と service はもう新しいイメージです。`--config-only` はイメージも Terraform も変えていません）。ほかのデプロイが動いていないことを確かめてから、同じモードで流し直します（新しい設定から作り直すので、あいだに入った変更は残ります） |
 | 環境変数 `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`・`CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` があります、gcloud の設定に `auth/...` があります | gcloud が `gcloud auth login` のアカウントと別の主体の token を返すので、Terraform が借りる元とロックの持ち主が食い違います。表示された環境変数を `unset` するか、設定を `gcloud config unset <プロパティ>` で外してから実行し直します（1 章の「認証」） |
 | gcloud の設定 … を読めません | `gcloud config get` が失敗しました。`gcloud` が動くか（`gcloud info`）と、設定のファイルを読めるかを確かめてから実行し直します。ロックを取る前に止まっています |
@@ -654,8 +654,9 @@ P4 の変更が入った main をデプロイする前に、1〜3 を済ませ�
 
    ```sh
    I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
-   A=$(gcloud storage cat gs://vg-example-123456-config/sites/active $I); echo "$A"
-   gcloud storage cat "gs://vg-example-123456-config/sites/$A.json" $I | jq -r '.sites[].id' | sort
+   A=$(gcloud storage cat gs://vg-example-123456-config/sites/active $I)
+   [[ $A =~ ^[A-Za-z0-9_-]+$ ]] && echo "$A" || echo "世代の名前の形ではありません。進めずに確かめてください"
+   gcloud storage cat "gs://vg-example-123456-config/sites/${A//[^A-Za-z0-9_-]/}.json" $I | jq -a '.sites[].id' | tr -d '"' | sort
    ls config/sites/*.yaml | grep -v '/example.yaml' | xargs -n1 basename | sed 's/\.yaml$//' | sort
    ```
 
@@ -699,11 +700,11 @@ P4 の変更が入った main をデプロイする前に、1〜3 を済ませ�
    I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
    A=<控えた世代の名前>
    G=$(gcloud storage objects describe gs://vg-example-123456-config/sites/active $I --format='value(generation)')
-   [ -n "$A" ] && printf '%s' "$A" | gcloud storage cp --if-generation-match="$G" - gs://vg-example-123456-config/sites/active $I
-   gcloud storage cat gs://vg-example-123456-config/sites/active $I
+   [[ $A =~ ^[A-Za-z0-9_-]+$ ]] && printf '%s' "$A" | gcloud storage cp --if-generation-match="$G" - gs://vg-example-123456-config/sites/active $I
+   [[ $(gcloud storage cat gs://vg-example-123456-config/sites/active $I) == "$A" ]] && echo "$A に戻りました"
    ```
 
-   最後に出る名前が `A` に入れた世代と同じなら、戻っています。
+   「戻りました」と出れば、戻っています。
 
 2. 取り込みの merge を revert する PR をマージします（`git revert -m 1 <merge のコミット>`）。「枠に移す」の 2 で YAML のロールの `secret` の用途の名前を変えていれば、その PR も revert します（変えた後の名前のシークレットは無いので、ログインが失敗します）。固定の IP を使っていれば、2 名の tfvars を `static_egress_sites` に書き戻します（戻さないと、plan が IP の削除で止まります）。
 3. `scripts/deploy.sh` を流します。枠の撮影ジョブと、`vg-<枠>-prod-basic` が値ごと消え、サイトごとの撮影ジョブが戻ります。次の毎日の見守りまでに終えます。
@@ -723,10 +724,12 @@ P4 の変更が入った main をデプロイする前に、1〜3 を済ませ�
 
 ```sh
 I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
-gcloud storage ls -l gs://vg-example-123456-config/sites/ $I
+gcloud storage ls -l gs://vg-example-123456-config/sites/ $I | LC_ALL=C grep -E ' gs://[a-z0-9-]+/sites/(active|[A-Za-z0-9_-]+\.json)$'
 gcloud storage ls gs://vg-example-123456-config/sites/active --soft-deleted $I
 gcloud storage restore "gs://vg-example-123456-config/sites/active#<世代番号>" $I
 ```
+
+世代の名前は、英数字と `_`・`-` だけです。1 つ目のコマンドはこの形のものだけを出し、`deploy.sh` も、`sites/active` の中身がこの形でなければ止まります（「世代の名前の形ではありません」）。そのときは、この手順で `sites/active` を前の版に戻します。
 
 1 つ目で残っている世代を、2 つ目で消えた `sites/active` とその世代番号を確かめ、3 つ目で戻します（番号を省くと、直近の版が戻ります）。`sites/active` が指す世代のファイルが消えていれば（`deploy.sh` が「今の設定の世代 … を読めません」で止まります）、同じ 2 つ目と 3 つ目のコマンドを `sites/<世代の名前>.json` に使います。
 
@@ -914,11 +917,11 @@ gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-1234
 | `image_upload_failed` | 集計の投稿に画像を付けられず、テキストだけで投稿しようとした。`count` は添付しようとした画像の枚数（多くて 3。`artifacts_read_failed`・`no_image_found` では、画像の候補の数（多くて 3）） | `reason` で分ける。`files_403` は、Mattermost のファイルの添付が無効（`FileSettings.EnableFileAttachments`）か、bot が通知チャンネルのメンバーでない。`files_413` は要求がサーバーの `FileSettings.MaxFileSize`（または Mattermost の前段のプロキシの上限）を超えた。`files_<そのほかの番号>`・`files_invalid_response`・`request_failed` は Mattermost の状態。`posts_<4xx の番号>` は画像を付けた投稿が拒まれた（画像を外して投稿し直している）。`artifacts_read_failed` は artifacts バケットを読めなかった（待ちの上限を超えたときも含む）。`no_image_found` は、画像の候補を先頭から 10 件まで試して 1 枚も読めなかった（画像の保存期間が過ぎたか消された、または大きすぎるか gzip の印が付いている） |
 | `person_post_skipped`（INFO） | 本人あての手段が無い通知先（webhook）で、対象のサイトが全て `notify: false` なので、本人あての投稿を送らなかった（`post` は投稿の種類。`runId` と `deploymentId` は、あるものが付く。vg-web も出す） | 「通知が来ない」と言われたらこれを探す。意図した動きなので、結果の画面で確かめてもらう（3 章「webhook に送る」）。`post` が `rejected` で実行の画面が無いときは、同じ `runId` の `prepare` のログの `rejectReason` を見る |
 | `web_url_unset` | 集計の投稿に結果画面のリンクを付けなかった（`runId` 付き） | vg-ops のジョブの環境変数 `VG_WEB_URL` が無いか、`https://` の URL でない。値は Terraform（`infra/run.tf`）で渡すので、`gcloud` で足さずに Terraform を直す（手で足すと次の apply で消える） |
+| `daily_no_sites`（INFO） | 見守り中（`active`）のサイトが 1 つも無いので、毎日の見守りを投稿せずに終えた（`runId` 付き） | 全サイトを止めている間なら想定どおり |
+| `job_args_unreadable`（WARNING） | 撮影ジョブか取り込みの実行の引数を読めず、どの run のものか分からないので取り消さなかった（`job`・`execution`） | その実行がまだ動いていれば、`gcloud run jobs executions describe <実行名>` の args の runId で、終わった run のものかを確かめてから取り消す |
 
 #### 監査ログの出し直しの失敗
 
-| `daily_no_sites`（INFO） | 見守り中（`active`）のサイトが 1 つも無いので、毎日の見守りを投稿せずに終えた（`runId` 付き） | 全サイトを止めている間なら想定どおり |
-| `job_args_unreadable`（WARNING） | 撮影ジョブか取り込みの実行の引数を読めず、どの run のものか分からないので取り消さなかった（`job`・`execution`） | その実行がまだ動いていれば、`gcloud run jobs executions describe <実行名>` の args の runId で、終わった run のものかを確かめてから取り消す |
 `audit_resend_failed` の `error` で分けます。
 
 - `write_failed`: ログの出力か印の更新の一時的な失敗。次の完了確認に任せます。同じ文書で 2 回続けて出たら、vg-ops の `datastore.user`（プロジェクトの IAM）と Firestore の状態を確かめます。
@@ -1095,7 +1098,8 @@ plan にマッピングの置き換え（`-/+`）・削除・作成が出たら:
 ```sh
 I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
 A=$(gcloud storage cat gs://vg-example-123456-config/sites/active $I)
-gcloud storage cat "gs://vg-example-123456-config/sites/$A.json" $I | jq -r '.sites[] | "\(.id) \(.slot) \(.state)"'
+[[ $A =~ ^[A-Za-z0-9_-]+$ ]] || echo "世代の名前の形ではありません。進めずに確かめてください"
+gcloud storage cat "gs://vg-example-123456-config/sites/${A//[^A-Za-z0-9_-]/}.json" $I | jq -a '.sites[] | "\(.id) \(.slot) \(.state)"' | tr -d '"'
 ```
 
 前提:

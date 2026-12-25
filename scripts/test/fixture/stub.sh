@@ -144,10 +144,12 @@ case $cmd in
       # 実物と同じ形（大きさ・作成時刻・URL と、最後の合計の行）。STUB_GENERATIONS は新しい順
       "storage ls -l "*)
         i=59
+        set -f
         for g in ${STUB_GENERATIONS:-}; do
           printf '      1234  2026-12-06T10:%02d:00Z  gs://vg-example-123456-config/sites/%s.json\n' "$i" "$g"
           i=$((i - 1))
         done | sort -k3
+        [[ -z ${STUB_ODD_OBJECT:-} ]] || printf '      1234  2026-12-06T09:00:00Z  gs://vg-example-123456-config/sites/%s\n' "$STUB_ODD_OBJECT"
         echo "TOTAL: 3 objects, 3702 bytes (3.62kiB)"
         ;;
       "storage ls "*)

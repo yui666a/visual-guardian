@@ -201,6 +201,21 @@ test("rebuild --sources-from は、今のスキーマに通らない sites が�
   }
 });
 
+test("rebuild の誤りの文に、世代の値の制御文字と書式文字を出さない", async (t) => {
+  const odd = "\u001b[31m\u009b\u202e";
+  for (const sources of [[{ ...site, slot: "s02", kind: odd }], [{ ...site, slot: "s02", [odd]: 1 }]]) {
+    const { status, stderr } = await rebuild(t, { ...active, sources });
+    assert.equal(status, 1);
+    assert.match(stderr, /1 番目のサイトの設定に誤りがあります\n/);
+    assert.doesNotMatch(stderr, /[^\P{Cc}\n]|\p{Cf}/u);
+  }
+  const { cwd } = await vgConfig(t, ["check"], { files: { "corp1.yaml": valid }, users: "users: {}\n" });
+  await writeFile(join(cwd, "active.json"), `{"sources": ${odd}`);
+  const r = spawnSync(process.execPath, [script, "config", "rebuild", "--active", "active.json", "--out", "g.json", ...SLOTS], { cwd, encoding: "utf8" });
+  assert.equal(r.status, 1);
+  assert.doesNotMatch(r.stderr, /[^\P{Cc}\n]|\p{Cf}/u);
+});
+
 test("migrate と rebuild に要る引数が無ければ、使い方を出して終了コード 2", async (t) => {
   for (const args of [["migrate", ...SLOTS], ["migrate", "--out", "g.json"], ["rebuild", "--out", "g.json", ...SLOTS], ["build", "--out", "g.json"]]) {
     const r = await vgConfig(t, args, { files: { "corp1.yaml": valid }, users: "users: {}\n" });

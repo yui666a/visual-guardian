@@ -154,6 +154,31 @@ test("--restore は、前の世代の設定を渡して今の世代から作り�
   assert.ok(switched(r));
 });
 
+test("世代の名前の形でない sites/active では、その値を出さず、パスにも使わずに止める", () => {
+  for (const name of ["../x", "a b", "g*", "g1\nx", "g\u001b[31m"]) {
+    for (const args of [["--config-only"], ["--infra-only"]]) {
+      const r = deploy(args, { STUB_ACTIVE: name });
+      assert.equal(r.status, 1, name);
+      assert.match(r.stderr, /世代の名前の形ではありません/);
+      assert.ok(!r.stderr.includes(name) && !r.log.some((l) => l.startsWith("gcloud storage cat ") && !l.endsWith("/sites/active")), name);
+      assert.ok(fsCalls(r).includes(`release ${TOKEN}`), name);
+    }
+  }
+});
+
+test("古い世代の削除は、世代の名前の形でないオブジェクトを飛ばし、数にも入れない", () => {
+  const r = deploy(["--config-only"], { STUB_ACTIVE: "old", STUB_GENERATIONS: `${TOKEN} old g* ${MANY.join(" ")}`, STUB_ODD_OBJECT: "g00.json x" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(removedOf(r), removedOf(deploy(["--config-only"], { STUB_ACTIVE: "old", STUB_GENERATIONS: `${TOKEN} old ${MANY.join(" ")}` })));
+});
+
+test("設定の差では、見えない文字を置き換えて出す", () => {
+  const sites = JSON.stringify({ sources: [{ name: "会社\u202e\u009b" }], sites: [], mattermostUsers: {}, retired: [] });
+  const r = deploy(["--config-only"], { STUB_ACTIVE: "old", STUB_SITES: sites, STUB_GENERATIONS: TOKEN });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /会社\ufffd\ufffd/);
+});
+
 test("--restore は、--config-only と世代の名前が要り、--migrate と一緒に使えない", () => {
   for (const args of [["--restore", "g01"], ["--config-only", "--restore"], ["--config-only", "--restore", "../x"], ["--config-only", "--restore", "--force"], ["--config-only", "--migrate", "--restore", "g01"], ["--infra-only", "--restore", "g01"]]) {
     const r = deploy(args);
@@ -265,6 +290,27 @@ test("割り当て中の枠が無くなる plan は、確認を出さずに止�
   }
 });
 
+test("動いている run が使う枠が無くなる plan は、--force でも止める", () => {
+  const only = JSON.stringify({ sources: [], sites: [{ id: "a", slot: "s01" }], mattermostUsers: {}, retired: [] });
+  for (const args of [["--force"], ["--infra-only"]]) {
+    const r = deploy(args, { STUB_ACTIVE: "old", STUB_CURRENT: only, STUB_PLANNED_SLOTS: "s01", STUB_RUN_SLOTS: "s02" });
+    assert.equal(r.status, 1, args.join(" "));
+    assert.match(r.stderr, /動いている run .*s02/);
+    assert.ok(!has(r, "terraform -chdir=infra apply"));
+  }
+  assert.equal(deploy(["--infra-only"], { STUB_ACTIVE: "old", STUB_CURRENT: only, STUB_PLANNED_SLOTS: "s01", STUB_RUN_SLOTS: "s01" }, "yes\n").status, 0);
+  const unreadable = deploy(["--infra-only"], { STUB_ACTIVE: "old", STUB_FS_ACTIVE_SLOTS: "1" });
+  assert.equal(unreadable.status, 1);
+  assert.ok(!has(unreadable, "terraform -chdir=infra apply"));
+});
+
+test("plan を確かめている間に設定が変わっていれば、apply せずに止める", () => {
+  const r = deploy(["--infra-only"], { STUB_ACTIVE: "old", STUB_ACTIVE_GENERATIONS: "7 8" }, "yes\n");
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /設定が変わりました/);
+  assert.ok(!has(r, "terraform -chdir=infra apply"));
+});
+
 test("作業ツリーが main の最新と一致しないか、未コミットのファイルがあれば、ロックを取らずに止める", () => {
   for (const env of [{ STUB_HEAD: "deadbeef" }, { STUB_DIRTY: "?? infra/backend_override.tf\n" }] as Record<string, string>[]) {
     const r = deploy([], env);
@@ -290,27 +336,6 @@ test("tfvars が無いか、project_id が読めなければ、理由を出し�
   assert.match(bad.stderr, /project_id を読めません/);
   const r = run("deploy.sh", [], { files: { "infra/terraform.tfvars": "" } });
   rmSync(join(r.root, "infra", "terraform.tfvars"));
-test("動いている run が使う枠が無くなる plan は、--force でも止める", () => {
-  const only = JSON.stringify({ sources: [], sites: [{ id: "a", slot: "s01" }], mattermostUsers: {}, retired: [] });
-  for (const args of [["--force"], ["--infra-only"]]) {
-    const r = deploy(args, { STUB_ACTIVE: "old", STUB_CURRENT: only, STUB_PLANNED_SLOTS: "s01", STUB_RUN_SLOTS: "s02" });
-    assert.equal(r.status, 1, args.join(" "));
-    assert.match(r.stderr, /動いている run .*s02/);
-    assert.ok(!has(r, "terraform -chdir=infra apply"));
-  }
-  assert.equal(deploy(["--infra-only"], { STUB_ACTIVE: "old", STUB_CURRENT: only, STUB_PLANNED_SLOTS: "s01", STUB_RUN_SLOTS: "s01" }, "yes\n").status, 0);
-  const unreadable = deploy(["--infra-only"], { STUB_ACTIVE: "old", STUB_FS_ACTIVE_SLOTS: "1" });
-  assert.equal(unreadable.status, 1);
-  assert.ok(!has(unreadable, "terraform -chdir=infra apply"));
-});
-
-test("plan を確かめている間に設定が変わっていれば、apply せずに止める", () => {
-  const r = deploy(["--infra-only"], { STUB_ACTIVE: "old", STUB_ACTIVE_GENERATIONS: "7 8" }, "yes\n");
-  assert.equal(r.status, 1);
-  assert.match(r.stderr, /設定が変わりました/);
-  assert.ok(!has(r, "terraform -chdir=infra apply"));
-});
-
   const missing = spawnSync(join(r.root, "scripts", "deploy.sh"), [], { encoding: "utf8", env: { PATH: `${join(r.root, "bin")}:${process.env.PATH}`, HOME: r.root, STUB_LOG: join(r.root, "stub.log") } });
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /terraform\.tfvars がありません/);

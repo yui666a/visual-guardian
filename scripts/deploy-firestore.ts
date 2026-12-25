@@ -255,7 +255,7 @@ const latestDeployment = async (deps: Deps, siteId: string): Promise<Deployment 
 
 const activeSlots = async (deps: Deps): Promise<number> => {
   const slots = (await activeRuns(deps)).flatMap((doc) => Object.values((decodeFields(doc.fields).slots as Record<string, string> | undefined) ?? {}));
-  for (const slot of [...new Set(slots)].sort()) deps.out(slot);
+  for (const slot of [...new Set(slots)].filter((s) => /^s[0-9]{2}$/.test(s)).sort()) deps.out(slot);
   return EXIT.ok;
 };
 
