@@ -1124,12 +1124,13 @@ gcloud logging read 'protoPayload.serviceName="storage.googleapis.com"' --projec
 7. 組織管理者に、組織ポリシー `constraints/run.managed.requireInvokerIam` がこのプロジェクトで強制されていないことを確かめてもらいます。強制されていると、invoker の検査を切れず、apply が失敗します
 8. Google に戻れることを確かめます。共用の Google アカウントなど、`users_group` に残す人を決め、今その人で画面に入れることを見ます。切り替えた後も残し、誰が管理するかを決めておきます
 9. チームの外の人の確認に使うアカウントを、Mattermost の管理者に 1 つ用意してもらいます
-10. 使う人が少ない時間に、2 名とも `mattermost_login` を書き、反映します。plan に出てよい差は、次のものだけです
+10. `mattermost_login` を書く前に、`scripts/deploy.sh --infra-only --login-only` を流し、止まらずに plan まで進み、差が無いことを見て、`yes` と答えずに止めます。ほかの差が残っていると、切り替えに失敗して急いで戻すときに `--login-only` が止まるためです。差があれば、先に `--infra-only` で反映します
+11. 使う人が少ない時間に、2 名とも `mattermost_login` を書き、反映します。plan に出てよい差は、次のものだけです
     - `google_cloud_run_v2_service.web` の `iap_enabled`・`invoker_iam_disabled`・`VG_IAP_AUDIENCE`・`VG_LOGIN_*`・`scaling`
     - `google_secret_manager_secret_iam_member.web_login` の 2 つ、`google_monitoring_alert_policy.log_match["web_login_failed"]`、`google_logging_project_exclusion.login_callback` の作成
     - `google_logging_project_sink.audit` の `filter`
-11. apply が失敗したら、全員が 401 のままになりえます。権限（Secret Manager）が理由なら、10 分待って、`--login-only` で 1 回だけ流し直します。ほかの理由のとき、流し直しの plan に `google_cloud_run_v2_service.web` の差が出ないとき（新しい版が作られません）、流し直しても失敗したときは、「Google に戻す」に進みます
-12. すぐに、シークレットウィンドウで次を確かめます
+12. apply が失敗したら、全員が 401 のままになりえます。権限（Secret Manager）が理由なら、10 分待って、`--login-only` で 1 回だけ流し直します。ほかの理由のとき、流し直しの plan に `google_cloud_run_v2_service.web` の差が出ないとき（新しい版が作られません）、流し直しても失敗したときは、「Google に戻す」に進みます
+13. すぐに、シークレットウィンドウで次を確かめます
     - 自分が入れ、右上に自分のメールが出ること。入れなければ「Google に戻す」に進みます
     - シークレットウィンドウを全て閉じて開き直し（自分のログインが残っていると、入れたように見えます）、9 のアカウントでは「この画面を使えません」になること。**入れてしまったら、すぐ Google に戻します**。`team_id` の誤りか、誰でも参加できるチームが原因です。直して切り替え直すときは、`session_key_version` も替えます。同じ鍵のままだと、発行済みのセッションが最長 4 時間使えます。戻した後に、監査ログで、切り替えてから後の `web_login` にほかの知らない人がいないか、いればその `sub` の承認・デプロイ記録・サイトの設定の変更が無いかを調べます
     - 数分待ってから（sink の条件が効くまでに時間がかかります）、監査ログに自分の `web_login` の行が、`mattermost:` で始まる `sub` で出ること。出なければ、シークレットウィンドウを開き直して自分でログインし直し、もう一度見ます
@@ -1138,7 +1139,7 @@ gcloud logging read 'protoPayload.serviceName="storage.googleapis.com"' --projec
       gcloud logging read 'jsonPayload.event="web_login" OR jsonPayload.event="web_login_rejected"' --project=vg-example-123456 \
         --bucket=vg-audit --location=asia-northeast1 --view=_AllLogs --freshness=1d --format='table(timestamp,jsonPayload.event,jsonPayload.sub,jsonPayload.email,jsonPayload.reason)'
       ```
-13. 利用者に伝えます。最初の 1 回は Mattermost の許可の画面が出ること、4 時間ごとにログインし直すこと（ふだんは自動で済みます）、切り替えの前に共用のアカウントで撮った「前」は既定では選ばれないので自分で選ぶこと
+14. 利用者に伝えます。最初の 1 回は Mattermost の許可の画面が出ること、4 時間ごとにログインし直すこと（ふだんは自動で済みます）、切り替えの前に共用のアカウントで撮った「前」は既定では選ばれないので自分で選ぶこと
 
 切り替えの途中の数秒から数十秒は、全員が 401（「ログインを確かめられませんでした」）になり、`iap_rejected` のアラートが届くことがあります。
 

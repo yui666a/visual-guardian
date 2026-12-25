@@ -86,7 +86,7 @@ case $cmd in
         n=vg-$s
         [[ $s == ops ]] || n=vg-cap-$s
         printf '{"type":"google_cloud_run_v2_job","values":{"name":"%s"}}\n' "$n"
-      done | jq -s '{planned_values: {root_module: {resources: .}}}'
+      done | jq -s --argjson changes "${STUB_CHANGES:-[]}" '{planned_values: {root_module: {resources: .}}} + if $changes == null then {} else {resource_changes: $changes} end'
     fi
     exit 0
     ;;

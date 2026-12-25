@@ -684,8 +684,77 @@ test("--infra-only は、実行中の run が終わらない（5）か確かめ�
   }
 });
 
+/** terraform show -json の resource_changes の 1 件 */
+const change = (address: string, ...actions: string[]) => ({ address, change: { actions } });
+const LOGIN_CHANGES = [
+  change("google_cloud_run_v2_service.web", "update"),
+  change('google_secret_manager_secret_iam_member.web_login["mattermost-login-client-secret"]', "create"),
+  change('google_secret_manager_secret_iam_member.web_login["web-session-key"]', "delete"),
+  change('google_monitoring_alert_policy.log_match["web_login_failed"]', "create"),
+  change("google_logging_project_sink.audit", "update"),
+  change("google_logging_project_exclusion.login_callback[0]", "create", "delete"),
+  change("google_iap_web_cloud_run_service_iam_policy.web", "update"),
+  change("google_cloud_run_v2_service_iam_member.web_invoker_iap", "create"),
+];
+const loginOnly = (changes: unknown, env: Record<string, string> = {}, input?: string) => deploy(["--infra-only", "--login-only"], { STUB_ACTIVE: "old", STUB_CHANGES: JSON.stringify(changes), ...env }, input);
+
+test("--infra-only --login-only は、ロックを取り、実行中の run を待たず、差がログインのものだけなら今のイメージのまま apply する", () => {
+  const r = loginOnly([...LOGIN_CHANGES, change('google_cloud_run_v2_job.jobs["vg-ops"]', "no-op"), change("data.google_iam_policy.web_iap", "read")], { STUB_FS_WAIT_IDLE: "5" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(fsCalls(r), [`acquire ${TOKEN} dev@example.com`, "active-slots", "show", `release ${TOKEN}`]);
+  assert.ok(has(r, `terraform -chdir=infra plan -input=false -var capture_digest=sha256:${"3".padStart(64, "0")} -var web_digest=sha256:${"4".padStart(64, "0")}`));
+  assert.ok(has(r, "terraform -chdir=infra apply "));
+});
+
+test("--login-only は、ログイン以外の差が 1 つでもあれば、それを並べ、確認も apply もせずに、ロックを外して止める", () => {
+  for (const other of ['google_cloud_run_v2_job.jobs["vg-cap-s01"]', "google_workflows_workflow.vg_run", 'google_monitoring_alert_policy.log_match["run_failed"]', 'google_secret_manager_secret_iam_member.web_login["other"]', "google_cloud_run_v2_service.web2"]) {
+    // 住所ごとに別の操作にするのは、消す・作り直す差を見落とす壊れ方も捕まえるため
+    const actions = { "google_workflows_workflow.vg_run": ["delete"], 'google_cloud_run_v2_job.jobs["vg-cap-s01"]': ["delete", "create"], "google_cloud_run_v2_service.web2": ["create"] }[other] ?? ["update"];
+    const r = loginOnly([...LOGIN_CHANGES, change(other, ...actions)]);
+    assert.equal(r.status, 1, other);
+    assert.ok(r.stderr.includes(other), r.stderr);
+    assert.ok(!r.stderr.includes("google_logging_project_sink.audit"), "ログインの差は並べない");
+    assert.match(r.stderr, /--login-only を外して/);
+    assert.ok(!has(r, "terraform -chdir=infra apply "), other);
+    assert.ok(fsCalls(r).includes(`release ${TOKEN}`), other);
+  }
+});
+
+test("--login-only は、plan の差を読めなければ apply しない。yes と答えなければ、差を見るだけで止まる", () => {
+  const unreadable = loginOnly(null);
+  assert.notEqual(unreadable.status, 0);
+  assert.ok(!has(unreadable, "terraform -chdir=infra apply "));
+  const look = loginOnly([], {}, "no\n");
+  assert.equal(look.status, 1);
+  assert.match(look.stderr, /apply せずに止めました/);
+  assert.ok(!has(look, "terraform -chdir=infra apply "));
+  assert.ok(fsCalls(look).includes(`release ${TOKEN}`));
+});
+
+test("ふだんの --infra-only は、ログイン以外の差があっても止めない", () => {
+  const r = deploy(["--infra-only"], { STUB_ACTIVE: "old", STUB_CHANGES: JSON.stringify([change("google_workflows_workflow.vg_run", "update")]) });
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test("--login-only で許す差は、infra/ にあるリソースの、count と for_each に合う住所だけ", () => {
+  const infra = join(SCRIPTS, "..", "infra");
+  const tf = readdirSync(infra).filter((f) => f.endsWith(".tf")).map((f) => readFileSync(join(infra, f), "utf8")).join("\n");
+  const list = /^login_addresses='(\[[^']*\])'$/m.exec(readFileSync(join(SCRIPTS, "deploy.sh"), "utf8"))?.[1];
+  assert.ok(list, "許す差の一覧が無い");
+  const allowed: string[] = JSON.parse(list);
+  assert.deepEqual([...allowed].sort(), LOGIN_CHANGES.map((c) => c.address).sort());
+  for (const address of allowed) {
+    const [, type, name, key] = /^([a-z0-9_]+)\.([a-z0-9_]+)(\[.+\])?$/.exec(address) ?? assert.fail(address);
+    const start = tf.indexOf(`resource "${type}" "${name}" {`);
+    assert.ok(start >= 0, address);
+    const body = tf.slice(start, tf.indexOf("\n}", start));
+    const kind = /^ {2}for_each\s*=/m.test(body) ? "for_each" : /^ {2}count\s*=/m.test(body) ? "count" : "single";
+    assert.equal(key === undefined ? "single" : key === "[0]" ? "count" : "for_each", kind, address);
+  }
+});
+
 test("--force は --infra-only・--unlock と、--migrate は --config-only のほかと一緒に使えず、モードも 1 つだけ", () => {
-  for (const args of [["--infra-only", "--force"], ["--unlock", "--force"], ["--migrate"], ["--infra-only", "--migrate"], ["--config-only", "--infra-only"], ["--nope"]]) {
+  for (const args of [["--infra-only", "--force"], ["--unlock", "--force"], ["--migrate"], ["--infra-only", "--migrate"], ["--config-only", "--infra-only"], ["--nope"], ["--login-only"], ["--config-only", "--login-only"], ["--unlock", "--login-only"], ["--infra-only", "--login-only", "--force"]]) {
     const r = deploy(args);
     assert.equal(r.status, 64, args.join(" "));
     assert.equal(r.log.length, 0);
