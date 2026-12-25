@@ -43,7 +43,7 @@
 | PR | Task | 動く環境への入り方 |
 |---|---|---|
 | 1. 枠への切り替え | 1〜8 | 一度のデプロイで枠に切り替える（Task 8 の移行の手順）。画面はまだ変わらない |
-| 2. サイトの画面 | 9・9b・10 | 足す・直す・状態の変更・外す |
+| 2. サイトの画面 | 9・9b・10・10b | 足す・直す・状態の変更・外す |
 | 3. Basic 認証と片付け | 11〜12 | パスワードの入力、枠の準備、片付けの確認 |
 
 ---
@@ -80,7 +80,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 
 - [ ] **Step 2: 失敗を確かめる** — Run: `node --test packages/shared/test/config.test.ts` / Expected: 上の 5 件が FAIL
 
-- [ ] **Step 3: 実装する** — `isSecretFor(name, slot, env)` は接頭辞を `vg-${slot}-${env}-` にする（`superRefine` の 2 か所の呼び出しと文言も枠に替える）。`"auto"` は origin の比較（`differsFrom`）から外す。撮影ジョブが探す順は `SITEMAP_CANDIDATES`（`/sitemap.xml`、`/wp-sitemap.xml`）に置く（Task 4）。`slot` の無い設定に枠を割り当てる `assignSlot(source, slot)` を置く。シークレット名の `vg-<サイト id>-` を `vg-<枠>-` に替え（本番の Basic 認証は、今の名前によらず `vg-<枠>-prod-basic`）、`kind: wordpress` で省いた sitemap を `/wp-sitemap.xml` と書く。手元の YAML の読み込みもこれを通す。`configHash` は、シークレット名の枠もサイト id に読み替えて計算する。
+- [ ] **Step 3: 実装する** — `isSecretFor(name, slot, env)` は接頭辞を `vg-${slot}-${env}-` にする（`superRefine` の 2 か所の呼び出しと文言も枠に替える）。`"auto"` は origin の比較（`differsFrom`）から外す。撮影ジョブが探す順は `SITEMAP_CANDIDATES`（`/sitemap.xml`、`/sitemap_index.xml`、`/wp-sitemap.xml`）に置く（Task 4）。`slot` の無い設定に枠を割り当てる `assignSlot(source, slot)` を置く。シークレット名の `vg-<サイト id>-` を `vg-<枠>-` に替え（本番の Basic 認証は、今の名前によらず `vg-<枠>-prod-basic`）、`kind: wordpress` で省いた sitemap を `/wp-sitemap.xml` と書く。手元の YAML の読み込みもこれを通す。`configHash` は、シークレット名の枠もサイト id に読み替えて計算する。
 
 - [ ] **Step 4: 通ることを確かめる** — Run: `node --test packages/shared/test/config.test.ts` / Expected: PASS
 
@@ -134,7 +134,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 - Test: `packages/shared/test/store-pure.test.ts`、`store-checkdaily.test.ts`、`packages/capture/test/shoot.test.ts`（無ければ sitemap の既存のテストのファイル）
 
 **Interfaces:**
-- Produces: `resolveTargets` は、`siteId` の無い daily で `state === "active"` のサイトだけを返す。`siteId` のある run は状態を問わない（最初の撮影と、止めている間の手の撮影のため）。完了確認（揃いの確認と 3 日続きの失敗）は `active` のサイトだけを数える。撮影ジョブは `pages.sitemap === "auto"` のとき `/sitemap.xml`、`/wp-sitemap.xml` の順に試し、先に取れたものを使う。両方取れなければ今と同じ `sitemap_failed`。
+- Produces: `resolveTargets` は、`siteId` の無い daily で `state === "active"` のサイトだけを返す。`siteId` のある run は状態を問わない（最初の撮影と、止めている間の手の撮影のため）。完了確認（揃いの確認と 3 日続きの失敗）は `active` のサイトだけを数える。撮影ジョブは `pages.sitemap === "auto"` のとき `/sitemap.xml`、`/sitemap_index.xml`、`/wp-sitemap.xml` の順に試し、先に取れたものを使う。どれも取れなければ今と同じ `sitemap_failed`。
 
 - [ ] **Step 1: 失敗するテストを書く** — 「毎日の見守りは active のサイトだけを撮る」（onboarding・paused・active の 3 サイトで `sites` が active の 1 件）、「サイトを指した run は onboarding でも撮る」、「完了確認は onboarding のサイトの失敗を数えない」、「auto は /sitemap.xml が 404 なら /wp-sitemap.xml を使う」。
 - [ ] **Step 2: 失敗を確かめる** — Run: `node --test packages/shared/test/store-pure.test.ts` / Expected: FAIL
@@ -357,10 +357,10 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
   - `vgWebSiteSecretWriter` の権限は `secretmanager.secrets.get`・`secretmanager.secrets.update`・`secretmanager.versions.add`・`secretmanager.versions.list`・`secretmanager.versions.disable` だけ（https://docs.cloud.google.com/secret-manager/docs/access-control ）。
   - `type SlotSecrets`（Secret Manager と手元のファイルの 2 つの実装を持つ口）: `setOrigin(name, origin | null)`（読んだ etag を付けて書き、合わなければ 1 回だけ読み直す）、`replaceValue(name, value)`（新しい版を足し、**それより前の**有効な版だけを無効にする）、`disableAll(name)`。手元の実装は `<VG_LOCAL_DIR>/secrets/<name>.json`（撮影の `fileSource` と同じ形）を書く。どちらを使うかは `openApp` が `config.kind` で決める。
   - 失敗は `type SecretWriteError = Readonly<{ kind: "secret_write_failed"; step: string; code?: number }>`。例外の文を持たせず、ログにも出さない。
-  - `setBasicAuth(secrets, slot, origin, creds)`: `vg-origin` を書き、`{username, password, origin}` で `replaceValue` する。annotation だけを書き直す関数は作らない。
+  - 値を入れるときは、`vg-origin` を書いてから、`{username, password, origin}` で `replaceValue` する。annotation だけを書き直す関数は作らない。
   - `clearBasicAuth(secrets, slot)`: 全ての版を無効にし、`vg-origin` を消す。
-  - `prepareSlot(deps, slot, siteId, basicAuth?)`: `basicAuth` があれば `setBasicAuth`、無ければ `clearBasicAuth` を行い、最初に `slotPreparations/<枠>` を消し（消せなければ、シークレットに触らずに失敗とする）、最後に `{ siteId, preparedAt, basicAuth?: { at, by } }` で作る。`publishGeneration` が成功した後にだけ呼ぶ。
-  - `slotPrepared(preparation, siteId): boolean`: `siteId` が一致するか。
+  - `prepareSlot(deps, site, basic, by)`: `slotPreparations/<枠>` を `{ state: "pending", siteId }` にし（値を入れるときは、書けなければシークレットに触らずに失敗とする。使えなくする方は、残る値を減らす操作なので、書けなくても行う）、値があれば送り先と値を書き、無ければ `clearBasicAuth` を行い、最後に `{ state: "ready", siteId, preparedAt, origin?, by? }` の記録に替える。`origin` と `by` は、値を入れたときの送り先と人。`publishGeneration` が成功した後にだけ呼ぶ。
+  - `slotPrepared(record, site): boolean`: `ready` で、`siteId` が一致し、`origin` が今の本番の Basic 認証の送り先（使わないサイトでは無し）と一致するか。
   - `deps.launch` は、`onboarding` のサイトで `slotPrepared` が false なら起動せずに `not_prepared` を返す。サイトの状態は、60 秒の写しではなく今の世代を直接読む。最初の撮影・更新前後チェック・リリース前チェックの 3 つとも、409「枠の準備が済んでいません。サイトの画面の「準備をやり直す」を押してください」とサイトの画面へのリンクを出す。`active`・`paused` のサイトでは確かめない（移行したサイトは記録を持たないため）。「見守りを始める」も同じ確認で断る。
   - `POST /sites/:siteId/prepare`: `onboarding` のサイトだけ。世代を変えずに `prepareSlot` をやり直す。Basic 認証を使うサイトでは、ユーザー名とパスワードが要る。`sourceHash` を確かめる（開いた後に URL が変わっていれば、別の送り先に値を結び付けないよう断る）。
   - 足す・設定の保存での扱い:
@@ -368,14 +368,12 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
     | 操作 | シークレット |
     |---|---|
     | 足す | Basic 認証の有無によらず `prepareSlot`。その後に最初の撮影を起動する |
-    | 直す（`onboarding`）で、パスワードがあるか、Basic 認証を外したか、本番が増えた | `prepareSlot` |
-    | 直す（ほかの状態）で、パスワードがある | `setBasicAuth` の後に、`slotPreparations/<枠>` へ `siteId` と `basicAuth` を merge で書く（移行したサイトには文書が無いため） |
-    | 直す（ほかの状態）で、Basic 認証を外した | `clearBasicAuth` |
+    | 直すで、パスワードがあるか、Basic 認証を外したか、本番が増えたか、使えなくする操作が前に途中で失敗している | `prepareSlot`（状態によらない。`onboarding` のほかでは、記録は「設定済み」の表示だけに使う） |
     | 外す | `clearBasicAuth`（失敗しても外すことは成功とし、画面とログに出す） |
 
     設定に差が無くパスワードだけを入れたときは、世代を作らずに書く。Basic 認証を新しく使う・origin が変わる保存でパスワードが無ければ 400。ユーザー名とパスワードの片方だけなら 400。シークレットの書き込みに失敗したら、設定は変わったことと、入れ直すまで撮影が失敗することを出す。パスワードを書いた後の画面（足した直後の run の画面への案内を含む）と、Basic 認証のあるサイトの画面には「入れた直後の撮影が Basic 認証で失敗したら、数分おいて撮り直してください」と出す。
-  - シークレットの書き込みは、設定の変更とは別の `siteChanges`（`action: "basic_auth"`）に残し、その成否を `outcome` にする。
-  - 「設定済み（日時・誰が）」は `slotPreparations` の `basicAuth` から出す。無ければ（移行で手で入れた値）「設定済み」だけを出す。
+  - パスワードを書く操作と、Basic 認証を外す操作と、本番の Basic 認証のあるサイトを外す操作は、設定の変更とは別の `siteChanges`（`action: "basic_auth"`）に残し、その成否を `outcome` にする。
+  - 「設定済み（日時・誰が）」は `slotPreparations` の `preparedAt` と `by` から出す。無ければ（移行で手で入れた値）「設定済み」だけを出す。`pending` か送り先が違えば、入れられていないことを出す。
   - パスワードの欄は `autocomplete="new-password"`、ユーザー名は `autocomplete="off"`。空なら変えないと添える。
 - [ ] **Step 1: 失敗するテストを書く** — 「足すと送り先と新しい版を書き、前の版を無効にする」「2 人が同時に入れ直しても、後から足した版は有効なまま」「URL の origin を変える保存は、パスワードが無ければ断り、あれば新しい origin と一緒に書く」（Review Focus 4）「設定を変えずにパスワードだけを入れ直せる」「ユーザー名だけ・パスワードだけを断る」「Basic 認証を外すと、版を全て無効にする」「外すと全ての版を無効にし、送り先を消す」「設定の切り替えに成功しなかった人は、シークレットに触らない」「準備が途中で失敗したサイトは、どの起動（最初の撮影・更新前後・リリース前）も見守りも始められず、やり直すと始められる」「一度準備の済んだサイトでも、入れ直しが途中で失敗すると、また止まる」「移行したサイトのパスワードを入れ直せる」「入れた直後の失敗は数分おいて撮り直すと出す」「Basic 認証の無いサイトも、足すと準備が済み、そのまま最初の撮影が始まる」「前のサイトの準備の記録では通らない」「準備の済んだ onboarding のサイトからロールを消しても、準備済みのまま」「1 本目の間に足した onboarding のサイトも、やり直しで進める」「画面を開いた後に URL が変わっていれば、準備のやり直しを断る」「本番の Basic 認証だけのサイトを外しても cleanupRequired にならない」「設定だけが変わりパスワードを書けなかったことが、監査の記録で分かる」「失敗の文・ログ・監査・Firestore・世代・画面の HTML のどれにもパスワードが出ない」（書き込みの偽物が、パスワードを含む例外を投げる）「手元で書いた値を、撮影の読み取りがそのまま読める」（`fileSource` に当てる）「vg-web は枠の本番の Basic 認証のシークレットにだけ書け、値は読めない」。
 - [ ] **Step 2〜4** — Run: `packages/shared/scripts/firestore-emulator.sh node --test packages/web/test/site-secrets.test.ts packages/web/test/sites.test.ts packages/shared/test/site-edit.test.ts scripts/test/infra.test.ts && terraform -chdir=infra fmt -check && terraform -chdir=infra validate` / Expected: FAIL → 実装 → PASS
@@ -384,13 +382,13 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 ### Task 12: 片付け待ちの枠を、シークレットの実物を確かめて空きに戻す
 
 **Files:**
-- Modify: `scripts/deploy.sh`（枠のシークレットの一覧）、`packages/capture/src/poc/cli.ts`（`config rebuild --stray-slots <csv> --by <メール>`）
+- Modify: `scripts/deploy.sh`（枠のシークレットの一覧）、`packages/capture/src/poc/cli.ts`（`config rebuild --secrets <一覧のファイル> --by <メール>`）
 - Test: `scripts/test/deploy-sh.test.ts`、`packages/capture/test/poc/cli-config.test.ts`
 - Docs: `docs/runbook.md`（サイトが離れた枠の片付け。消すシークレットの探し方、シークレットを消した後に `scripts/deploy.sh --config-only` を流すまで空きに戻らないこと。固定の IP の枠は、`static_egress_slots` からも外すまで戻らないこと。`vg-<枠>-prod-basic` は Terraform の管理なので消さず、無効にした版だけを消してよいこと。枠のシークレットを作ったのに使わなかったら、サイトを外す前に消すこと）
 
 **Interfaces:**
 - Consumes: Task 9 の `recordStraySecrets`。
-- Produces: 通常と `--config-only` のデプロイは、世代を作り直す前に `gcloud secrets list` で `vg-s<2 桁>-` のシークレットを一覧し、`vg-<枠>-prod-basic` のほかが残る枠を `--stray-slots` で渡す。一覧に失敗したら止める（空とみなすと、残っているのに片付け済みになるため）。`rebuild` は `recordStraySecrets` を当て、片付け済みにした枠を出す。残っているシークレットの名前は `deploy.sh` が出す。
+- Produces: 通常と `--config-only` のデプロイは、世代を作り直す前に `gcloud secrets list` でシークレットの名前を一覧し、`--secrets` で渡す。`rebuild` は、`vg-<枠>-prod-basic` のほかが残る枠を見分ける。一覧に失敗したら止める（空とみなすと、残っているのに片付け済みになるため）。一覧を渡さなければ `rebuild` は記録を変えない。`rebuild` は `recordStraySecrets` を当て、片付け済みにする枠と、どのサイトの設定にも無い枠のシークレットの名前（使用中の枠と、一度も使っていない枠も含む）を出す。`deploy.sh` は、その名前を終わりにもう一度出す。設定に書かれないまま残ったシークレットは、画面からは分からず、枠が次のサイトに渡ると気づけないため。
 - [ ] **Step 1: 失敗するテストを書く** — 「ロールのシークレットが残る枠は、片付け済みにならない」「消してからデプロイすると、片付け済みになり、9 日たっていれば空きに戻る」「使用中の枠のシークレットは、片付けの対象に出ない」「一覧に失敗したら止まる」。
 - [ ] **Step 2〜4** — Run: `node --test scripts/test/deploy-sh.test.ts packages/capture/test/poc/cli-config.test.ts` / Expected: FAIL → 実装 → PASS
 - [ ] **Step 5: コミット** — `feat: 離れた枠のシークレットが残っていないことをデプロイで確かめ、枠を空きに戻す`

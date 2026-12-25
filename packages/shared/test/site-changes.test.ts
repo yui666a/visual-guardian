@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { Firestore } from "@google-cloud/firestore";
+import { Timestamp, type Firestore } from "@google-cloud/firestore";
 import { resendAuditLogs } from "../src/approvals.ts";
 import { firestoreSiteChanges } from "../src/site-changes.ts";
 import { emulatorTest } from "./emulator.ts";
@@ -44,6 +44,8 @@ emulatorTest("同じキーの 2 回目は作らず、先の記録を変えない
 emulatorTest("途中で落ちた変更の記録を、不明のまま 1 回だけ出し直す", async (db) => {
   const { lines, log, changes } = recorder(db);
   await changes.begin(KEY, "edit", BY, { siteId: "shop", before: { name: "a" }, after: { name: "b" } });
+  assert.deepEqual(await resendAuditLogs({ db, log }), [], "まだ処理の途中かもしれない");
+  await db.doc(`siteChanges/${KEY}`).update({ at: Timestamp.fromMillis(Date.now() - 6 * 60_000) });
   assert.deepEqual(await resendAuditLogs({ db, log }), [{ collection: "siteChanges", docId: KEY, result: "emitted" }]);
   assert.deepEqual(lines.map((l) => [l.event, l.fields["outcome"], l.fields["reemitted"]]), [["site_config_changed", "unknown", true]]);
   assert.deepEqual(await resendAuditLogs({ db, log }), []);
@@ -60,4 +62,12 @@ emulatorTest("形の崩れた記録は、中身を出さずに ID と理由だ�
   await db.doc(`siteChanges/${KEY}`).set({ auditPending: true, siteId: "shop", secret: "hunter2" });
   assert.deepEqual(await resendAuditLogs({ db, log }), [{ collection: "siteChanges", docId: KEY, result: "failed", reason: "schema_mismatch" }]);
   assert.deepEqual(lines[0]?.fields, { severity: "NOTICE", siteChangeId: KEY, reemitted: true, unreadable: true, reason: "schema_mismatch" });
+});
+
+emulatorTest("大きすぎて 1 行に収まらない設定は中身を省き、誰が・どの世代に変えたかだけを出す", async (db) => {
+  const { lines, changes } = recorder(db);
+  await changes.begin(KEY, "edit", BY, { siteId: "shop", before: { note: "あ".repeat(30_000) }, after: { note: "い".repeat(30_000) } });
+  await changes.finish(KEY, "applied", "g-1");
+  const { before, after, contentOmitted, generation } = lines[0]?.fields ?? {};
+  assert.deepEqual([before, after, contentOmitted, generation], [undefined, undefined, true, "g-1"]);
 });

@@ -210,7 +210,7 @@ export const manifestSchema = z.discriminatedUnion("status", [
   z.strictObject({ status: z.literal("ok"), ...shot }).superRefine(checkShot),
   z.strictObject({ status: z.literal("version_changed"), ...shot, versionAtClose: version.optional() }).superRefine(checkShot),
   z.discriminatedUnion("error", [
-    z.strictObject({ status: z.literal("sitemap_failed"), ...common, error: z.literal("fetch_failed") }),
+    z.strictObject({ status: z.literal("sitemap_failed"), ...common, error: z.enum(["fetch_failed", "moved_origin", "auth_required"]) }),
     z.strictObject({ status: z.literal("sitemap_failed"), ...common, error: z.literal("too_many_urls"), urlCount: z.number().int().min(MAX_URLS + 1) }),
   ]),
   z.strictObject({

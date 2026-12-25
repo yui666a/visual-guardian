@@ -69,6 +69,8 @@ export const UNCONFIRMED_TEXT = {
 
 const SHARD_ERROR_TEXT = {
   fetch_failed: "サイトマップを取得できませんでした",
+  moved_origin: "サイトマップが別の URL へ転送されました。サイトの設定の URL（http と https、www の有無など）を確かめてください",
+  auth_required: "サイトがユーザー名とパスワードを求めました。サイトの設定の Basic 認証を確かめてください",
   sitemap_shrunk: "見つからなくなるページが基準の画像の半分を超えました",
   too_many_urls: "ページが 5,000 件を超えました",
   version_mismatch: REJECT_TEXT.version_mismatch.text,
@@ -102,7 +104,7 @@ export function shardReasonText(shard: ShardView | undefined, ingested: boolean)
 const DECISION_TEXT = { approve: "承認", reject: "差し戻し", waive: "確認不要" } as const;
 const SCOPE_HEADING = { visual: "見た目の判断", health: "注意ありの判断", unconfirmed: "確認できなかったページの判断" } as const;
 export const ENV_TEXT = { prod: "本番", stg: "STG" } as const satisfies Record<Env, string>;
-const VIEWPORT_TEXT = { desktop: "PC", mobile: "スマホ", tablet: "タブレット" } as const satisfies Record<Viewport, string>;
+export const VIEWPORT_TEXT = { desktop: "PC", mobile: "スマホ", tablet: "タブレット" } as const satisfies Record<Viewport, string>;
 const RESOURCE_TEXT: ReadonlyMap<string, string> = new Map([
   ["document", "ページ"], ["stylesheet", "CSS"], ["image", "画像"], ["media", "動画・音声"], ["font", "フォント"], ["script", "スクリプト"],
   ["xhr", "API"], ["fetch", "API"], ["websocket", "WebSocket"], ["other", "その他"],
@@ -521,6 +523,8 @@ export function runPage(input: Readonly<{
   done?: string;
   /** 種類ごとの表示（更新前後チェックの「前」の完了、「同じ『前』で撮り直す」） */
   extra?: Html | "";
+  /** extra が次にすることを案内するので、失敗のときの案内を重ねない */
+  extraGuides?: boolean;
 }>): Html {
   const { page, sites } = input;
   const run = page.run;
@@ -572,7 +576,7 @@ ${input.extra ?? ""}`;
       case "rejected":
         return rejectBlock(run, input.versions ?? {});
       case "failed":
-        return html`<section class="box warn"><p><strong>${run.failReason === undefined ? "撮影できませんでした" : FAIL_REASON_TEXT[run.failReason]}</strong></p>${failedNext(run.kind)}</section>
+        return html`<section class="box warn"><p><strong>${run.failReason === undefined ? "撮影できませんでした" : FAIL_REASON_TEXT[run.failReason]}</strong></p>${input.extraGuides === true ? "" : failedNext(run.kind)}</section>
 ${runDecisionBlock}`;
       case "finalized":
       case "notified":

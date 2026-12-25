@@ -255,7 +255,9 @@ const noExecution: ExecutionState = async () => { throw new Error("executionStat
 const noSites: SitesPort = {
   config: { read: async () => ({ kind: "not_found" }), createOnce: async () => { throw new Error("設定は変えない想定"); }, replaceIf: async () => { throw new Error("設定は変えない想定"); } },
   changes: { find: async () => undefined, begin: async () => { throw new Error("設定は変えない想定"); }, revise: async () => {}, finish: async () => {} },
-  deployLock: async () => undefined, slots: [], staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => {},
+  deployLock: async () => undefined, slots: [], staticEgressSlots: [], allowPrivateHosts: false,
+  secrets: { setOrigin: async () => {}, replaceValue: async () => {}, disableAll: async () => {} },
+  preparations: { read: async () => undefined, begin: async () => {}, finish: async () => {} },
 };
 /** 判断もチェックの起動もしないテストの createApp に渡す口 */
 const noDecisions = {
@@ -929,6 +931,67 @@ describe("cachedUsers", () => {
 
 // ---- チェックの起動（計画 2.3、spec §5.8） ----
 
+test("サイトの設定を変える要求も、利用者と Origin の確かめを通る", async () => {
+  const h = harness();
+  for (const path of ["/sites/new", "/sites/corp/settings", "/sites/corp/state", "/sites/corp/prepare", "/sites/corp/first-capture", "/sites/corp/remove"]) {
+    assert.equal((await h.post(path, new URLSearchParams(), { origin: "https://evil.example" })).status, 403, path);
+    assert.equal((await h.post(path, new URLSearchParams(), { [IAP_JWT_HEADER]: "bad" })).status, 401, path);
+  }
+});
+
+describe("準備中のサイトの最初の撮影", () => {
+  const onboarding = { sites: [{ ...site, state: "onboarding" as const }] };
+  const one = (over: Partial<Docs["runs"][string]>): Docs => ({ runs: { [RUN]: { ...baseDocs.runs[RUN], run: runDoc(), ...over } } });
+  const open = async (docs: Docs) => (await harness(docs, {}, onboarding).get(`/runs/${RUN}`)).text();
+
+  test("撮れたページがあれば、承認してからサイトの画面で見守りを始めるよう案内する", async () => {
+    assert.match(await open(baseDocs), /承認したら、<a href="\/sites\/corp\/settings">サイトの画面<\/a>で「見守りを始める」/);
+  });
+
+  test("撮れなければ、承認ではなく、設定を直して撮り直すよう案内し、運用チームへの連絡を重ねない", async () => {
+    const failed: [string, Docs][] = [
+      ["撮影ジョブの失敗", one({ summary: summaryDoc({ failedShards: ["corp_prod"], perSite: {} }), shards: { corp_prod: shardDoc({ status: "failed", ingest: "failed", error: "no_manifest" }) }, results: {} })],
+      ["サイトマップの失敗", one({ summary: summaryDoc({ failedShards: ["corp_prod"], perSite: {} }), shards: { corp_prod: shardDoc({ status: "sitemap_failed", error: "moved_origin" }) }, results: {} })],
+      ["全てのページが確認できなかった", one({ results: { [ID]: resultDoc({ status: "unconfirmed", unconfirmedReason: "http_4xx" }) } })],
+    ];
+    for (const [label, docs] of failed) {
+      const out = await open(docs);
+      assert.match(out, /<a href="\/sites\/corp\/settings">サイトの画面<\/a>で URL[^<]*確かめて直し、「最初の撮影をする」/, label);
+      assert.doesNotMatch(out, /「見守りを始める」/, label);
+      assert.equal([...out.matchAll(/運用チームに連絡してください/g)].length, 1, label);
+    }
+    assert.match(await open(failed[1]?.[1] ?? assert.fail()), /別の URL へ転送されました。サイトの設定の URL/);
+  });
+
+  test("取り消し・時間切れ・取り込みの失敗では、設定の直しではなく、撮り直しを案内する", async () => {
+    const failedShard = { summary: summaryDoc({ failedShards: ["corp_prod"], perSite: {} }), results: {} };
+    const cases: [string, Docs][] = [
+      ["取り消し", one({ run: runDoc({ state: "failed", failReason: "cancelled", ingestShards: undefined }), summary: undefined, shards: {}, results: {} })],
+      ["時間切れ", one({ run: runDoc({ state: "failed", failReason: "timeout", ingestShards: undefined }), summary: undefined, shards: {}, results: {} })],
+      ["取り込みの失敗", one({ ...failedShard, shards: { corp_prod: shardDoc({ status: "failed", ingest: "failed", error: "ingest_failed" }) } })],
+      ["取り込みが何も書かずに落ちた", one({ ...failedShard, shards: {} })],
+    ];
+    for (const [label, docs] of cases) {
+      const out = await open(docs);
+      assert.match(out, /「最初の撮影をする」を押し直してください。続くときは運用チームに連絡してください/, label);
+      assert.doesNotMatch(out, /確かめて直し|「見守りを始める」/, label);
+    }
+  });
+
+  test("ほかの撮影と重なった・受け付けられなかった・担当の確認待ちのときは、設定の直しを案内しない", async () => {
+    const cases: [string, Docs][] = [
+      ["重なり", one({ summary: summaryDoc({ failedShards: ["corp_prod"], perSite: {} }), shards: { corp_prod: shardDoc({ status: "busy" }) }, results: {} })],
+      ["拒否", one({ run: runDoc({ state: "rejected", rejectReason: "deploying" }), summary: undefined, shards: {}, results: {} })],
+      ["確認待ち", one({ results: { [ID]: resultDoc({ status: "unconfirmed", unconfirmedReason: "pin_mismatch" }) } })],
+    ];
+    for (const [label, docs] of cases) assert.doesNotMatch(await open(docs), /確かめて直し|「見守りを始める」/, label);
+  });
+
+  test("撮影中は、どちらの案内も出さない", async () => {
+    assert.doesNotMatch(await open(one({ run: runDoc({ state: "active", completedAt: undefined }), summary: undefined, results: {} })), /見守りを始める|最初の撮影をする/);
+  });
+});
+
 describe("チェックの起動", () => {
   const KEY = "ui-0123abcd-0000-4000-8000-0123456789ab";
   const recordingLaunch = (out: string | Error = "exec-1") => {
@@ -936,7 +999,7 @@ describe("チェックの起動", () => {
     const launch: Launcher = async (input) => {
       calls.push(input);
       if (out instanceof Error) throw out;
-      return out;
+      return Result.succeed(out);
     };
     return { calls, launch };
   };
@@ -1371,6 +1434,18 @@ describe("リリース前チェックの画面と起動", () => {
     environments: { stg: { baseUrl: "https://stg.biz.example.com", versionUrl: "/version.txt" } }, pages: { include: ["/dashboard"] },
   }));
   const withStg = [site, bizStg];
+
+  test("枠の準備が済んでいないサイトでは、どのチェックも始めず、サイトの画面へ案内する", async () => {
+    const h = harness(baseDocs, { launch: async () => Result.fail("not_prepared") }, { sites: withStg });
+    const cases = [["corp", "update", { kind: "update-before", env: "prod", key: KEY }], ["biz", "release-check", { kind: "release-before", key: KEY }]] as const;
+    for (const [siteId, path, body] of cases) {
+      const res = await h.post(`/sites/${siteId}/${path}`, form(body));
+      const html = await res.text();
+      assert.equal(res.status, 409, path);
+      assert.match(html, /準備をやり直す/);
+      assert.ok(html.includes(`href="/sites/${siteId}/settings"`), path);
+    }
+  });
   const before = (over: Record<string, unknown> = {}) => ({
     run: runDoc({
       kind: "release-before", env: "stg", siteIds: ["biz"], shards: ["biz_stg"], configHashes: { biz: configHash(bizStg) }, stgVersionBefore: P, triggeredBy: "dev@example.com",
@@ -1382,7 +1457,7 @@ describe("リリース前チェックの画面と起動", () => {
   });
   const launches = () => {
     const calls: unknown[] = [];
-    const launch: Launcher = async (input) => (calls.push(input), "exec-1");
+    const launch: Launcher = async (input) => (calls.push(input), Result.succeed("exec-1"));
     return { calls, launch };
   };
 

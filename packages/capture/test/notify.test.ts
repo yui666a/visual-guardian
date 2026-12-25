@@ -386,7 +386,7 @@ test("ログインして撮れなかったロールだけがあるときは、�
   const trial = run({ siteIds: ["trial"], configSnapshot: { trial: site("試験", false) } });
   assert.equal(
     msg({ run: trial, summary: summary({ trial: counts({ unchanged: 5 }) }), shards: { trial_prod: { ...ok, loginFailedRoles: ["member"] } } }),
-    "昨夜のチェック：見た目の変化はありません\n試験：ログインして撮れなかったロールがあります（1 件）\nrun: daily-20261207-1",
+    "昨夜のチェック：撮影できなかった部分があります\n試験：ログインして撮れなかったロールがあります（1 件）\nrun: daily-20261207-1",
   );
 });
 

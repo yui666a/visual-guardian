@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { Result } from "@praha/byethrow";
 import { parse, stringify } from "yaml";
 import { z } from "zod";
-import { ALL_SITES, canonicalJson, credentialUseHash, envSchema, idSchema, isProdBasicSecret, parseSite, secretName, siteStateSchema, slotSchema, type Env, type SiteConfig, type SiteState } from "./config.ts";
+import { ALL_SITES, canonicalJson, credentialUseHash, envSchema, idSchema, isProdBasicSecret, parseSite, prodBasicSecret, secretName, siteStateSchema, slotSchema, type Env, type SiteConfig, type SiteState } from "./config.ts";
 import type { Generation, Retired } from "./site-generation.ts";
 
 type Fields = Readonly<Record<string, unknown>>;
@@ -52,13 +52,13 @@ export function secretNames(source: unknown): readonly string[] {
   });
 }
 
-/** サイトが枠を離れるときに、デプロイ担当が片付けるシークレット。本番の Basic 認証も含むのは、画面から値を無効にできないため */
-export const manualSecrets = secretNames;
+/** デプロイ担当が作り、サイトが枠を離れたら片付けるシークレット。本番の Basic 認証は、画面が値を入れて無効にする */
+export const manualSecrets = (source: unknown): readonly string[] => secretNames(source).filter((name) => !isProdBasicSecret(name));
 
 /** 変更の後に要る、デプロイ担当の作業。pin は使い道の確認（vg-pin）の書き直し、egress は固定の出口から撮ってよい origin の書き直し */
 export type DeployerTask = "pin" | "egress";
 
-const usesPinned = (site: SiteConfig, env: Env): boolean => secretNames({ environments: { [env]: site.environments[env] }, roles: site.roles }).some((name) => !isProdBasicSecret(name));
+const usesPinned = (site: SiteConfig, env: Env): boolean => manualSecrets({ environments: { [env]: site.environments[env] }, roles: site.roles }).length > 0;
 
 export function deployerTasks(before: SiteConfig | undefined, after: SiteConfig, staticEgressSlots: readonly string[]): readonly DeployerTask[] {
   const envs = envSchema.options.filter((env) => after.environments[env] !== undefined);
@@ -165,8 +165,12 @@ export type SiteForm = Readonly<{ name: string; url: string; basicAuth: boolean;
 export type FormError = Readonly<
   | { kind: "broken_yaml"; message: string }
   | { kind: "not_a_mapping" }
+  | { kind: "too_large" }
   | { kind: "field_in_details" | "credentials_in_url"; path: string }
 >;
+
+/** サイト 1 つの設定の大きさの上限。変更の前後の 2 つ分が、監査ログの 1 行（Cloud Logging の上限は 256 KB）に収まるようにする */
+export const SOURCE_MAX_BYTES = 50_000;
 
 const FORM_FIELDS = ["id", "name", "dataClass", "viewports", "state", "slot"] as const;
 const PROD_FIELDS = ["baseUrl", "basicAuthSecret"] as const;
@@ -195,9 +199,15 @@ export function formOf(source: unknown): SiteForm {
 const CREDENTIALS = /^\s*[a-z][a-z0-9+.-]*:\/\/[^/?#\s]*@|\/\/[^/?#\s[\]'"]+@/i;
 /** 画面に戻す前に、URL の認証情報を消す。strict は、含んでいると分かっているとき（セレクタの一部まで消しうる） */
 export const withoutCredentials = (text: string, strict = false): string =>
-  text.replace(strict ? /(\/\/)[^/?#\s]*@/g : /(\/\/)[^/?#\s[\]'"]+@/g, "$1");
+  text.replace(strict ? /(\/\/)[^/?#\r\n]*@/g : /(\/\/)[^/?#\s[\]'"]+@/g, "$1");
+// 正規表現だけに任せないのは、空白を含むパスワードの URL を見つけられないため。// で始まる文字列を URL として読まないのは、XPath のセレクタと見分けられないため
+const hasCredentials = (text: string): boolean => {
+  if (CREDENTIALS.test(text)) return true;
+  const url = URL.parse(text.trim());
+  return url !== null && (url.username !== "" || url.password !== "");
+};
 const credentialsPath = (value: unknown, path: string): string | undefined => {
-  if (typeof value === "string") return CREDENTIALS.test(value) ? path : undefined;
+  if (typeof value === "string") return hasCredentials(value) ? path : undefined;
   if (value === null || typeof value !== "object") return undefined;
   for (const [k, v] of Object.entries(value)) {
     const found = credentialsPath(v, path === "" ? k : `${path}.${k}`);
@@ -221,7 +231,10 @@ export function sourceOf(
   fixed: Readonly<{ id: string; dataClass: string; state: SiteState; slot: string }>,
   before: unknown,
 ): Result.Result<unknown, FormError> {
-  if (CREDENTIALS.test(form.url)) return Result.fail({ kind: "credentials_in_url", path: "url" });
+  if (hasCredentials(form.url)) return Result.fail({ kind: "credentials_in_url", path: "url" });
+  // 解析の後だけで見ないのは、項目の多い YAML の解析が、画面のほかの要求まで止めるため。
+  // 上限そのものにしないのは、詰めて書いて保存した設定を開くと、字下げの分だけ長くなり、開いたまま保存できなくなるため
+  if (Buffer.byteLength(form.details) > SOURCE_MAX_BYTES * 4) return Result.fail({ kind: "too_large" });
   const parsed = parseDetails(form.details);
   if (Result.isFailure(parsed)) return parsed;
   const details = parsed.value;
@@ -252,7 +265,7 @@ export function sourceOf(
     ...(viewports === undefined ? {} : { viewports }),
     environments: details["environments"] !== undefined && !isFields(details["environments"]) ? details["environments"] : {
       ...otherEnvs,
-      ...(malformedProd ? { prod: rawProd } : withProd ? { prod: { ...prod, ...(form.url === "" ? {} : { baseUrl: form.url }), ...(form.basicAuth ? { basicAuthSecret: `vg-${fixed.slot}-prod-basic` } : {}) } } : {}),
+      ...(malformedProd ? { prod: rawProd } : withProd ? { prod: { ...prod, ...(form.url === "" ? {} : { baseUrl: form.url }), ...(form.basicAuth ? { basicAuthSecret: prodBasicSecret(fixed.slot) } : {}) } } : {}),
     },
   });
 }

@@ -649,19 +649,61 @@ test("枠の Basic 認証のシークレットは入れ物だけを作り、値�
   assert.doesNotMatch(allTf(), /resource "google_secret_manager_secret_version"/);
 });
 
-test("vg-web は、config の世代を読んで作れるが、書き換えられるのは sites/active だけで、サイトのシークレットを書く権限を持たない", () => {
+test("vg-web は、枠の本番の Basic 認証のシークレットだけに、値を読めない形で書ける。secrets.update を持つ付与はこれだけ", () => {
+  const iam = tf("iam.tf");
+  const role = block(iam, 'resource "google_project_iam_custom_role" "web_site_secret_writer"');
+  assert.deepEqual([...role.matchAll(/"(secretmanager\.[\w.]+)"/g)].map((m) => m[1]).sort(), [
+    "secretmanager.secrets.get", "secretmanager.secrets.update", "secretmanager.versions.add", "secretmanager.versions.disable", "secretmanager.versions.list",
+  ]);
+  const grant = block(iam, 'resource "google_secret_manager_secret_iam_member" "web_slot_basic"');
+  assert.match(grant, /^\s*for_each\s*=\s*google_secret_manager_secret\.slot_basic$/m);
+  assert.match(grant, /^\s*secret_id\s*=\s*each\.value\.id$/m);
+  assert.match(grant, /^\s*member\s*=\s*google_service_account\.web\.member$/m);
+  assert.equal([...allTf().matchAll(/custom_role\.web_site_secret_writer/g)].length, 1, "このロールの付与は 1 か所だけ");
+  assert.equal([...allTf().matchAll(/"secretmanager\.secrets\.update"/g)].length, 1);
+});
+
+test("vg-web への付与は、ここに並べたものだけ。定義済みのロールで secrets.update を渡す付与も、ここに現れる", () => {
+  const grants = allTf().split(/^\}$/m).flatMap((b) => {
+    const uses = [...b.matchAll(/^.*google_service_account\.web\b.*$/gm)].map(([line]) => line.trim().replace(/\s+/g, " "));
+    const header = /^resource "([^"]+)" "([^"]+)" \{$/m.exec(b);
+    if (header === null) return uses;
+    const role = /^\s*role\s*=\s*(.+)$/m.exec(b)?.[1];
+    return uses.map((line) => `${header[1]}.${header[2]}: ${line}${role === undefined ? "" : `, role = ${role}`}`);
+  });
+  const member = "member = google_service_account.web.member";
+  assert.deepEqual(grants.sort(), [
+    `"web/artifacts" = { bucket = google_storage_bucket.artifacts.name, ${member}, role = "roles/storage.objectViewer" }`,
+    `"web/baselines" = { bucket = google_storage_bucket.baselines.name, ${member}, role = "roles/storage.objectAdmin" }`,
+    `"web/datastore.user" = { ${member}, role = "roles/datastore.user" }`,
+    `"web/workflows.invoker" = { ${member}, role = "roles/workflows.invoker" }`,
+    "google_cloud_run_v2_service.web: service_account = google_service_account.web.email",
+    `google_secret_manager_secret_iam_member.token_web: ${member}, role = "roles/secretmanager.secretAccessor"`,
+    `google_secret_manager_secret_iam_member.web_slot_basic: ${member}, role = google_project_iam_custom_role.web_site_secret_writer.id`,
+    `google_secret_manager_secret_iam_member.webhook_web: ${member}, role = "roles/secretmanager.secretAccessor"`,
+    `google_storage_bucket_iam_member.web_config: ${member}, role = each.value.role`,
+    `google_storage_bucket_iam_member.web_config_switch: ${member}, role = "roles/storage.objectUser"`,
+  ].sort());
+  assert.doesNotMatch(allTf(), /serviceAccount:(vg-web|\$\{local\.web_name\})@/, "メールアドレスを組み立てた付与で、上の一覧から漏らさない");
+});
+
+test("vg-web は、config の世代を読んで作れるが、書き換えられるのは sites/active だけ", () => {
   const grant = block(tf("iam.tf"), 'resource "google_storage_bucket_iam_member" "web_config"');
   const objects = "projects/_/buckets/${google_storage_bucket.config.name}/objects/sites/";
   const rows = [...grant.matchAll(/role = "([^"]+)", expression = "(.*)" \}$/gm)].map((m) => [m[1], m[2]?.replaceAll('\\"', '"')]);
   assert.deepEqual(rows, [
     ["roles/storage.objectViewer", `resource.name.startsWith("${objects}")`],
     ["roles/storage.objectCreator", `resource.name.startsWith("${objects}")`],
-    ["roles/storage.objectUser", `resource.name == "${objects}active"`],
   ]);
   assert.match(grant, /^\s*expression = each\.value\.expression$/m);
+  assert.doesNotMatch(grant, /depends_on/, "読み取りを待たせると、apply のあいだ画面が設定を読めない");
+  const change = block(tf("iam.tf"), 'resource "google_storage_bucket_iam_member" "web_config_switch"');
+  assert.match(change, /^\s*role\s*=\s*"roles\/storage\.objectUser"$/m);
+  assert.equal(/^\s*expression = "(.*)"$/m.exec(change)?.[1]?.replaceAll('\\"', '"'), `resource.name == "${objects}active"`);
+  assert.match(change, /^\s*depends_on = \[google_cloud_run_v2_job\.jobs, google_workflows_workflow\.vg_run\]$/m, "使い道を確かめる撮影ジョブに替えてから、切り替えられるようにする");
   assert.doesNotMatch(tf("iam.tf"), /"web\/config"/, "条件の無い付与を残さない");
-  assert.equal([...allTf().replace(tf("audit.tf"), "").matchAll(/google_storage_bucket\.config\.name/g)].length, 5, "config バケットへの付与は、vg-ops の読み取りと、上の 3 つだけ");
-  assert.doesNotMatch(allTf(), /secret_id\s*=\s*google_secret_manager_secret\.slot_basic/);
+  assert.equal([...allTf().replace(tf("audit.tf"), "").matchAll(/google_storage_bucket\.config\.name/g)].length, 6, "config バケットへの付与は、vg-ops の読み取りと、上の 3 つだけ");
+  assert.equal([...allTf().matchAll(/google_secret_manager_secret\.slot_basic/g)].length, 1, "枠のシークレットへの付与は、次のテストの 1 つだけ");
   const roles = [...tf("iam.tf").matchAll(/^\s*"web\/[^"]+"\s*=\s*\{ member = [^}]*role = ([^}]+?) \}$/gm)].map((m) => m[1]);
   assert.deepEqual(roles, ['"roles/datastore.user"', '"roles/workflows.invoker"'], "プロジェクト単位の付与");
 });
@@ -678,4 +720,10 @@ test("枠の名前の一覧は vg-ops と vg-web に、固定の IP の枠は vg
   assert.match(web, /for_each = length\(var\.static_egress_slots\) == 0 \? \[\] : \[1\]\s*content \{\s*name\s*=\s*"VG_STATIC_EGRESS_SLOTS"/);
   assert.match(run, /^\s*slots_env\s*=\s*join\(",", sort\(local\.slots\)\)$/m);
   assert.equal([...allTf().matchAll(/"VG_STATIC_EGRESS_SLOTS"/g)].length, 1);
+});
+
+test("完了確認が、始めた日のサイトを外す境の時刻は、毎日の見守りの時刻と同じ", () => {
+  const store = readFileSync(join(import.meta.dirname, "../../packages/shared/src/store.ts"), "utf8");
+  const hour = /^const DAILY_AT_MS = (\d+) \* 60 \* 60 \* 1000;$/m.exec(store)?.[1];
+  assert.match(tf("main.tf"), new RegExp(`^\\s*"vg-daily"\\s*=\\s*\\{ schedule = "0 ${hour} \\* \\* \\*"`, "m"));
 });

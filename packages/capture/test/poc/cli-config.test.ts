@@ -93,7 +93,7 @@ test("対応表はメールと Mattermost の利用者 ID（英小文字と数�
   }
 });
 
-type Generation = Readonly<{ sources: Record<string, unknown>[]; sites: Record<string, unknown>[]; mattermostUsers: Record<string, string>; retired: unknown[]; activated: Record<string, string> }>;
+type Generation = Readonly<{ sources: Record<string, unknown>[]; sites: Record<string, unknown>[]; mattermostUsers: Record<string, string>; retired: Record<string, unknown>[]; activated: Record<string, string> }>;
 const yaml = (over: Readonly<Record<string, unknown>>) => JSON.stringify({ ...site, ...over });
 const SLOTS = ["--slots", "s01,s02,s03"];
 const generationIn = async (cwd: string): Promise<Generation> => JSON.parse(await readFile(join(cwd, "g.json"), "utf8"));
@@ -157,11 +157,11 @@ test("migrate は、サイトが 0 件か、対応表が無いか、検証が通
 // ---- デプロイでの作り直し ----
 
 const active = { sources: [{ ...site, slot: "s02" }], sites: [{ id: "corp1", droppedLater: true }], mattermostUsers: { "old@example.com": ID_B }, retired: [{ siteId: "gone", slot: "s01", reason: "removed", removedAt: "2026-01-01T00:00:00Z", cleanupRequired: false }], activated: { corp1: "2026-01-02T00:00:00Z" } };
-const rebuild = async (t: TestContext, current: unknown, users: string | null = `users:\n  a@example.com: ${ID_A}\n`, old?: unknown) => {
+const rebuild = async (t: TestContext, current: unknown, users: string | null = `users:\n  a@example.com: ${ID_A}\n`, old?: unknown, more: readonly string[] = []) => {
   const { cwd } = await vgConfig(t, ["check"], { files: { "corp9.yaml": yaml({ id: "corp9" }) }, ...(users === null ? {} : { users }) });
   await writeFile(join(cwd, "active.json"), JSON.stringify(current));
   if (old !== undefined) await writeFile(join(cwd, "old.json"), JSON.stringify(old));
-  return { cwd, ...spawnSync(process.execPath, [script, "config", "rebuild", "--active", "active.json", "--out", "g.json", ...SLOTS, ...(old === undefined ? [] : ["--sources-from", "old.json"])], { cwd, encoding: "utf8" }) };
+  return { cwd, ...spawnSync(process.execPath, [script, "config", "rebuild", "--active", "active.json", "--out", "g.json", ...SLOTS, ...(old === undefined ? [] : ["--sources-from", "old.json"]), ...more], { cwd, encoding: "utf8" }) };
 };
 
 test("rebuild は、今のスキーマに通らない sites があっても sources から作り直し、対応表だけを手元のものに替え、retired と activated を引き継ぐ。YAML のサイトは読まない", async (t) => {
@@ -202,6 +202,42 @@ test("rebuild --sources-from は、今のスキーマに通らない sites が�
   }
 });
 
+const gone = (slot: string, cleanupRequired: boolean) => ({ siteId: `gone${slot}`, slot, reason: "removed", removedAt: "2026-01-01T00:00:00Z", cleanupRequired });
+const withSecrets = async (t: TestContext, current: unknown, secrets: readonly string[], by: readonly string[] = ["--by", "dev@example.com"]) => {
+  const dir = await mkdtemp(join(tmpdir(), "vg-secrets-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, "list"), secrets.map((s) => `${s}\n`).join(""));
+  return rebuild(t, current, undefined, undefined, ["--secrets", join(dir, "list"), ...by]);
+};
+
+test("rebuild は、サイトの離れた枠のうち、シークレットの残る枠を片付け待ちに、残らない枠を片付け済みにする。使用中の枠と、本番の Basic 認証の入れ物では変えない", async (t) => {
+  const now = { ...active, retired: [gone("s01", true), gone("s02", true), gone("s03", false)] };
+  const r = await withSecrets(t, now, ["mattermost-bot-token", "vg-s01-prod-basic", "projects/1/secrets/vg-s03-stg-admin", "vg-s02-stg-basic"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^片付け済みにする枠: s01$/m);
+  const [s01, ...rest] = (await generationIn(r.cwd)).retired;
+  assert.deepEqual([s01?.["slot"], s01?.["cleanedBy"], typeof s01?.["cleanedAt"]], ["s01", "dev@example.com", "string"]);
+  assert.deepEqual(rest, [gone("s02", true), gone("s03", true)]);
+  assert.match((await withSecrets(t, now, [])).stdout, /^片付け済みにする枠: s01$/m, "シークレットが 1 つも無い");
+  assert.deepEqual((await generationIn((await rebuild(t, now)).cwd)).retired, now.retired, "渡さなければ変えない");
+});
+
+test("rebuild は、どのサイトの設定にも無い枠のシークレットを、使用中・離れた・一度も使っていない枠のどれでも出し、設定にあるものは出さない", async (t) => {
+  const biz1 = { ...biz, slot: "s01", environments: { stg: { ...biz.environments.stg, basicAuthSecret: "vg-s01-stg-basic" } }, roles: biz.roles.map((r) => ({ ...r, secret: "vg-s01-{env}-admin" })) };
+  const now = { ...active, sources: [biz1], activated: {}, retired: [gone("s02", true)] };
+  const r = await withSecrets(t, now, ["vg-s01-stg-admin", "vg-s01-stg-basic", "vg-s01-stg-old", "vg-s02-stg-admin", "vg-s03-prod-admin", "vg-s03-prod-basic", "vg-corp-prod-admin"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^注意: どのサイトの設定にも無い[^\n]*\n {2}vg-s01-stg-old\n {2}vg-s02-stg-admin\n {2}vg-s03-prod-admin\n$/m);
+  assert.doesNotMatch((await withSecrets(t, now, ["vg-s01-stg-admin", "vg-s03-prod-basic"])).stdout, /注意/);
+});
+
+test("rebuild は、--secrets と --by の片方だけでは、書かずに止まる", async (t) => {
+  for (const r of [await withSecrets(t, active, [], []), await withSecrets(t, active, [], ["--by", ""]), await rebuild(t, active, undefined, undefined, ["--by", ""])]) {
+    assert.equal(r.status, 1);
+    assert.ok(!(await readdir(r.cwd)).includes("g.json"));
+  }
+});
+
 test("rebuild の誤りの文に、世代の値の制御文字と書式文字を出さない", async (t) => {
   const odd = "\u001b[31m\u009b\u202e";
   for (const sources of [[{ ...site, slot: "s02", kind: odd }], [{ ...site, slot: "s02", [odd]: 1 }]]) {
@@ -215,6 +251,18 @@ test("rebuild の誤りの文に、世代の値の制御文字と書式文字を
   const r = spawnSync(process.execPath, [script, "config", "rebuild", "--active", "active.json", "--out", "g.json", ...SLOTS], { cwd, encoding: "utf8" });
   assert.equal(r.status, 1);
   assert.doesNotMatch(r.stderr, /[^\P{Cc}\n]|\p{Cf}/u);
+});
+
+test("rebuild の誤りの文は、JSON でない世代の中の改行も字下げし、行頭から始まる別の行に見せない", async (t) => {
+  const { cwd } = await vgConfig(t, ["check"], { files: { "corp1.yaml": valid }, users: "users: {}\n" });
+  await writeFile(join(cwd, "good.json"), JSON.stringify(active));
+  await writeFile(join(cwd, "bad.json"), "x\nFAKE\n");
+  for (const args of [["--active", "bad.json"], ["--active", "good.json", "--sources-from", "bad.json"]]) {
+    const r = spawnSync(process.execPath, [script, "config", "rebuild", ...args, "--out", "g.json", ...SLOTS], { cwd, encoding: "utf8" });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /^止まりました: .*\n {2}FAKE/);
+    assert.doesNotMatch(r.stderr, /^FAKE/m);
+  }
 });
 
 // ---- パスワードの使い道 ----
@@ -370,12 +418,13 @@ test("deploy.sh が渡す形の引数で、migrate の結果を rebuild で作�
   const files = { "corp1.yaml": yaml({ pages: {} }), "biz.yaml": JSON.stringify(biz) };
   const argsOf = (sub: string): string[] => {
     const line = new RegExp(`pnpm vg config (${sub} .*?)(?: \\|\\|)?$`, "m").exec(deploySh)?.[1] ?? "";
-    return line.replace(/ \$\{restore_args\S*\}/, "").replaceAll('"', "").replace("$slots", "s01,s02").replace("$tmp/current.json", "current.json").replace("$tmp/sites.json", "sites.json").split(" ");
+    return line.replace(/ \$\{restore_args\S*\}/, "").replaceAll('"', "").replace("$slots", "s01,s02").replace("$tmp/secrets", "secrets.txt").replace("$holder", "dev@example.com").replace(/ >\$tmp\/rebuild\.out.*$/, "").replace("$tmp/current.json", "current.json").replace("$tmp/sites.json", "sites.json").split(" ");
   };
   const m = await vgConfig(t, argsOf("migrate"), { files, users: "users: {}\n" });
   assert.equal(m.status, 0, m.stderr);
   const migrated = await readFile(join(m.cwd, "sites.json"), "utf8");
   await writeFile(join(m.cwd, "current.json"), migrated);
+  await writeFile(join(m.cwd, "secrets.txt"), "vg-s01-prod-basic\n");
   const r = spawnSync(process.execPath, [script, "config", ...argsOf("rebuild")], { cwd: m.cwd, encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(await readFile(join(m.cwd, "sites.json"), "utf8"), migrated);

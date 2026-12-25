@@ -62,6 +62,7 @@ case $cmd in
     sites=${STUB_SITES:-}
     [[ -n $sites ]] || sites='{"sources":[],"sites":[{"id":"a","slot":"s01"}],"mattermostUsers":{},"retired":[]}'
     [[ "$*" == "vg config "*" --out "* ]] && echo "$sites" >"${!#}"
+    [[ -z ${STUB_PNPM_OUT:-} ]] || printf '%s\n' "$STUB_PNPM_OUT"
     exit "${STUB_PNPM_RC:-0}"
     ;;
   docker)
@@ -107,6 +108,10 @@ case $cmd in
     fi
     case "$*" in
       "auth print-access-token") echo access-token ;;
+      "secrets list "*)
+        [[ -z ${STUB_SECRETS_RC:-} ]] || exit "$STUB_SECRETS_RC"
+        printf '%s\n' ${STUB_SECRETS:-}
+        ;;
       "artifacts docker images describe "*vg-capture*) digest 1 ;;
       "artifacts docker images describe "*) digest 2 ;;
       "storage objects describe "*)
@@ -132,6 +137,7 @@ case $cmd in
         [[ ${STUB_ACTIVE_AFTER:-} != unreadable ]] || ! grep -q '^gcloud storage cp .*/sites/active$' "$STUB_LOG" || exit 1
         if grep -q '^gcloud storage cp .*/sites/active$' "$STUB_LOG"; then echo "${STUB_ACTIVE_AFTER-$STUB_ACTIVE}"; else echo "$STUB_ACTIVE"; fi
         ;;
+      "storage cat "*/sites/broken.json) printf 'x\nFAKE\n' ;;
       "storage cat "*)
         current=${STUB_CURRENT:-}
         [[ $current != missing ]] || {

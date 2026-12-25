@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Result } from "@praha/byethrow";
 import { testSite, type TestSiteInput } from "./site.ts";
-import { collectUrls, fetchVersion, rejectsBasicAuth, isExcluded, normalizeUrl, orderUrls, parseSitemap, sitemapFailureText, V1_COLLECT, withBasicAuth, type Fetcher, type SitemapFailure } from "../src/urls.ts";
+import { sitemapErrorOf, collectUrls, fetchVersion, rejectsBasicAuth, isExcluded, normalizeUrl, orderUrls, parseSitemap, sitemapFailureText, V1_COLLECT, withBasicAuth, type Fetcher, type SitemapFailure } from "../src/urls.ts";
 
 const BASE = "https://www.example.co.jp/";
 // サイトマップを書かないサイトは kind: app（include だけを撮る）にする。wordpress は既定のサイトマップを取りに行くため
@@ -152,6 +152,13 @@ test("auto は、別の origin への転送を追わずに次の候補を見て�
 
 test("auto は、転送先が一時的に失敗したら、別の一覧に切り替えない", async () => {
   await failsWith({ sitemap: "auto" }, { [BASE + "sitemap.xml"]: movedTo("/s.xml"), [BASE + "s.xml"]: new Response("err", { status: 503 }), [BASE + "wp-sitemap.xml"]: new Response(urlset("/wp")) }, { kind: "http_status", status: 503, url: BASE + "s.xml" });
+});
+
+test("取得の失敗のうち、別の origin への転送と 401 だけを見分ける", () => {
+  const base = "https://www.example.com";
+  const status = (code: number, location?: string) => sitemapErrorOf({ kind: "http_status", url: `${base}/sitemap.xml`, status: code, ...(location === undefined ? {} : { location }) }, base);
+  assert.deepEqual([status(301, "https://example.com/sitemap.xml"), status(401), status(301, `${base}/other.xml`), status(302, "(読めない転送先)"), status(404)], ["moved_origin", "auth_required", "fetch_failed", "fetch_failed", "fetch_failed"]);
+  assert.equal(sitemapErrorOf({ kind: "network", url: base }, base), "fetch_failed");
 });
 
 test("sitemap を書いたサイトでは、同じ origin への転送も追わずに失敗にする", async () => {

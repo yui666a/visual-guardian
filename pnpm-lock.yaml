@@ -77,6 +77,9 @@ importers:
       '@google-cloud/firestore':
         specifier: 9.4.1
         version: 9.4.1
+      '@google-cloud/secret-manager':
+        specifier: 8.0.0
+        version: 8.0.0
       '@hono/node-server':
         specifier: 2.1.11
         version: 2.1.11(hono@4.13.23)

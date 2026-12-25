@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { Result } from "@praha/byethrow";
 import { parseSite } from "../src/config.ts";
 import {
-  addSite, formOf, freeSlots, privateHosts, recordStraySecrets, removeSite, replaceSite, restoreSources, setSiteState, siteIdFromUrl, sourceHash, sourceOf,
+  addSite, formOf, freeSlots, privateHosts, recordStraySecrets, removeSite, replaceSite, restoreSources, setSiteState, siteIdFromUrl, SOURCE_MAX_BYTES, sourceHash, sourceOf,
   type EditResult, type SiteForm,
 } from "../src/site-edit.ts";
 import { buildGeneration, type Generation, type Retired } from "../src/site-generation.ts";
@@ -81,6 +81,10 @@ test("ロールのあったサイトを外すと、片付けが要る", () => {
   assert.equal(removeSite(g, "corp", NOW).retired[0]?.cleanupRequired, true);
 });
 
+test("本番の Basic 認証だけのサイトを外しても、片付けは要らない", () => {
+  const g = generation([{ ...source("a", "s01"), environments: { prod: { baseUrl: "https://a.example.com", basicAuthSecret: "vg-s01-prod-basic" } } }]);
+  assert.equal(removeSite(g, "a", NOW).retired[0]?.cleanupRequired, false);
+});
 test("先にロールと STG の Basic 認証を消して保存し、後で外しても、片付けるまで枠は空きにならない", () => {
   const g = generation([app("corp", "s01")]);
   const dropped = apply(g, replaceSite(g, "corp", source("corp", "s01"), NOW));
@@ -202,12 +206,25 @@ test("詳細の環境の形が違うときは、書いた内容を捨てずに�
   assert.ok(Result.isSuccess(parseSite(Result.unwrap(sourceOf({ ...blank, details: "environments:\n  prod:\n" }, fixed, undefined)))), "中身を消しただけの欄");
 });
 
+test("大きすぎる詳細は、解析せずに断る", () => {
+  const many = Array.from({ length: 200_000 }, (_, i) => `a${i}: 1`).join("\n");
+  const started = Date.now();
+  assert.deepEqual(sourceOf({ ...formOf(source("corp", "s01")), details: many }, fixed, undefined), Result.fail({ kind: "too_large" }));
+  assert.ok(Date.now() - started < 1_000);
+});
+test("詰めて書いて上限の近くまで大きくした設定も、開いてそのまま送れる", () => {
+  const include = Array.from({ length: 6_000 }, (_, i) => `/${i}`);
+  const s = Result.unwrap(sourceOf({ ...blank, details: JSON.stringify({ pages: { include } }) }, fixed, undefined));
+  assert.ok(Buffer.byteLength(JSON.stringify(s)) < SOURCE_MAX_BYTES && Buffer.byteLength(formOf(s).details) > SOURCE_MAX_BYTES);
+  assert.ok(Result.isSuccess(sourceOf(formOf(s), fixed, s)));
+});
 test("ユーザー名やパスワードを含む URL を断り、誤りに値を入れない", () => {
   for (const [form, path] of [
     [{ ...blank, details: "pages: { include: ['https://user:hunter2@new.example.com/'] }" }, "pages.include.0"],
     [{ ...blank, details: "pages: { sitemap: '//user:hunter2@new.example.com/s.xml' }" }, "pages.sitemap"],
     [{ ...blank, details: `pages: { include: ["https://user:hun'ter[2@new.example.com/"] }` }, "pages.include.0"],
     [{ ...blank, url: "https://user:hunter2@new.example.com" }, "url"],
+    [{ ...blank, details: "pages: { include: ['https://user:hunter2 x@new.example.com/'] }" }, "pages.include.0"],
   ] as const) {
     assert.deepEqual(sourceOf(form, fixed, undefined), Result.fail({ kind: "credentials_in_url", path }));
   }

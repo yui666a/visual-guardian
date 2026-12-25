@@ -1,18 +1,18 @@
-import { viewportSchema, type SiteConfig, type Viewport } from "@vg/shared/config";
+import { viewportSchema, type SiteConfig } from "@vg/shared/config";
 import { RUN_KIND_NAMES, type RunKind } from "@vg/shared/models";
 import { coolsAt, needsCleanup, type SiteForm } from "@vg/shared/site-edit";
 import type { Retired } from "@vg/shared/site-generation";
 import { html } from "hono/html";
-import { layout, type Html } from "./views.ts";
+import type { BasicStatus } from "./site-secrets.ts";
+import { layout, VIEWPORT_TEXT, type Html } from "./views.ts";
 
 export const SITES_PATH = "/sites";
 export const sitePath = (siteId: string, tail = "settings"): string => `/sites/${encodeURIComponent(siteId)}/${tail}`;
 
-const VIEWPORT_LABEL = { desktop: "PC", mobile: "スマホ", tablet: "タブレット" } as const satisfies Record<Viewport, string>;
 /** 送られてきた値を文にする。知らない値はそのまま出す */
 export const viewportText = (v: string): string => {
   const known = viewportSchema.safeParse(v);
-  return known.success ? VIEWPORT_LABEL[known.data] : v;
+  return known.success ? VIEWPORT_TEXT[known.data] : v;
 };
 export const MIGRATING_TEXT = "移行が済むまで変更できません。デプロイ担当が枠への移行を終えると、ここから変えられるようになります。";
 export const CONFIG_UNREADABLE_TEXT = "サイト設定を読めませんでした。しばらくしてから開き直してください。";
@@ -31,9 +31,11 @@ export function stateText(site: Pick<SiteConfig, "state" | "environments">): str
 // ---- 使えなくなる「前」 ----
 
 export type PendingBefore = Readonly<{ runId: string; kind: RunKind; startedAt: Date; by: string }>;
-export const BEFORES_TEXT = "この変更をすると、更新前・デプロイ前に撮ってある次の「前」が、「後」と比べられなくなります。「後」を撮り終えてから変えるか、使えなくなってよいことを確かめてください。";
+export const BEFORES_TEXT = "この変更をすると、更新前・デプロイ前に撮ってある次の「前」が、「後」と比べられなくなります。これから「後」を撮る・撮り直す予定や、直した版を同じ「前」で確かめ直す予定が無いことを、撮った人に確かめてください。";
 
+/** 出した「前」の ID を一緒に送らせるのは、確かめているあいだに撮られた「前」を、出さずに捨てないため */
 const beforesField = (befores: readonly PendingBefore[]): Html => html`<fieldset><legend>使えなくなる「前」</legend>
+${befores.map((b) => hidden("shownBefores", b.runId))}
 <ul>${befores.map((b) => html`<li><a href="/runs/${encodeURIComponent(b.runId)}">${RUN_KIND_NAMES[b.kind]}</a>（${minute.format(b.startedAt)}、${b.by}）</li>`)}</ul>
 <label class="choice"><input type="checkbox" name="dropBefores" value="yes" required> 使えなくなってよい（撮った人に確かめました）</label>
 </fieldset>`;
@@ -102,10 +104,21 @@ const problemsBlock = (p: FormProblems | undefined): Html | "" => p === undefine
 ${p.link === undefined ? "" : html`<p><a href="${p.link.href}">${p.link.text}</a></p>`}
 </section>`;
 
-const commonFields = (form: SiteForm): Html => html`<p><label>名前<br><input type="text" name="name" value="${form.name}" required></label></p>
+/** 値は、送った内容を出し直すときも入れない */
+const credentialFields = (attrs: Html): Html => html`<p><label>ユーザー名<br><input type="text" name="basicUser" autocomplete="off" autocapitalize="none" autocorrect="off" maxlength="1000" ${attrs}></label></p>
+<p><label>パスワード<br><input type="password" name="basicPassword" autocomplete="new-password" maxlength="1000" ${attrs}></label></p>`;
+const basicAuthFields = (form: SiteForm, note: Html): Html => html`<fieldset><legend>Basic 認証（本番）</legend>
+<label class="choice"><input type="checkbox" name="basicAuth" value="on"${form.basicAuth ? html` checked` : ""} aria-describedby="basic-note"> 要る</label>
+${credentialFields(html`aria-describedby="basic-note"`)}
+<div class="note" id="basic-note">${note}</div>
+</fieldset>`;
+export const JUST_SET_TEXT = "入れた直後の撮影が Basic 認証で失敗したら、数分おいて撮り直してください。";
+
+const commonFields = (form: SiteForm, basicNote: Html): Html => html`<p><label>名前<br><input type="text" name="name" value="${form.name}" required></label></p>
 <p><label>URL<br><input type="url" name="url" value="${form.url}" placeholder="https://www.example.com" aria-describedby="url-note"></label><br><span class="note" id="url-note">本番のサイトの、https:// からドメインまで</span></p>
+${basicAuthFields(form, basicNote)}
 <fieldset><legend>画面の幅</legend>
-${(["desktop", "mobile", "tablet"] as const).map((v) => html`<label class="choice"><input type="checkbox" name="viewports" value="${v}"${form.viewports.includes(v) ? html` checked` : ""}> ${VIEWPORT_LABEL[v]}</label>`)}
+${(["desktop", "mobile", "tablet"] as const).map((v) => html`<label class="choice"><input type="checkbox" name="viewports" value="${v}"${form.viewports.includes(v) ? html` checked` : ""}> ${VIEWPORT_TEXT[v]}</label>`)}
 </fieldset>`;
 
 const detailsField = (form: SiteForm, note: Html): Html => html`<p><label>設定（YAML）<br><textarea name="details" rows="14" spellcheck="false" autocapitalize="none" autocorrect="off" class="code" aria-describedby="details-note">${form.details}</textarea></label></p>
@@ -121,9 +134,9 @@ export function newSitePage(input: Readonly<{ form: NewSiteForm; key: string; fr
   if (input.free === 0) return layout(title, html`<h1>${title}</h1><p class="box warn">${NO_SLOT_TEXT}</p><p><a href="${SITES_PATH}">サイトの一覧に戻る</a></p>`);
   return layout(title, html`<h1>${title}</h1>
 ${problemsBlock(input.problems)}
-<form method="post" action="/sites/new" class="decide" data-decide data-guard="${input.problems === undefined ? "" : "unsaved"}" autocomplete="off">
+<form method="post" action="/sites/new" class="decide" data-decide data-guard="${input.problems === undefined ? "" : "unsaved"}" data-no-enter autocomplete="off">
 ${hidden("key", input.key)}
-${commonFields(form)}
+${commonFields(form, html`<p>ブラウザがページの前にユーザー名とパスワードを聞いてくるサイトです。${JUST_SET_TEXT}</p>`)}
 <fieldset><legend>ログインした人しか見られない情報（個人情報など）が写りますか</legend>
 <label class="choice"><input type="radio" name="dataClass" value="public"${form.dataClass === "confidential" ? "" : html` checked`}> 写らない（画像を 90 日残します）</label>
 <label class="choice"><input type="radio" name="dataClass" value="confidential"${form.dataClass === "confidential" ? html` checked` : ""}> 写る（画像を 30 日で消します）</label>
@@ -148,7 +161,30 @@ export type SitePageInput = Readonly<{
   notices: readonly string[];
   problems?: FormProblems;
   befores?: readonly PendingBefore[];
+  /** 枠の準備が済んでいるか。準備中のサイトだけで使う */
+  prepared: boolean;
+  basic: BasicStatus;
+  /** 準備中のサイトの、一番新しい撮影 */
+  lastRunId?: string;
 }>;
+
+function basicNote({ site, basic }: SitePageInput): Html {
+  const used = site.environments.prod?.basicAuthSecret !== undefined;
+  const change = html`入れ直すときだけ、両方を書いてください。空なら変えません。URL のドメインを変えるときは、入れ直しが要ります。「要る」を外して保存すると、入れた値は使えなくなります。${JUST_SET_TEXT}`;
+  switch (basic.kind) {
+    case "unused": return html`<p>ブラウザがページの前にユーザー名とパスワードを聞いてくるサイトです。</p>`;
+    case "by_hand": return html`<p>設定済み。${change}</p>`;
+    case "set": return html`<p>設定済み（${minute.format(basic.at)}、${basic.by}）。${change}</p>`;
+    case "unfinished": return used
+      ? html`<p class="warn"><strong>まだ入れられていません。</strong>前の操作が途中で失敗しました。両方を入れて保存してください。入れるまで、撮影が Basic 認証で失敗することがあります。</p>`
+      : html`<p class="warn"><strong>前に入れた値を、まだ使えなくできていません。</strong>「保存する」を押すと、やり直します。撮影には使いません。</p>`;
+  }
+}
+
+const prepareBlock = (input: SitePageInput): Html => html`<p><strong>枠の準備が済んでいません。</strong>済むまで、撮影と見守りを始められません。</p>
+<form method="post" action="${sitePath(input.site.id, "prepare")}" class="decide" data-decide data-guard autocomplete="off">${hidden("hash", input.hash)}
+${input.site.environments.prod?.basicAuthSecret === undefined ? "" : html`<fieldset><legend>準備に使う Basic 認証</legend>${credentialFields(html`required`)}</fieldset>`}
+<p class="buttons"><button type="submit">準備をやり直す</button></p></form>`;
 
 const stopText = (site: SiteConfig): string => (site.environments.prod === undefined ? "使うのを止める" : "見守りを止める");
 const stateForm = (input: SitePageInput, state: "active" | "paused", text: string): Html => html`<form method="post" action="${sitePath(input.site.id, "state")}" data-decide>
@@ -170,13 +206,13 @@ ${stateForm(input, "active", start)}`;
     }
   })();
   const guide = site.state !== "onboarding" ? "" : prod
-    ? html`<p>最初の撮影の結果で「新しいページ」を承認してから、「見守りを始める」を押してください。押すまで、毎朝の撮影と通知チャンネルへの投稿はありません。</p>`
+    ? html`<p>最初の撮影の結果で「新しいページ」を承認してから、「見守りを始める」を押してください。押すまで、毎朝の撮影はなく、通知チャンネルには失敗の知らせのほかは出ません。</p>${input.lastRunId === undefined ? "" : html`<p><a href="/runs/${encodeURIComponent(input.lastRunId)}">一番新しい撮影の結果</a></p>`}`
     : html`<p>本番の URL が無いので、毎朝の撮影はありません。${site.kind === "app"
       ? html`<a href="${sitePath(site.id, "release-check")}">リリース前チェック</a>`
       : html`<a href="${sitePath(site.id, "update?env=stg")}">更新前後チェック</a>`}で使います。「使い始める」を押すまで、結果は通知チャンネルに出ません。</p>`;
   return html`<section class="box"><h2>状態：${stateText(site)}</h2>
-${guide}
-${input.beforeSlots ? "" : html`<div class="buttons">${buttons}</div>`}
+${input.beforeSlots ? guide : site.state === "onboarding" && !input.prepared ? prepareBlock(input) : html`${guide}
+<div class="buttons">${buttons}</div>`}
 </section>`;
 }
 
@@ -196,7 +232,7 @@ ${stateBlock(input)}
 </dl>
 ${input.beforeSlots ? html`<p class="box warn">${MIGRATING_TEXT}</p>` : html`<form method="post" action="${sitePath(site.id)}" class="decide" data-decide data-guard="${input.problems === undefined ? "" : "unsaved"}" autocomplete="off">
 ${hidden("hash", input.hash)}
-${commonFields(form)}
+${commonFields(form, basicNote(input))}
 <details${input.problems?.detailsOpen === true ? html` open` : ""}><summary>詳細（撮らないページ・無視する部分・ログインのロール・STG など）</summary>
 ${detailsField(form, html`<p>ロールと STG の Basic 認証のシークレットの名前は、<code>vg-${site.slot}-</code> で始めます。</p>`)}
 </details>
@@ -216,6 +252,7 @@ export function removePage(input: Readonly<{ site: SiteConfig; hash: string; bef
 <ul>
 <li>同じサイト id（${site.id}）では、もう足せません（記録と基準の画像が、この id で残るため）</li>
 <li>使っていた枠（${site.slot}）は、しばらく空きに戻りません</li>
+${site.environments.prod?.basicAuthSecret === undefined ? "" : html`<li>入れた Basic 認証のパスワードは、使えなくなります</li>`}
 ${site.state === "active" ? html`<li>しばらく止めたいだけなら、<a href="${sitePath(site.id)}">サイトの画面</a>の「${stopText(site)}」を使ってください</li>` : ""}
 </ul>
 ${input.befores === undefined ? "" : html`<p role="alert">${BEFORES_TEXT}</p>`}
@@ -224,8 +261,17 @@ ${input.befores === undefined ? "" : html`<p role="alert">${BEFORES_TEXT}</p>`}
 <p><a href="${sitePath(site.id)}">外さずに戻る</a></p>`, { script: true });
 }
 
+/** 準備中のサイトの撮影の結果。retry は、撮り直せば済む失敗。other は、撮影中か、画面に出ている理由のとおりに待つもの（ほかの撮影との重なり、担当の確認待ちなど） */
+export type FirstShot = "shot" | "not_shot" | "retry" | "other";
 /** 準備中のサイトの撮影の結果に出す、次にすること */
-export const onboardingGuide = (site: SiteConfig): Html => html`<section class="box"><p>このサイトは準備中です。撮れたページを確かめて「新しいページ」を承認したら、<a href="${sitePath(site.id)}">サイトの画面</a>で「見守りを始める」を押してください。</p></section>`;
+export function onboardingGuide(site: SiteConfig, result: FirstShot, fixedIp: boolean): Html {
+  const screen = html`<a href="${sitePath(site.id)}">サイトの画面</a>`;
+  if (result === "other") return html`<section class="box"><p>このサイトは準備中です。設定は${screen}で変えられます。</p></section>`;
+  if (result === "shot") return html`<section class="box"><p>このサイトは準備中です。撮れたページを確かめて「新しいページ」を承認したら、${screen}で「見守りを始める」を押してください。</p></section>`;
+  if (result === "retry") return html`<section class="box warn"><p>次にすること：${screen}で「最初の撮影をする」を押し直してください。続くときは運用チームに連絡してください。</p></section>`;
+  const basic = site.environments.prod?.basicAuthSecret !== undefined;
+  return html`<section class="box warn"><p>次にすること：${screen}で URL${basic ? "と Basic 認証" : "と、Basic 認証が要らないか"}を確かめて直し、「最初の撮影をする」を押してください。${basic ? JUST_SET_TEXT : ""}${fixedIp ? "固定の IP から撮るサイトなので、URL を変えた後は、デプロイ担当が許すまで撮れません。" : ""}続くときは運用チームに連絡してください。</p></section>`;
+}
 
 // ---- 断る画面 ----
 
@@ -238,6 +284,9 @@ export const refusedPage = (input: Readonly<{ text: string; next: Readonly<{ hre
 ${input.sent === undefined ? "" : html`<h2>送った内容${input.uncertain === true ? "" : "（保存していません）"}</h2>
 <dl class="sent">${Object.entries(input.sent).map(([k, v]) => html`<dt>${k}</dt><dd><pre class="code">${v === "" ? "（空）" : v}</pre></dd>`)}</dl>`}`);
 };
+
+export const NOT_PREPARED_TEXT = "枠の準備が済んでいません。サイトの画面の「準備をやり直す」を押してください。";
+export const notPreparedPage = (siteId: string): Html => refusedPage({ text: NOT_PREPARED_TEXT, next: { href: sitePath(siteId), text: "サイトの画面を開く" } });
 
 export const lockText = (lock: Readonly<{ holder: string; acquiredAt: Date }>): string =>
   `デプロイ中です。終わってからやり直してください（${lock.holder} が ${minute.format(lock.acquiredAt)} に始めました）。長く続くときは、この人かデプロイ担当に連絡してください。`;

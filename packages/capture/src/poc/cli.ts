@@ -5,7 +5,7 @@ import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import { canonicalJson, checkConfig, checkPassed, checkUsers, credentialUse, credentialUseHash, envSchema, EXAMPLE_SITE_FILE, isProdBasicSecret, loadSiteById, MATTERMOST_USERS_PATH, parseSite, secretName, siteErrorText, SITES_DIR, slotSchema, type ConfigCheck, type Env, type SiteConfig, type UsersCheck } from "@vg/shared/config";
 import { CONFIG_MAX_BYTES } from "@vg/shared/models";
-import { restoreErrorText, restoreSources, secretNames } from "@vg/shared/site-edit";
+import { needsCleanup, recordStraySecrets, restoreErrorText, restoreSources, secretNames, type EditResult } from "@vg/shared/site-edit";
 import { assignSlots, buildGeneration, generationErrorText, generationSchema, parseGeneration } from "@vg/shared/site-generation";
 import { buildMessage, exitCode, notify, notifyEnvErrorText, parseNotifyEnv } from "./notify.ts";
 import { RunId, runIdErrorText } from "./run-id.ts";
@@ -18,9 +18,11 @@ const USAGE = `使い方:
   pnpm vg adopt --site <id> [--run <runId>] その実行の新しいページと変化ありを基準画像にする（--run を省くと最新の run）
   pnpm vg config check [--sites <dir>] [--users <path>]
                                             サイト設定と Mattermost の対応表を検証する
-  pnpm vg config rebuild --active <path> --slots <s01,s02,…> --out <path> [--users <path>] [--sources-from <path>]
+  pnpm vg config rebuild --active <path> --slots <s01,s02,…> --out <path> [--users <path>] [--sources-from <path>] [--secrets <path> --by <メール>]
                                             今の世代のサイトと手元の対応表から、設定の新しい世代を書く（scripts/deploy.sh が使う）。
-                                            --sources-from を付けると、サイトの設定をその世代に戻す（見守りの状態と外した記録は今のまま）
+                                            --sources-from を付けると、サイトの設定をその世代に戻す（見守りの状態と外した記録は今のまま）。
+                                            --secrets は、環境にあるシークレットの名前の一覧（1 行に 1 つ）。サイトの離れた枠に
+                                            残っていなければ片付け済みにし、どのサイトの設定にも無い枠のシークレットを出す
   pnpm vg config migrate --slots <s01,s02,…> --out <path> [--sites <dir>] [--users <path>]
                                             サイト設定（YAML）に枠を割り当てて、最初の世代を書く（枠への移行と、新しい環境で使う）
   pnpm vg config pin --active <path> --site <id> --env <stg|prod>
@@ -30,10 +32,10 @@ const USAGE = `使い方:
 
 // rediff の引数は rediff.ts が自分の表で読む。ここの表に混ぜると、run・adopt に渡した閾値のオプションを黙って受け付けるため
 const rediffArgs = process.argv[2] === "rediff" ? process.argv.slice(3) : undefined;
-const { positionals, values } = parseArgs({ args: rediffArgs === undefined ? process.argv.slice(2) : [], allowPositionals: true, options: { site: { type: "string" }, run: { type: "string" }, sites: { type: "string" }, users: { type: "string" }, out: { type: "string" }, active: { type: "string" }, slots: { type: "string" }, "sources-from": { type: "string" }, env: { type: "string" } } });
+const { positionals, values } = parseArgs({ args: rediffArgs === undefined ? process.argv.slice(2) : [], allowPositionals: true, options: { site: { type: "string" }, run: { type: "string" }, sites: { type: "string" }, users: { type: "string" }, out: { type: "string" }, active: { type: "string" }, slots: { type: "string" }, "sources-from": { type: "string" }, secrets: { type: "string" }, by: { type: "string" }, env: { type: "string" } } });
 const [command, subcommand] = positionals;
 // run と adopt で config のオプションを黙って無視しないのは、--sites で別の置き場所を読んだつもりでも config/sites を撮るため
-const configOptionGiven = [values.sites, values.users, values.out, values.active, values.slots, values["sources-from"], values.env].some((v) => v !== undefined);
+const configOptionGiven = [values.sites, values.users, values.out, values.active, values.slots, values["sources-from"], values.secrets, values.by, values.env].some((v) => v !== undefined);
 
 const pinEnv = envSchema.safeParse(values.env);
 
@@ -50,8 +52,9 @@ const SHELL_SAFE_ORIGIN = /^https?:\/\/[a-z0-9._:[\]-]+$/;
 let runStarted = false;
 // 設定の世代から読んだ値が混ざりうるので、制御文字（改行を除く）と書式文字を端末に出さない
 const visible = (text: string): string => text.replace(/[^\P{Cc}\n]|\p{Cf}/gu, "\ufffd");
+// 2 行目から字下げするのは、世代の値の中の改行で、別の案内の行に見せないため
 const stop = (text: string): void => {
-  console.error(`止まりました: ${visible(text)}`);
+  console.error(`止まりました: ${visible(text).replaceAll("\n", "\n  ")}`);
   process.exitCode = 1;
 };
 try {
@@ -115,8 +118,7 @@ async function main(): Promise<void> {
 async function writeGeneration(out: string, input: Parameters<typeof buildGeneration>[0]): Promise<boolean> {
   const built = buildGeneration(input);
   if (Result.isFailure(built)) {
-    // 2 行目から字下げするのは、世代の値の中の改行で、別の案内の行に見せないため
-    stop(generationErrorText(built.error).replaceAll("\n", "\n  "));
+    stop(generationErrorText(built.error));
     return false;
   }
   const body = JSON.stringify(built.value, null, 2) + "\n";
@@ -136,13 +138,31 @@ async function rebuild(activePath: string, slots: readonly string[], out: string
   const users: UsersCheck = await checkUsers(values.users ?? MATTERMOST_USERS_PATH);
   if (users.kind === "missing") return stop(NO_USERS);
   if (users.kind === "ng") return stop(`対応表に誤りがあります\n${users.text}`);
-  const from = values["sources-from"];
-  if (from === undefined) return void (await writeGeneration(out, { sources, mattermostUsers: users.users, retired, activated, slots }));
+  const { "sources-from": from, secrets, by } = values;
+  // 片方だけを無視しないのは、確かめたつもりで、枠が片付け待ちのまま残るため
+  if ((secrets === undefined) !== (by === undefined) || by === "") return stop("--secrets と --by は一緒に指定してください");
+  const inSlots = secrets === undefined ? [] : slotSecretsIn(await readFile(secrets, "utf8"));
+  const stray = new Set(inSlots.map((name) => name.split("-")[1] ?? ""));
+  const write = async (edit: EditResult): Promise<void> => {
+    const checked = by === undefined ? edit.retired : recordStraySecrets(edit, stray, new Date(), by);
+    if (!(await writeGeneration(out, { ...edit, retired: checked, mattermostUsers: users.users, slots }))) return;
+    const cleaned = new Set(checked.filter((r, i) => !needsCleanup(r) && edit.retired[i] !== undefined && needsCleanup(edit.retired[i])).map((r) => r.slot));
+    if (cleaned.size > 0) console.log(`片付け済みにする枠: ${[...cleaned].join("、")}`);
+    const declared = new Set(edit.sources.flatMap(secretNames));
+    const undeclared = inSlots.filter((name) => !declared.has(name));
+    if (undeclared.length > 0) console.log(`注意: どのサイトの設定にも無いシークレットが、枠に残っています。その枠を使うサイトの撮影ジョブが読めるので、これから設定に書くもののほかは消してください。サイトの離れた枠は、消して流し直すまで空きに戻りません（docs/runbook.md の「離れた枠を片付ける」）\n${undeclared.map((name) => `  ${name}`).join("\n")}`);
+  };
+  if (from === undefined) return write({ sources, retired, activated });
   const old = sourcesSchema.safeParse(JSON.parse(await readFile(from, "utf8")));
   if (!old.success) return stop("戻す先の世代に sources がありません（枠への移行の前の形です）");
   const restored = restoreSources({ sources, retired, activated }, old.data, new Date());
   if (Result.isFailure(restored)) return stop(restoreErrorText(restored.error));
-  await writeGeneration(out, { ...restored.value, mattermostUsers: users.users, slots });
+  await write(restored.value);
+}
+
+/** gcloud の一覧から、デプロイ担当が作った枠のシークレットの名前だけを取る。本番の Basic 認証の入れ物は Terraform の管理なので、残っていてよい */
+function slotSecretsIn(list: string): readonly string[] {
+  return list.split("\n").flatMap((line) => /^(?:.*\/)?(vg-s[0-9]{2}-[A-Za-z0-9_-]+)$/.exec(line)?.[1] ?? []).filter((name) => !isProdBasicSecret(name)).toSorted();
 }
 
 async function migrate(slots: readonly string[], out: string): Promise<void> {

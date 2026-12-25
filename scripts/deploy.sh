@@ -280,10 +280,17 @@ if [[ $mode != infra-only ]] && { ((migrate)) || [[ $config_state == ready ]]; }
     restore_args=()
     if [[ -n $restore ]]; then
       gcloud storage cat "$config_bucket/sites/$restore.json" >"$tmp/restore.json" || die "戻す先の世代 $restore を読めません"
+      # jq の誤りの文を出さないのは、世代の中身が混ざりうるため
+      jq -e . "$tmp/restore.json" >/dev/null 2>&1 || die "戻す先の世代 $restore が JSON ではありません"
       restore_args=(--sources-from "$tmp/restore.json")
     fi
-    pnpm vg config rebuild --active "$tmp/current.json" --slots "$slots" ${restore_args[@]+"${restore_args[@]}"} --out "$tmp/sites.json" ||
+    # 一覧に失敗したら止めるのは、空とみなすと、シークレットの残る枠を片付け済みにして、次のサイトの撮影ジョブに読ませるため
+    gcloud secrets list --format='value(name)' >"$tmp/secrets" || die "シークレットの一覧を読めません。枠を空きに戻してよいかを確かめられないので止めました"
+    pnpm vg config rebuild --active "$tmp/current.json" --slots "$slots" ${restore_args[@]+"${restore_args[@]}"} --secrets "$tmp/secrets" --by "$holder" --out "$tmp/sites.json" >"$tmp/rebuild.out" || {
+      cat "$tmp/rebuild.out"
       die "設定を作り直せませんでした。上に「枠 … はありません」と出ていれば、scripts/deploy.sh --infra-only で枠の撮影ジョブを作ってから流し直してください"
+    }
+    cat "$tmp/rebuild.out"
   fi
   built=1
 fi
@@ -450,3 +457,5 @@ elif ! gcloud storage ls -l "$config_bucket/sites/*.json" | LC_ALL=C awk 'NF == 
 ); then
   echo "deploy.sh: 古い設定の世代を消せませんでした。デプロイは終わっています" >&2
 fi
+# 作り直したときにも出しているが、ビルドと plan の出力に流れて気づけないため、終わりにもう一度出す
+[[ ! -s $tmp/rebuild.out ]] || sed -n '/^注意: /,$p' "$tmp/rebuild.out" >&2

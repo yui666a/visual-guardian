@@ -79,7 +79,7 @@ export type BaselineUrlChunk = Readonly<{ siteId: string; n: number; urls: reado
 export type ShardStatus = "ok" | "busy" | "lock_check_failed" | "sitemap_failed" | "version_changed" | "prereject" | "failed";
 /** sitemap_failed・prereject の理由と、取り込まなかったシャードの理由（no_manifest・invalid_manifest は撮影ジョブの失敗、ingest_failed は取り込みの失敗） */
 export const SHARD_ERRORS = [
-  "fetch_failed", "too_many_urls", "sitemap_shrunk", "version_mismatch", "bad_version", "invalid_manifest", "no_manifest", "ingest_failed",
+  "fetch_failed", "moved_origin", "auth_required", "too_many_urls", "sitemap_shrunk", "version_mismatch", "bad_version", "invalid_manifest", "no_manifest", "ingest_failed",
 ] as const;
 export type ShardError = (typeof SHARD_ERRORS)[number];
 /** `runs/{runId}/shards/{siteId}_{env}` */

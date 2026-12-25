@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import type { Readable } from "node:stream";
 import type { Firestore } from "@google-cloud/firestore";
+import { SecretManagerServiceClient } from "@google-cloud/secret-manager";
 import { serve } from "@hono/node-server";
 import { Result } from "@praha/byethrow";
 import {
@@ -19,8 +21,8 @@ import { firestoreSiteChanges } from "@vg/shared/site-changes";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
-  cachedSites, expiresAtOf, firestoreData, isCountableResult,
-  type BeforeDocsView, type Blobs, type ResultView, type RunPage, type RunView, type SummaryView, type WebData, type Warn,
+  expiresAtOf, firestoreData, isCountableResult, sitesOrWarn,
+  type BeforeDocsView, type Blobs, type ResultRow, type ResultView, type RunPage, type RunView, type SummaryView, type WebData, type Warn,
 } from "./data.ts";
 import { releasePort, returnSha, type ReleasePort } from "./deploy.ts";
 import { page, type WebEnv } from "./http.ts";
@@ -29,7 +31,8 @@ import { KEY_PATTERN, runIdOf, workflowsLauncher, type CheckInput, type Executio
 import { RELEASE_AFTERS_READ, releaseCheckable, releaseCheckPage, releaseLaunchInput, type Latest } from "./release-check.ts";
 import { releasePage } from "./release-page.ts";
 import { siteRoutes, type SitesPort } from "./sites.ts";
-import { onboardingGuide } from "./site-views.ts";
+import { fileWriter, firestorePreparations, launchable, secretManagerWriter } from "./site-secrets.ts";
+import { notPreparedPage, onboardingGuide, sitePath, type FirstShot } from "./site-views.ts";
 import { APP_CSS, APP_JS } from "./static.ts";
 import { pendingPage, runExtras, updatePage, updatePairing, type BeforeEntry, type Pending } from "./update-views.ts";
 import {
@@ -173,6 +176,24 @@ async function updateAfterBefore(data: WebData, warn: Warn, p: RunPage): Promise
     warn("web_before_unreadable", { severity: "WARNING", beforeRunId: id, message: messageOf(e) });
     return "unreadable" as const;
   });
+}
+
+/** 画面から始めた最初の撮影（ops-<サイト id>-<uuid>）なら、サイトの画面の URL */
+const opsSiteHref = (runId: string): string | undefined => {
+  const siteId = /^ops-([a-z0-9]{1,20})-[0-9a-f-]{36}$/.exec(runId)?.[1];
+  return siteId === undefined ? undefined : sitePath(siteId);
+};
+
+function firstShotOf(p: RunPage, results: readonly ResultRow[]): FirstShot {
+  if (results.some((r) => r.result.status !== "unconfirmed")) return "shot";
+  const waiting = p.run.state === "active" || p.run.state === "rejected"
+    || Object.values(p.shards).some((s) => s?.status === "busy" || s?.status === "lock_check_failed")
+    || results.some((r) => r.result.unconfirmedReason === "pin_mismatch");
+  if (waiting) return "other";
+  // ingest の無いシャードは、取り込みが何も書かずに落ちたもの
+  const again = p.run.failReason === "cancelled" || p.run.failReason === "timeout"
+    || Object.values(p.shards).some((s) => s?.error === "ingest_failed") || (p.run.ingestShards ?? []).some((id) => p.shards[id]?.ingest === undefined);
+  return again ? "retry" : "not_shot";
 }
 
 const BEFORES_LISTED = 10;
@@ -355,7 +376,7 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
     if (execId !== undefined) {
       const pending = await pendingOf(runId, execId);
       if (pending === undefined) return page(c, notFoundPage(), 404);
-      if (pending !== "run") return page(c, pendingPage(pending));
+      if (pending !== "run") return page(c, pendingPage(pending, opsSiteHref(runId)));
       if (p === undefined) return c.redirect(`/runs/${runId}`, 303);
     }
     if (p === undefined) return page(c, notFoundPage(), 404);
@@ -369,7 +390,7 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
     });
     const [onlySite, ...others] = p.run.siteIds;
     const site = p.run.kind === "daily" && others.length === 0 ? sites?.find((s) => s.id === onlySite) : undefined;
-    return page(c, runPage({ page: p, results, approvals, sites, versions: { ...versions, ...(deployed ? { deployedSinceBefore: true } : {}) }, now: deps.now(), done: c.req.query("done"), extra: site?.state === "onboarding" ? onboardingGuide(site) : extra }));
+    return page(c, runPage({ page: p, results, approvals, sites, versions: { ...versions, ...(deployed ? { deployedSinceBefore: true } : {}) }, now: deps.now(), done: c.req.query("done"), ...(site?.state === "onboarding" ? { extra: onboardingGuide(site, firstShotOf(p, results), deps.sites.staticEgressSlots.includes(site.slot)), extraGuides: true } : { extra }) }));
   });
 
   app.get("/runs/:runId/results/:resultId", async (c) => {
@@ -429,8 +450,9 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
     if (sites === undefined) return plain(c, 503, "サイト設定を読めませんでした。しばらくしてから押し直してください");
     if (sites.find((s) => s.id === siteId)?.environments[input.env] === undefined) return plain(c, 400, "このサイト・環境ではこのチェックを使えません");
     try {
-      const execId = await deps.launch(input);
-      return c.redirect(`/runs/${runIdOf(siteId, input.kind, input.idempotencyKey)}?exec=${encodeURIComponent(execId)}`, 303);
+      const started = await deps.launch(input);
+      if (Result.isFailure(started)) return page(c, notPreparedPage(siteId), 409);
+      return c.redirect(`/runs/${runIdOf(siteId, input.kind, input.idempotencyKey)}?exec=${encodeURIComponent(started.value)}`, 303);
     } catch (e) {
       deps.warn("launch_failed", { severity: "ERROR", siteId, kind: input.kind, message: messageOf(e) });
       return plain(c, 502, "チェックを始められませんでした。しばらくしてから押し直してください");
@@ -531,8 +553,9 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
     if (sites === undefined) return plain(c, 503, "サイト設定を読めませんでした。しばらくしてから押し直してください");
     if (!releaseCheckable(sites.find((s) => s.id === siteId))) return plain(c, 400, "このサイトではリリース前チェックを使えません");
     try {
-      const execId = await deps.launch(input);
-      return c.redirect(`/runs/${runIdOf(siteId, input.kind, input.idempotencyKey)}?exec=${encodeURIComponent(execId)}`, 303);
+      const started = await deps.launch(input);
+      if (Result.isFailure(started)) return page(c, notPreparedPage(siteId), 409);
+      return c.redirect(`/runs/${runIdOf(siteId, input.kind, input.idempotencyKey)}?exec=${encodeURIComponent(started.value)}`, 303);
     } catch (e) {
       deps.warn("launch_failed", { severity: "ERROR", siteId, kind: input.kind, message: messageOf(e) });
       return plain(c, 502, "チェックを始められませんでした。しばらくしてから押し直してください");
@@ -646,8 +669,6 @@ export async function openApp(config: PlatformConfig, login: Pick<AppDeps, "veri
     .catch((e: unknown) => fail(`GCP のプロジェクトか、手元のエミュレーターを決められません: ${e instanceof Error ? e.message : String(e)}`));
   const stores = platform.blobs();
   const generation = async () => (await readActiveGeneration(stores.config)).generation;
-  const loadSites = () => cachedSites(async () => (await generation()).sites, jsonLog);
-  let sites = loadSites();
   const approvals: ApprovalDeps = {
     db,
     now: () => new Date(),
@@ -657,8 +678,9 @@ export async function openApp(config: PlatformConfig, login: Pick<AppDeps, "veri
     log: jsonLog,
   };
   const workflow = platform.workflows();
+  const preparations = firestorePreparations(db);
   const app = createApp({
-    data: firestoreData(db, () => sites(), jsonLog),
+    data: firestoreData(db, sitesOrWarn(async () => (await generation()).sites, jsonLog), jsonLog),
     blobs: stores,
     now: Date.now,
     warn: jsonLog,
@@ -672,9 +694,11 @@ export async function openApp(config: PlatformConfig, login: Pick<AppDeps, "veri
       log: jsonLog,
       postCommitTimeoutMs: POST_COMMIT_TIMEOUT_MS,
     }),
-    launch: workflowsLauncher(workflow.start),
+    launch: workflowsLauncher(workflow.start, launchable(stores.config, preparations)),
     sites: {
       config: stores.config,
+      preparations,
+      secrets: config.kind === "local" ? fileWriter(join(config.dir, "secrets")) : secretManagerWriter(new SecretManagerServiceClient(), platform.project),
       changes: firestoreSiteChanges({ db, log: jsonLog, newAuditId: randomUUID }),
       deployLock: async () => {
         const lock = await readDeployLock(db);
@@ -683,9 +707,6 @@ export async function openApp(config: PlatformConfig, login: Pick<AppDeps, "veri
       slots: slotsFromEnv(process.env["VG_CAPTURE_SLOTS"]),
       staticEgressSlots: slotsFromEnv(process.env["VG_STATIC_EGRESS_SLOTS"]),
       allowPrivateHosts: config.kind === "local",
-      forgetSites: () => {
-        sites = loadSites();
-      },
     },
     executionState: workflow.executionState,
     ...(process.env["VG_CAPTURE_IMAGE_DIGEST"] ? { captureDigest: process.env["VG_CAPTURE_IMAGE_DIGEST"] } : {}),

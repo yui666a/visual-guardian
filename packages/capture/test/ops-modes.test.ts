@@ -391,6 +391,7 @@ emulatorTest("finalize は、準備中と停止中のサイトの集計を、通
     const failed = world(db);
     assert.equal(await runMode(failed.ctx, finalize(`ops-corp-${state}-ng`)), 0);
     assert.equal(failed.posts.length, 1, state);
+    assert.match(failed.posts[0]?.message ?? "", /：撮影できなかった部分があります\n[\s\S]*撮影ジョブが失敗しました/, state);
   }
 });
 

@@ -16,7 +16,7 @@ resource "google_secret_manager_secret" "slot_basic" {
   }
 
   lifecycle {
-    # 送り先（vg-origin）は値と一緒に手で書くので、apply で消さない
+    # 送り先（vg-origin）は値と一緒に画面が書くので、apply で消さない
     ignore_changes = [annotations]
   }
 

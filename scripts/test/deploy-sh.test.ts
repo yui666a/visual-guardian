@@ -143,15 +143,44 @@ test("設定は、今の世代と手元の対応表から、今ある枠の一�
   assert.equal(r.status, 0, r.stderr);
   const [line, ...rest] = r.log.filter((l) => l.startsWith("pnpm "));
   assert.deepEqual(rest, []);
-  assert.match(line ?? "", /^pnpm vg config rebuild --active \S+ --slots s01,s02 --out \S+$/);
+  assert.match(line ?? "", /^pnpm vg config rebuild --active \S+ --slots s01,s02 --secrets \S+\/secrets --by dev@example\.com --out \S+$/);
+});
+
+test("作り直しのときに出た注意を、終わりにもう一度出す", () => {
+  const out = "g.json に 1 サイトを書きました\n片付け済みにする枠: s03\n注意: 枠に残っています\n  vg-s02-stg-admin";
+  const r = deploy([], { STUB_ACTIVE: "old", STUB_GENERATIONS: TOKEN, STUB_PNPM_OUT: out });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.stdout.includes(out));
+  assert.ok(r.stderr.endsWith("注意: 枠に残っています\n  vg-s02-stg-admin\n") || /注意: 枠に残っています\n {2}vg-s02-stg-admin\n/.test(r.stderr.slice(r.stderr.indexOf("切り替えました"))), r.stderr);
+  const quiet = deploy(["--config-only"], { STUB_ACTIVE: "old", STUB_GENERATIONS: TOKEN, STUB_PNPM_OUT: "g.json に 1 サイトを書きました" });
+  assert.deepEqual([quiet.status, /注意/.test(quiet.stderr)], [0, false]);
+});
+
+test("シークレットの一覧を読めなければ、設定を作り直さずに止め、ロックを外す", () => {
+  for (const args of [[], ["--config-only"]]) {
+    const r = deploy(args, { STUB_ACTIVE: "old", STUB_SECRETS_RC: "1" });
+    assert.equal(r.status, 1, args.join(" "));
+    assert.match(r.stderr, /シークレットの一覧を読めません/);
+    assert.ok(!has(r, "pnpm ") && !switched(r));
+    assert.ok(fsCalls(r).includes(`release ${TOKEN}`));
+  }
 });
 
 test("--restore は、前の世代の設定を渡して今の世代から作り直し、今の版を条件に切り替える", () => {
   const r = deploy(["--config-only", "--restore", "g01"], { STUB_ACTIVE: "old", STUB_GENERATIONS: TOKEN });
   assert.equal(r.status, 0, r.stderr);
   assert.ok(has(r, "gcloud storage cat gs://vg-example-123456-config/sites/g01.json"));
-  assert.ok(r.log.some((l) => /^pnpm vg config rebuild --active \S+current\.json --slots s01,s02 --sources-from \S+restore\.json --out \S+$/.test(l)));
+  assert.ok(r.log.some((l) => /^pnpm vg config rebuild --active \S+current\.json --slots s01,s02 --sources-from \S+restore\.json --secrets \S+\/secrets --by dev@example\.com --out \S+$/.test(l)));
   assert.ok(switched(r));
+});
+
+test("--restore は、戻す先の世代が JSON でなければ、中身を出さず、設定を作り直さずに止める", () => {
+  const r = deploy(["--config-only", "--restore", "broken"], { STUB_ACTIVE: "old", STUB_GENERATIONS: TOKEN });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /戻す先の世代 broken が JSON ではありません/);
+  assert.doesNotMatch(r.stdout + r.stderr, /FAKE/);
+  assert.ok(!has(r, "pnpm vg config rebuild") && !switched(r));
+  assert.ok(fsCalls(r).includes(`release ${TOKEN}`));
 });
 
 test("世代の名前の形でない sites/active では、その値を出さず、パスにも使わずに止める", () => {

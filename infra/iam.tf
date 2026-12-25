@@ -187,13 +187,35 @@ resource "google_storage_bucket_iam_member" "buckets" {
   role     = each.value.role
 }
 
+# 値を読む versions.access と、シークレットを作る・消す・付与を変える権限は含めない。secrets.update は annotation だけに絞れず、
+# 期限を付けて消すこともできるが、入れ物は apply で、値は画面からの入れ直しで戻るので受け入れる
+resource "google_project_iam_custom_role" "web_site_secret_writer" {
+  role_id = "vgWebSiteSecretWriter"
+  title   = "vg: 枠の本番の Basic 認証の値と送り先の書き込み"
+  permissions = [
+    "secretmanager.secrets.get",
+    "secretmanager.secrets.update",
+    "secretmanager.versions.add",
+    "secretmanager.versions.list",
+    "secretmanager.versions.disable",
+  ]
+  depends_on = [google_project_service.apis]
+}
+
+# プロジェクトの単位や名前の条件で付けないのは、ロールと本番以外の Basic 認証のシークレットに書かせないため
+resource "google_secret_manager_secret_iam_member" "web_slot_basic" {
+  for_each  = google_secret_manager_secret.slot_basic
+  secret_id = each.value.id
+  role      = google_project_iam_custom_role.web_site_secret_writer.id
+  member    = google_service_account.web.member
+}
+
 # 画面は、設定の世代を置いて切り替える。sites/ の全体に objectUser を付けないのは、置いた世代を書き換えも消しもさせず、
 # 変更の跡と戻す先を残すため（上書きには objects.delete が要る）
 resource "google_storage_bucket_iam_member" "web_config" {
   for_each = {
     "read"   = { role = "roles/storage.objectViewer", expression = "resource.name.startsWith(\"projects/_/buckets/${google_storage_bucket.config.name}/objects/sites/\")" }
     "create" = { role = "roles/storage.objectCreator", expression = "resource.name.startsWith(\"projects/_/buckets/${google_storage_bucket.config.name}/objects/sites/\")" }
-    "switch" = { role = "roles/storage.objectUser", expression = "resource.name == \"projects/_/buckets/${google_storage_bucket.config.name}/objects/sites/active\"" }
   }
   bucket = google_storage_bucket.config.name
   member = google_service_account.web.member
@@ -202,6 +224,19 @@ resource "google_storage_bucket_iam_member" "web_config" {
     title      = "vg-web の sites/ の ${each.key}"
     expression = each.value.expression
   }
+}
+
+# 上と分けるのは、読み取りまで待たせると、apply のあいだ画面が設定を読めなくなるため
+resource "google_storage_bucket_iam_member" "web_config_switch" {
+  bucket = google_storage_bucket.config.name
+  member = google_service_account.web.member
+  role   = "roles/storage.objectUser"
+  condition {
+    title      = "vg-web の sites/ の switch"
+    expression = "resource.name == \"projects/_/buckets/${google_storage_bucket.config.name}/objects/sites/active\""
+  }
+  # パスワードの使い道を確かめない版の撮影ジョブが起動できるうちに、設定を切り替えられるようにしない
+  depends_on = [google_cloud_run_v2_job.jobs, google_workflows_workflow.vg_run]
 }
 
 # 撮影ジョブは自分の枠のフォルダだけ。in/ に作成を付けないのは、侵害された撮影ジョブが予測できる runId の config.json を先に置けないようにするため。
