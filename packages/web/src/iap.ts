@@ -1,9 +1,10 @@
 import { Result } from "@praha/byethrow";
 import { OAuth2Client } from "google-auth-library";
 import { z } from "zod";
+import { EMAIL_PATTERN, type WebUser } from "./auth.ts";
 
 /** ヘッダーから利用者を確かめる口。どのヘッダーを見るかは実装が決める */
-export type Verify = (headers: Headers) => Result.ResultAsync<IapUser, IapError>;
+export type Verify = (headers: Headers) => Result.ResultAsync<WebUser, IapError>;
 
 export const IAP_JWT_HEADER = "x-goog-iap-jwt-assertion";
 export const IAP_ISSUER = "https://cloud.google.com/iap";
@@ -14,15 +15,12 @@ export const AUDIENCE_PATTERN = /^\/projects\/\d+\/locations\/[a-z0-9-]+\/servic
 const SKEW_SEC = 30;
 const MAX_LIFETIME_SEC = 600 + 2 * SKEW_SEC;
 const EMAIL_PREFIX = "accounts.google.com:";
-/** 計画 2.1-1 の画面からの triggeredBy の形 */
-export const EMAIL_PATTERN = /^[^@\s]+@[^@\s]+$/;
 
 const KEYS_TTL_MS = 60 * 60 * 1000;
 const KEYS_STALE_LIMIT_MS = 24 * 60 * 60 * 1000;
 const KEYS_RETRY_GAP_MS = 60 * 1000;
 const KEYS_FETCH_TIMEOUT_MS = 5000;
 
-export type IapUser = Readonly<{ sub: string; email: string }>;
 export type RejectCause = "shape" | "kid" | "signature" | "iss" | "aud" | "time" | "email";
 export type IapError = Readonly<{ kind: "unauthorized"; cause: RejectCause } | { kind: "keys_unavailable" }>;
 
@@ -166,7 +164,7 @@ const unauthorized = (cause: RejectCause) => Result.fail({ kind: "unauthorized",
 export async function verifyIap(
   token: string | undefined,
   opts: Readonly<{ audience: string; keys: KeyStore; now?: () => number }>,
-): Result.ResultAsync<IapUser, IapError> {
+): Result.ResultAsync<WebUser, IapError> {
   // 型で守らず実行時にも確かめるのは、ライブラリが audience の無い呼び出しで aud を確かめないため
   if (typeof opts.audience !== "string" || opts.audience === "") throw new Error("IAP の audience が空です");
   if (token === undefined) return unauthorized("shape");

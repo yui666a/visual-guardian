@@ -20,13 +20,14 @@ import { BEFORE_RUN_ID_PATTERN, isEndedState, notifiesChannel, readDeployLock } 
 import { firestoreSiteChanges } from "@vg/shared/site-changes";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
+import { EMAIL_PATTERN } from "./auth.ts";
 import {
   expiresAtOf, firestoreData, isCountableResult, sitesOrWarn,
   type BeforeDocsView, type Blobs, type ResultRow, type ResultView, type RunPage, type RunView, type SummaryView, type WebData, type Warn,
 } from "./data.ts";
 import { releasePort, returnSha, type ReleasePort } from "./deploy.ts";
 import { page, type WebEnv } from "./http.ts";
-import { AUDIENCE_PATTERN, EMAIL_PATTERN, iapVerify, keyStoreFromEnv, type Verify } from "./iap.ts";
+import { AUDIENCE_PATTERN, iapVerify, keyStoreFromEnv, type Verify } from "./iap.ts";
 import { KEY_PATTERN, runIdOf, workflowsLauncher, type CheckInput, type ExecutionState, type Launcher } from "./launch.ts";
 import { RELEASE_AFTERS_READ, releaseCheckable, releaseCheckPage, releaseLaunchInput, type Latest } from "./release-check.ts";
 import { releasePage } from "./release-page.ts";

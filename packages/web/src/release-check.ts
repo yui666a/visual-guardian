@@ -8,8 +8,8 @@ import {
 } from "@vg/shared/release";
 import { BEFORE_RUN_ID_PATTERN } from "@vg/shared/store";
 import { html } from "hono/html";
+import { EMAIL_PATTERN } from "./auth.ts";
 import type { BeforeDocsView, ResultRow, RunPage, RunRow } from "./data.ts";
-import { EMAIL_PATTERN } from "./iap.ts";
 import { KEY_PATTERN, type CheckInput } from "./launch.ts";
 import {
   conditionNext, configNow, expiryOf, hidden, layout, releasePath, retakeBefore, runPath, shaOrUnreadable, STATE_TEXT, unconfirmedOf, when, type Html,

@@ -1,8 +1,8 @@
 import type { Context } from "hono";
-import type { IapUser } from "./iap.ts";
+import type { WebUser } from "./auth.ts";
 
 /** 画面の経路が共通に持つ値（利用者は、最初の middleware が確かめて入れる） */
-export type WebEnv = { Variables: { user: IapUser } };
+export type WebEnv = { Variables: { user: WebUser } };
 
 /**
  * 画面の応答のヘッダー（spec §5.8）。スクリプトは同じ origin の /static/app.js だけで、通信（一括承認の fetch）も同じ origin だけ。

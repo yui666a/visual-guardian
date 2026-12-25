@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BEFORE_RUN_ID_PATTERN } from "@vg/shared/store";
-import { EMAIL_PATTERN } from "../src/iap.ts";
+import { EMAIL_PATTERN } from "../src/auth.ts";
 import { Result } from "@praha/byethrow";
 import { opsRunId, validateRunInput } from "@vg/shared/run-input";
 import { KEY_PATTERN, runIdOf, workflowsLauncher, type LaunchInput } from "../src/launch.ts";
