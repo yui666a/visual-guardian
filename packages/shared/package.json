@@ -7,6 +7,8 @@
     "./config": "./src/config.ts",
     "./config-store": "./src/config-store.ts",
     "./site-generation": "./src/site-generation.ts",
+    "./site-edit": "./src/site-edit.ts",
+    "./site-changes": "./src/site-changes.ts",
     "./models": "./src/models.ts",
     "./manifest": "./src/manifest.ts",
     "./diff": "./src/diff.ts",

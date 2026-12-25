@@ -10,7 +10,7 @@ import { BEFORE_RUN_ID_PATTERN } from "@vg/shared/store";
 import { html } from "hono/html";
 import type { BeforeDocsView, ResultRow, RunPage, RunRow } from "./data.ts";
 import { EMAIL_PATTERN } from "./iap.ts";
-import { KEY_PATTERN, type LaunchInput } from "./launch.ts";
+import { KEY_PATTERN, type CheckInput } from "./launch.ts";
 import {
   conditionNext, configNow, expiryOf, hidden, layout, releasePath, retakeBefore, runPath, shaOrUnreadable, STATE_TEXT, unconfirmedOf, when, type Html,
 } from "./views.ts";
@@ -104,7 +104,7 @@ function retryOf(run: RunPage["run"]): "same_sha" | "same_before" | "open" {
 // ---- 起動の本文（POST /sites/:siteId/release-check） ----
 
 /** 形が違えば undefined、リリース ID だけが読めなければ invalid_sha（vg-run の入力検証で実行を FAILED にせず、画面で 400 にする） */
-export function releaseLaunchInput(siteId: string, body: Readonly<Record<string, unknown>>, email: string): LaunchInput | "invalid_sha" | undefined {
+export function releaseLaunchInput(siteId: string, body: Readonly<Record<string, unknown>>, email: string): CheckInput | "invalid_sha" | undefined {
   const { kind, key, beforeRunId, releaseId } = body;
   if (typeof key !== "string" || !KEY_PATTERN.test(key) || !EMAIL_PATTERN.test(email)) return undefined;
   // env を本文から受け取らないのは、リリース前チェックは stg だけで、別の環境を送らせる道を作らないため

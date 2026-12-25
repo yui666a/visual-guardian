@@ -96,6 +96,7 @@ case $cmd in
     lock_token=${STUB_LOCK_TOKEN:-abcdef-0001}
     if [[ $sub == show && -n ${STUB_LOCK_LOST_AT:-} ]] && (($(grep -c ' show$' "$STUB_LOG") >= STUB_LOCK_LOST_AT)); then lock_token=someone-else; fi
     [[ $sub == show && ${!var:-0} == 0 ]] && printf '持ち主: other@example.com  取得時刻: 2026-12-06T10:00:00Z  token: %s\n2026-12-06T10:00:01.123Z\n' "$lock_token"
+    [[ $sub != active-slots ]] || printf '%s\n' ${STUB_RUN_SLOTS:-}
     exit "${!var:-0}"
     ;;
   gcloud)
@@ -143,10 +144,12 @@ case $cmd in
       # 実物と同じ形（大きさ・作成時刻・URL と、最後の合計の行）。STUB_GENERATIONS は新しい順
       "storage ls -l "*)
         i=59
+        set -f
         for g in ${STUB_GENERATIONS:-}; do
           printf '      1234  2026-12-06T10:%02d:00Z  gs://vg-example-123456-config/sites/%s.json\n' "$i" "$g"
           i=$((i - 1))
         done | sort -k3
+        [[ -z ${STUB_ODD_OBJECT:-} ]] || printf '      1234  2026-12-06T09:00:00Z  gs://vg-example-123456-config/sites/%s\n' "$STUB_ODD_OBJECT"
         echo "TOTAL: 3 objects, 3702 bytes (3.62kiB)"
         ;;
       "storage ls "*)

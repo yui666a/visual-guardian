@@ -16,6 +16,7 @@ import {
 } from "../src/data.ts";
 import { IAP_ISSUER, IAP_JWT_HEADER, type Verify } from "../src/iap.ts";
 import type { ExecutionState, Launcher } from "../src/launch.ts";
+import type { SitesPort } from "../src/sites.ts";
 import { configHash, parseSite } from "@vg/shared/config";
 import type { LatestDeployment } from "@vg/shared/release";
 import { prepareOutcomeDocSchema } from "@vg/shared/store";
@@ -182,7 +183,7 @@ function fakeData(
     },
     afterRunsOf: async (beforeRunId) => {
       reads.push(`afterRunsOf ${beforeRunId}`);
-      return Object.values(docs.runs).flatMap((d) => (d.run["beforeRunId"] === beforeRunId ? [{ kind: String(d.run["kind"]), state: String(d.run["state"]) }] : []));
+      return Object.entries(docs.runs).flatMap(([id, d]) => (d.run["beforeRunId"] === beforeRunId ? [{ id, kind: String(d.run["kind"]), state: String(d.run["state"]) }] : []));
     },
     latestDeployment: async (siteId) => {
       reads.push(`latestDeployment ${siteId}`);
@@ -251,10 +252,15 @@ const noRelease: ReleasePort = {
 };
 const noLaunch: Launcher = async () => { throw new Error("launch は呼ばれない想定"); };
 const noExecution: ExecutionState = async () => { throw new Error("executionState は呼ばれない想定"); };
+const noSites: SitesPort = {
+  config: { read: async () => ({ kind: "not_found" }), createOnce: async () => { throw new Error("設定は変えない想定"); }, replaceIf: async () => { throw new Error("設定は変えない想定"); } },
+  changes: { find: async () => undefined, begin: async () => { throw new Error("設定は変えない想定"); }, revise: async () => {}, finish: async () => {} },
+  deployLock: async () => undefined, slots: [], staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => {},
+};
 /** 判断もチェックの起動もしないテストの createApp に渡す口 */
 const noDecisions = {
-  decide: shapeOnlyDecide, decideBatch: noBatch, release: noRelease, launch: noLaunch, executionState: noExecution, scheme: "http",
-} as const satisfies Pick<AppDeps, "decide" | "decideBatch" | "release" | "launch" | "executionState" | "scheme">;
+  decide: shapeOnlyDecide, decideBatch: noBatch, release: noRelease, launch: noLaunch, executionState: noExecution, sites: noSites, scheme: "http",
+} as const satisfies Pick<AppDeps, "sites" | "decide" | "decideBatch" | "release" | "launch" | "executionState" | "scheme">;
 
 type Logged = Readonly<{ event: string; fields: Readonly<Record<string, unknown>> }>;
 
@@ -819,6 +825,9 @@ describe("本番デプロイの判定と記録", () => {
     const muted = releaseHarness(undefined, [{ ...biz, notify: false }]);
     await muted.post("/sites/biz/deployments", form({}));
     assert.deepEqual(muted.records.map((r) => r.site), [{ name: "業務システム", notify: false }]);
+    const paused = releaseHarness(undefined, [{ ...biz, state: "paused" }]);
+    await paused.post("/sites/biz/deployments", form({}));
+    assert.equal(paused.records[0]?.site.notify, false, "停止中のサイト");
   });
 
   test("導入時のフォームと、invalid_sha・malformed の戻り先には SHA を付けない", async () => {

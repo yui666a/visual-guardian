@@ -113,13 +113,49 @@ test("サイトマップの取得の失敗: 通信の失敗、10MB 超、XML で
   await failsWith({ sitemap: "/s.xml" }, { [BASE + "s.xml"]: new Response(urlset("https://example.co.jp/a")) }, { kind: "empty" });
 });
 
-test("auto は、/sitemap.xml に一覧が無ければ（404・410・転送・一覧でない中身）/wp-sitemap.xml を使う", async () => {
+test("auto は、/sitemap.xml に一覧が無ければ（404・410・一覧でない中身）、/sitemap_index.xml、/wp-sitemap.xml の順に探す", async () => {
   const wp = { [BASE + "wp-sitemap.xml"]: new Response(urlset("/wp")) };
-  for (const absent of [undefined, new Response("gone", { status: 410 }), new Response(null, { status: 301, headers: { location: "/x.xml" } }), new Response("<html>top</html>")]) {
+  for (const absent of [undefined, new Response("gone", { status: 410 }), new Response("<html>top</html>")]) {
     const { fetcher, requested } = fakeFetch({ ...wp, ...(absent === undefined ? {} : { [BASE + "sitemap.xml"]: absent }) });
     assert.deepEqual(Result.unwrap(await collectUrls(site({ sitemap: "auto" }), new Set(), fetcher)).all, [BASE + "wp"]);
-    assert.deepEqual(requested, [BASE + "sitemap.xml", BASE + "wp-sitemap.xml"]);
+    assert.deepEqual(requested, [BASE + "sitemap.xml", BASE + "sitemap_index.xml", BASE + "wp-sitemap.xml"]);
   }
+  const { fetcher } = fakeFetch({ ...wp, [BASE + "sitemap_index.xml"]: new Response(index(BASE + "post.xml")), [BASE + "post.xml"]: new Response(urlset("/post")) });
+  assert.deepEqual(Result.unwrap(await collectUrls(site({ sitemap: "auto" }), new Set(), fetcher)).all, [BASE + "post"]);
+});
+
+const movedTo = (location: string, status = 301) => new Response(null, { status, headers: { location } });
+
+test("auto は、同じ origin への転送を 3 回まで追う", async () => {
+  const chain = (n: number) => Object.fromEntries(Array.from({ length: n }, (_, i) => [BASE + (i === 0 ? "sitemap.xml" : `m${i}.xml`), movedTo(i === n - 1 ? "/last.xml?a=1" : `/m${i + 1}.xml`, 302)]));
+  const last = { [BASE + "last.xml?a=1"]: new Response(urlset("/a")) };
+  for (const mode of [undefined, V1_COLLECT]) {
+    const { fetcher, requested } = fakeFetch({ ...chain(3), ...last });
+    assert.deepEqual(Result.unwrap(await collectUrls(site({ sitemap: "auto" }), new Set(), fetcher, ...(mode === undefined ? [] : [mode]))).all, [BASE + "a"]);
+    assert.equal(requested.length, 4);
+  }
+  await failsWith({ sitemap: "auto" }, { ...chain(4), ...last }, { kind: "http_status", status: 302, url: BASE + "m3.xml" });
+});
+
+test("auto は、転送の輪で止まり、次の候補を見る", async () => {
+  const { fetcher } = fakeFetch({ [BASE + "sitemap.xml"]: movedTo("/sitemap.xml"), [BASE + "wp-sitemap.xml"]: new Response(urlset("/wp")) });
+  assert.deepEqual(Result.unwrap(await collectUrls(site({ sitemap: "auto" }), new Set(), fetcher)).all, [BASE + "wp"]);
+});
+
+test("auto は、別の origin への転送を追わずに次の候補を見て、どこにも無ければその転送を失敗の理由にする", async () => {
+  const away = movedTo("https://example.co.jp/sitemap.xml");
+  const { fetcher, requested } = fakeFetch({ [BASE + "sitemap.xml"]: away, [BASE + "wp-sitemap.xml"]: new Response(urlset("/wp")) });
+  assert.deepEqual(Result.unwrap(await collectUrls(site({ sitemap: "auto" }), new Set(), fetcher)).all, [BASE + "wp"]);
+  assert.ok(requested.every((u) => u.startsWith(BASE)));
+  await failsWith({ sitemap: "auto" }, { [BASE + "wp-sitemap.xml"]: away }, { kind: "http_status", status: 301, url: BASE + "wp-sitemap.xml", location: "https://example.co.jp/sitemap.xml" });
+});
+
+test("auto は、転送先が一時的に失敗したら、別の一覧に切り替えない", async () => {
+  await failsWith({ sitemap: "auto" }, { [BASE + "sitemap.xml"]: movedTo("/s.xml"), [BASE + "s.xml"]: new Response("err", { status: 503 }), [BASE + "wp-sitemap.xml"]: new Response(urlset("/wp")) }, { kind: "http_status", status: 503, url: BASE + "s.xml" });
+});
+
+test("sitemap を書いたサイトでは、同じ origin への転送も追わずに失敗にする", async () => {
+  await failsWith({ sitemap: "/s.xml" }, { [BASE + "s.xml"]: movedTo("/t.xml"), [BASE + "t.xml"]: new Response(urlset("/a")) }, { kind: "http_status", status: 301, url: BASE + "s.xml" });
 });
 
 test("auto は、転送先の /wp-sitemap.xml が壊れていれば、その失敗を残す", async () => {

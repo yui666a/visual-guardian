@@ -7,11 +7,16 @@ export type LaunchKind = "release-before" | "release-after" | "update-before" | 
 /** vg-run の入力（計画 2.1 の表のキーだけ。使わないキーは付けない） */
 export type LaunchInput = Readonly<
   { siteId: string; env: Env; idempotencyKey: string; triggeredBy: string } & (
+    // 1 つのサイトの最初の撮影。vg-run は、キーを付けた daily を ops- のキーでだけ受ける
+    | { kind: "daily" }
     | { kind: "release-before" | "update-before" }
     | { kind: "update-after"; beforeRunId: string }
     | { kind: "release-after"; beforeRunId: string; releaseId: string }
   )
 >;
+
+/** 更新前後チェックとリリース前チェックの入力（ui- のキー） */
+export type CheckInput = Extract<LaunchInput, { kind: LaunchKind }>;
 
 /** 作った実行の ID（prepareOutcomes の文書 ID）を返す */
 export type Launcher = (input: LaunchInput) => Promise<string>;

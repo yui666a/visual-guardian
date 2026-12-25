@@ -10,7 +10,7 @@ import { FakeBucket } from "./gcs-fake.ts";
 
 const source = (id: string, slot: string) => ({ id, slot, name: id, kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: `https://${id}.example.com` } } }) as const satisfies SiteInput;
 const generation = (...sources: readonly unknown[]): Generation =>
-  Result.unwrap(buildGeneration({ sources, mattermostUsers: { "dev@example.com": "u1" }, retired: [], slots: ["s01", "s02", "s03"] }));
+  Result.unwrap(buildGeneration({ sources, mattermostUsers: { "dev@example.com": "u1" }, retired: [], activated: {}, slots: ["s01", "s02", "s03"] }));
 
 function bucketWith(active: string, generations: Readonly<Record<string, unknown>>) {
   const bucket = new FakeBucket();
@@ -23,7 +23,7 @@ test("sites/active が指す世代を読み、サイトと対応表と、切り�
   const g = generation(source("corp", "s01"));
   const { bucket, store } = bucketWith("g-1\n", { "g-1": g });
   const active = await readActiveGeneration(store);
-  assert.deepEqual([active.name, active.activeVersion, active.generation], ["g-1", String(bucket.objects.get("sites/active")?.generation), g]);
+  assert.deepEqual([active.name, active.activeVersion, active.generation, active.beforeSlots], ["g-1", String(bucket.objects.get("sites/active")?.generation), g, false]);
 });
 
 test("世代の名前が英数字・_・- でなければ、その名前でパスを組み立てずに失敗する", async () => {
@@ -52,7 +52,8 @@ const basic = { environments: { prod: { baseUrl: "https://shop.example.com", bas
 test("移行の前の世代（sites と対応表だけで、どのサイトにも slot が無い）は、移行のコマンドと同じ枠の割り当てで読む", async () => {
   // 既定値を埋めて保存した形。sitemap は、前の版の既定が書かれている
   const stored = [old("shop", { ...basic, pages: { sitemap: "/wp-sitemap.xml", include: [], exclude: [], maxPages: 100 } }), old("corp", { pages: { sitemap: "/wp-sitemap.xml", include: [], exclude: [], maxPages: 100 } })];
-  const { generation: g } = await readActiveGeneration(bucketWith("g", { g: { sites: stored, mattermostUsers: {} } }).store);
+  const { generation: g, beforeSlots } = await readActiveGeneration(bucketWith("g", { g: { sites: stored, mattermostUsers: {} } }).store);
+  assert.equal(beforeSlots, true, "画面が変更を断るための印");
   assert.deepEqual(g.sites.map((s) => [s.id, s.slot, s.state]), [["corp", "s01", "active"], ["shop", "s02", "active"]]);
   assert.equal(g.sites[1]?.environments.prod?.basicAuthSecret, "vg-s02-prod-basic");
   // 移行の入力は、利用者が書いた形（既定値を埋める前）で、並びも違いうる

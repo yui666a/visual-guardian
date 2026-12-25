@@ -5,7 +5,8 @@ import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import { canonicalJson, checkConfig, checkPassed, checkUsers, credentialUse, credentialUseHash, envSchema, EXAMPLE_SITE_FILE, isProdBasicSecret, loadSiteById, MATTERMOST_USERS_PATH, parseSite, secretName, siteErrorText, SITES_DIR, slotSchema, type ConfigCheck, type Env, type SiteConfig, type UsersCheck } from "@vg/shared/config";
 import { CONFIG_MAX_BYTES } from "@vg/shared/models";
-import { assignSlots, buildGeneration, generationErrorText, parseGeneration, retiredSchema } from "@vg/shared/site-generation";
+import { restoreErrorText, restoreSources, secretNames } from "@vg/shared/site-edit";
+import { assignSlots, buildGeneration, generationErrorText, generationSchema, parseGeneration } from "@vg/shared/site-generation";
 import { buildMessage, exitCode, notify, notifyEnvErrorText, parseNotifyEnv } from "./notify.ts";
 import { RunId, runIdErrorText } from "./run-id.ts";
 import { runSite } from "./run.ts";
@@ -17,8 +18,9 @@ const USAGE = `使い方:
   pnpm vg adopt --site <id> [--run <runId>] その実行の新しいページと変化ありを基準画像にする（--run を省くと最新の run）
   pnpm vg config check [--sites <dir>] [--users <path>]
                                             サイト設定と Mattermost の対応表を検証する
-  pnpm vg config rebuild --active <path> --slots <s01,s02,…> --out <path> [--users <path>]
-                                            今の世代のサイトと手元の対応表から、設定の新しい世代を書く（scripts/deploy.sh が使う）
+  pnpm vg config rebuild --active <path> --slots <s01,s02,…> --out <path> [--users <path>] [--sources-from <path>]
+                                            今の世代のサイトと手元の対応表から、設定の新しい世代を書く（scripts/deploy.sh が使う）。
+                                            --sources-from を付けると、サイトの設定をその世代に戻す（見守りの状態と外した記録は今のまま）
   pnpm vg config migrate --slots <s01,s02,…> --out <path> [--sites <dir>] [--users <path>]
                                             サイト設定（YAML）に枠を割り当てて、最初の世代を書く（枠への移行と、新しい環境で使う）
   pnpm vg config pin --active <path> --site <id> --env <stg|prod>
@@ -28,29 +30,28 @@ const USAGE = `使い方:
 
 // rediff の引数は rediff.ts が自分の表で読む。ここの表に混ぜると、run・adopt に渡した閾値のオプションを黙って受け付けるため
 const rediffArgs = process.argv[2] === "rediff" ? process.argv.slice(3) : undefined;
-const { positionals, values } = parseArgs({ args: rediffArgs === undefined ? process.argv.slice(2) : [], allowPositionals: true, options: { site: { type: "string" }, run: { type: "string" }, sites: { type: "string" }, users: { type: "string" }, out: { type: "string" }, active: { type: "string" }, slots: { type: "string" }, env: { type: "string" } } });
+const { positionals, values } = parseArgs({ args: rediffArgs === undefined ? process.argv.slice(2) : [], allowPositionals: true, options: { site: { type: "string" }, run: { type: "string" }, sites: { type: "string" }, users: { type: "string" }, out: { type: "string" }, active: { type: "string" }, slots: { type: "string" }, "sources-from": { type: "string" }, env: { type: "string" } } });
 const [command, subcommand] = positionals;
 // run と adopt で config のオプションを黙って無視しないのは、--sites で別の置き場所を読んだつもりでも config/sites を撮るため
-const configOptionGiven = [values.sites, values.users, values.out, values.active, values.slots, values.env].some((v) => v !== undefined);
+const configOptionGiven = [values.sites, values.users, values.out, values.active, values.slots, values["sources-from"], values.env].some((v) => v !== undefined);
 
 const pinEnv = envSchema.safeParse(values.env);
 
 const NO_USERS = "対応表のファイルがありません。空でよければ users: {} のファイルを置いてください";
 // sites を読まないのは、作り直すものなので、サイトの欄を消す・改名する版で、古い sites のためにデプロイが止まらないようにするため
-const rebuildInputSchema = z.object({ sources: z.array(z.unknown()).optional(), retired: z.array(retiredSchema).default([]) });
+const rebuildInputSchema = generationSchema.pick({ retired: true, activated: true }).extend({ sources: z.array(z.unknown()).optional() });
+const sourcesSchema = generationSchema.pick({ sources: true });
 const idSchema = z.looseObject({ id: z.string() });
 const slottedSchema = z.looseObject({ id: z.string(), slot: z.string() });
-const secretsSchema = z.looseObject({
-  environments: z.partialRecord(envSchema, z.looseObject({ basicAuthSecret: z.string().optional() })),
-  roles: z.array(z.looseObject({ secret: z.string() })).default([]),
-});
 
 const SHELL_SAFE_ORIGIN = /^https?:\/\/[a-z0-9._:[\]-]+$/;
 
 // run のフォルダを作る前に止まったときは、途中で止まった run が無いので、やり直しの案内を出さない
 let runStarted = false;
+// 設定の世代から読んだ値が混ざりうるので、制御文字（改行を除く）と書式文字を端末に出さない
+const visible = (text: string): string => text.replace(/[^\P{Cc}\n]|\p{Cf}/gu, "\ufffd");
 const stop = (text: string): void => {
-  console.error(`止まりました: ${text}`);
+  console.error(`止まりました: ${visible(text)}`);
   process.exitCode = 1;
 };
 try {
@@ -114,7 +115,8 @@ async function main(): Promise<void> {
 async function writeGeneration(out: string, input: Parameters<typeof buildGeneration>[0]): Promise<boolean> {
   const built = buildGeneration(input);
   if (Result.isFailure(built)) {
-    stop(generationErrorText(built.error));
+    // 2 行目から字下げするのは、世代の値の中の改行で、別の案内の行に見せないため
+    stop(generationErrorText(built.error).replaceAll("\n", "\n  "));
     return false;
   }
   const body = JSON.stringify(built.value, null, 2) + "\n";
@@ -129,12 +131,18 @@ async function writeGeneration(out: string, input: Parameters<typeof buildGenera
 }
 
 async function rebuild(activePath: string, slots: readonly string[], out: string): Promise<void> {
-  const { sources, retired } = rebuildInputSchema.parse(JSON.parse(await readFile(activePath, "utf8")));
+  const { sources, retired, activated } = rebuildInputSchema.parse(JSON.parse(await readFile(activePath, "utf8")));
   if (sources === undefined) return stop("今の世代に sources がありません（枠への移行の前の形です）。docs/runbook.md の「枠に移す」の手順で移してください");
   const users: UsersCheck = await checkUsers(values.users ?? MATTERMOST_USERS_PATH);
   if (users.kind === "missing") return stop(NO_USERS);
   if (users.kind === "ng") return stop(`対応表に誤りがあります\n${users.text}`);
-  await writeGeneration(out, { sources, mattermostUsers: users.users, retired, slots });
+  const from = values["sources-from"];
+  if (from === undefined) return void (await writeGeneration(out, { sources, mattermostUsers: users.users, retired, activated, slots }));
+  const old = sourcesSchema.safeParse(JSON.parse(await readFile(from, "utf8")));
+  if (!old.success) return stop("戻す先の世代に sources がありません（枠への移行の前の形です）");
+  const restored = restoreSources({ sources, retired, activated }, old.data, new Date());
+  if (Result.isFailure(restored)) return stop(restoreErrorText(restored.error));
+  await writeGeneration(out, { ...restored.value, mattermostUsers: users.users, slots });
 }
 
 async function migrate(slots: readonly string[], out: string): Promise<void> {
@@ -164,7 +172,7 @@ async function migrate(slots: readonly string[], out: string): Promise<void> {
       moves.push(name.endsWith("-prod-basic") ? `値だけ ${from} → ${name}（入れ物は Terraform が作る。apply の後に値を入れる）` : `作る ${from} → ${name}`);
     }
   }
-  if (await writeGeneration(out, { sources, mattermostUsers: check.users.users, retired: [], slots })) for (const line of moves) console.log(line);
+  if (await writeGeneration(out, { sources, mattermostUsers: check.users.users, retired: [], activated: {}, slots })) for (const line of moves) console.log(line);
 }
 
 /**
@@ -211,7 +219,7 @@ async function pin(activePath: string, id: string, env: Env): Promise<void> {
 /** 対象のサイトだけを確かめないのは、id や枠が重なった世代で、別のサイトの設定に印を付けさせないため */
 function sitesFrom(sources: readonly unknown[], retired: Parameters<typeof buildGeneration>[0]["retired"]): readonly SiteConfig[] {
   const slots = sources.flatMap((s) => slottedSchema.safeParse(s).data?.slot ?? []);
-  const built = buildGeneration({ sources, mattermostUsers: {}, retired, slots });
+  const built = buildGeneration({ sources, mattermostUsers: {}, retired, activated: {}, slots });
   if (Result.isFailure(built)) throw new Error(generationErrorText(built.error));
   return built.value.sites;
 }
@@ -229,16 +237,6 @@ function currentSite(raw: unknown, id: string): SiteConfig | undefined {
  */
 function printable(text: string): string {
   return text.replace(/[^\n -~\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー、。「」（）：・]|(?<![ \n]) {2,}/gu, (c) => Array.from({ length: c.length }, (_, i) => `\\u${c.charCodeAt(i).toString(16).padStart(4, "0")}`).join(""));
-}
-
-/** サイトが使うシークレットの名前。環境ごとに、Basic 認証、ロールの順 */
-function secretNames(source: unknown): readonly string[] {
-  const { environments, roles } = secretsSchema.parse(source);
-  return envSchema.options.flatMap((env) => {
-    const e = environments[env];
-    if (e === undefined) return [];
-    return [...(e.basicAuthSecret === undefined ? [] : [e.basicAuthSecret]), ...roles.map((r) => secretName(r.secret, env))];
-  });
 }
 
 async function checkConfigAndPrint(whenUsersMissing: string): Promise<ConfigCheck> {

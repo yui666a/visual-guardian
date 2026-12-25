@@ -43,6 +43,7 @@ const fsCalls = (r: Run) => r.log.filter((l) => l.startsWith("node ")).map((l) =
 /** 新しい順の、残す数より多い古い世代 */
 const MANY = Array.from({ length: 21 }, (_, i) => `g${String(i).padStart(2, "0")}`);
 const switched = (r: Run) => r.log.some((l) => l.startsWith("gcloud storage cp ") && l.endsWith("sites/active"));
+const removedOf = (r: Run) => r.log.filter((l) => l.startsWith("gcloud storage rm ")).map((l) => l.split("/").at(-1)).sort();
 const BEFORE_SLOTS = JSON.stringify({ sites: [{ id: "a" }, { id: "b" }], mattermostUsers: {} });
 const has = (r: Run, prefix: string) => r.log.some((l) => l.startsWith(prefix));
 const indexOf = (r: Run, prefix: string) => r.log.findIndex((l) => l.startsWith(prefix));
@@ -51,7 +52,7 @@ test("通常のデプロイは、ロック → 設定の作り直し → 確認 
   const r = deploy([], { STUB_ACTIVE: "old", STUB_GENERATIONS: `${TOKEN} old ${MANY.join(" ")}` });
   assert.equal(r.status, 0, r.stderr);
   // show は apply の前、切り替えの前、古い世代の削除の前に、ロックがまだ自分のものかを確かめる
-  assert.deepEqual(fsCalls(r), [`acquire ${TOKEN} dev@example.com`, "check", "show", "show", "show", `release ${TOKEN}`]);
+  assert.deepEqual(fsCalls(r), [`acquire ${TOKEN} dev@example.com`, "check", "active-slots", "show", "show", "show", `release ${TOKEN}`]);
   const order = [
     `node <root>/scripts/deploy-firestore.ts vg-example-123456 acquire ${TOKEN}`,
     "pnpm vg config rebuild --active /",
@@ -89,7 +90,6 @@ test("NODE_EXTRA_CA_CERTS があるときだけ、capture と web のビルド�
 });
 
 test("古い世代の削除は、使っている世代を含めて新しい順に 20 個を残す", () => {
-  const removedOf = (r: Run) => r.log.filter((l) => l.startsWith("gcloud storage rm ")).map((l) => l.split("/").at(-1)).sort();
   const r = deploy([], { STUB_ACTIVE: "old", STUB_GENERATIONS: `${TOKEN} old ${MANY.join(" ")}` });
   assert.deepEqual(removedOf(r), ["g18.json", "g19.json", "g20.json"]);
   // 作成が古くても、使っている世代は消さない
@@ -99,7 +99,7 @@ test("古い世代の削除は、使っている世代を含めて新しい順�
 });
 
 test("切り替えは、作り直しの元を読んだときの sites/active の generation を条件にし、その後の変更を上書きしない", () => {
-  const r = deploy([], { STUB_ACTIVE: "old", STUB_ACTIVE_GENERATIONS: "7 9", STUB_GENERATIONS: TOKEN });
+  const r = deploy([], { STUB_ACTIVE: "old", STUB_ACTIVE_GENERATIONS: "7 7 9", STUB_GENERATIONS: TOKEN });
   assert.equal(r.status, 0, r.stderr);
   assert.ok(r.log.some((l) => l.startsWith("gcloud storage cp --if-generation-match=7 ") && l.endsWith("sites/active")));
 });
@@ -144,6 +144,57 @@ test("設定は、今の世代と手元の対応表から、今ある枠の一�
   const [line, ...rest] = r.log.filter((l) => l.startsWith("pnpm "));
   assert.deepEqual(rest, []);
   assert.match(line ?? "", /^pnpm vg config rebuild --active \S+ --slots s01,s02 --out \S+$/);
+});
+
+test("--restore は、前の世代の設定を渡して今の世代から作り直し、今の版を条件に切り替える", () => {
+  const r = deploy(["--config-only", "--restore", "g01"], { STUB_ACTIVE: "old", STUB_GENERATIONS: TOKEN });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(has(r, "gcloud storage cat gs://vg-example-123456-config/sites/g01.json"));
+  assert.ok(r.log.some((l) => /^pnpm vg config rebuild --active \S+current\.json --slots s01,s02 --sources-from \S+restore\.json --out \S+$/.test(l)));
+  assert.ok(switched(r));
+});
+
+test("世代の名前の形でない sites/active では、その値を出さず、パスにも使わずに止める", () => {
+  for (const name of ["../x", "a b", "g*", "g1\nx", "g\u001b[31m"]) {
+    for (const args of [["--config-only"], ["--infra-only"]]) {
+      const r = deploy(args, { STUB_ACTIVE: name });
+      assert.equal(r.status, 1, name);
+      assert.match(r.stderr, /世代の名前の形ではありません/);
+      assert.ok(!r.stderr.includes(name) && !r.log.some((l) => l.startsWith("gcloud storage cat ") && !l.endsWith("/sites/active")), name);
+      assert.ok(fsCalls(r).includes(`release ${TOKEN}`), name);
+    }
+  }
+});
+
+test("古い世代の削除は、世代の名前の形でないオブジェクトを飛ばし、数にも入れない", () => {
+  const r = deploy(["--config-only"], { STUB_ACTIVE: "old", STUB_GENERATIONS: `${TOKEN} old g* ${MANY.join(" ")}`, STUB_ODD_OBJECT: "g00.json x" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(removedOf(r), removedOf(deploy(["--config-only"], { STUB_ACTIVE: "old", STUB_GENERATIONS: `${TOKEN} old ${MANY.join(" ")}` })));
+});
+
+test("設定の差では、値とキーの見えない文字を、符号位置で出す", () => {
+  const sites = JSON.stringify({ sources: [{ name: "会社\u202e\u009b", "odd\u2066": 1 }], sites: [], mattermostUsers: {}, retired: [] });
+  const r = deploy(["--config-only"], { STUB_ACTIVE: "old", STUB_SITES: sites, STUB_GENERATIONS: TOKEN });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /会社<U\+202E><U\+009B>/);
+  assert.match(r.stdout, /odd<U\+2066>/);
+  assert.doesNotMatch(r.stdout, /[^\P{Cc}\n]|\p{Cf}/u);
+});
+
+test("今の世代の枠が枠の形でなければ、その値を出さずに、plan の後で止める", () => {
+  const odd = "s01\u001b[31m";
+  const r = deploy(["--infra-only"], { STUB_ACTIVE: "old", STUB_CURRENT: JSON.stringify({ sources: [], sites: [{ id: "a", slot: odd }], mattermostUsers: {} }) }, "yes\n");
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /枠の形ではありません/);
+  assert.ok(!r.stderr.includes(odd) && !has(r, "terraform -chdir=infra apply"));
+});
+
+test("--restore は、--config-only と世代の名前が要り、--migrate と一緒に使えない", () => {
+  for (const args of [["--restore", "g01"], ["--config-only", "--restore"], ["--config-only", "--restore", "../x"], ["--config-only", "--restore", "--force"], ["--config-only", "--migrate", "--restore", "g01"], ["--infra-only", "--restore", "g01"]]) {
+    const r = deploy(args);
+    assert.equal(r.status, 64, args.join(" "));
+    assert.equal(r.log.length, 0);
+  }
 });
 
 test("移行の前（sources の無い世代）と、世代がまだ無い環境の通常のデプロイは、apply と疎通確認まで行い、世代を作らず切り替えずに、次の操作を出す", () => {
@@ -247,6 +298,30 @@ test("割り当て中の枠が無くなる plan は、確認を出さずに止�
     assert.ok(!has(r, "terraform -chdir=infra apply"));
     assert.ok(fsCalls(r).includes(`release ${TOKEN}`));
   }
+});
+
+test("動いている run が使う枠が無くなる plan は、--force でも止める", () => {
+  const only = JSON.stringify({ sources: [], sites: [{ id: "a", slot: "s01" }], mattermostUsers: {}, retired: [] });
+  for (const args of [["--force"], ["--infra-only"]]) {
+    const r = deploy(args, { STUB_ACTIVE: "old", STUB_CURRENT: only, STUB_PLANNED_SLOTS: "s01", STUB_RUN_SLOTS: "s02" });
+    assert.equal(r.status, 1, args.join(" "));
+    assert.match(r.stderr, /動いている run .*s02/);
+    assert.ok(!has(r, "terraform -chdir=infra apply"));
+  }
+  assert.equal(deploy(["--infra-only"], { STUB_ACTIVE: "old", STUB_CURRENT: only, STUB_PLANNED_SLOTS: "s01", STUB_RUN_SLOTS: "s01" }, "yes\n").status, 0);
+  const unreadable = deploy(["--infra-only"], { STUB_ACTIVE: "old", STUB_FS_ACTIVE_SLOTS: "1" });
+  assert.equal(unreadable.status, 1);
+  assert.ok(!has(unreadable, "terraform -chdir=infra apply"));
+});
+
+test("plan を確かめている間に設定が変わっていれば、apply せずに止める", () => {
+  const r = deploy(["--infra-only"], { STUB_ACTIVE: "old", STUB_ACTIVE_GENERATIONS: "7 8" }, "yes\n");
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /設定が変わりました/);
+  assert.ok(!has(r, "terraform -chdir=infra apply"));
+  const full = deploy([], { STUB_ACTIVE: "old", STUB_ACTIVE_GENERATIONS: "7 8" });
+  assert.equal(full.status, 1);
+  assert.ok(full.log.some((l) => l.startsWith("gcloud storage rm ") && l.endsWith(`/sites/${TOKEN}.json`)), "使わない世代を残さない");
 });
 
 test("作業ツリーが main の最新と一致しないか、未コミットのファイルがあれば、ロックを取らずに止める", () => {
@@ -565,7 +640,7 @@ test("--config-only は、イメージと Terraform に触れず、設定の世�
 test("--infra-only は、実行中の run を待ち、今のイメージのダイジェストで apply するだけで、設定とイメージに触れない", () => {
   const r = deploy(["--infra-only"], { STUB_ACTIVE: "old" });
   assert.equal(r.status, 0, r.stderr);
-  assert.deepEqual(fsCalls(r), [`acquire ${TOKEN} dev@example.com`, "wait-idle", "show", `release ${TOKEN}`]);
+  assert.deepEqual(fsCalls(r), [`acquire ${TOKEN} dev@example.com`, "wait-idle", "active-slots", "show", `release ${TOKEN}`]);
   assert.ok(!has(r, "docker ") && !has(r, "gcloud storage cp ") && !has(r, "gcloud run jobs execute"));
   assert.ok(has(r, `terraform -chdir=infra plan -input=false -var capture_digest=sha256:${"3".padStart(64, "0")} -var web_digest=sha256:${"4".padStart(64, "0")}`));
   assert.ok(!has(r, "pnpm "));

@@ -494,6 +494,7 @@ users:
 |---|---|
 | コード | `scripts/deploy.sh` |
 | `config/mattermost-users.yaml` だけ | `scripts/deploy.sh --config-only` |
+| サイトの設定を前の世代に戻す | `scripts/deploy.sh --config-only --restore <世代の名前>`（下の「サイトの設定を前の世代に戻す」） |
 | IAM・Terraform・枠の数（`capture_slots`）・`mattermost_token_version`・`notify_webhook_url_version` だけ | `scripts/deploy.sh --infra-only` |
 | 最初の設定の世代を作る（枠への移行と、新しい環境で 1 回だけ） | `scripts/deploy.sh --config-only --migrate`（下の「枠に移す」） |
 
@@ -553,12 +554,14 @@ users:
 | 設定の世代が残っているかを確かめられません | 何も変えていません。上に出た gcloud のエラー（通信や認証）を直して流し直します |
 | 枠への移行は済んでいます | `--migrate` は使えません。YAML から作り直すと、移行の後の変更が消えるためです |
 | サイトが使う枠が、この plan の後に無くなります | 表示された枠をサイトが使っています（移行の前は、サイトの数だけ `s01` から使います）。2 名の tfvars の `capture_slots` を増やして流し直します。Job も `sites/active` も変えていません |
+| 動いている run が使う枠が、この plan の後に無くなります | `capture_slots` を減らした分の枠で、撮影中の run があります。run が終わるのを待って流し直します。待っても終わらなければ、止まった run が残っているので、完了確認を手で起動してから流し直します（下の「毎朝の完了確認を手で起動する」）。`--force` でも続けません。撮影ジョブが先に消えると、その run の後始末が止まり、ロックが残るためです |
+| plan を確かめている間に設定が変わりました | 画面で設定が変わりました。何も apply していません。流し直すと、新しい設定から作り直します |
 | 枠 … はありません（移行の後）、枠の撮影ジョブが 1 つもありません | サイトが使う枠の撮影ジョブ（`vg-cap-<枠>`）が、消えているか、apply の途中の失敗でできていません。`scripts/deploy.sh --infra-only` で作ってから流し直します |
-| … 番目のサイトの設定に誤りがあります | 今の世代の `sources` が、新しい版の検査を通りません。表示された項目が、その版で変わった所です。版を戻すか、`sources` をそのまま受け付ける版に直します。設定も Job も変えていません |
+| … 番目のサイトの設定に誤りがあります | 今の世代（`--restore` では戻す先の世代）の `sources` が、新しい版の検査を通りません。表示された項目が、その版で変わった所です。版を戻すか、`sources` をそのまま受け付ける版に直します。設定も Job も変えていません |
 | ロックが残りました | 下の「ロックを外す」 |
 | デプロイのロックが外されています・別の人が取り直しています | 誰かが `--unlock` しました。`sites/active` は前の世代のままです（通常のデプロイで apply の後なら、Job と service はもう新しいイメージです）。ロックの持ち主に確かめてから、`scripts/deploy.sh` を流し直します |
 | 切り替えは済んでいます。ロックが自分のものと確かめられないので、古い世代の削除だけを飛ばしました | デプロイは終わっています（終了コードは 0）。残った世代は次のデプロイが消します |
-| sites/active が切り替わったかを確かめられません | 書き込みの後に通信が切れました。`gcloud storage cat gs://vg-example-123456-config/sites/active --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` の中身が、表示された名前なら切り替わっています。違えば、同じモードで流し直します |
+| sites/active が切り替わったかを確かめられません | 書き込みの後に通信が切れました。`gcloud storage cat gs://vg-example-123456-config/sites/active --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com \| grep -Fx '<表示された名前>'` が名前を出せば、切り替わっています。違えば、同じモードで流し直します |
 | `sites/active` の書き込みで `412`（Precondition Failed）などのエラーが出て、「切り替えられませんでした」で止まった | 設定を作り直した後に、別の書き込みがありました。`sites/active` は前の世代のままです（通常のデプロイなら apply は済んでいて、Job と service はもう新しいイメージです。`--config-only` はイメージも Terraform も変えていません）。ほかのデプロイが動いていないことを確かめてから、同じモードで流し直します（新しい設定から作り直すので、あいだに入った変更は残ります） |
 | 環境変数 `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`・`CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` があります、gcloud の設定に `auth/...` があります | gcloud が `gcloud auth login` のアカウントと別の主体の token を返すので、Terraform が借りる元とロックの持ち主が食い違います。表示された環境変数を `unset` するか、設定を `gcloud config unset <プロパティ>` で外してから実行し直します（1 章の「認証」） |
 | gcloud の設定 … を読めません | `gcloud config get` が失敗しました。`gcloud` が動くか（`gcloud info`）と、設定のファイルを読めるかを確かめてから実行し直します。ロックを取る前に止まっています |
@@ -666,8 +669,9 @@ P4 の変更が入った main をデプロイする前に、1〜3 を済ませ�
 
    ```sh
    I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
-   A=$(gcloud storage cat gs://vg-example-123456-config/sites/active $I); echo "$A"
-   gcloud storage cat "gs://vg-example-123456-config/sites/$A.json" $I | jq -r '.sites[].id' | sort
+   A=$(gcloud storage cat gs://vg-example-123456-config/sites/active $I)
+   [[ $A =~ ^[A-Za-z0-9_-]+$ ]] && echo "$A" || { A=; echo "世代の名前の形ではありません。進めずに確かめてください"; }
+   [[ -n $A ]] && gcloud storage cat "gs://vg-example-123456-config/sites/$A.json" $I | jq -a '.sites[].id' | tr -d '"' | sort
    ls config/sites/*.yaml | grep -v '/example.yaml' | xargs -n1 basename | sed 's/\.yaml$//' | sort
    ```
 
@@ -692,7 +696,7 @@ P4 の変更が入った main をデプロイする前に、1〜3 を済ませ�
 
    - `値だけ <前の名前> → vg-<枠>-prod-basic`: **ここでは作りません。** 4 の Terraform が同じ名前で作るので、先にあると apply が失敗します
    - 「別々のシークレット … が、同じ … になります」で止まったら、YAML のロールの `secret` の用途の名前を変える PR をマージし、取り込むブランチに main を取り込んでから流し直します。このとき `作る` の行の左側は、変えた後の名前です。値は、変える前の名前のシークレットと同じにします。5 が終わるまで、そのサイトは撮りません
-   - 固定の IP を使っていれば、2 名とも tfvars の `static_egress_sites = ["<サイト id>"]` を、`static_egress_slots = ["<そのサイトの枠>"]` に書き替えます
+   - 固定の IP を使っていれば、2 名とも tfvars の `static_egress_sites = ["<サイト id>"]` を、`static_egress_slots = { "<そのサイトの枠>" = ["<本番の origin>", "<STG の origin>"] }` に書き替えます（origin は `https://` からドメインまで。STG が無ければ本番だけ）
 
 3. 更新前後チェックとリリース前チェックの「前」を撮った人に、「後」まで終えてもらいます。撮影ジョブのイメージが変わるので、リリース前チェックの「前」は、移した後は組にできません。更新前後チェックの「前」は組にできますが、撮影の版の違いが差に出ることがあります（本番の Basic 認証の名前が `vg-<サイト id>-prod-basic` でなかったサイトは、設定が変わった扱いになり、組にできません）。まだリリースや更新をしていなければ、どちらも 6 の後に撮り直します。この版を取り込む PR をマージします。`vg-ci` は、動いているトリガーが古いコマンドを呼ぶので失敗します。想定どおりで、4 の apply で直ります（複製の main で `vg-ci` を必須のチェックにしていれば、このマージのあいだだけ外します）。
 4. `scripts/deploy.sh`（通常のデプロイ）を流します。
@@ -702,7 +706,7 @@ P4 の変更が入った main をデプロイする前に、1〜3 を済ませ�
    - 最後に「設定は切り替えていません」と出れば成功です。設定は移す前の世代のままで、新しい版が 5 と同じ割り当てで読みます
    - apply が途中で失敗したら、最後まで成功するまで流し直します（作ったばかりのサービスアカウントへの付与は、反映が遅れて失敗することがあります）。5 には進みません。Workflows だけが新しくなっていると、全ての撮影が失敗します
    - 2 で `値だけ` と出たサイトがあれば、続けて `vg-<枠>-prod-basic` に値を入れます（6 章「本番の Basic 認証」）。入れるまで、そのサイトの撮影は失敗します
-5. `scripts/deploy.sh --config-only --migrate` を流します。差に、サイトごとの `slot`・`state` の追加、`sources` と空の `retired` の追加、シークレット名の変更、WordPress のサイトの `pages.sitemap`（`/wp-sitemap.xml`。前の既定と同じ値）だけが出ることを確かめて `yes` を入力します。ほかの差が出たら、YAML が今の設定と違っています。`yes` を入力せずに止め、YAML を直す PR をマージしてから流し直します。
+5. `scripts/deploy.sh --config-only --migrate` を流します。差に、サイトごとの `slot`・`state` の追加、`sources` と空の `retired`・`activated` の追加、シークレット名の変更、WordPress のサイトの `pages.sitemap`（`/wp-sitemap.xml`。前の既定と同じ値）だけが出ることを確かめて `yes` を入力します。ほかの差が出たら、YAML が今の設定と違っています。`yes` を入力せずに止め、YAML を直す PR をマージしてから流し直します。
 6. サイトを 1 つずつ撮り、通ることを確かめます（6 章「追加する」の 4 と同じコマンド。`idempotencyKey` は `ops-slots-<サイト id>-1` など新しいものにします）。撮るページと結果が、移す前と大きく変わらないことを見ます。このコマンドが撮るのは本番だけです。STG のシークレットを作り直したサイトは、STG の更新前後チェックかリリース前チェックの「前」も画面から撮り、通ることを確かめます。本番の無いサイトは、このコマンドでは撮れないので、STG の「前」だけで確かめます。
 7. 毎日の見守りが数日通り、6 の STG の確認も済んでから、`vg-<サイト id>-` のシークレットと、複製の `config/sites/` のサイトの YAML（`example.yaml` は残します）を消します。**ここから先は、移す前に戻せません。** 一覧を出し、消してよい名前だけであることを目で確かめてから、名前ごとに消します。
 
@@ -720,11 +724,11 @@ P4 の変更が入った main をデプロイする前に、1〜3 を済ませ�
    I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
    A=<控えた世代の名前>
    G=$(gcloud storage objects describe gs://vg-example-123456-config/sites/active $I --format='value(generation)')
-   [ -n "$A" ] && printf '%s' "$A" | gcloud storage cp --if-generation-match="$G" - gs://vg-example-123456-config/sites/active $I
-   gcloud storage cat gs://vg-example-123456-config/sites/active $I
+   [[ $A =~ ^[A-Za-z0-9_-]+$ ]] && printf '%s' "$A" | gcloud storage cp --if-generation-match="$G" - gs://vg-example-123456-config/sites/active $I
+   [[ $(gcloud storage cat gs://vg-example-123456-config/sites/active $I) == "$A" ]] && echo "$A に戻りました"
    ```
 
-   最後に出る名前が `A` に入れた世代と同じなら、戻っています。
+   「戻りました」と出れば、戻っています。
 
 2. 取り込みの merge を revert する PR をマージします（`git revert -m 1 <merge のコミット>`）。「枠に移す」の 2 で YAML のロールの `secret` の用途の名前を変えていれば、その PR も revert します（変えた後の名前のシークレットは無いので、ログインが失敗します）。固定の IP を使っていれば、2 名の tfvars を `static_egress_sites` に書き戻します（戻さないと、plan が IP の削除で止まります）。
 3. `scripts/deploy.sh` を流します。枠の撮影ジョブと、`vg-<枠>-prod-basic` が値ごと消え、サイトごとの撮影ジョブが戻ります。次の毎日の見守りまでに終えます。
@@ -744,23 +748,43 @@ P4 の変更が入った main をデプロイする前に、1〜3 を済ませ�
 
 ```sh
 I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
-gcloud storage ls -l gs://vg-example-123456-config/sites/ $I
+gcloud storage ls -l gs://vg-example-123456-config/sites/ $I | LC_ALL=C grep -E ' gs://[a-z0-9-]+/sites/(active|[A-Za-z0-9_-]+\.json)$'
 gcloud storage ls gs://vg-example-123456-config/sites/active --soft-deleted $I
 gcloud storage restore "gs://vg-example-123456-config/sites/active#<世代番号>" $I
 ```
 
+世代の名前は、英数字と `_`・`-` だけです。1 つ目のコマンドはこの形のものだけを出し、`deploy.sh` も、`sites/active` の中身がこの形でなければ止まります（「世代の名前の形ではありません」）。そのときは、この手順で `sites/active` を前の版に戻します。
+
 1 つ目で残っている世代を、2 つ目で消えた `sites/active` とその世代番号を確かめ、3 つ目で戻します（番号を省くと、直近の版が戻ります）。`sites/active` が指す世代のファイルが消えていれば（`deploy.sh` が「今の設定の世代 … を読めません」で止まります）、同じ 2 つ目と 3 つ目のコマンドを `sites/<世代の名前>.json` に使います。
 
-設定を前の世代に戻すだけなら、次の順に行います。使っている世代を含めて、新しい順に 20 個が残っています。
+`sites/active` が、枠への移行の前の世代（`sources` の無いもの）を指しているときも、ここで直します。上の「戻すとき」の 1 と同じコマンドで、`A` に、移行の後の一番新しい世代の名前を入れます。次のコマンドが `true` を出す世代です。
 
-1. 戻したい世代が、枠への移行の後のもの（`sources` のあるもの）であることを確かめます。次のコマンドが `true` を出さなければ、その世代には戻しません。移行の前の世代に戻すと、`deploy.sh` が移行の前と見なし、`--migrate` で移行の後の変更を消せてしまいます。
+```sh
+gcloud storage cat gs://vg-example-123456-config/sites/<世代の名前>.json $I | jq 'has("sources")'
+```
 
-   ```sh
-   gcloud storage cat gs://vg-example-123456-config/sites/<戻したい世代の名前>.json $I | jq 'has("sources")'
-   ```
+間違えた変更を取り消すときは、この手順ではなく、次の「サイトの設定を前の世代に戻す」を使います。
 
-2. 上の「戻すとき」の 1 と同じコマンドで、`A` に戻したい世代の名前（`.json` を除いたもの）を入れます。
-3. ロールか STG の Basic 認証のあるサイトで、使い道を決める項目が戻す前と違えば、デプロイ担当が確かめて `vg-pin` を書き直します（6 章「使い道を確かめて vg-pin を書く」）。書くまで、そのロールは撮れません。
+#### サイトの設定を前の世代に戻す
+
+まず画面で直せないかを考えます。多くのサイトをまとめて戻すときと、画面で直せないときに使います。
+
+```sh
+scripts/deploy.sh --config-only --restore <戻したい世代の名前>
+```
+
+名前は、`gs://…/sites/` と `.json` を除いたものです。今の世代と、これから切り替える世代の差が出るので（手元の対応表の変更も含みます）、確かめて `yes` を入力します。前の世代のサイトの設定から新しい世代を作って切り替えるので、`sites/active` を前の世代に直接向けません。直接向けると、見守りの状態（止めた・始めた）も古い値に戻り、外したサイトの id と片付け待ちの枠の記録も消えるためです。
+
+- 戻るのはサイトの設定だけです。見守りの状態、外したサイトの記録、見守りを始めた日時は今のままです。
+- サイトの一覧、枠、本番の URL、Basic 認証の要否のどれかが今と違うと、「画面で直してください」と出て止まります。枠と、画面から入れた Basic 認証の値は、設定と一緒には戻らないためです。
+- ログインのロールと STG の設定は、前の内容に戻ります。差に出たら、書いてあるシークレットが今もあることを確かめ、戻した後にそのサイトを撮って、ログインと Basic 認証が通ることを見ます。使い道を決める項目が戻す前と違えば、デプロイ担当が確かめて `vg-pin` を書き直します（6 章「使い道を確かめて vg-pin を書く」）。書くまで、そのロールは撮れません。
+- 使っている世代を含めて、新しい順に 20 個が残っています。名前と日時は、上の「消えた設定を戻す」の 1 つ目のコマンドで確かめます。
+
+コードを、`retired` の理由 `secrets_dropped` を知らない前の版に戻すと、その理由の記録がある世代を読めず、撮影と画面が止まります。次のコマンドが「戻せます」と出したときだけ、前の版に戻せます（`I` と `A` は「枠に移す」の 1 と同じコマンドで入れます）。「戻せません」なら、直した版を出します。どちらも出なければ読めていないので、上のエラーを直して流し直します。
+
+```sh
+[[ -n $A ]] && J=$(gcloud storage cat "gs://vg-example-123456-config/sites/$A.json" $I) && { grep -q secrets_dropped <<<"$J" && echo 戻せません || echo 戻せます; }
+```
 
 ### 最初の撮影の結果を基準画像にする
 
@@ -832,7 +856,7 @@ gcloud scheduler jobs describe $J --location=asia-northeast1 --project=vg-exampl
 | vg: daily_overdue | 今日の毎日の見守りが揃っていない | その日の `vg-run` の実行と、下の「`vg-run` の失敗を見る」。実行が「デプロイ中です」で拒まれていれば、外れ損ねたデプロイのロックなので、デプロイ担当に「ロックを外す」を頼み、外れた後に、計画 9 章の撮り直し（`kind: daily`、`ops-` のキー）で撮り直します |
 | vg: notify_post_failed | 通知の投稿に失敗した（`vg-ops` と、迂回の記録と記録の後の DM を投稿する `vg-web`）。`post` が `summary`（集計）と `bypass`（迂回の記録。`deploymentId` 付き）のものは、1 時間後から完了確認が 3 回まで送り直す（`vg-check-daily` を止めている間は、手で起動した完了確認だけが送り直す）。`deploy_recorded`（記録した本人あて）と `before_invalidated`（使えなくなった「前」を撮った人あて）は vg-web が出し、送り直さない。`stopped`・`rejected` などは送り直さない（止まった run は `run_failed` でも届き、拒否は画面に出る） | 通知先の状態と、通知の環境変数・シークレット（3 章）。`error` に理由。webhook では、`HTTP 403`・`404`・`410` は URL の失効か投稿先の廃止、`HTTP 429` は短い時間の送りすぎ、`HTTP 3xx` は転送（追わない）。「通知の環境変数が…」のときは、書かれた名前で直す先が違う。`VG_NOTIFY_WEBHOOK_URL`・`VG_MATTERMOST_TOKEN` はシークレットの値の誤り（webhook の URL は `https://` で、利用者名を含まないもの）なので、正しい値の版を足して版の番号を替える。ほかは Terraform の値の誤り。どちらも当日中に直す（完了確認は 3 回で送り直しを諦める。毎日の見守りの集計なら、早ければ翌朝 5:00 の回まで）。イメージが前の版のあいだは、ログの event は旧名の `mattermost_post_failed` で出る。`error` が「集計の文書を読めません」で始まるときは通知先ではなく、`runSummaries/<runId>` と `runs/<runId>/shards` の形か、`runs/<runId>/results` の問い合わせを疑う（この失敗も送り直しの回数に数えられ、3 回で諦める） |
 | vg: dm_unresolved | 本人あての DM を送れず、通知チャンネルに宛先を書いて送った（`vg-ops` と、「本番に出した」の記録の後に DM を送る `vg-web`） | `reason` が `not_found` なら `config/mattermost-users.yaml` にその人が無い（3 章「本人あての DM の宛先」）。`lookup_error` なら Mattermost の状態と、ボットのトークンの版（無効だと 401 になる）と、設定の世代（`sites/active`）を読めるか。`dm_failed` なら Mattermost の状態と、対応表の ID が古くないか。メールに本文に書けない文字があると、宛先は「表示できない宛先」と出る（値はログにも出さない） |
-| vg: sitemap_failed_repeated | 同じサイトのサイトマップの取得の失敗が、毎日の見守りで 3 日続いた（`siteId`） | サイトマップの URL（`pages.sitemap`。リダイレクトは追わない。`auto` なら `/sitemap.xml`、`/wp-sitemap.xml` の順に試し、撮影ジョブのログの `sitemap_failed` に、残した失敗の URL が出る）と WAF。完了確認は 1 日 2 回（5:00・17:00）動くので、直るまで 1 日 2 通届きます |
+| vg: sitemap_failed_repeated | 同じサイトのサイトマップの取得の失敗が、毎日の見守りで 3 日続いた（`siteId`） | サイトマップの URL（`pages.sitemap`。リダイレクトは追わない。`auto` なら `/sitemap.xml`、`/sitemap_index.xml`、`/wp-sitemap.xml` の順に試し、同じ origin へのリダイレクトだけを追う。撮影ジョブのログの `sitemap_failed` に、残した失敗の URL が出る）と WAF。完了確認は 1 日 2 回（5:00・17:00）動くので、直るまで 1 日 2 通届きます |
 | vg: login_failed_repeated | 同じサイト・ロールで、全ページが「ログインの失敗」の毎日の見守りが 3 日続いた（`siteId`、`roleId`）。設定の確認待ち（`pin_mismatch`）も数えます | 結果の画面の理由が「ログインに関わる設定の変更を、デプロイ担当がまだ確かめていません」なら、「使い道を確かめて vg-pin を書く」。「ログインできませんでした」なら、撮影用アカウントのパスワード（期限切れなど。「サイトのシークレット（ロールのログインと Basic 認証）」）と、シークレットの `vg-origin`。撮影ジョブの `login_failed` の `kind` が `wrong_use` なら、ロールの `secret` に本番の Basic 認証のシークレットを書いているので、設定を直します。直るまで 1 日 2 通届きます |
 | vg: baseline_unreadable | 基準画像の文書（`baselines/<baselineKey>`）が読み取りのスキーマに合わず、撮るページの一覧から飛ばした（`baselineKey`）。そのページは後ろに回り、`maxPages` を超えるサイトでは撮られなくなりうる（見つからなくなったページにもならない） | Firestore のコンソールで `baselines/<baselineKey>` の形を見る。複数の文書に出ていれば、コードの版のずれ（読み取りのスキーマの変更）を疑う。1 件だけなら issue にする（文書 ID にはサイト id が入るので、issue には書かない） |
 | vg: run_unreadable | 毎日の見守りの run の文書（`runs/<runId>`）を読めず、完了確認の数えから外した（`runId`）。今日の揃いの確認では揃っていない側（`daily_overdue` が鳴る側）、3 日続きの確認では続いたとみなさない側（鳴らない側）に倒れる | Firestore のコンソールで `runs/<runId>` の形を見る。複数の run に出ていれば、コードの版のずれを疑う |
@@ -841,6 +865,7 @@ gcloud scheduler jobs describe $J --location=asia-northeast1 --project=vg-exampl
 | vg: baseline_orphans_exhausted | 承認で基準画像の次の版のファイルを作ろうとして、既にあるファイル（前に落ちた承認の孤児）に 5 つ続けて当たった（`baselineKey`、`skipped` に飛ばしたファイルのパスと作成時刻）。同じ結果の承認が何度押しても失敗する | 同じ鍵の承認が 6 件以上同時に進んでいたのでなければ、承認し直しても直らない。`skipped` のファイルのうち、作ってから 1 時間を過ぎたものを、デプロイ担当が `gcloud storage rm gs://vg-example-123456-baselines/<パス> --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で消してから承認し直す。1 時間を過ぎていないものがあれば、過ぎるまで待つ（待つ間に承認し直しても直らない）。承認は、ファイルを作ってから 10 分を超えた試行では書かないので、1 時間を過ぎたファイルを指す版が後からコミットされることはない。消すのは `skipped` に出たパスだけ（パスにはサイト id が入るので、issue には書かない）。消す前に Console で `baselines/<baselineKey>` の `version`・`object` を確かめ、`object` と同じパスと、`version` 以下の番号のパスは除く（`skipped` を記録した後に、同時に進んでいた承認がそのファイルを現行の版にしていることがあるため）。作成時刻が `unknown` のパスは既に消えているので触らない。`skipped` には、写しの応答が失われてクライアントがやり直したときの、承認自身が作ったファイルが入ることもある（それも孤児なので同じ条件で消してよい） |
 | vg: web_error | 画面の要求が例外で 500 になった（`path`、`message`） | `message` で切り分ける。Firestore・GCS の一時的な失敗なら様子を見る。続くなら、直前にデプロイした版と、vg-web のサービスアカウントの権限を確かめる |
 | vg: decision_failed | 判断の記録の途中で例外になった（`runId`、`scope`、`resultId`（ID の形でなければ null）、一括承認なら要求の中の `index`、`message`）。画面には「記録できたか確かめられませんでした」と出る | 記録できたかは、比較の画面 `/runs/<runId>/results/<resultId>` の判断の記録で確かめる。`message` が Firestore・GCS の一時的な失敗なら、利用者に開き直して送り直してもらう。`message` が「結果の baselineKey（…）が」で始まるなら取り込みの不具合で、送り直しても直らないので issue にする（結果の ID とサイトは issue に書かない） |
+| vg: site_needs_deployer | 画面でサイトの設定が変わり、デプロイ担当の作業が要る（`siteId`・`reason`） | `reason: pin` は、ログインや STG の Basic 認証の使い道を決める項目が変わった。確かめて固定を書き直すまで、そのロールは撮れない（6 章「サイトのシークレット」）。`reason: egress` は、固定の IP から撮るサイトの URL が変わった。許すまで撮れない（4 章「撮影ジョブの出口の IP を固定する」の「サイトの URL が変わったとき」）。`reason: cleanup` は、サイトが離れた枠に、消すシークレットが残っている。6 章「離れた枠を片付ける」 |
 | vg: iap_keys_fetch_failed | IAP の JWT を検証する公開鍵（`https://www.gstatic.com/iap/verify/public_key`）を取得できなかった（`message`、`hasKeys`） | `hasKeys: true` は前に取れた鍵で動いていて、1 回だけなら次の取得で直るので様子を見てよい。続くと、最後に取れてから 24 時間で全員が 503（「IAP の公開鍵を取得できません」）になる。`hasKeys: false` は今、全員が 503。vg-web からその URL に届くか（外への通信）を確かめる |
 | vg: iap_rejected | IAP の JWT を拒み、401（「ログインを確かめられませんでした」）を返した（`cause`、`path`）。`cause` は、`shape`（JWT の形が崩れている）、`kid`（鍵の ID が公開鍵に無い。鍵の入れ替えの直後なら次の取得で直る）、`signature`（署名が合わない）、`iss`（発行者が IAP でない）、`aud`（audience が `VG_IAP_AUDIENCE` と違う）、`time`（期限切れか未来の時刻）、`email`（メールが無い） | IAP を通らない経路は無いので、利用者の操作では出ない。デプロイの直後に全員が 401 で `aud` なら、Terraform の `VG_IAP_AUDIENCE`（`infra/run.tf`）を確かめる。`signature`・`iss`・`aud` が続くなら、設定の誤りか改ざんを疑い、組織管理者に知らせる |
 | vg: Workflows の失敗 | `vg-run` の実行が失敗したか、撮影の種類で例外を後始末した（`workflow_error`・`cleanup_failed`・`ingest_cancel_failed`・`stop_failed` の ERROR のログ）。check-daily・unlock では、vg-ops が 1 で終わった（下の「vg-ops のログの event」の表の event）ときも届く。ロックを外した後も撮影ジョブが本番を撮り続けているかもしれない `orphan_capture_cancel_failed`・`orphan_capture_check_failed` も、check-daily・unlock ではここで届く（prepare で出たときは vg-ops を 1 で終えない（新しい run を失敗にしないため）ので届かず、ログの検索でだけ見つかる） | 下の「`vg-run` の失敗を見る」。同じ時刻の vg-ops のログで、下の表の event と `orphan_capture_*` を探す。`orphan_capture_*` なら、ログの `job` の撮影ジョブ（`orphan_capture_check_failed` のログには `job` が無いので、`runId` の Firestore の `runs/<runId>` の `slots` にある枠の `vg-cap-<枠>` の全て）について、`gcloud run jobs executions list --job=vg-cap-<枠> --region=asia-northeast1 --project=vg-example-123456` で終わっていない実行を確かめ、`gcloud run jobs executions describe <実行名> --region=asia-northeast1 --project=vg-example-123456` の引数にログの `runId` があるものだけを（ロックを外した後なので、同じ枠で次の run の正常な撮影が動いていることがある）、デプロイ担当が `gcloud run jobs executions cancel <実行名> --region=asia-northeast1 --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で取り消す（運用チームの権限では取り消せない） |
@@ -921,6 +946,8 @@ gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-1234
 | `image_upload_failed` | 集計の投稿に画像を付けられず、テキストだけで投稿しようとした。`count` は添付しようとした画像の枚数（多くて 3。`artifacts_read_failed`・`no_image_found` では、画像の候補の数（多くて 3）） | `reason` で分ける。`files_403` は、Mattermost のファイルの添付が無効（`FileSettings.EnableFileAttachments`）か、bot が通知チャンネルのメンバーでない。`files_413` は要求がサーバーの `FileSettings.MaxFileSize`（または Mattermost の前段のプロキシの上限）を超えた。`files_<そのほかの番号>`・`files_invalid_response`・`request_failed` は Mattermost の状態。`posts_<4xx の番号>` は画像を付けた投稿が拒まれた（画像を外して投稿し直している）。`artifacts_read_failed` は artifacts バケットを読めなかった（待ちの上限を超えたときも含む）。`no_image_found` は、画像の候補を先頭から 10 件まで試して 1 枚も読めなかった（画像の保存期間が過ぎたか消された、または大きすぎるか gzip の印が付いている） |
 | `person_post_skipped`（INFO） | 本人あての手段が無い通知先（webhook）で、対象のサイトが全て `notify: false` なので、本人あての投稿を送らなかった（`post` は投稿の種類。`runId` と `deploymentId` は、あるものが付く。vg-web も出す） | 「通知が来ない」と言われたらこれを探す。意図した動きなので、結果の画面で確かめてもらう（3 章「webhook に送る」）。`post` が `rejected` で実行の画面が無いときは、同じ `runId` の `prepare` のログの `rejectReason` を見る |
 | `web_url_unset` | 集計の投稿に結果画面のリンクを付けなかった（`runId` 付き） | vg-ops のジョブの環境変数 `VG_WEB_URL` が無いか、`https://` の URL でない。値は Terraform（`infra/run.tf`）で渡すので、`gcloud` で足さずに Terraform を直す（手で足すと次の apply で消える） |
+| `daily_no_sites`（INFO） | 見守り中（`active`）のサイトが 1 つも無いので、毎日の見守りを投稿せずに終えた（`runId` 付き） | 全サイトを止めている間なら想定どおり |
+| `job_args_unreadable`（WARNING） | 撮影ジョブか取り込みの実行の引数を読めず、どの run のものか分からないので取り消さなかった（`job`・`execution`） | その実行がまだ動いていれば、`gcloud run jobs executions describe <実行名>` の args の runId で、終わった run のものかを確かめてから取り消す |
 
 #### 監査ログの出し直しの失敗
 
@@ -946,7 +973,7 @@ issue に残すのは、コレクションと理由のコードと `audit_resend
 
 #### vg-web のログの event
 
-アラートを持つ vg-web の event（`web_error`・`decision_failed`・`baseline_orphans_exhausted`・`iap_keys_fetch_failed`・`iap_rejected`）は、上の「アラートの表」にあります。次の event は独自のアラートを持ちません。どれも 1 画面の一部が欠けるだけか、外から起こせるか、次の完了確認が直すか、押した人の画面に失敗が出るものです（`deployment_failed` は画面に「記録できたか確かめられませんでした」と出て、判定に使う文書の崩れは画面を開いたときの `web_error` のアラートでも届きます。「前」の DM が欠けても、その「前」で「後」を押すと拒否されて気づけます）。利用者からの問い合わせを受けたら、vg-web のログを `jsonPayload.event="<event>"` で探します。`audit_emit_failed` は、画面で承認・差し戻し・確認不要を記録したとき（vg-web が `decide` を呼んだとき）に出ます。`audit_emit_failed`・`deployment_failed`・`before_unreadable`・`before_lookup_failed`・`post_commit_timeout`・`bypass_mark_failed` は「本番に出した」を記録したときに出ます。
+アラートを持つ vg-web の event（`web_error`・`decision_failed`・`baseline_orphans_exhausted`・`site_needs_deployer`・`iap_keys_fetch_failed`・`iap_rejected`）は、上の「アラートの表」にあります。次の event は独自のアラートを持ちません。どれも 1 画面の一部が欠けるだけか、外から起こせるか、次の完了確認が直すか、押した人の画面に失敗が出るものです（`deployment_failed` は画面に「記録できたか確かめられませんでした」と出て、判定に使う文書の崩れは画面を開いたときの `web_error` のアラートでも届きます。「前」の DM が欠けても、その「前」で「後」を押すと拒否されて気づけます）。利用者からの問い合わせを受けたら、vg-web のログを `jsonPayload.event="<event>"` で探します。`audit_emit_failed` は、画面で承認・差し戻し・確認不要を記録したとき（vg-web が `decide` を呼んだとき）に出ます。`audit_emit_failed`・`deployment_failed`・`before_unreadable`・`before_lookup_failed`・`post_commit_timeout`・`bypass_mark_failed` は「本番に出した」を記録したときに出ます。
 
 | event | 意味 | 最初に見るもの |
 |---|---|---|
@@ -957,7 +984,11 @@ issue に残すのは、コレクションと理由のコードと `audit_resend
 | `web_result_list_failed`（WARNING） | 比較の画面で、前後の移動に使う run の結果の一覧を読めなかった（`runId`、`message`）。画面は「前後の結果を読めませんでした」と出し、判断はできる | Firestore の問い合わせ自体の失敗でだけ出る（形の崩れた結果の文書は読み飛ばし、`web_malformed_doc` に出る）。`message` が一時的な失敗なら、開き直してもらう。続くなら、vg-web のサービスアカウントの Firestore の権限・クォータ・障害を見る。同じ run のチェック結果の画面も開けなければ `web_error` も出ている |
 | `web_before_unreadable`（WARNING） | 更新前後チェックの比較の画面で、「前」の run の文書を読めず、「前」の画像なしで出した（`beforeRunId`、`message`） | 「前」の run が消えていないか、文書の形が崩れていないか |
 | `origin_rejected`（WARNING） | 状態を変える要求の `Origin` が画面自身の origin（`https://<Host>`）と違ったので 403 にした（`origin`、`host`、`path`） | 利用者が「この操作は受け付けられません」と言うときは、`host` が開いた run.app の URL か独自ドメイン（「vg-web に独自ドメインを付ける」）か、`origin` が `null` でないかを見る。外のサイトが利用者のブラウザから送らせても出るので、アラートにはしない |
-| `audit_emit_failed`（WARNING） | 承認（`auditId` 付き）かデプロイ記録（`deploymentId` 付き）は記録できたが、直後の監査ログの 1 行を出せなかったか、出した後に印（`auditPending`）を外せなかった。デプロイ記録で、記録を読み直せなかったとき（`error` が読み取りの失敗か `schema_mismatch`）は、使えなくなった「前」の DM も送られない（記録の時刻を読めないため）。印が残る（出した後なら、出し直しで同じ承認がもう 1 行出る） | 対処は要らない。次の完了確認が `reemitted: true` 付きで出し直す（`vg-check-daily` を止めている間は、手で起動した完了確認だけ）。同じ日に何件も出ていれば、`error` で切り分ける。`schema_mismatch`・`audit_id_mismatch` なら、書いた文書が読み取りのスキーマに合わないコードの不具合。それ以外なら Firestore の一時的な障害か stdout への書き出し（その間の承認は `reemitted` の行だけで監査ログに入る） |
+| `audit_emit_failed`（WARNING） | 承認（`auditId` 付き）かデプロイ記録（`deploymentId` 付き）かサイトの設定の変更（`siteChangeId` 付き）は記録できたが、直後の監査ログの 1 行を出せなかったか、出した後に印（`auditPending`）を外せなかった。デプロイ記録で、記録を読み直せなかったとき（`error` が読み取りの失敗か `schema_mismatch`）は、使えなくなった「前」の DM も送られない（記録の時刻を読めないため）。印が残る（出した後なら、出し直しで同じ承認がもう 1 行出る） | 対処は要らない。次の完了確認が `reemitted: true` 付きで出し直す（`vg-check-daily` を止めている間は、手で起動した完了確認だけ）。同じ日に何件も出ていれば、`error` で切り分ける。`schema_mismatch`・`audit_id_mismatch` なら、書いた文書が読み取りのスキーマに合わないコードの不具合。それ以外なら Firestore の一時的な障害か stdout への書き出し（その間の承認は `reemitted` の行だけで監査ログに入る） |
+| `site_change_uncertain`（ERROR） | サイトの設定の切り替えが例外で終わり、切り替わったか分からない（`siteId`、`message`）。画面には「変更できたか確かめられませんでした」と出る。切り替わっていても、担当への知らせ（`site_needs_deployer`）は出ない | `/sites` の一覧とサイトの画面で、変更が入っているかを見る。入っていて、ログインや固定の IP に関わる変更なら、`site_needs_deployer` と同じ作業をする。`message` が一時的な失敗なら、入っていないときだけやり直してもらう |
+| `site_change_record_failed`（ERROR） | 監査の記録（`siteChanges`）を書けず、設定を変えなかった（`siteId`、`message`） | Firestore の一時的な失敗なら、やり直してもらう。続くなら、vg-web の Firestore の権限を見る |
+| `site_befores_unreadable`（WARNING） | 使えなくなる「前」が残っているかを読めず、設定を変えなかった（`siteId`、`message`） | 同上。`FAILED_PRECONDITION` なら `runs` のインデックスの不足 |
+| `launch_failed`（ERROR） | 撮影を始める `vg-run` の起動が失敗した（`siteId`、`kind`、`message`）。画面には、始められなかったことが出る | Workflows の状態と、vg-web の `workflows.invoker`。直ったら押し直してもらう |
 | `deployment_failed`（ERROR） | 「本番に出した」の記録の途中で例外になった（`siteId`、`message`）。画面には「記録できたか確かめられませんでした」と出る | 記録できたかは、判定の画面 `/sites/<siteId>/release` の最新のデプロイ記録で確かめる。`message` が Firestore の一時的な失敗なら、押し直してもらう（記録できたか分からないときに戻る画面は同じ冪等キーを引き継ぐので、1 本目が記録されていても押し直しは 1 件にまとまる。1 本目が記録されていても、それが最新の記録でないか版が画面と違うときは、キーを引き継がずに「記録できていました」と出る。画面を開き直すとキーが変わり、記録済みかを画面で見分けられないので、押し直しは記録できたか分からなかった直後の画面で行う）。`message` が zod の検証エラー（`runs`・`runSummaries`・`approvals`・`deploymentGuards` の欄の名前が出る）なら、判定に使う文書の形が崩れていて、直すまで判定の画面も記録も止まる（崩れた文書を外して「大丈夫」に倒さないため）。`web_error` に同じ文書の崩れが出ていれば同じ原因。「が指す deployments/」を含むなら `deploymentGuards/<siteId>` が指す記録が無く、手で消されたものを疑う。「が別のサイトの記録」を含むなら `deploymentGuards/<siteId>` の `latestDeploymentId` が他のサイトの記録を指していて、手での書き換えを疑う（押し直しても直らない） |
 | `before_unreadable`（WARNING） | 記録の後に、使えなくなった「前」を探したとき、読めない「前」の run を飛ばした（`runId`）。その「前」を撮った人に DM は届いていない | `runs/<runId>` の形。DM は送り直さない（その「前」で「後」を押すと拒否されて気づける） |
 | `before_lookup_failed`（WARNING） | 記録の後に、使えなくなった「前」を探す問い合わせが失敗した（`deploymentId`、`error`）。「前」を撮った人に DM は届いていない | `error` が `FAILED_PRECONDITION` ならインデックス（`runs` の `kind` + `siteIds` + `env` + `startedAt`）の不足。DM は送り直さない |
@@ -1099,12 +1130,13 @@ plan にマッピングの置き換え（`-/+`）・削除・作成が出たら:
 
 ### 撮影ジョブの出口の IP を固定する
 
-撮影ジョブは、ふだん Cloud Run の共用の出口の IP から外へ出ます。この IP からの接続を落とすサイトや、送信元 IP の許可が要るサイトは、撮影ジョブの通信を Cloud NAT の固定の IP から出します（spec 7 章）。対象は `infra/terraform.tfvars` の `static_egress_slots` に書いた枠（`s01` など）の撮影ジョブだけです。サイトがどの枠を使うかは、今の世代で見ます。
+撮影ジョブは、ふだん Cloud Run の共用の出口の IP から外へ出ます。この IP からの接続を落とすサイトや、送信元 IP の許可が要るサイトは、撮影ジョブの通信を Cloud NAT の固定の IP から出します（spec 7 章）。対象は `infra/terraform.tfvars` の `static_egress_slots` に書いた枠（`s01` など）の撮影ジョブだけで、枠ごとに書いた origin だけを撮ります。サイトがどの枠と URL を使うかは、今の世代で見ます。
 
 ```sh
 I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
 A=$(gcloud storage cat gs://vg-example-123456-config/sites/active $I)
-gcloud storage cat "gs://vg-example-123456-config/sites/$A.json" $I | jq -r '.sites[] | "\(.id) \(.slot) \(.state)"'
+[[ $A =~ ^[A-Za-z0-9_-]+$ ]] || { A=; echo "世代の名前の形ではありません。進めずに確かめてください"; }
+[[ -n $A ]] && gcloud storage cat "gs://vg-example-123456-config/sites/$A.json" $I | jq -a '.sites[] | "\(.id) \(.slot) \(.state) \([.environments[].baseUrl] | join(" "))"' | tr -d '"'
 ```
 
 前提:
@@ -1135,8 +1167,8 @@ gcloud storage cat "gs://vg-example-123456-config/sites/$A.json" $I | jq -r '.si
    gcloud compute networks delete default --project=vg-example-123456 $I
    ```
 
-3. 2 名とも、手元の `infra/terraform.tfvars` に `static_egress_slots = ["<枠>"]` を書きます。もう 1 人の値が空のままだと、そのデプロイの plan が `Instance cannot be destroyed` で止まります（IP を守るため）。空でなくても中身が違うと、plan は止まらず、そのデプロイで対象の枠が変わります。枠を足す・外すときも、2 名の値をそろえてから流します
-4. `scripts/deploy.sh --infra-only` を流します。plan に出てよいのは、`vg-egress` の作成（VPC・サブネット・IP・Router・NAT）、`google_project_service.compute` の作成、対象の `vg-cap-<枠>` の変更（`vpc_access` と `VG_STATIC_EGRESS`）、`compute_default_editor` の作成（既定の SA の `roles/editor` を外す）、output の追加です
+3. 2 名とも、手元の `infra/terraform.tfvars` に `static_egress_slots = { "<枠>" = ["<本番の origin>", "<STG の origin>"] }` を書きます。origin は、撮ってよいと自分で確かめたサイトのものを、`https://` からドメインまで（末尾の `/` なし）で書きます。もう 1 人の値が空のままだと、そのデプロイの plan が `Instance cannot be destroyed` で止まります（IP を守るため）。空でなくても中身が違うと、plan は止まらず、そのデプロイで対象の枠や origin が変わります。枠や origin を足す・外すときも、2 名の値をそろえてから流します
+4. `scripts/deploy.sh --infra-only` を流します。plan に出てよいのは、`vg-egress` の作成（VPC・サブネット・IP・Router・NAT）、`google_project_service.compute` の作成、対象の `vg-cap-<枠>` の変更（`vpc_access`・`VG_STATIC_EGRESS`・`VG_STATIC_EGRESS_ORIGINS`）、`compute_default_editor` の作成（既定の SA の `roles/editor` を外す）、output の追加です
 5. 2 章の段 D の全てのロールの表で、既定の SA に `roles/editor` が無いことを確かめます。付与が遅れて後から付くことがあるので、残っていれば `scripts/deploy.sh --infra-only` をもう一度流します。Google が管理する `<プロジェクト番号>@cloudservices.gserviceaccount.com` の `roles/editor` と、`service-<プロジェクト番号>@compute-system.iam.gserviceaccount.com` の `roles/compute.serviceAgent` は、出てかまいません。2 の `gcloud compute networks list` ももう一度流し、`vg-egress` だけであることを確かめます
 6. 1 章「手で terraform を流すとき」の準備をして、IP を読みます
 
@@ -1152,6 +1184,12 @@ gcloud storage cat "gs://vg-example-123456-config/sites/$A.json" $I | jq -r '.si
 - 伝えるのは、6 の IP（1 つ）、User-Agent に `visual-guardian` が入ること、撮る時刻（毎日 3:00 ごろと、手で撮るとき）です。IP は公開の場（公開のリポジトリの issue・PR など）に書きません
 - 許可は、その IP から出る全ての撮影に効きます。1 サイトだけでも、本番のページに載った第三者の JS から、同じ IP を許可した STG に要求が届きます。IP の許可だけで非公開の環境を守らず、Basic 認証かログインを必ず併用してもらいます
 - 使わなくなったときは、こちらから知らせるので、許可を消して返答をもらえるよう頼んでおきます
+
+サイトの URL が変わったとき（アラート `site_needs_deployer` の `reason: egress`、撮影ジョブのログの `capture_refused` の `reason: egress_origin_mismatch`）:
+
+1. 変えた人に、そのサイトの新しい URL で正しいかを確かめます
+2. 許可が要るサイトなら、新しい宛先でも許可してもらいます
+3. 2 名の tfvars の `static_egress_slots` の origin を書き替え、`scripts/deploy.sh --infra-only` を流します。流し終わるまで、その URL は撮れません
 
 つながらないとき:
 
@@ -1178,7 +1216,7 @@ gcloud storage cat "gs://vg-example-123456-config/sites/$A.json" $I | jq -r '.si
    vg_tf state rm 'google_compute_address.egress[0]'
    ```
 
-5. `scripts/deploy.sh --infra-only` を流します。plan に出てよいのは、撮影ジョブの `vpc_access` と `VG_STATIC_EGRESS` の削除と、`vg-egress` の削除、`google_project_service.compute` の削除（API は有効のまま残ります）、output の削除です。撮影ジョブが先に VPC から離れ、その後に削除が走ります。サブネットの削除は、Cloud Run がアドレスを離すまで失敗するので、失敗したら 1〜2 時間後に流し直します
+5. `scripts/deploy.sh --infra-only` を流します。plan に出てよいのは、撮影ジョブの `vpc_access`・`VG_STATIC_EGRESS`・`VG_STATIC_EGRESS_ORIGINS` の削除と、`vg-egress` の削除、`google_project_service.compute` の削除（API は有効のまま残ります）、output の削除です。撮影ジョブが先に VPC から離れ、その後に削除が走ります。サブネットの削除は、Cloud Run がアドレスを離すまで失敗するので、失敗したら 1〜2 時間後に流し直します
 6. IP を解放します。使っていない固定の IP は $0.01/時と、使用中の 2 倍かかるので、NAT が消えたらすぐ行います
 
    ```sh
@@ -1511,38 +1549,45 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add $N --data-file=- --
 
 ### サイトを追加する・削除する
 
-サイトの設定の正本は、`config` バケットの設定の世代です。最初の世代は、複製の `config/sites/` の YAML から作ります（4 章「枠に移す」）。
-
-**世代を作った後の追加・変更・削除は、画面でサイトの設定を変えられる版をデプロイするまで止めます。** YAML を直しても反映されず（デプロイは成功して見えます）、世代のファイルを手で書き替えると、検査も、ほかの変更との取り合いの確認も通らないためです。止めている間に、次の節で「サイト設定を変える」とある手順も行えません。
-
-枠が足りなくなりそうなら、先に増やしておけます。2 名の tfvars の `capture_slots` を増やし、`scripts/deploy.sh --infra-only` で反映します。使っていない枠の撮影ジョブは動かず、費用もかかりません。増やす前に、サービスアカウントの数がプロジェクトの割り当てに収まることを、Cloud Console の「IAM と管理」→「割り当て」で確かめます（枠 1 つに 1 個使います）。
+画面の「サイト」（トップの「サイトを足す・直す」）で行います。画面にログインできる人なら誰でもでき、変更は監査ログに残ります。YAML は使いません。
 
 #### 追加する
 
-最初の世代に入れるサイトの手順です。
+1. 「サイトを足す」で、名前・URL・画面の幅を入れて「足して最初の撮影をする」を押します。空いている枠が自動で割り当たります。
+2. 撮り終わったら、結果の画面で「新しいページ」を確かめて一括承認します。
+3. サイトの画面で「見守りを始める」を押します。押すまで、毎朝の撮影と通知チャンネルへの投稿はありません。
 
-1. 複製で `config/sites/<サイト id>.yaml` を書き（`config/sites/example.yaml` が書式の見本です。spec 4.1。`slot` は書かず、シークレットの名前は `vg-<サイト id>-<環境>-<用途>` と書きます。枠の名前には、移行のコマンドが替えます。WordPress のサイトで `pages.sitemap` を省くと `/wp-sitemap.xml` になるので、別の場所にあるなら書くか、`auto` にします）、`git add -f` して PR を出します。CI がスキーマを確かめ、運用チームがレビューします（設定は認証情報の送り先を決めるため）。試験運用のあいだは `notify: false` で書きます。webhook に送る環境では、`notify: false` のあいだ、そのサイトで撮る人への本人あての投稿も届きません。「前」の完了や拒否を結果の画面で確かめるように、撮る人に伝えます（3 章「webhook に送る」）
-2. ログインか Basic 認証の要るサイトのシークレットを、4 章「枠に移す」の手順の中で作ります
-3. 4 章「枠に移す」で、最初の世代を作って切り替えます
-4. 運用チームが、毎日の見守りの種類で、そのサイトを 1 回撮ります。別の種類で撮ると、その日の完了確認が `daily_overdue` を出すためです（spec 7 章）。3 と 4 は、撮影が 17:00 の完了確認までに集計まで終わる時刻に行います
+撮影に失敗したら、サイトの画面で設定を直し、「最初の撮影をする」を押し直します。
 
-   ```sh
-   gcloud workflows execute vg-run --location=asia-northeast1 --project=vg-example-123456 \
-     --data='{"kind":"daily","siteId":"<サイト id>","env":"prod","idempotencyKey":"ops-onboard-<サイト id>-1","triggeredBy":"ops:<実行者のメール>"}'
-   ```
-
-5. 結果画面で、止めたリクエストと撮影のエラーを確かめます。
-6. 「新しいページ」を一括承認して、基準画像にします。
-
-本番の無いサイトは、毎日の見守りの対象にならないので、4〜6 を行いません。代わりに、業務システムは下の「STG の通信確認」を行い、WordPress のサイトは STG の「前」を画面から撮って確かめます。
+- **ログインのロールと STG の Basic 認証のあるサイト**: 足した後に、サイトの画面に出る枠の名前（`s03` など）で、デプロイ担当が `vg-<枠>-` のシークレットを作ります（上の「サイトのシークレット」）。その後で、サイトの画面の「詳細」にロールや STG の設定を書きます
+- **固定の出口の IP が要るサイト**: 足した後に、デプロイ担当がそのサイトの枠と origin を `static_egress_slots` に足して `scripts/deploy.sh --infra-only` を流します（4 章「撮影ジョブの出口の IP を固定する」）
+- **本番の無いサイト**: 毎朝の撮影の対象になりません。業務システムは下の「STG の通信確認」を行い、WordPress のサイトは更新前後チェックを使います
+- 空き枠が無いと出たら、`capture_slots` を増やして `scripts/deploy.sh --infra-only` を流します（上限は 50）。使っていない枠に費用はかからないので、余りを持たせておきます
 
 #### 削除する
 
-画面でサイトの設定を変えられる版が入るまで行いません。サイト id は使い回しません。基準画像と Firestore の記録の掃除は、P7 の `scripts/delete-site.sh` で行います（それまでは残ります）。
+サイトの画面の「このサイトを外す」で行います。戻せません。しばらく止めるだけなら「見守りを止める」を使います。
+
+- 同じサイト id では足し直せません。基準画像と Firestore の記録が残るためです。その掃除は、P7 の `scripts/delete-site.sh` で行います（それまでは残ります）
+- 枠は、前のサイトの画像が消えるまでの 9 日のあいだ、空きに戻りません。固定の出口の IP の枠は、`static_egress_slots` から外すまで戻りません
+- デプロイ担当が作ったシークレットのあった枠は、次の「離れた枠を片付ける」が済むまで戻りません
+
+#### 離れた枠を片付ける
+
+画面の「サイト」の「空きに戻るのを待っている枠」に「シークレットを消して」と出ている枠が対象です。サイトが使っている枠では何も消しません。
+
+1. 残っているシークレットの名前を出し、消してよいものだけかを確かめます。`vg-<枠>-prod-basic` は Terraform の管理なので消しません。
+
+   ```sh
+   I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
+   gcloud secrets list --project=vg-example-123456 --filter='name~/vg-<枠>-' --format='value(name)' $I
+   ```
+
+2. 名前ごとに `gcloud secrets delete <名前> --project=vg-example-123456 $I` で消します。
 
 ### STG の通信確認
 
-業務システムを足すときの STG の通信確認は、計画 6 章の手順で行います。手順の中で YAML を直して `--config-only` で反映する所は、画面でサイトの設定を変えられる版が入るまでは変えられません（6 章「サイトを追加する・削除する」）。
+業務システムを足すときの STG の通信確認は、計画 6 章の手順で行います。手順の中で YAML を直して `--config-only` で反映する所は、サイトの画面の「詳細」で直します。
 
 ### 基盤の更新とロックの解放
 
@@ -1573,7 +1618,7 @@ gcloud workflows execute vg-run --location=asia-northeast1 --project=vg-example-
 
 ### URL が多すぎるとき（`too_many_urls`）
 
-集めた URL が 5,000 件を超えると、撮影ジョブはそのシャードを撮らずに「確認できなかった」（理由は URL が多すぎる。`too_many_urls`）として閉じます（spec 5.2）。サイト設定の `exclude` に、撮らなくてよいパスを足します。画面でサイトの設定を変えられる版が入るまでは変えられません（6 章「サイトを追加する・削除する」）。
+集めた URL が 5,000 件を超えると、撮影ジョブはそのシャードを撮らずに「確認できなかった」（理由は URL が多すぎる。`too_many_urls`）として閉じます（spec 5.2）。サイトの画面の「詳細」の `pages.exclude` に、撮らなくてよいパスを足します。
 
 ### 設定を同期したときの撮り直し
 
@@ -1586,4 +1631,4 @@ gcloud workflows execute vg-run --location=asia-northeast1 --project=vg-example-
 
 ### `keepAllImages` を切り替える
 
-public のサイトは、試験運用のあいだ `keepAllImages: true` にし、「異常なし」の画像も残して見逃しを確かめます（spec 7 章。`dataClass: confidential` のサイトでは使えません）。試験運用が終わったら `false` に戻します。画面でサイトの設定を変えられる版が入るまでは変えられません（6 章「サイトを追加する・削除する」）。
+public のサイトは、試験運用のあいだ `keepAllImages: true` にし、「異常なし」の画像も残して見逃しを確かめます（spec 7 章。`dataClass: confidential` のサイトでは使えません）。サイトの画面の「詳細」に書き、試験運用が終わったら `false` に戻します。

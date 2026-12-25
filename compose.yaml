@@ -37,6 +37,8 @@ services:
       # コンテナの外から届くには、コンテナの中では全てのアドレスで待ち受ける必要がある。LAN に出さない守りは、下の ports の 127.0.0.1
       VG_LOCAL_BIND: 0.0.0.0
       PORT: "8080"
+      # 画面と、下の config migrate の両方が使う
+      VG_CAPTURE_SLOTS: s01,s02,s03,s04,s05,s06,s07,s08,s09,s10
     ports:
       - 127.0.0.1:${VG_PORT:-8080}:8080
     volumes:
@@ -55,7 +57,7 @@ services:
       - -ec
       - |
         mkdir -p /data/config/sites /data/secrets
-        node packages/capture/src/poc/cli.ts config migrate --sites /config/sites --users /config/mattermost-users.yaml --slots "$$(seq -f s%02g -s, 50)" --out /data/config/sites/local.json
+        node packages/capture/src/poc/cli.ts config migrate --sites /config/sites --users /config/mattermost-users.yaml --slots "$$VG_CAPTURE_SLOTS" --out /data/config/sites/local.json
         echo local > /data/config/sites/active
         node packages/web/local/reset-stale.ts
         exec node packages/web/local/main.ts

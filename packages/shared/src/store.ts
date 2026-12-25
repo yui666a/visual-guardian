@@ -318,7 +318,6 @@ async function otherActiveJobExecutions(db: Firestore, runId: string): Promise<R
 
 async function cancelCaptureJobs(deps: Deps, runId: string, run: RunDoc, sites: readonly string[]): Promise<void> {
   const others = await otherActiveJobExecutions(deps.db, runId);
-  const startedAt = run.startedAt.toMillis();
   const targets: JobRef[] = [];
   for (const { siteId, job } of captureJobsOf(run, sites)) {
     const recorded = run.jobExecutions?.[siteId];
@@ -326,10 +325,11 @@ async function cancelCaptureJobs(deps: Deps, runId: string, run: RunDoc, sites: 
     if (recorded !== undefined && !(await jobExecutionDone(deps, job, shortExecutionName(recorded)))) names.add(shortExecutionName(recorded));
     for (const e of await listExecutions(deps, job)) {
       const name = shortExecutionName(e.name);
-      // 引数が読めないときの作成の時刻での絞り込みは、別の環境の run が起動してから実行名を記録するまでの実行を除けず、取り消しうる。
-      // 引数が読めることを GCP で確かめられれば、この代わりの経路は要らない
-      const ofThisRun = hasRunArg(e, runId) ?? Date.parse(e.createTime) >= startedAt;
-      if (ofThisRun && !executionDone(e) && !others.has(name)) names.add(name);
+      if (executionDone(e) || others.has(name) || names.has(name)) continue;
+      const ofThisRun = hasRunArg(e, runId);
+      // 引数の読めない実行を作成の時刻で絞って取り消さないのは、同じ枠の別の run（枠を引き継いだサイトを含む）の撮影を取り消しうるため
+      if (ofThisRun === undefined) deps.warn("job_args_unreadable", { job, execution: name });
+      if (ofThisRun === true) names.add(name);
     }
     for (const execution of names) targets.push({ job, execution });
   }
@@ -542,6 +542,9 @@ export type Targets = Readonly<{ kind: "ok"; sites: readonly SiteConfig[] } | { 
 
 /** 毎日の見守りの対象（見守り中で、その環境を持つサイト） */
 export const watchedSites = (sites: readonly SiteConfig[], env: Env): readonly SiteConfig[] => sites.filter((s) => s.state === "active" && s.environments[env] !== undefined);
+
+/** サイトの結果を通知チャンネルに出すか。準備中と停止中のサイトは、通知を切ったサイトと同じに扱う */
+export const notifiesChannel = (site: Pick<SiteConfig, "notify" | "state">): boolean => site.notify && site.state === "active";
 
 export function resolveTargets(req: Pick<PrepareRequest, "kind" | "siteId" | "env">, sites: readonly SiteConfig[]): Targets {
   if (req.siteId === undefined) {
@@ -1251,27 +1254,33 @@ async function dailyRunsSince(deps: Pick<Deps, "db" | "warn">, from: Date): Prom
   });
 }
 
-export async function missingDailySites(deps: Pick<Deps, "db" | "now" | "warn">, sites: readonly SiteConfig[]): Promise<readonly string[]> {
+type WatchedBundle = Readonly<{ sites: readonly SiteConfig[]; activated: Readonly<Record<string, string>> }>;
+const activatedAt = (bundle: WatchedBundle, siteId: string): number => Date.parse(bundle.activated[siteId] ?? "") || 0;
+/** 毎日の見守りの時刻（infra/main.tf の vg-daily）。JST の日の始まりからの長さ */
+const DAILY_AT_MS = 3 * 60 * 60 * 1000;
+
+export async function missingDailySites(deps: Pick<Deps, "db" | "now" | "warn">, bundle: WatchedBundle): Promise<readonly string[]> {
   const today = jstDayStart(deps.now());
   const covered = new Set((await dailyRunsSince(deps, today)).filter(isCompleted).flatMap((r) => r.siteIds));
-  return prodSiteIds(sites).filter((id) => !covered.has(id));
+  // 見守りの時刻の後に始めたサイトは、その日の見守りに入りようがない
+  return prodSiteIds(bundle.sites).filter((id) => !covered.has(id) && activatedAt(bundle, id) < today.getTime() + DAILY_AT_MS);
 }
 
 const REPEAT_DAYS = 3;
 
 export type RepeatedFailures = Readonly<{ sitemapFailed: readonly string[]; loginFailed: readonly Readonly<{ siteId: string; roleId: string }>[] }>;
 
-export async function repeatedFailures(deps: Pick<Deps, "db" | "now" | "warn">, sites: readonly SiteConfig[]): Promise<RepeatedFailures> {
+export async function repeatedFailures(deps: Pick<Deps, "db" | "now" | "warn">, bundle: WatchedBundle): Promise<RepeatedFailures> {
   const now = deps.now();
   const days = Array.from({ length: REPEAT_DAYS }, (_, i) => jstDayStart(now, -i).getTime());
   const runs = (await dailyRunsSince(deps, jstDayStart(now, 1 - REPEAT_DAYS))).filter(isCompleted);
   const sitemapFailed: string[] = [];
   const loginFailed: { siteId: string; roleId: string }[] = [];
-  for (const siteId of prodSiteIds(sites)) {
+  for (const siteId of prodSiteIds(bundle.sites)) {
     const perDay = await Promise.all(
       days.map(async (start) => {
         const latest = runs
-          .filter((r) => r.siteIds.includes(siteId) && r.startedAt.toMillis() >= start && r.startedAt.toMillis() < start + DAY_MS)
+          .filter((r) => r.siteIds.includes(siteId) && r.startedAt.toMillis() >= Math.max(start, activatedAt(bundle, siteId)) && r.startedAt.toMillis() < start + DAY_MS)
           .sort((a, b) => b.startedAt.toMillis() - a.startedAt.toMillis())[0];
         return latest === undefined ? undefined : parseDoc(shardDocSchema, await shardRef(deps.db, latest.id, shardId(siteId, "prod")).get());
       }),

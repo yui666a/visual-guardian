@@ -43,6 +43,8 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 |---|---|---|
 | `shared/src/config.ts` | サイト設定と Mattermost の対応表のスキーマ、YAML の読み込み、`slot` の無い設定への枠の割り当て | ファイルを読む |
 | `shared/src/site-generation.ts` | 設定の世代のスキーマと組み立て（id・枠の重複、無い枠、外した id を拒む）、移行の前の世代の読み替え | 無し |
+| `shared/src/site-edit.ts` | 空き枠の選び方、サイトの足す・直す・外す・前の世代に戻すの計算、画面のフォームと設定の変換、公開でない宛先の見分け、サイト id の作り方 | 無し |
+| `shared/src/site-changes.ts` | 画面からのサイトの変更の記録（`siteChanges`）と、監査ログの 1 行 | Firestore、標準出力 |
 | `shared/src/config-store.ts` | 今の設定の世代の読み取りと、版を条件にした切り替え | `blob.ts` の口 |
 | `shared/src/models.ts` | Firestore の文書の型、時刻の形の検査と `Date` への変換、URL の正規化と `pageKey`、文書 ID と GCS のパスの組み立て（v1。計画 3 章） | 無し |
 | `shared/src/manifest.ts` | 撮影の出力（`manifest.json`）のスキーマと上限、一覧の切り方、書く前と取り込むときの検証（計画 2.1-4・2.1-5） | 無し |
@@ -91,6 +93,9 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `web/src/views.ts` | 画面の HTML と文言（`hono/html`。エスケープを外す書き方は使わない） | 無し |
 | `web/src/deploy.ts` | 本番デプロイの判定に使う文書の読み取り（読み取り専用のトランザクション）、「本番に出した」の入力の検証と記録、記録の後の監査ログ・迂回の投稿・DM | Firestore、通知先、標準出力 |
 | `web/src/release-page.ts` | 判定の画面（リリース前チェック：本番デプロイの判定）の描画 | 無し |
+| `web/src/sites.ts` | サイトの一覧・足す・直す・状態・外すのルートと、設定を変える共通の手順（断る条件、記録、切り替え、重なったときのやり直し） | 通信を受ける、ストレージ（`blob.ts` の口）、Firestore、チェックの起動 |
+| `web/src/site-views.ts` | サイトの画面の HTML と文言 | 無し |
+| `web/src/http.ts` | 画面の応答のヘッダーと、HTML を返す関数 | 無し |
 | `web/src/readable-url.ts` | 画面に出す URL の文字を、パーセントエンコードから読める文字に戻す（リンク先には使わない） | 無し |
 | `web/src/static.ts` | 画面の CSS と、画面のスクリプト（スライダー、一括承認の送信、判断のフォームの二度押しの防止と書きかけの保存・離れるときの確認、比較の画面の前後の移動・画像の表示の切り替え・横の欄の開閉の記憶） | 無し |
 
@@ -239,6 +244,8 @@ docker compose logs -f vg   # 設定の検証の結果と、画面と、画面�
 `vg` は起動のたびに、設定（既定は `local/config`）から設定の世代を作って `/data/config/sites/` に置き、エミュレーターに run が無ければ前の回のファイル（`capture/`・`artifacts/`・`baselines/`）を消してから、画面を起動する（`packages/web/local/reset-stale.ts`）。
 設定の検証に落ちると、`up -d` は成功するが画面は起動せず、ブラウザは接続できない。理由は `docker compose logs vg` に出る。設定を直して `docker compose up -d` を打ち直す。
 枠も、起動のたびに id の順で割り当て直す。サイトを足して後ろのサイトの枠がずれたら、ログの `枠   <サイト id> → <枠>` を見て、`/data/secrets/` のログイン情報のファイルの名前を直す。
+画面の「サイト」で足した・直した設定は、`vg` を起動し直すと消え、`VG_CONFIG_DIR` のフォルダの設定に戻る。枠の数は `compose.yaml` の `VG_CAPTURE_SLOTS`（10 個）で決まる。
+手元では、公開でない宛先（`http://site` や `host.docker.internal`）も画面から足せる。
 
 変えた後に打つものは、次のとおりである。打たなければ、エラーは出ずに古いもので動き続ける。
 

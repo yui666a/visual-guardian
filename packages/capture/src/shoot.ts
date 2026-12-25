@@ -669,11 +669,13 @@ export type CaptureJobArgs = Readonly<{
   versionWait?: Partial<VersionWait>;
   /** サイトへの最初の要求の前に、baseUrl につながるのを待つ口。つながらなければ false。固定の IP から出すサイトだけが渡す */
   egressWait?: (url: string) => Promise<boolean>;
+  /** 撮ってよい origin。固定の IP から出す枠だけが渡す */
+  egressOrigins?: readonly string[];
 }>;
 
 /** 撮らずに終える理由。manifest を書かないので、そのシャードは「撮影ジョブの失敗」になる。 */
 export type CaptureRefusal = Readonly<{
-  kind: "invalid_config" | "run_mismatch" | "slot_mismatch" | "digest_mismatch" | "fixed_time_mismatch" | "unknown_env" | "unsupported" | "basic_auth_failed";
+  kind: "invalid_config" | "run_mismatch" | "slot_mismatch" | "digest_mismatch" | "fixed_time_mismatch" | "unknown_env" | "unsupported" | "basic_auth_failed" | "egress_origin_mismatch";
   message: string;
 }>;
 
@@ -846,12 +848,17 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
   const { environments, ...rest } = input.site;
   const env = environments[input.env]!;
   const site: ShootSite = { ...rest, baseUrl: env.baseUrl, apiOrigins: env.apiOrigins, expectedErrors: env.expectedErrors };
+  const { origin } = new URL(env.baseUrl);
+  // 固定の IP の許可を、デプロイ担当が確かめていない宛先に使わない
+  if (a.egressOrigins && !a.egressOrigins.includes(origin)) {
+    return Result.fail({ kind: "egress_origin_mismatch", message: "固定の IP から撮ってよい origin に、baseUrl の origin がありません（static_egress_slots）" });
+  }
   if (a.egressWait && !(await a.egressWait(site.baseUrl))) a.log("egress_wait_timeout", { severity: "WARNING", target: "site" });
   // 読めなければ撮らずに撮影ジョブの失敗にする。全ページが 401 で写った結果を作らず、失敗のアラートで気づくため（spec §6）
   let credentials: Credentials | undefined;
   if (env.basicAuthSecret !== undefined) {
     const name = env.basicAuthSecret;
-    const read = a.secrets ? await a.secrets.read(name, [new URL(env.baseUrl).origin], isProdBasicSecret(name) ? undefined : credentialUseHash(input.site, input.env)) : Result.fail({ kind: "unreadable" as const, name });
+    const read = a.secrets ? await a.secrets.read(name, [origin], isProdBasicSecret(name) ? undefined : credentialUseHash(input.site, input.env)) : Result.fail({ kind: "unreadable" as const, name });
     if (Result.isFailure(read)) {
       a.log("basic_auth_failed", { severity: "ERROR", secret: name, kind: read.error.kind, ...("code" in read.error ? { code: read.error.code } : {}) });
       return Result.fail({ kind: "basic_auth_failed", message: `Basic 認証のシークレット ${name} を使えません（${read.error.kind}）` });

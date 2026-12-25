@@ -29,7 +29,7 @@ export const VIEWPORTS = {
 /** 撮影のときに SITEMAP_CANDIDATES を順に試す */
 export const AUTO_SITEMAP = "auto";
 const WORDPRESS_SITEMAP = "/wp-sitemap.xml";
-export const SITEMAP_CANDIDATES = ["/sitemap.xml", WORDPRESS_SITEMAP] as const;
+export const SITEMAP_CANDIDATES = ["/sitemap.xml", "/sitemap_index.xml", WORDPRESS_SITEMAP] as const;
 const HTTP_METHODS = ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"] as const;
 
 const positiveInt = z.number().int().positive();

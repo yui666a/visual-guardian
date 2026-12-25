@@ -74,7 +74,7 @@ emulatorTest("後始末は、ロックの runId が別の run のものなら、
   assert.equal((await db.doc("locks/s2_prod").get()).data()?.["runId"], "other-run");
 });
 
-emulatorTest("後始末は、記録されていない実行のうち引数に runId を持つもの（引数が読めなければ run の開始より後に作られたもの）を取り消し、ほかの active な run に記録された実行は取り消さない", async (db) => {
+emulatorTest("後始末は、記録されていない実行のうち引数に runId を持つものを取り消し、引数の読めない実行と、同じ枠のほかの run の実行は取り消さない", async (db) => {
   await seedRun(db, R, { jobExecutions: { s1: "vg-cap-s01-a" } });
   await seedRun(db, "ops-s1-x", { env: "stg", shards: ["s1_stg"], workflowExecution: "exec-x", jobExecutions: { s1: "vg-cap-s01-other" } });
   const jobs = fakeJobs({
@@ -87,8 +87,17 @@ emulatorTest("後始末は、記録されていない実行のうち引数に ru
       running("vg-cap-s01-else", ["capture", "another-run"]),
     ],
   });
+  const warned: unknown[] = [];
+  await cleanupRun(testDeps(db, { jobs: jobs.api, warn: (event, fields) => void warned.push([event, fields["execution"]]) }), { runId: R, execId: "exec-run", steps: "cancel" });
+  assert.deepEqual(jobs.cancelled.sort(), ["vg-cap-s01/vg-cap-s01-a", "vg-cap-s01/vg-cap-s01-dup"]);
+  assert.deepEqual(warned, ["noargs", "older"].map((n) => ["job_args_unreadable", `vg-cap-s01-${n}`]));
+});
+
+emulatorTest("後始末は、run に記録した実行なら、引数が読めなくても取り消す", async (db) => {
+  await seedRun(db, R, { jobExecutions: { s1: "vg-cap-s01-a" } });
+  const jobs = fakeJobs({ "vg-cap-s01": [running("vg-cap-s01-a")] });
   await cleanupRun(testDeps(db, { jobs: jobs.api }), { runId: R, execId: "exec-run", steps: "all" });
-  assert.deepEqual(jobs.cancelled.sort(), ["vg-cap-s01/vg-cap-s01-a", "vg-cap-s01/vg-cap-s01-dup", "vg-cap-s01/vg-cap-s01-noargs"]);
+  assert.deepEqual(jobs.cancelled, ["vg-cap-s01/vg-cap-s01-a"]);
 });
 
 emulatorTest("後始末をサイトを指定して呼ぶと、同じ run のほかのサイトの撮影ジョブは取り消さず、run も変えない", async (db) => {

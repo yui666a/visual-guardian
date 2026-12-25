@@ -21,7 +21,7 @@ test("監査ログの sink は、vg-web と vg-ops の承認・デプロイ記�
   const audit = tf("audit.tf");
   assert.match(audit, /^\s*filter\s*=\s*"\(\$\{local\.audit_app\}\) OR \(\$\{local\.audit_data_access\}\) OR \(\$\{local\.audit_config_write\}\)"$/m);
   const app =
-    '(jsonPayload.event=\\"approval\\" OR jsonPayload.event=\\"deployment\\") AND ' +
+    '(jsonPayload.event=\\"approval\\" OR jsonPayload.event=\\"deployment\\" OR jsonPayload.event=\\"site_config_changed\\") AND ' +
     '((resource.type=\\"cloud_run_revision\\" AND resource.labels.service_name=\\"${local.web_name}\\") OR ' +
     '(resource.type=\\"cloud_run_job\\" AND resource.labels.job_name=\\"vg-ops\\"))';
   assert.match(audit, new RegExp(`^\\s*audit_app\\s*=\\s*"${escape(app)}"$`, "m"));
@@ -234,6 +234,7 @@ const ALERT_SOURCES: Record<string, "ops" | "web" | "both"> = {
   decision_failed: "web",
   iap_keys_fetch_failed: "web",
   iap_rejected: "web",
+  site_needs_deployer: "web",
 };
 // 名前を変えた event の旧名。イメージが前の版のあいだも届くよう、同じポリシーで受ける
 const OLD_NAMES: Readonly<Record<string, string>> = { notify_post_failed: "mattermost_post_failed" };
@@ -256,7 +257,7 @@ const logAlerts = () => {
   return new Map(entries.map((m) => [m![1], m![2]]));
 };
 
-test("ログ一致のアラートは、計画 4 章「監視」の 17 件の event と Workflows の失敗だけで、event ごとに送り元を括弧でくくって絞る", () => {
+test("ログ一致のアラートは、計画 4 章「監視」の 18 件の event と Workflows の失敗だけで、event ごとに送り元を括弧でくくって絞る", () => {
   const src = tf("monitoring.tf");
   assert.equal(hclString(src, "src_ops"), '(resource.type=\\"cloud_run_job\\" AND resource.labels.job_name=\\"vg-ops\\")');
   assert.equal(hclString(src, "src_web"), '(resource.type=\\"cloud_run_revision\\" AND resource.labels.service_name=\\"${local.web_name}\\")');
@@ -512,10 +513,10 @@ test("Terraform・tfvars の例・push-image.sh が案内する runbook の節�
 
 test("static_egress_slots は既定が空で、作っていない枠を拒み、空なら出口のリソースを 1 つも作らない", () => {
   const variable = block(tf("variables.tf"), 'variable "static_egress_slots"');
-  assert.match(variable, /^\s*type\s*=\s*set\(string\)$/m);
-  assert.match(variable, /^\s*default\s*=\s*\[\]$/m);
+  assert.match(variable, /^\s*type\s*=\s*map\(set\(string\)\)$/m);
+  assert.match(variable, /^\s*default\s*=\s*\{\}$/m);
   assert.match(variable, /^\s*nullable\s*=\s*false$/m);
-  assert.match(variable, /^\s*condition\s*=\s*length\(setsubtract\(var\.static_egress_slots, local\.slots\)\) == 0$/m);
+  assert.match(variable, /^\s*condition\s*=\s*length\(setsubtract\(keys\(var\.static_egress_slots\), local\.slots\)\) == 0$/m);
   const egress = tf("egress.tf");
   assert.match(egress, /^\s*egress_count\s*=\s*length\(var\.static_egress_slots\) == 0 \? 0 : 1$/m);
   const headers = [...egress.matchAll(/^resource "[^"]+" "[^"]+"/gm)].map((m) => m[0]);
@@ -528,13 +529,14 @@ test("固定の IP から出るのは static_egress_slots に書いた枠の撮�
   const run = tf("run.tf");
   assert.match(run, /^\s*"vg-ops" = \{.*\begress = false \}$/m);
   assert.match(run, /^\s*"vg-ingest" = \{.*\begress = false \}$/m);
-  assert.match(run, /"vg-cap-\$\{s\}" => \{.*\begress = contains\(var\.static_egress_slots, s\) \}/);
+  assert.match(run, /"vg-cap-\$\{s\}" => \{.*\begress = contains\(keys\(var\.static_egress_slots\), s\) \}/);
   const jobs = block(run, 'resource "google_cloud_run_v2_job" "jobs"');
   assert.match(
     jobs,
     /dynamic "vpc_access" \{\s*for_each = each\.value\.egress \? \[1\] : \[\]\s*content \{\s*egress = "ALL_TRAFFIC"\s*network_interfaces \{\s*network\s*=\s*google_compute_network\.egress\[0\]\.id\s*subnetwork\s*=\s*google_compute_subnetwork\.egress\[0\]\.id\s*\}/,
   );
   assert.match(jobs, /for_each = each\.value\.egress \? \[1\] : \[\]\s*content \{\s*name\s*=\s*"VG_STATIC_EGRESS"\s*value\s*=\s*"1"/);
+  assert.match(jobs, /for_each = each\.value\.egress \? \[1\] : \[\]\s*content \{\s*name\s*=\s*"VG_STATIC_EGRESS_ORIGINS"\s*value\s*=\s*join\(",", sort\(var\.static_egress_slots\[trimprefix\(each\.key, "vg-cap-"\)\]\)\)/);
   assert.match(jobs, /^\s*depends_on\s*=\s*\[[^\]]*\bgoogle_compute_router_nat\.egress\b[^\]]*\]$/m);
   assert.equal([...allTf().matchAll(/dynamic "vpc_access"|^\s*vpc_access \{/gm)].length, 1);
 });
@@ -550,6 +552,8 @@ test("撮影ジョブは、Terraform が渡す VG_STATIC_EGRESS=1 のときだ�
   assert.ok(order.every((at, i) => at > (order[i - 1] ?? -1)), `設定の検査・待ち・プロジェクトの取得・読み取りの順: ${order.join(", ")}`);
   assert.match(capture, /await readRequired\(store, captureConfigPath\(slot, runId\), CONFIG_MAX_BYTES, generation\)/, "prepare が記録した世代だけを読む");
   assert.match(main, /runCaptureJob\(\{.*\begressWait\b.*\}\)/, "サイトへの待ちも runCaptureJob に渡す");
+  assert.match(main, /const egressOrigins = egressWait && \(process\.env\.VG_STATIC_EGRESS_ORIGINS \?\? ""\)\.split\(","\);/);
+  assert.match(main, /runCaptureJob\(\{.*\begressOrigins\b.*\}\)/, "撮ってよい origin も runCaptureJob に渡す");
 });
 
 test("待ちの上限を付けて Cloud Storage を使うのは、撮影ジョブの読み書きと、通知に添付する画像の読み取りだけ", () => {
@@ -645,9 +649,18 @@ test("枠の Basic 認証のシークレットは入れ物だけを作り、値�
   assert.doesNotMatch(allTf(), /resource "google_secret_manager_secret_version"/);
 });
 
-test("vg-web は、設定の世代を読むだけで、設定とサイトのシークレットを書く権限を持たない", () => {
-  assert.match(tf("iam.tf"), /"web\/config"\s*=\s*\{[^}]*google_storage_bucket\.config\.name[^}]*role = "roles\/storage\.objectViewer" \}/);
-  assert.equal([...allTf().replace(tf("audit.tf"), "").matchAll(/google_storage_bucket\.config\.name/g)].length, 2, "config バケットへの付与は vg-ops と vg-web の読み取りだけ");
+test("vg-web は、config の世代を読んで作れるが、書き換えられるのは sites/active だけで、サイトのシークレットを書く権限を持たない", () => {
+  const grant = block(tf("iam.tf"), 'resource "google_storage_bucket_iam_member" "web_config"');
+  const objects = "projects/_/buckets/${google_storage_bucket.config.name}/objects/sites/";
+  const rows = [...grant.matchAll(/role = "([^"]+)", expression = "(.*)" \}$/gm)].map((m) => [m[1], m[2]?.replaceAll('\\"', '"')]);
+  assert.deepEqual(rows, [
+    ["roles/storage.objectViewer", `resource.name.startsWith("${objects}")`],
+    ["roles/storage.objectCreator", `resource.name.startsWith("${objects}")`],
+    ["roles/storage.objectUser", `resource.name == "${objects}active"`],
+  ]);
+  assert.match(grant, /^\s*expression = each\.value\.expression$/m);
+  assert.doesNotMatch(tf("iam.tf"), /"web\/config"/, "条件の無い付与を残さない");
+  assert.equal([...allTf().replace(tf("audit.tf"), "").matchAll(/google_storage_bucket\.config\.name/g)].length, 5, "config バケットへの付与は、vg-ops の読み取りと、上の 3 つだけ");
   assert.doesNotMatch(allTf(), /secret_id\s*=\s*google_secret_manager_secret\.slot_basic/);
   const roles = [...tf("iam.tf").matchAll(/^\s*"web\/[^"]+"\s*=\s*\{ member = [^}]*role = ([^}]+?) \}$/gm)].map((m) => m[1]);
   assert.deepEqual(roles, ['"roles/datastore.user"', '"roles/workflows.invoker"'], "プロジェクト単位の付与");

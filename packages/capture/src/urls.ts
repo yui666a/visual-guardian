@@ -273,27 +273,46 @@ const pathAndQuery = (href: string) => (URL.canParse(href) ? new URL(href).pathn
 const isCutOff = (xml: string): boolean =>
   xml.trim() === "" || /<(?:[\w.-]+:)?(?:urlset|sitemapindex)(?:[\s>]|$)/.test(xml) || (/^\s*</.test(xml) && !/<[A-Za-z_][\w.:-]*[\s/>]/.test(xml));
 
+const isRedirectStatus = (status: number): boolean => status >= 300 && status < 400;
+const redirectOf = (e: SitemapFailure): string | undefined => (e.kind === "http_status" && isRedirectStatus(e.status) ? e.location : undefined);
+const MAX_SITEMAP_REDIRECTS = 3;
+
 /**
  * 候補の場所に一覧が無いと分かる失敗。5xx・通信の失敗・途中で切れた一覧を含めないのは、一時的な失敗で別の一覧に切り替わると、
  * その回だけ多くのページが見つからなくなったように見えるため
  */
 const sitemapAbsent = (e: SitemapFailure, url: string): boolean =>
-  e.url === url && ((e.kind === "not_sitemap" && e.badChild !== true && e.cutOff !== true) || (e.kind === "http_status" && ((e.status >= 300 && e.status < 400) || e.status === 404 || e.status === 410)));
+  e.url === url && ((e.kind === "not_sitemap" && e.badChild !== true && e.cutOff !== true) || (e.kind === "http_status" && (isRedirectStatus(e.status) || e.status === 404 || e.status === 410)));
 
 /** サイトマップと include から URL を集め、除外と並べ替えをして maxPages 件を選ぶ（poc.md 3.2-1）。 */
 export async function collectUrls(
   site: ShootSite, baselineUrls: Set<string>, fetcher: Fetcher = fetch, mode: CollectMode = POC_COLLECT,
 ): Result.ResultAsync<Collected, SitemapFailure> {
   if (site.pages.sitemap === AUTO_SITEMAP) {
-    const at = async (sitemap: string) => {
+    // 別の origin への転送を追わないのは、撮る URL の一覧を、サイトの外のページに決めさせないため
+    const sameOrigin = (url: string): boolean => URL.parse(url)?.origin === new URL(site.baseUrl).origin;
+    const at = async (sitemap: string, redirects = 0): Result.ResultAsync<Collected, SitemapFailure & { absent: boolean }> => {
       const got = await collectUrls({ ...site, pages: { ...site.pages, sitemap } }, baselineUrls, fetcher, mode);
-      return { got, absent: Result.isFailure(got) && sitemapAbsent(got.error, new URL(sitemap, site.baseUrl).href) };
+      if (Result.isSuccess(got)) return got;
+      const e = got.error;
+      const absent = sitemapAbsent(e, new URL(sitemap, site.baseUrl).href);
+      const to = redirectOf(e);
+      if (absent && to !== undefined && sameOrigin(to) && redirects < MAX_SITEMAP_REDIRECTS) return at(to, redirects + 1);
+      return Result.fail({ ...e, absent });
     };
-    const first = await at(SITEMAP_CANDIDATES[0]);
-    if (!first.absent) return first.got;
-    const second = await at(SITEMAP_CANDIDATES[1]);
-    // 2 つ目があるのに壊れているときは、その失敗を返す（1 つ目が正常な転送だけのことがあるため）
-    return Result.isFailure(second.got) && second.got.error.kind === "http_status" && second.absent ? first.got : second.got;
+    const absences: SitemapFailure[] = [];
+    for (const candidate of SITEMAP_CANDIDATES) {
+      const got = await at(candidate);
+      if (Result.isSuccess(got)) return got;
+      const { absent, ...failure } = got.error;
+      if (!absent) return Result.fail(failure);
+      absences.push(failure);
+    }
+    // 転送を先に見るのは、www の有無を間違えた URL で、転送先だけが手がかりになるため
+    const [first] = absences;
+    const reason = absences.find((e) => !sameOrigin(redirectOf(e) ?? site.baseUrl)) ?? first;
+    if (reason === undefined) throw new Error("サイトマップの候補がありません");
+    return Result.fail(reason);
   }
   const origin = new URL(site.baseUrl).origin;
   const found = new Set<string>();

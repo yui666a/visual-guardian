@@ -176,7 +176,6 @@ locals {
     "ops/baselines" = { bucket = google_storage_bucket.baselines.name, member = google_service_account.ops.member, role = "roles/storage.objectAdmin" }
     "ops/config"    = { bucket = google_storage_bucket.config.name, member = google_service_account.ops.member, role = "roles/storage.objectViewer" }
     "web/artifacts" = { bucket = google_storage_bucket.artifacts.name, member = google_service_account.web.member, role = "roles/storage.objectViewer" }
-    "web/config"    = { bucket = google_storage_bucket.config.name, member = google_service_account.web.member, role = "roles/storage.objectViewer" }
     "web/baselines" = { bucket = google_storage_bucket.baselines.name, member = google_service_account.web.member, role = "roles/storage.objectAdmin" }
   }
 }
@@ -186,6 +185,23 @@ resource "google_storage_bucket_iam_member" "buckets" {
   bucket   = each.value.bucket
   member   = each.value.member
   role     = each.value.role
+}
+
+# 画面は、設定の世代を置いて切り替える。sites/ の全体に objectUser を付けないのは、置いた世代を書き換えも消しもさせず、
+# 変更の跡と戻す先を残すため（上書きには objects.delete が要る）
+resource "google_storage_bucket_iam_member" "web_config" {
+  for_each = {
+    "read"   = { role = "roles/storage.objectViewer", expression = "resource.name.startsWith(\"projects/_/buckets/${google_storage_bucket.config.name}/objects/sites/\")" }
+    "create" = { role = "roles/storage.objectCreator", expression = "resource.name.startsWith(\"projects/_/buckets/${google_storage_bucket.config.name}/objects/sites/\")" }
+    "switch" = { role = "roles/storage.objectUser", expression = "resource.name == \"projects/_/buckets/${google_storage_bucket.config.name}/objects/sites/active\"" }
+  }
+  bucket = google_storage_bucket.config.name
+  member = google_service_account.web.member
+  role   = each.value.role
+  condition {
+    title      = "vg-web の sites/ の ${each.key}"
+    expression = each.value.expression
+  }
 }
 
 # 撮影ジョブは自分の枠のフォルダだけ。in/ に作成を付けないのは、侵害された撮影ジョブが予測できる runId の config.json を先に置けないようにするため。

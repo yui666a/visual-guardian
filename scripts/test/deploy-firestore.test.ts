@@ -17,6 +17,7 @@ import {
   main,
   release,
   show,
+  visible,
   waitIdle,
   type Deps,
 } from "../deploy-firestore.ts";
@@ -327,6 +328,22 @@ test("check は何も無ければ何も出さずに 0 を返す", async () => {
   const { d, out } = deps(fakeFirestore({}));
   assert.equal(await check(d), EXIT.ok);
   assert.deepEqual(out, []);
+});
+
+test("run の値の制御文字と書式文字は、そのまま端末に出さない", () => {
+  assert.equal(visible("ops:a\u001b[31m\u202e\u009b\n会社"), "ops:a\ufffd[31m\ufffd\ufffd\ufffd会社");
+});
+
+test("active-slots は、動いている run の枠を、重ねずに 1 行ずつ出す。枠の記録の無い run と、枠の形でない値は飛ばす", async () => {
+  const fake = fakeFirestore({
+    "runs/a": { state: "active", slots: { corp: "s02", shop: "s01" } },
+    "runs/b": { state: "active", slots: { corp: "s02", odd: "s01\u001b[31m" } },
+    "runs/old": { state: "active" },
+    "runs/done": { state: "finalized", slots: { corp: "s03" } },
+  });
+  const { d, out } = deps(fake);
+  assert.equal(await main(["p", "active-slots"], d), EXIT.ok);
+  assert.deepEqual(out, ["s01", "s02"]);
 });
 
 test("wait-idle は実行中の run が無くなれば 0 を返し、確認のたびにトークンを取り直す", async () => {

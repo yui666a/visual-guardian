@@ -1,5 +1,5 @@
 // scripts/deploy.sh が使う Firestore の操作（docs/implementation-plan.md 10.2-2）。
-// 使い方: node scripts/deploy-firestore.ts <project> <acquire|release|show|delete-if|check|wait-idle> [引数]
+// 使い方: node scripts/deploy-firestore.ts <project> <acquire|release|show|delete-if|check|active-slots|wait-idle> [引数]
 import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import type { RunKind } from "../packages/shared/src/models.ts";
@@ -253,6 +253,15 @@ const latestDeployment = async (deps: Deps, siteId: string): Promise<Deployment 
   return { recordedAt: String(f.recordedAt), sha: String(f.sha) };
 };
 
+/** run の値は画面も書くので、制御文字と書式文字を端末に出さない */
+export const visible = (line: string): string => line.replace(/[\p{Cc}\p{Cf}]/gu, "\ufffd");
+
+const activeSlots = async (deps: Deps): Promise<number> => {
+  const slots = (await activeRuns(deps)).flatMap((doc) => Object.values((decodeFields(doc.fields).slots as Record<string, string> | undefined) ?? {}));
+  for (const slot of [...new Set(slots)].filter((s) => /^s[0-9]{2}$/.test(s)).sort()) deps.out(slot);
+  return EXIT.ok;
+};
+
 export const waitIdle = async (deps: Deps): Promise<number> => {
   const start = deps.now().getTime();
   for (;;) {
@@ -296,6 +305,9 @@ export const main = async (argv: string[], deps: Omit<Deps, "project">): Promise
     case "check":
       need(0);
       return check(d);
+    case "active-slots":
+      need(0);
+      return activeSlots(d);
     case "wait-idle":
       need(0);
       return waitIdle(d);
@@ -312,10 +324,10 @@ if (import.meta.main !== false) {
       token: () => execFileSync("gcloud", ["auth", "print-access-token"], { encoding: "utf8" }).trim(),
       now: () => new Date(),
       sleep: (ms) => delay(ms),
-      out: (line) => console.log(line),
+      out: (line) => console.log(visible(line)),
     });
   } catch (e) {
-    console.error(e instanceof Error ? e.message : String(e));
+    console.error((e instanceof Error ? e.message : String(e)).split("\n").map(visible).join("\n"));
     process.exitCode = EXIT.failed;
   }
 }

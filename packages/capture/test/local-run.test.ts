@@ -41,7 +41,7 @@ function world(db: Firestore, o: Readonly<{ sites?: readonly string[]; execId?: 
   const ctx: ModeContext = {
     db, log, jobs: finishedJobs, capture: fakeCapture(), now: () => new Date(), sleep: async () => {},
     workflows: { executionState: async (id) => localExecutionState(o.execId ?? EXEC, id) },
-    loadBundle: async () => ({ sites: (o.sites ?? ["a", "b"]).map(site), mattermostUsers: {} }),
+    loadBundle: async () => ({ sites: (o.sites ?? ["a", "b"]).map(site), mattermostUsers: {}, activated: {} }),
     // 端末に残った通知の設定で本物に投稿しないよう、環境変数から組み立てない
     notifier: { escape: plainText, postChannel: async () => {}, postTo: async () => {} },
     artifacts: { read: async () => ({ kind: "not_found" }) }, webOrigin: undefined, imageDigest: "local",

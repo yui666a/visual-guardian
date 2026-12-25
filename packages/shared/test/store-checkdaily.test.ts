@@ -19,6 +19,8 @@ const site = (id: string, prod: boolean): SiteConfig => {
 };
 const SITES = [site("s1", true), site("s2", true), site("s3", false)];
 
+const bundle = (sites: readonly SiteConfig[], activated: Readonly<Record<string, string>> = {}) => ({ sites, activated });
+
 // 2026-01-10 05:00 JST
 const NOW = new Date("2026-01-09T20:00:00Z");
 const jst = (iso: string) => Timestamp.fromDate(new Date(`${iso}+09:00`));
@@ -83,17 +85,26 @@ emulatorTest("送り直しの失敗が 2 回目までなら failed で、runSumm
 
 emulatorTest("今日の毎日の見守りが本番を持つ全サイトで集計済みなら揃っていて、ops- で撮り直した run もそのサイトについて数える", async (db) => {
   await seedRun(db, "daily-20260110-1", { siteIds: ["s1", "s2"], shards: ["s1_prod", "s2_prod"], state: "notified", startedAt: jst("2026-01-10T03:00:00") });
-  assert.deepEqual(await missingDailySites(testDeps(db, { now: () => NOW }), SITES), []);
+  assert.deepEqual(await missingDailySites(testDeps(db, { now: () => NOW }), bundle(SITES)), []);
 
   await db.doc("runs/daily-20260110-1").update({ state: "failed" });
   await seedRun(db, "ops-s1-redo", { siteIds: ["s1"], shards: ["s1_prod"], state: "finalized", startedAt: jst("2026-01-10T04:00:00") });
-  assert.deepEqual(await missingDailySites(testDeps(db, { now: () => NOW }), SITES), ["s2"]);
+  assert.deepEqual(await missingDailySites(testDeps(db, { now: () => NOW }), bundle(SITES)), ["s2"]);
 });
 
 emulatorTest("昨日の run と、まだ実行中の今日の run は、今日の揃いに数えない", async (db) => {
   await seedRun(db, "daily-20260109-1", { siteIds: ["s1", "s2"], state: "notified", startedAt: jst("2026-01-09T03:00:00") });
   await seedRun(db, "daily-20260110-1", { siteIds: ["s1", "s2"], state: "active", startedAt: jst("2026-01-10T03:00:00") });
-  assert.deepEqual(await missingDailySites(testDeps(db, { now: () => NOW }), SITES), ["s1", "s2"]);
+  assert.deepEqual(await missingDailySites(testDeps(db, { now: () => NOW }), bundle(SITES)), ["s1", "s2"]);
+});
+
+emulatorTest("その日の 3:00 以後に見守りを始めたサイトは今日の揃いに入れず、3:00 より前に始めたサイトは入れる", async (db) => {
+  const at = (iso: string) => jst(iso).toDate().toISOString();
+  for (const now of [NOW, new Date("2026-01-10T17:00:00+09:00")]) {
+    const deps = testDeps(db, { now: () => now });
+    assert.deepEqual(await missingDailySites(deps, bundle(SITES, { s1: at("2026-01-10T03:00:00"), s2: at("2026-01-10T02:59:59") })), ["s2"]);
+    assert.deepEqual(await missingDailySites(deps, bundle(SITES, { s1: at("2026-01-09T12:00:00") })), ["s1", "s2"]);
+  }
 });
 
 // ---- 手順 4 ----
@@ -107,9 +118,9 @@ emulatorTest("サイトマップの失敗とロールのログインの失敗が
   const failing = { s1_prod: { status: "sitemap_failed" }, s2_prod: { status: "ok", ingest: "ok", loginFailedRoles: ["admin", "viewer"] } };
   await seedDay(db, "2026-01-09", failing);
   await seedDay(db, "2026-01-10", failing);
-  assert.deepEqual(await repeatedFailures(testDeps(db, { now: () => NOW }), SITES), { sitemapFailed: [], loginFailed: [] });
+  assert.deepEqual(await repeatedFailures(testDeps(db, { now: () => NOW }), bundle(SITES)), { sitemapFailed: [], loginFailed: [] });
   await seedDay(db, "2026-01-08", { s1_prod: { status: "sitemap_failed" }, s2_prod: { status: "ok", ingest: "ok", loginFailedRoles: ["admin"] } });
-  assert.deepEqual(await repeatedFailures(testDeps(db, { now: () => NOW }), SITES), { sitemapFailed: ["s1"], loginFailed: [{ siteId: "s2", roleId: "admin" }] });
+  assert.deepEqual(await repeatedFailures(testDeps(db, { now: () => NOW }), bundle(SITES)), { sitemapFailed: ["s1"], loginFailed: [{ siteId: "s2", roleId: "admin" }] });
 });
 
 emulatorTest("完了確認は、onboarding と paused のサイトを、揃いにも 3 日続きの失敗にも数えない", async (db) => {
@@ -118,8 +129,14 @@ emulatorTest("完了確認は、onboarding と paused のサイトを、揃い�
   assert.ok(s1 !== undefined && s2 !== undefined);
   const stopped: readonly SiteConfig[] = [{ ...s1, state: "onboarding" }, { ...s2, state: "paused" }, { ...site("s4", true), state: "onboarding" }];
   const deps = testDeps(db, { now: () => NOW });
-  assert.deepEqual(await repeatedFailures(deps, stopped), { sitemapFailed: [], loginFailed: [] });
-  assert.deepEqual(await missingDailySites(deps, stopped), []);
+  assert.deepEqual(await repeatedFailures(deps, bundle(stopped)), { sitemapFailed: [], loginFailed: [] });
+  assert.deepEqual(await missingDailySites(deps, bundle(stopped)), []);
+});
+
+emulatorTest("見守りを始める前の失敗は、3 日続きに数えない", async (db) => {
+  for (const day of ["2026-01-08", "2026-01-09", "2026-01-10"]) await seedDay(db, day, { s1_prod: { status: "sitemap_failed" }, s2_prod: { status: "sitemap_failed" } });
+  const activated = { s1: jst("2026-01-08T12:00:00").toDate().toISOString(), s2: jst("2026-01-08T01:00:00").toDate().toISOString() };
+  assert.deepEqual(await repeatedFailures(testDeps(db, { now: () => NOW }), bundle(SITES, activated)), { sitemapFailed: ["s2"], loginFailed: [] });
 });
 
 emulatorTest("同じ日に ops- で撮り直して直っていれば、その日は撮り直しの結果で見て、続いたとみなさない", async (db) => {
@@ -129,7 +146,7 @@ emulatorTest("同じ日に ops- で撮り直して直っていれば、その日
   await seedDay(db, "2026-01-10", failing);
   await seedRun(db, "ops-s1-redo", { siteIds: ["s1"], shards: ["s1_prod"], state: "finalized", startedAt: jst("2026-01-10T04:00:00") });
   await db.doc("runs/ops-s1-redo/shards/s1_prod").set({ status: "ok", ingest: "ok" });
-  assert.deepEqual(await repeatedFailures(testDeps(db, { now: () => NOW }), SITES), { sitemapFailed: ["s2"], loginFailed: [] });
+  assert.deepEqual(await repeatedFailures(testDeps(db, { now: () => NOW }), bundle(SITES)), { sitemapFailed: ["s2"], loginFailed: [] });
 });
 
 emulatorTest("集計済みの run が無い日があれば、続いたとみなさない", async (db) => {
@@ -138,12 +155,12 @@ emulatorTest("集計済みの run が無い日があれば、続いたとみな�
   await seedDay(db, "2026-01-09", failing);
   await seedDay(db, "2026-01-10", failing);
   await db.doc("runs/daily-20260109-1").update({ state: "failed" });
-  assert.deepEqual(await repeatedFailures(testDeps(db, { now: () => NOW }), SITES), { sitemapFailed: [], loginFailed: [] });
+  assert.deepEqual(await repeatedFailures(testDeps(db, { now: () => NOW }), bundle(SITES)), { sitemapFailed: [], loginFailed: [] });
 });
 
 emulatorTest("ページが 0 件のロール（サイトマップの失敗したシャード）は、ログインの失敗に数えない", async (db) => {
   for (const day of ["2026-01-08", "2026-01-09", "2026-01-10"]) await seedDay(db, day, { s1_prod: { status: "sitemap_failed", loginFailedRoles: [] } });
-  assert.deepEqual((await repeatedFailures(testDeps(db, { now: () => NOW }), SITES)).loginFailed, []);
+  assert.deepEqual((await repeatedFailures(testDeps(db, { now: () => NOW }), bundle(SITES))).loginFailed, []);
 });
 
 // ---- 本物のアダプタ ----
@@ -203,7 +220,7 @@ emulatorTest("読めない run 文書は数えずに警告し、揃っていな�
   await seedRun(db, "daily-20260110-1", { siteIds: ["s1", "s2"], state: "notified", startedAt: jst("2026-01-10T03:00:00") });
   await db.doc("runs/ops-broken").set({ kind: "daily", startedAt: jst("2026-01-10T04:00:00"), siteIds: "s1" });
   const deps = testDeps(db, { now: () => NOW });
-  assert.deepEqual(await missingDailySites(deps, SITES), []);
+  assert.deepEqual(await missingDailySites(deps, bundle(SITES)), []);
   assert.ok(deps.warnings.includes("run_unreadable"));
 });
 

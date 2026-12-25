@@ -41,5 +41,5 @@ deployers   = ["user:deployer-a@example.com", "user:deployer-b@example.com"]
 # 前もって作る枠の数（1〜50。既定は 10）。サイト 1 つが枠を 1 つ使う。使っていない枠の撮影ジョブは動かない。デプロイ担当 2 名とも手元の terraform.tfvars に書く
 # capture_slots = 10
 
-# 撮影ジョブの通信を固定の IP から出す枠の名前。有効にする前の手順がある（docs/runbook.md 4 章「撮影ジョブの出口の IP を固定する」）。デプロイ担当 2 名とも手元の terraform.tfvars に書く
-# static_egress_slots = ["<枠の名前>"]
+# 撮影ジョブの通信を固定の IP から出す枠の名前と、その枠で撮ってよい origin（本番と STG）。有効にする前の手順がある（docs/runbook.md 4 章「撮影ジョブの出口の IP を固定する」）。デプロイ担当 2 名とも手元の terraform.tfvars に書く
+# static_egress_slots = { "<枠の名前>" = ["https://www.example.com"] }
