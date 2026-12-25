@@ -206,6 +206,7 @@ test("ユーザー名やパスワードを含む URL を断り、誤りに値を
   for (const [form, path] of [
     [{ ...blank, details: "pages: { include: ['https://user:hunter2@new.example.com/'] }" }, "pages.include.0"],
     [{ ...blank, details: "pages: { sitemap: '//user:hunter2@new.example.com/s.xml' }" }, "pages.sitemap"],
+    [{ ...blank, details: `pages: { include: ["https://user:hun'ter[2@new.example.com/"] }` }, "pages.include.0"],
     [{ ...blank, url: "https://user:hunter2@new.example.com" }, "url"],
   ] as const) {
     assert.deepEqual(sourceOf(form, fixed, undefined), Result.fail({ kind: "credentials_in_url", path }));
