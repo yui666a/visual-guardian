@@ -26,11 +26,11 @@ locals {
 
   jobs = merge(
     {
-      "vg-ops" = { sa = google_service_account.ops.email, parallelism = 1, tasks = 1, timeout = "10800s", token = true, egress = false }
+      "vg-ops" = { sa = google_service_account.ops.email, parallelism = 1, tasks = 1, timeout = "10800s", token = true, egress = false, memory = "2Gi" }
       # Cloud Run は parallelism が task_count を超える定義を受け付けない。起動のたびに ingestShards の件数で上書きするので、定義の値は使わない
-      "vg-ingest" = { sa = google_service_account.ops.email, parallelism = 5, tasks = 5, timeout = "5400s", token = false, egress = false }
+      "vg-ingest" = { sa = google_service_account.ops.email, parallelism = 5, tasks = 5, timeout = "5400s", token = false, egress = false, memory = "2Gi" }
     },
-    { for s in local.slots : "vg-cap-${s}" => { sa = google_service_account.cap[s].email, parallelism = 1, tasks = 1, timeout = "10800s", token = false, egress = contains(keys(var.static_egress_slots), s) } },
+    { for s in local.slots : "vg-cap-${s}" => { sa = google_service_account.cap[s].email, parallelism = 1, tasks = 1, timeout = "10800s", token = false, egress = contains(keys(var.static_egress_slots), s), memory = "4Gi" } },
   )
 }
 
@@ -67,7 +67,8 @@ resource "google_cloud_run_v2_job" "jobs" {
         command = local.capture_command
 
         resources {
-          limits = { cpu = "1", memory = "2Gi" }
+          # vg-ops・vg-ingest を撮影ジョブと同じ 4Gi にしないのは、ブラウザを動かさず 2Gi に収まるため（計画 2.1-5）。撮影ジョブは、動画やスライドショーの多いページで Chromium が 2Gi を超える。1 vCPU で付けられるのは 4GiB まで
+          limits = { cpu = "1", memory = each.value.memory }
         }
 
         dynamic "env" {
