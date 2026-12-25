@@ -527,9 +527,9 @@ test("static_egress_slots は既定が空で、作っていない枠を拒み、
 
 test("固定の IP から出るのは static_egress_slots に書いた枠の撮影ジョブだけで、全ての通信を VPC に通し、NAT ができてから切り替える", () => {
   const run = tf("run.tf");
-  assert.match(run, /^\s*"vg-ops" = \{.*\begress = false \}$/m);
-  assert.match(run, /^\s*"vg-ingest" = \{.*\begress = false \}$/m);
-  assert.match(run, /"vg-cap-\$\{s\}" => \{.*\begress = contains\(keys\(var\.static_egress_slots\), s\) \}/);
+  assert.match(run, /^\s*"vg-ops" = \{.*\begress = false, memory = "2Gi" \}$/m);
+  assert.match(run, /^\s*"vg-ingest" = \{.*\begress = false, memory = "2Gi" \}$/m);
+  assert.match(run, /"vg-cap-\$\{s\}" => \{.*\begress = contains\(keys\(var\.static_egress_slots\), s\), memory = "4Gi" \}/);
   const jobs = block(run, 'resource "google_cloud_run_v2_job" "jobs"');
   assert.match(
     jobs,
@@ -726,4 +726,8 @@ test("完了確認が、始めた日のサイトを外す境の時刻は、毎�
   const store = readFileSync(join(import.meta.dirname, "../../packages/shared/src/store.ts"), "utf8");
   const hour = /^const DAILY_AT_MS = (\d+) \* 60 \* 60 \* 1000;$/m.exec(store)?.[1];
   assert.match(tf("main.tf"), new RegExp(`^\\s*"vg-daily"\\s*=\\s*\\{ schedule = "0 ${hour} \\* \\* \\*"`, "m"));
+});
+
+test("どのジョブも 1 vCPU で、メモリはジョブごとの値（撮影ジョブ 4Gi、vg-ops・vg-ingest 2Gi）を使う", () => {
+  assert.match(tf("run.tf"), /limits = \{ cpu = "1", memory = each\.value\.memory \}/);
 });
