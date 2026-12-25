@@ -17,15 +17,15 @@ export const APP_CSS = `
   --ink: #1c2430; --muted: #535e6c; --page: #f4f6f8; --surface: #ffffff; --line: #d5dbe2; --control: #6b7685;
   --accent: #1f5cb8; --accent-strong: #17468d; --accent-soft: #e9f0fb;
   --ok: #1a6638; --ok-soft: #e6f4eb; --warn: #8a4300; --warn-soft: #fff1de; --danger: #b0231b; --danger-strong: #861912; --danger-soft: #fdecea; --quiet-soft: #e9edf1;
-  --s1: 0.25rem; --s2: 0.5rem; --s3: 1rem; --s4: 1.5rem; --s5: 2.5rem; --radius: 8px;
+  --s1: 0.25rem; --s2: 0.5rem; --s3: 1rem; --s4: 1.5rem; --s5: 2.5rem; --radius: 8px; --page-width: 1120px;
 }
 [hidden] { display: none !important; }
 body { margin: 0; color: var(--ink); background: var(--page); }
 :focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
-header { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s3); padding: var(--s2) var(--s3); background: var(--surface); border-bottom: 1px solid var(--line); }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s3); padding: var(--s2) max(var(--s3), calc((100% - var(--page-width)) / 2)); background: var(--surface); border-bottom: 1px solid var(--line); }
 header > a { display: inline-flex; align-items: center; min-height: 44px; color: inherit; font-weight: bold; text-decoration: none; }
 header .account { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s2); margin-left: auto; font-size: 0.875rem; overflow-wrap: anywhere; }
-main { padding: var(--s4) var(--s3) var(--s5); max-width: 1120px; margin: 0 auto; }
+main { padding: var(--s4) var(--s3) var(--s5); max-width: var(--page-width); margin: 0 auto; }
 h1 { font-size: 1.5rem; line-height: 1.4; margin: 0 0 var(--s3); }
 h2 { font-size: 1.2rem; line-height: 1.4; margin: var(--s5) 0 var(--s2); }
 h3 { font-size: 1rem; margin: var(--s4) 0 var(--s2); }
@@ -112,6 +112,7 @@ ul.decisions li { margin-bottom: var(--s2); }
 .pager-end { color: var(--muted); }
 .pager [data-nav-status] { flex-basis: 100%; margin: 0; }
 body:has(.review) { background: var(--surface); }
+body:has(.review) > header { padding-inline: 1rem; }
 body:has(.review) main { max-width: none; padding: 0; }
 .bar { border-bottom: 1px solid var(--line); padding: 0.25rem 1rem 0.5rem; }
 .review > [data-notice] { margin: 0.5rem 1rem; }

@@ -330,7 +330,7 @@ describe("siteStatus と topPage", () => {
   test("確認が要るサイトを先に、ほかのサイトを後に、それぞれ設定の順で出す", async () => {
     const status = (n: number) => siteStatus([runRow("d1")], counts(n));
     const out = await render(topPage({ sites: [site, biz], statuses: [{ siteId: "corp", status: status(0) }, { siteId: "biz", status: status(1) }], recent: [] }));
-    assert.match(out, /確認が要るサイト（1）[\s\S]*業務システム<\/strong>[\s\S]*そのほかのサイト（1）[\s\S]*会社 HP<\/strong>/);
+    assert.match(out, /確認が要るサイト（1）[\s\S]*業務システム<\/strong>[\s\S]*そのほかのサイト（1）[\s\S]*会社 HP<\/strong>[\s\S]*サイトを足す・直す/, "毎日は使わない「サイトを足す・直す」は、状態の後に出す");
   });
 
   test("確認が要るサイトが無ければ、見守りの結果があるときだけそう出す。サイトが無ければ何も出さない", async () => {

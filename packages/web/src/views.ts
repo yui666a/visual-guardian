@@ -346,9 +346,9 @@ function stoppedBadge(sites: readonly SiteConfig[] | undefined, siteId: string):
 /** status が undefined のサイトは、毎日の見守りの run を読めなかった */
 export function topPage(input: Readonly<{ sites: readonly SiteConfig[] | undefined; statuses: readonly SiteStatusRow[]; recent: readonly RunRow[] }>): Html {
   return layout("トップ", html`<h1>サイトごとの最新の状態</h1>
-<p><a class="button" href="/sites">サイトを足す・直す</a></p>
 ${input.sites === undefined ? html`<p class="box warn">サイト設定を読めませんでした。サイト名の代わりにサイト id を出しています。</p>` : ""}
 ${statusBlocks(input.sites, input.statuses)}
+<p><a class="button" href="/sites">サイトを足す・直す</a></p>
 ${input.sites === undefined ? "" : html`<h2>更新前後チェック</h2>
 <ul class="sites">
 ${input.sites.flatMap((s) => (["prod", "stg"] as const).flatMap((env) => (s.environments[env] === undefined ? [] : [html`<li><a href="/sites/${encodeURIComponent(s.id)}/update?env=${env}">${s.name}（${ENV_TEXT[env]}）</a></li>`])))}
