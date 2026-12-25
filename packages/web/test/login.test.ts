@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, test, type TestContext } from "node:test";
-import { createApp, type AppDeps } from "../src/app.ts";
+import { recordedUserId } from "@vg/shared/login-records";
+import { emulatorTest } from "../../shared/test/emulator.ts";
+import { createApp, mattermostLogin, type AppDeps } from "../src/app.ts";
 import type { MattermostLoginConfig } from "../src/login-env.ts";
-import { SESSION_TTL_MS, signSession, STATE_TTL_MS } from "../src/login-token.ts";
+import { challengeOf, SESSION_TTL_MS, signSession, STATE_TTL_MS } from "../src/login-token.ts";
 import { mattermostIdentity } from "../src/mattermost-login.ts";
 import { CLIENT_ID, CLIENT_SECRET, fakeMattermost, TEAM_ID, USER_ID } from "./fake-mattermost.ts";
 
@@ -155,6 +157,25 @@ describe("ログイン", () => {
     assert.ok(b.jar.has("__Host-vg_session"));
     assert.equal(w.events("web_login_record_failed").length + w.events("web_login_revoke_failed").length, 2);
   });
+});
+
+emulatorTest("本番の組み立てで入った人だけを、DM の宛先の記録に書く", async (db) => {
+  const closing: (() => void)[] = [];
+  const t = { after: (fn: () => void) => void closing.push(fn) } as unknown as TestContext;
+  try {
+    const mm = await fakeMattermost(t, `${ORIGIN}/auth/callback`);
+    const config = { mattermostUrl: mm.url, clientId: CLIENT_ID, clientSecret: CLIENT_SECRET, teamId: TEAM_ID, origin: ORIGIN, sessionKey: KEY };
+    const { identify } = mattermostLogin(config, db, () => {});
+    const verifier = "v".repeat(43);
+    mm.state.member!.delete_at = 1;
+    await identify(mm.authorize(challengeOf(verifier)), verifier);
+    assert.equal(await recordedUserId(db, "dev@example.com", new Date()), undefined);
+    mm.state.member!.delete_at = 0;
+    await identify(mm.authorize(challengeOf(verifier)), verifier);
+    assert.equal(await recordedUserId(db, "dev@example.com", new Date()), USER_ID);
+  } finally {
+    for (const close of closing) close();
+  }
 });
 
 describe("callback", () => {

@@ -18,6 +18,7 @@ import { IMAGE_MAX_BYTES } from "@vg/shared/manifest";
 import { runKindSchema } from "@vg/shared/capture-input";
 import { loadPlatformConfig, openPlatform, type Platform, type PlatformConfig } from "@vg/shared/platform";
 import { taskIdentity } from "@vg/shared/runtime-env";
+import { recordedUserId } from "@vg/shared/login-records";
 import { notifierFromEnv, type Log, type Notifier, type PostMeta } from "@vg/shared/notifier";
 import { deployedSinceBefore } from "@vg/shared/release";
 import { captureConfigPath, CONFIG_MAX_BYTES, dateOf, shardId, type RejectReason, type RunKind, type RunState } from "@vg/shared/models";
@@ -545,7 +546,7 @@ export async function openOps(platform: Platform): Promise<ModeContext & Readonl
     sleep: (ms) => sleep(ms),
     log: jsonLog,
     loadBundle,
-    notifier: notifierFromEnv(process.env, { log: jsonLog, loadUsers: async () => (await loadBundle()).mattermostUsers }),
+    notifier: notifierFromEnv(process.env, { log: jsonLog, loadUsers: async () => (await loadBundle()).mattermostUsers, recordedUser: (email) => recordedUserId(db, email, new Date()) }),
     // 要求ごとの待ちの上限（撮影ジョブと同じ値）を付けて読むのは、応答の無い読み取りで集計の投稿と check-daily の残りの手順を止めないため
     artifacts: platform.blobs({ bounded: true }).artifacts,
     webOrigin: webOrigin(process.env),

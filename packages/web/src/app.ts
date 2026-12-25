@@ -13,6 +13,7 @@ import { readActiveGeneration } from "@vg/shared/config-store";
 import { idSchema, slotSchema, VIEWPORTS } from "@vg/shared/config";
 import { normalizeSha } from "@vg/shared/deployments";
 import { deployedSinceBefore } from "@vg/shared/release";
+import { recordedUserId, recordLogin } from "@vg/shared/login-records";
 import { notifierFromEnv } from "@vg/shared/notifier";
 import { baselineObjectPath, dateOf, deploymentId, type ApprovalScope } from "@vg/shared/models";
 import { loadPlatformConfig, openPlatform, type PlatformConfig } from "@vg/shared/platform";
@@ -29,7 +30,7 @@ import { releasePort, returnSha, type ReleasePort } from "./deploy.ts";
 import { page, plain, type WebEnv } from "./http.ts";
 import { iapVerify, keyStoreFromEnv, type Verify } from "./iap.ts";
 import { KEY_PATTERN, runIdOf, workflowsLauncher, type CheckInput, type ExecutionState, type Launcher } from "./launch.ts";
-import { entryFromEnv } from "./login-env.ts";
+import { entryFromEnv, type MattermostLoginConfig } from "./login-env.ts";
 import { installLogin, type MattermostLogin } from "./login.ts";
 import { mattermostIdentity } from "./mattermost-login.ts";
 import { RELEASE_AFTERS_READ, releaseCheckable, releaseCheckPage, releaseLaunchInput, type Latest } from "./release-check.ts";
@@ -672,8 +673,12 @@ export function portFromEnv(env: Readonly<Record<string, string | undefined>>): 
   return port.success ? port.data : fail(`PORT は 0〜65535 の整数で指定してください: ${env["PORT"]}`);
 }
 
+/** 入れた人のメールと利用者 ID を、DM の宛先のために残す */
+export const mattermostLogin = (config: MattermostLoginConfig, db: Firestore, warn: Warn): MattermostLogin =>
+  ({ config, identify: mattermostIdentity(config, { warn, onAllowed: (user, userId) => recordLogin(db, user.email, userId, new Date()) }) });
+
 /** 画面を、利用者の確かめ方だけを入口に選ばせて組み立てる */
-export async function openApp(config: PlatformConfig, entrance: Entrance): Promise<Readonly<{ app: Hono<WebEnv>; db: Firestore }>> {
+export async function openApp(config: PlatformConfig, entrance: Entrance | ((db: Firestore) => Entrance)): Promise<Readonly<{ app: Hono<WebEnv>; db: Firestore }>> {
   // 待ち受けの前にプロジェクトを決めるのは、決まらないまま要求を受けて全てを 500 にしないため
   const { platform, db } = await openPlatform(config)
     .then((p) => ({ platform: p, db: p.db() }))
@@ -701,7 +706,7 @@ export async function openApp(config: PlatformConfig, entrance: Entrance): Promi
       db,
       now: () => new Date(),
       newAuditId: randomUUID,
-      notifier: notifierFromEnv(process.env, { log: jsonLog, loadUsers: cachedUsers(async () => (await generation()).mattermostUsers) }),
+      notifier: notifierFromEnv(process.env, { log: jsonLog, loadUsers: cachedUsers(async () => (await generation()).mattermostUsers), recordedUser: (email) => recordedUserId(db, email, new Date()) }),
       log: jsonLog,
       postCommitTimeoutMs: POST_COMMIT_TIMEOUT_MS,
     }),
@@ -721,7 +726,7 @@ export async function openApp(config: PlatformConfig, entrance: Entrance): Promi
     },
     executionState: workflow.executionState,
     ...(process.env["VG_CAPTURE_IMAGE_DIGEST"] ? { captureDigest: process.env["VG_CAPTURE_IMAGE_DIGEST"] } : {}),
-    ...entrance,
+    ...(typeof entrance === "function" ? entrance(db) : entrance),
   });
   return { app, db };
 }
@@ -745,9 +750,10 @@ async function main(): Promise<void> {
   if (Result.isFailure(keys)) return fail(keys.error);
   const config = loadPlatformConfig(process.env);
   if (Result.isFailure(config)) return fail(config.error);
-  const entrance: Entrance = entry.value.kind === "iap"
-    ? { verify: iapVerify({ audience: entry.value.audience, keys: keys.value }), scheme: "https" }
-    : { login: { config: entry.value.config, identify: mattermostIdentity(entry.value.config, { warn: jsonLog, onAllowed: async () => {} }) } };
+  const { value } = entry;
+  const entrance = (db: Firestore): Entrance => value.kind === "iap"
+    ? { verify: iapVerify({ audience: value.audience, keys: keys.value }), scheme: "https" }
+    : { login: mattermostLogin(value.config, db, jsonLog) };
   const { app, db } = await openApp(config.value, entrance);
   listen(app.fetch, { port }, db);
 }
