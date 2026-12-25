@@ -206,12 +206,19 @@ test("詳細の環境の形が違うときは、書いた内容を捨てずに�
   assert.ok(Result.isSuccess(parseSite(Result.unwrap(sourceOf({ ...blank, details: "environments:\n  prod:\n" }, fixed, undefined)))), "中身を消しただけの欄");
 });
 
+test("大きすぎる詳細は、解析せずに断る", () => {
+  const many = Array.from({ length: 200_000 }, (_, i) => `a${i}: 1`).join("\n");
+  const started = Date.now();
+  assert.deepEqual(sourceOf({ ...formOf(source("corp", "s01")), details: many }, fixed, undefined), Result.fail({ kind: "too_large" }));
+  assert.ok(Date.now() - started < 1_000);
+});
 test("ユーザー名やパスワードを含む URL を断り、誤りに値を入れない", () => {
   for (const [form, path] of [
     [{ ...blank, details: "pages: { include: ['https://user:hunter2@new.example.com/'] }" }, "pages.include.0"],
     [{ ...blank, details: "pages: { sitemap: '//user:hunter2@new.example.com/s.xml' }" }, "pages.sitemap"],
     [{ ...blank, details: `pages: { include: ["https://user:hun'ter[2@new.example.com/"] }` }, "pages.include.0"],
     [{ ...blank, url: "https://user:hunter2@new.example.com" }, "url"],
+    [{ ...blank, details: "pages: { include: ['https://user:hunter2 x@new.example.com/'] }" }, "pages.include.0"],
   ] as const) {
     assert.deepEqual(sourceOf(form, fixed, undefined), Result.fail({ kind: "credentials_in_url", path }));
   }

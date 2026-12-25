@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { FieldValue, type Firestore } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import type { BlobStore } from "@vg/shared/blob";
-import { prodBasicSecret, type SiteConfig } from "@vg/shared/config";
+import { prodBasicSecret, VG_ORIGIN, type SiteConfig } from "@vg/shared/config";
 import { readActiveGeneration } from "@vg/shared/config-store";
 import { dateOf, timestampSchema } from "@vg/shared/models";
 import { z } from "zod";
@@ -22,7 +22,6 @@ export type SlotSecrets = Readonly<{
 /** 例外の文を持たないのは、API や JSON の例外の文に、書こうとした値が載りうるため */
 export type SecretWriteError = Readonly<{ kind: "secret_write_failed"; step: string; code?: number | string }>;
 
-const VG_ORIGIN = "vg-origin";
 const codeSchema = z.object({ code: z.union([z.number(), z.string()]) });
 const attempt = async (step: string, work: () => Promise<void>): Promise<Result.Result<void, SecretWriteError>> => {
   try {

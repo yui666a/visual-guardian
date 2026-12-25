@@ -1,19 +1,18 @@
-import { viewportSchema, type SiteConfig, type Viewport } from "@vg/shared/config";
+import { viewportSchema, type SiteConfig } from "@vg/shared/config";
 import { RUN_KIND_NAMES, type RunKind } from "@vg/shared/models";
 import { coolsAt, needsCleanup, type SiteForm } from "@vg/shared/site-edit";
 import type { Retired } from "@vg/shared/site-generation";
 import { html } from "hono/html";
 import type { BasicStatus } from "./site-secrets.ts";
-import { layout, type Html } from "./views.ts";
+import { layout, VIEWPORT_TEXT, type Html } from "./views.ts";
 
 export const SITES_PATH = "/sites";
 export const sitePath = (siteId: string, tail = "settings"): string => `/sites/${encodeURIComponent(siteId)}/${tail}`;
 
-const VIEWPORT_LABEL = { desktop: "PC", mobile: "スマホ", tablet: "タブレット" } as const satisfies Record<Viewport, string>;
 /** 送られてきた値を文にする。知らない値はそのまま出す */
 export const viewportText = (v: string): string => {
   const known = viewportSchema.safeParse(v);
-  return known.success ? VIEWPORT_LABEL[known.data] : v;
+  return known.success ? VIEWPORT_TEXT[known.data] : v;
 };
 export const MIGRATING_TEXT = "移行が済むまで変更できません。デプロイ担当が枠への移行を終えると、ここから変えられるようになります。";
 export const CONFIG_UNREADABLE_TEXT = "サイト設定を読めませんでした。しばらくしてから開き直してください。";
@@ -34,7 +33,9 @@ export function stateText(site: Pick<SiteConfig, "state" | "environments">): str
 export type PendingBefore = Readonly<{ runId: string; kind: RunKind; startedAt: Date; by: string }>;
 export const BEFORES_TEXT = "この変更をすると、更新前・デプロイ前に撮ってある次の「前」が、「後」と比べられなくなります。これから「後」を撮る・撮り直す予定や、直した版を同じ「前」で確かめ直す予定が無いことを、撮った人に確かめてください。";
 
+/** 出した「前」の ID を一緒に送らせるのは、確かめているあいだに撮られた「前」を、出さずに捨てないため */
 const beforesField = (befores: readonly PendingBefore[]): Html => html`<fieldset><legend>使えなくなる「前」</legend>
+${befores.map((b) => hidden("shownBefores", b.runId))}
 <ul>${befores.map((b) => html`<li><a href="/runs/${encodeURIComponent(b.runId)}">${RUN_KIND_NAMES[b.kind]}</a>（${minute.format(b.startedAt)}、${b.by}）</li>`)}</ul>
 <label class="choice"><input type="checkbox" name="dropBefores" value="yes" required> 使えなくなってよい（撮った人に確かめました）</label>
 </fieldset>`;
@@ -117,7 +118,7 @@ const commonFields = (form: SiteForm, basicNote: Html): Html => html`<p><label>�
 <p><label>URL<br><input type="url" name="url" value="${form.url}" placeholder="https://www.example.com" aria-describedby="url-note"></label><br><span class="note" id="url-note">本番のサイトの、https:// からドメインまで</span></p>
 ${basicAuthFields(form, basicNote)}
 <fieldset><legend>画面の幅</legend>
-${(["desktop", "mobile", "tablet"] as const).map((v) => html`<label class="choice"><input type="checkbox" name="viewports" value="${v}"${form.viewports.includes(v) ? html` checked` : ""}> ${VIEWPORT_LABEL[v]}</label>`)}
+${(["desktop", "mobile", "tablet"] as const).map((v) => html`<label class="choice"><input type="checkbox" name="viewports" value="${v}"${form.viewports.includes(v) ? html` checked` : ""}> ${VIEWPORT_TEXT[v]}</label>`)}
 </fieldset>`;
 
 const detailsField = (form: SiteForm, note: Html): Html => html`<p><label>設定（YAML）<br><textarea name="details" rows="14" spellcheck="false" autocapitalize="none" autocorrect="off" class="code" aria-describedby="details-note">${form.details}</textarea></label></p>
@@ -205,7 +206,7 @@ ${stateForm(input, "active", start)}`;
     }
   })();
   const guide = site.state !== "onboarding" ? "" : prod
-    ? html`<p>最初の撮影の結果で「新しいページ」を承認してから、「見守りを始める」を押してください。押すまで、毎朝の撮影と通知チャンネルへの投稿はありません。</p>${input.lastRunId === undefined ? "" : html`<p><a href="/runs/${encodeURIComponent(input.lastRunId)}">一番新しい撮影の結果</a></p>`}`
+    ? html`<p>最初の撮影の結果で「新しいページ」を承認してから、「見守りを始める」を押してください。押すまで、毎朝の撮影はなく、通知チャンネルに出るのは撮影の失敗だけです。</p>${input.lastRunId === undefined ? "" : html`<p><a href="/runs/${encodeURIComponent(input.lastRunId)}">一番新しい撮影の結果</a></p>`}`
     : html`<p>本番の URL が無いので、毎朝の撮影はありません。${site.kind === "app"
       ? html`<a href="${sitePath(site.id, "release-check")}">リリース前チェック</a>`
       : html`<a href="${sitePath(site.id, "update?env=stg")}">更新前後チェック</a>`}で使います。「使い始める」を押すまで、結果は通知チャンネルに出ません。</p>`;
@@ -263,12 +264,12 @@ ${input.befores === undefined ? "" : html`<p role="alert">${BEFORES_TEXT}</p>`}
 /** 準備中のサイトの撮影の結果。other は、撮影中か、設定の誤りではない理由（ほかの撮影と重なった、担当の確認待ちなど）で撮れなかった */
 export type FirstShot = "shot" | "not_shot" | "other";
 /** 準備中のサイトの撮影の結果に出す、次にすること */
-export function onboardingGuide(site: SiteConfig, result: FirstShot): Html {
+export function onboardingGuide(site: SiteConfig, result: FirstShot, fixedIp: boolean): Html {
   const screen = html`<a href="${sitePath(site.id)}">サイトの画面</a>`;
   if (result === "other") return html`<section class="box"><p>このサイトは準備中です。設定は${screen}で変えられます。</p></section>`;
   if (result === "shot") return html`<section class="box"><p>このサイトは準備中です。撮れたページを確かめて「新しいページ」を承認したら、${screen}で「見守りを始める」を押してください。</p></section>`;
   const basic = site.environments.prod?.basicAuthSecret !== undefined;
-  return html`<section class="box warn"><p>次にすること：${screen}で URL${basic ? "と Basic 認証" : "と、Basic 認証が要らないか"}を確かめて直し、「最初の撮影をする」を押してください。${basic ? JUST_SET_TEXT : ""}続くときは運用チームに連絡してください。</p></section>`;
+  return html`<section class="box warn"><p>次にすること：${screen}で URL${basic ? "と Basic 認証" : "と、Basic 認証が要らないか"}を確かめて直し、「最初の撮影をする」を押してください。${basic ? JUST_SET_TEXT : ""}${fixedIp ? "固定の IP から撮るサイトなので、URL を変えた後は、デプロイ担当が許すまで撮れません。" : ""}続くときは運用チームに連絡してください。</p></section>`;
 }
 
 // ---- 断る画面 ----

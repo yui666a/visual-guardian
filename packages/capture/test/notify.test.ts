@@ -381,7 +381,7 @@ test("チャンネルあてでは notify: false のサイトを件数から除�
 test("ログインして撮れなかったロールだけがあるときは、異常なしにせず、notify: false のサイトでもチャンネルに送る", () => {
   assert.equal(
     msg({ shards: { corp_prod: { ...ok, loginFailedRoles: ["member", "admin"] } } }),
-    "昨夜のチェック：見た目の変化はありません\n会社HP：ログインして撮れなかったロールがあります（2 件）\nrun: daily-20261207-1",
+    "昨夜のチェック：撮影できなかった部分があります\n会社HP：ログインして撮れなかったロールがあります（2 件）\nrun: daily-20261207-1",
   );
   const trial = run({ siteIds: ["trial"], configSnapshot: { trial: site("試験", false) } });
   assert.equal(

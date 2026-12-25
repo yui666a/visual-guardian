@@ -165,8 +165,12 @@ export type SiteForm = Readonly<{ name: string; url: string; basicAuth: boolean;
 export type FormError = Readonly<
   | { kind: "broken_yaml"; message: string }
   | { kind: "not_a_mapping" }
+  | { kind: "too_large" }
   | { kind: "field_in_details" | "credentials_in_url"; path: string }
 >;
+
+/** サイト 1 つの設定の大きさの上限。変更の前後の 2 つ分が、監査ログの 1 行（Cloud Logging の上限は 256 KB）に収まるようにする */
+export const SOURCE_MAX_BYTES = 50_000;
 
 const FORM_FIELDS = ["id", "name", "dataClass", "viewports", "state", "slot"] as const;
 const PROD_FIELDS = ["baseUrl", "basicAuthSecret"] as const;
@@ -195,9 +199,15 @@ export function formOf(source: unknown): SiteForm {
 const CREDENTIALS = /^\s*[a-z][a-z0-9+.-]*:\/\/[^/?#\s]*@|\/\/[^/?#\s[\]'"]+@/i;
 /** 画面に戻す前に、URL の認証情報を消す。strict は、含んでいると分かっているとき（セレクタの一部まで消しうる） */
 export const withoutCredentials = (text: string, strict = false): string =>
-  text.replace(strict ? /(\/\/)[^/?#\s]*@/g : /(\/\/)[^/?#\s[\]'"]+@/g, "$1");
+  text.replace(strict ? /(\/\/)[^/?#\r\n]*@/g : /(\/\/)[^/?#\s[\]'"]+@/g, "$1");
+// 正規表現だけに任せないのは、空白を含むパスワードの URL を見つけられないため
+const hasCredentials = (text: string): boolean => {
+  if (CREDENTIALS.test(text)) return true;
+  const url = URL.parse(text.trim());
+  return url !== null && (url.username !== "" || url.password !== "");
+};
 const credentialsPath = (value: unknown, path: string): string | undefined => {
-  if (typeof value === "string") return CREDENTIALS.test(value) ? path : undefined;
+  if (typeof value === "string") return hasCredentials(value) ? path : undefined;
   if (value === null || typeof value !== "object") return undefined;
   for (const [k, v] of Object.entries(value)) {
     const found = credentialsPath(v, path === "" ? k : `${path}.${k}`);
@@ -221,7 +231,9 @@ export function sourceOf(
   fixed: Readonly<{ id: string; dataClass: string; state: SiteState; slot: string }>,
   before: unknown,
 ): Result.Result<unknown, FormError> {
-  if (CREDENTIALS.test(form.url)) return Result.fail({ kind: "credentials_in_url", path: "url" });
+  if (hasCredentials(form.url)) return Result.fail({ kind: "credentials_in_url", path: "url" });
+  // 解析の後だけで見ないのは、項目の多い YAML の解析が、画面のほかの要求まで止めるため
+  if (Buffer.byteLength(form.details) > SOURCE_MAX_BYTES) return Result.fail({ kind: "too_large" });
   const parsed = parseDetails(form.details);
   if (Result.isFailure(parsed)) return parsed;
   const details = parsed.value;

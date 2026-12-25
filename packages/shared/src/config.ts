@@ -258,6 +258,8 @@ export function credentialUse(site: SiteConfig, env: Env): Readonly<Record<strin
 /** シークレットの annotation vg-pin に書く値。configHash を使わないのは、枠の違いを読み替えて消すため */
 export const credentialUseHash = (site: SiteConfig, env: Env): string => createHash("sha256").update(canonicalJson(credentialUse(site, env))).digest("hex");
 
+/** シークレットの annotation のうち、値を送ってよい origin。書く側（画面）と読む側（撮影ジョブ）で共有する */
+export const VG_ORIGIN = "vg-origin";
 export const prodBasicSecret = (slot: string): string => `vg-${slot}-prod-basic`;
 /** 画面が値を書く、本番の Basic 認証のシークレット。使い道を vg-pin で固定せず、送り先を値と一緒に固定する */
 export const isProdBasicSecret = (name: string): boolean => /^vg-s[0-9]{2}-prod-basic$/.test(name);

@@ -57,6 +57,12 @@ test("値を入れると、それより前の有効な版だけを無効にす�
   assert.deepEqual(state.versions, ["DESTROYED", "DISABLED", "DISABLED", "ENABLED"]);
 });
 
+test("全て使えなくすると、有効な版が 1 つも残らない", async () => {
+  const { api, state } = fakeApi({ versions: ["ENABLED", "DESTROYED", "ENABLED"] });
+  await secretManagerWriter(api, "p").disableAll(NAME);
+  assert.deepEqual(state.versions, ["DISABLED", "DESTROYED", "DISABLED"]);
+});
+
 test("2 人が同時に入れ直しても、後から足した版は有効なまま残る", async () => {
   const { api, state } = fakeApi({ versions: ["ENABLED"] });
   // 1 人目が一覧を取る前に、2 人目が足し終える

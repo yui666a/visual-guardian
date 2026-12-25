@@ -186,8 +186,8 @@ const opsSiteHref = (runId: string): string | undefined => {
 
 function firstShotOf(p: RunPage, results: readonly ResultRow[]): FirstShot {
   if (results.some((r) => r.result.status !== "unconfirmed")) return "shot";
-  const waiting = p.run.state === "active" || p.run.state === "rejected"
-    || Object.values(p.shards).some((s) => s?.status === "busy" || s?.status === "lock_check_failed")
+  const waiting = p.run.state === "active" || p.run.state === "rejected" || p.run.failReason === "cancelled" || p.run.failReason === "timeout"
+    || Object.values(p.shards).some((s) => s?.status === "busy" || s?.status === "lock_check_failed" || s?.error === "ingest_failed")
     || results.some((r) => r.result.unconfirmedReason === "pin_mismatch");
   return waiting ? "other" : "not_shot";
 }
@@ -386,7 +386,7 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
     });
     const [onlySite, ...others] = p.run.siteIds;
     const site = p.run.kind === "daily" && others.length === 0 ? sites?.find((s) => s.id === onlySite) : undefined;
-    return page(c, runPage({ page: p, results, approvals, sites, versions: { ...versions, ...(deployed ? { deployedSinceBefore: true } : {}) }, now: deps.now(), done: c.req.query("done"), ...(site?.state === "onboarding" ? { extra: onboardingGuide(site, firstShotOf(p, results)), extraGuides: true } : { extra }) }));
+    return page(c, runPage({ page: p, results, approvals, sites, versions: { ...versions, ...(deployed ? { deployedSinceBefore: true } : {}) }, now: deps.now(), done: c.req.query("done"), ...(site?.state === "onboarding" ? { extra: onboardingGuide(site, firstShotOf(p, results), deps.sites.staticEgressSlots.includes(site.slot)), extraGuides: true } : { extra }) }));
   });
 
   app.get("/runs/:runId/results/:resultId", async (c) => {

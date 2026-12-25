@@ -193,7 +193,8 @@ export function summaryMessage(input: Readonly<{
   const newChanges = Math.max(0, sum.changed - sum.carried);
   const [first, ...others] = counted;
   // 比べた結果の無い「後」に「変化はありません」と出さないのは、見出しだけを読んで確認が通ったと受け取らないため
-  const unchecked = run.kind !== "daily" && summary.failedShards.length > 0;
+  // 数えるサイトが無い集計（準備中のサイトの最初の撮影など）も、失敗だけを知らせる投稿なので同じにする
+  const unchecked = counted.length === 0 || (run.kind !== "daily" && summary.failedShards.length > 0);
   const firstLine =
     newChanges > 0 ? `${heading}：${newChanges} 件で見た目が変わりました`
     : unchecked ? `${heading}：撮影できなかった部分があります`

@@ -310,7 +310,7 @@ describe("足す", () => {
   });
 
   test("URL の中の認証情報は、断ったうえで、画面にも監査の記録にも残さない", async () => {
-    const cases: Readonly<Record<string, string>>[] = [{ url: "https://user:hunter2@new.example.com" }, { details: "pages: { include: ['https://user:hunter2@new.example.com/'] }" }, { details: "a: [\n- https://user:hunter2@new.example.com/" }];
+    const cases: Readonly<Record<string, string>>[] = [{ url: "https://user:hunter2@new.example.com" }, { details: "pages: { include: ['https://user:hunter2@new.example.com/'] }" }, { details: "pages: { include: ['https://user:x hunter2@new.example.com/'] }" }, { details: "a: [\n- https://user:hunter2@new.example.com/" }];
     for (const over of cases) {
       const r = await w.post("/sites/new", adding(over));
       assert.equal(r.status, 400, JSON.stringify(over));
@@ -432,7 +432,30 @@ describe("直す", () => {
     assert.match(stopped.html, /href="\/runs\/before-0"[\s\S]*taker@example\.com[\s\S]*name="dropBefores"/);
     assert.equal(valueOf(stopped.html, "name"), "改名");
     assert.deepEqual([w.generations(), w.records.size], [1, 0]);
-    assert.equal((await w.post("/sites/corp/settings", { ...form, dropBefores: "yes" })).location, "/sites/corp/settings?done=saved");
+    assert.equal((await w.post("/sites/corp/settings", { ...form, dropBefores: "yes", shownBefores: valueOf(stopped.html, "shownBefores") })).location, "/sites/corp/settings?done=saved");
+  });
+
+  test("確かめているあいだに別の「前」が撮られたら、承知していても、増えた分を出してもう一度止まる", async () => {
+    w = world(undefined, { befores: [{ kind: "update-before", env: "prod" }, { kind: "update-before", env: "prod" }] });
+    const form = { ...editing((await w.get("/sites/corp/settings")).html, { name: "改名" }), dropBefores: "yes" };
+    const again = await w.post("/sites/corp/settings", { ...form, shownBefores: ["before-0"] });
+    assert.deepEqual([again.status, w.generations()], [409, 1]);
+    assert.match(again.html, /href="\/runs\/before-1"/);
+    assert.equal((await w.post("/sites/corp/settings", { ...form, shownBefores: ["before-0", "before-1"] })).status, 303);
+  });
+
+  test("名前の前後の空白だけが違う保存は、設定を変えない", async () => {
+    w = world(generation([{ ...siteInput, name: "会社 \n" }]));
+    const { html } = await w.get("/sites/corp/settings");
+    assert.equal((await w.post("/sites/corp/settings", editing(html, { name: "会社" }))).location, "/sites/corp/settings?done=unchanged");
+  });
+
+  test("全てのサイトを合わせて大きくなりすぎる保存は断る", async () => {
+    const big = (id: string, slot: string) => ({ ...siteInput, id, slot, environments: { prod: { baseUrl: `https://${id}.example.com` } }, ignore: [{ selector: `.${"a".repeat(240_000)}` }] });
+    w = world(generation([siteInput, big("b1", "s02"), big("b2", "s03"), big("b3", "s04")]));
+    const r = await w.post("/sites/corp/settings", editing((await w.get("/sites/corp/settings")).html, { name: "改名" }));
+    assert.deepEqual([r.status, w.generations()], [409, 1]);
+    assert.match(r.html, /合わせた大きさが上限/);
   });
 
   test("外すときも、使えなくなる「前」を出して止まる", async () => {
@@ -440,7 +463,7 @@ describe("直す", () => {
     const form = { hash: await w.hashOf("corp") };
     const stopped = await w.post("/sites/corp/remove", form);
     assert.deepEqual([stopped.status, /taker@example\.com/.test(stopped.html), (await w.active()).sites.length], [409, true, 2]);
-    assert.equal((await w.post("/sites/corp/remove", { ...form, dropBefores: "yes" })).location, "/sites?done=removed");
+    assert.equal((await w.post("/sites/corp/remove", { ...form, dropBefores: "yes", shownBefores: valueOf(stopped.html, "shownBefores") })).location, "/sites?done=removed");
   });
 
   test("撮影中の「前」と、撮り直しや直した版の確かめ直しに使う「前」でも止まる。比べ終えた・期限の切れた・前から組にできない「前」と、見守りの停止では止まらない", async () => {
@@ -722,6 +745,12 @@ describe("Basic 認証のパスワード", () => {
     assert.deepEqual([w.generations(), w.stored.size], [1, 0]);
     assert.equal((await save({ ...moved, ...basic })).location, "/sites/corp/settings?done=saved.secret_saved");
     assert.deepEqual([w.stored.get(S)?.origin, valueIn()], ["https://moved.example.com", { username: USER, password: PASS, origin: "https://moved.example.com" }]);
+  });
+
+  test("暗号化されない URL の準備中のサイトでは、準備のやり直しでも値を書かない", async () => {
+    w = world(generation([{ ...siteInput, state: "onboarding", environments: { prod: { baseUrl: "http://www.example.com", basicAuthSecret: S } } }]));
+    const r = await w.post("/sites/corp/prepare", { hash: await w.hashOf("corp"), basicUser: USER, basicPassword: PASS });
+    assert.deepEqual([r.status, w.stored.size], [400, 0]);
   });
 
   test("暗号化されない URL では、Basic 認証を使わせない。手元では使える", async () => {

@@ -931,6 +931,14 @@ describe("cachedUsers", () => {
 
 // ---- チェックの起動（計画 2.3、spec §5.8） ----
 
+test("サイトの設定を変える要求も、利用者と Origin の確かめを通る", async () => {
+  const h = harness();
+  for (const path of ["/sites/new", "/sites/corp/settings", "/sites/corp/state", "/sites/corp/prepare", "/sites/corp/first-capture", "/sites/corp/remove"]) {
+    assert.equal((await h.post(path, new URLSearchParams(), { origin: "https://evil.example" })).status, 403, path);
+    assert.equal((await h.post(path, new URLSearchParams(), { [IAP_JWT_HEADER]: "bad" })).status, 401, path);
+  }
+});
+
 describe("準備中のサイトの最初の撮影", () => {
   const onboarding = { sites: [{ ...site, state: "onboarding" as const }] };
   const one = (over: Partial<Docs["runs"][string]>): Docs => ({ runs: { [RUN]: { ...baseDocs.runs[RUN], run: runDoc(), ...over } } });
@@ -958,6 +966,8 @@ describe("準備中のサイトの最初の撮影", () => {
   test("ほかの撮影と重なった・受け付けられなかった・担当の確認待ちのときは、設定の直しを案内しない", async () => {
     const cases: [string, Docs][] = [
       ["重なり", one({ summary: summaryDoc({ failedShards: ["corp_prod"], perSite: {} }), shards: { corp_prod: shardDoc({ status: "busy" }) }, results: {} })],
+      ["取り消し", one({ run: runDoc({ state: "failed", failReason: "cancelled" }), summary: undefined, shards: {}, results: {} })],
+      ["取り込みの失敗", one({ summary: summaryDoc({ failedShards: ["corp_prod"], perSite: {} }), shards: { corp_prod: shardDoc({ status: "failed", ingest: "failed", error: "ingest_failed" }) }, results: {} })],
       ["拒否", one({ run: runDoc({ state: "rejected", rejectReason: "deploying" }), summary: undefined, shards: {}, results: {} })],
       ["確認待ち", one({ results: { [ID]: resultDoc({ status: "unconfirmed", unconfirmedReason: "pin_mismatch" }) } })],
     ];

@@ -104,7 +104,7 @@ export function shardReasonText(shard: ShardView | undefined, ingested: boolean)
 const DECISION_TEXT = { approve: "承認", reject: "差し戻し", waive: "確認不要" } as const;
 const SCOPE_HEADING = { visual: "見た目の判断", health: "注意ありの判断", unconfirmed: "確認できなかったページの判断" } as const;
 export const ENV_TEXT = { prod: "本番", stg: "STG" } as const satisfies Record<Env, string>;
-const VIEWPORT_TEXT = { desktop: "PC", mobile: "スマホ", tablet: "タブレット" } as const satisfies Record<Viewport, string>;
+export const VIEWPORT_TEXT = { desktop: "PC", mobile: "スマホ", tablet: "タブレット" } as const satisfies Record<Viewport, string>;
 const RESOURCE_TEXT: ReadonlyMap<string, string> = new Map([
   ["document", "ページ"], ["stylesheet", "CSS"], ["image", "画像"], ["media", "動画・音声"], ["font", "フォント"], ["script", "スクリプト"],
   ["xhr", "API"], ["fetch", "API"], ["websocket", "WebSocket"], ["other", "その他"],

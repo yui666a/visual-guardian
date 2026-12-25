@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
-import { isProdBasicSecret } from "@vg/shared/config";
+import { isProdBasicSecret, VG_ORIGIN } from "@vg/shared/config";
 
 /** ログイン情報と Basic 認証のシークレットの値（spec §6） */
 export type Credentials = Readonly<{ username: string; password: string }>;
@@ -23,7 +23,6 @@ const unreadableFrom = (name: string, e: unknown): Result.Result<never, SecretFa
  */
 export type SecretSource = Readonly<{ read(name: string, origins: readonly string[], pin: string | undefined): Result.ResultAsync<Credentials, SecretFailure> }>;
 
-export const VG_ORIGIN = "vg-origin";
 export const VG_PIN = "vg-pin";
 const credentialsSchema = z.strictObject({ username: z.string().min(1), password: z.string().min(1), origin: z.string().optional() });
 // パスに組み立てるので、/ や .. で別のシークレットやファイルを指させない（設定のスキーマの規約 vg-<サイト>-<環境>-<用途> の文字）
