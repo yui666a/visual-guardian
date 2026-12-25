@@ -127,11 +127,11 @@ async function pendingBefores(deps: Deps, site: SiteConfig): Promise<readonly Pe
   return checked.flat();
 }
 
-/** その「前」との比較が済んだか。撮れなかった部分のある「後」は、同じ「前」で撮り直すので数えない */
+/** その「前」との比較が済んだか。撮れなかった部分や変化のあった「後」は、同じ「前」で撮り直すか、直した版を確かめ直すので数えない */
 async function isCompared(data: Deps["data"], beforeRunId: string): Promise<boolean> {
   const afters = (await data.afterRunsOf(beforeRunId)).filter((a) => a.state === "finalized" || a.state === "notified");
   const summaries = await Promise.all(afters.map((a) => data.summary(a.id)));
-  return summaries.some((s) => s !== undefined && s.failedShards.length === 0 && s.needsDecision.unconfirmed.length === 0);
+  return summaries.some((s) => s !== undefined && s.failedShards.length === 0 && Object.values(s.needsDecision).every((ids) => ids.length === 0));
 }
 
 /**

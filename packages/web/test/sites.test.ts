@@ -27,7 +27,7 @@ const generation = (sources: readonly unknown[], over: Partial<Pick<Generation, 
 type Change = { action: string; by: string; outcome: SiteChangeOutcome; generation?: string } & SiteChangeContent;
 
 /** 「前」の run と、その「前」と比べた「後」 */
-type Before = Readonly<{ kind: "release-before" | "update-before"; env: "stg" | "prod"; run?: Partial<RunView>; failedShards?: readonly string[]; after?: Readonly<{ state: string; failedShards?: readonly string[]; unconfirmed?: readonly string[] }> }>;
+type Before = Readonly<{ kind: "release-before" | "update-before"; env: "stg" | "prod"; run?: Partial<RunView>; failedShards?: readonly string[]; after?: Readonly<{ state: string; failedShards?: readonly string[]; unconfirmed?: readonly string[]; visual?: readonly string[] }> }>;
 
 function world(initial: unknown = generation([siteInput, bizInput]), over: Partial<SitesPort> & { launchFails?: boolean; befores?: readonly Before[] | "unreadable"; latest?: LatestDeployment | Error } = {}) {
   const bucket = new FakeBucket();
@@ -79,7 +79,7 @@ function world(initial: unknown = generation([siteInput, bizInput]), over: Parti
       },
       summary: async (id) => {
         const { after } = beforeAt(id);
-        return summaryViewSchema.parse(summaryDoc({ failedShards: after?.failedShards ?? [], needsDecision: { visual: [], health: [], unconfirmed: after?.unconfirmed ?? [] } }));
+        return summaryViewSchema.parse(summaryDoc({ failedShards: after?.failedShards ?? [], needsDecision: { visual: after?.visual ?? [], health: [], unconfirmed: after?.unconfirmed ?? [] } }));
       },
       latestDeployment: async () => {
         if (latest instanceof Error) throw latest;
@@ -408,10 +408,10 @@ describe("直す", () => {
     assert.equal((await w.post("/sites/corp/remove", { ...form, dropBefores: "yes" })).location, "/sites?done=removed");
   });
 
-  test("撮影中の「前」と、撮れなかった部分があって撮り直しに使う「前」でも止まる。比べ終えた・期限の切れた・前から組にできない「前」と、見守りの停止では止まらない", async () => {
+  test("撮影中の「前」と、撮り直しや直した版の確かめ直しに使う「前」でも止まる。比べ終えた・期限の切れた・前から組にできない「前」と、見守りの停止では止まらない", async () => {
     const rename = async () => (await w.post("/sites/corp/settings", editing((await w.get("/sites/corp/settings")).html, { name: "改名" }))).status;
     const one = (over: Partial<Before>) => ({ befores: [{ kind: "release-before", env: "stg", run: { stgVersionBefore: "v1" }, ...over } as const] });
-    for (const over of [{ run: { state: "active" as const, completedAt: undefined } }, { after: { state: "active" } }, { after: { state: "rejected" } }, { after: { state: "notified", failedShards: ["corp_stg"] } }, { after: { state: "notified", unconfirmed: ["r1"] } }]) {
+    for (const over of [{ run: { state: "active" as const, completedAt: undefined } }, { after: { state: "active" } }, { after: { state: "rejected" } }, { after: { state: "notified", failedShards: ["corp_stg"] } }, { after: { state: "notified", unconfirmed: ["r1"] } }, { after: { state: "notified", visual: ["r1"] } }]) {
       w = world(undefined, one(over));
       assert.equal(await rename(), 409, JSON.stringify(over));
     }
