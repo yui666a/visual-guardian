@@ -26,9 +26,12 @@ import {
   type BeforeDocsView, type Blobs, type ResultRow, type ResultView, type RunPage, type RunView, type SummaryView, type WebData, type Warn,
 } from "./data.ts";
 import { releasePort, returnSha, type ReleasePort } from "./deploy.ts";
-import { page, type WebEnv } from "./http.ts";
-import { AUDIENCE_PATTERN, iapVerify, keyStoreFromEnv, type Verify } from "./iap.ts";
+import { page, plain, type WebEnv } from "./http.ts";
+import { iapVerify, keyStoreFromEnv, type Verify } from "./iap.ts";
 import { KEY_PATTERN, runIdOf, workflowsLauncher, type CheckInput, type ExecutionState, type Launcher } from "./launch.ts";
+import { entryFromEnv } from "./login-env.ts";
+import { installLogin, type MattermostLogin } from "./login.ts";
+import { mattermostIdentity } from "./mattermost-login.ts";
 import { RELEASE_AFTERS_READ, releaseCheckable, releaseCheckPage, releaseLaunchInput, type Latest } from "./release-check.ts";
 import { releasePage } from "./release-page.ts";
 import { siteRoutes, type SitesPort } from "./sites.ts";
@@ -43,10 +46,18 @@ import {
 
 export type Decide = (by: Decider, input: unknown) => Result.ResultAsync<DecisionOutcome, DecisionError>;
 export type DecideBatch = (by: Decider, inputs: readonly unknown[]) => Promise<BatchReport>;
-export type AppDeps = Readonly<{
+/** 利用者の確かめ方。1 つの画面で 1 つだけを使う */
+export type Entrance = Readonly<
+  | {
+      verify: Verify;
+      /** 状態を変える要求の Origin と比べる自分の origin の scheme。本番は https だけ（環境変数にしないのは、設定の誤りで http を許す道を作らないため） */
+      scheme: "https" | "http";
+    }
+  | { login: MattermostLogin }
+>;
+export type AppDeps = Entrance & Readonly<{
   data: WebData;
   blobs: Blobs;
-  verify: Verify;
   now: () => number;
   warn: Warn;
   decide: Decide;
@@ -61,8 +72,6 @@ export type AppDeps = Readonly<{
   executionState: ExecutionState;
   /** 撮影ジョブのイメージダイジェスト（VG_CAPTURE_IMAGE_DIGEST）。リリース前チェックの「前」が組にできるかに使う。無ければ確かめない（最後に確かめるのは prepare） */
   captureDigest?: string;
-  /** 状態を変える要求の Origin と比べる自分の origin の scheme。本番は https だけ（環境変数にしないのは、設定の誤りで http を許す道を作らないため） */
-  scheme: "https" | "http";
 }>;
 
 /** 中継で返す型は拡張子だけで決める（GCS のメタデータは使わない。spec §6） */
@@ -81,10 +90,6 @@ const RELAY_COMMON = { "x-content-type-options": "nosniff", "content-security-po
  * __.*__ は Firestore が文書 ID に使わせないので、読みに行かずに 404 にする（approve の ID の規則と同じ）
  */
 const ID_PATTERN = /^(?!__.*__$)[A-Za-z0-9_-]{1,200}$/;
-
-/** 文字だけの応答。中継の経路にも返すので、中継と同じく sandbox を付ける */
-const plain = (c: Context, status: 400 | 401 | 403 | 404 | 502 | 503 | 500, text: string) =>
-  c.body(text, status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "content-security-policy": "sandbox" });
 
 /** オブジェクト名は生の URL のパスから区切りごとにデコードする（hono のデコード済みのパスに重ねてデコードしないため） */
 function objectName(url: string, prefix: string): string | undefined {
@@ -255,6 +260,31 @@ function webStream(stream: Readable): ReadableStream<Uint8Array> {
   });
 }
 
+/** ヘッダーで利用者を確かめる入口（IAP と手元用）の middleware */
+function installHeaderCheck(app: Hono<WebEnv>, entrance: Readonly<{ verify: Verify; scheme: "https" | "http" }>, warn: Warn): void {
+  app.use("*", async (c, next) => {
+    const verified = await entrance.verify(c.req.raw.headers);
+    if (Result.isFailure(verified)) {
+      if (verified.error.kind === "keys_unavailable") return plain(c, 503, "IAP の公開鍵を取得できません。しばらくしてから開き直してください");
+      warn("iap_rejected", { severity: "WARNING", cause: verified.error.cause, path: c.req.path });
+      return plain(c, 401, "ログインを確かめられませんでした");
+    }
+    c.set("user", verified.value);
+    await next();
+  });
+
+  // 状態を変える要求は、画面自身の origin からのものだけを受け付ける（spec §5.8）。run.app の URL が 2 系統あるので、固定値でなく Host から組む
+  app.use("*", async (c, next) => {
+    if (c.req.method === "GET" || c.req.method === "HEAD") return next();
+    const origin = c.req.header("origin");
+    const host = c.req.header("host");
+    if (origin === undefined || host === undefined || origin !== `${entrance.scheme}://${host}`) {
+      warn("origin_rejected", { severity: "WARNING", origin: origin ?? null, host: host ?? null, path: c.req.path });
+      return plain(c, 403, "この操作は受け付けられません。画面を開き直してください");
+    }
+    await next();
+  });
+}
 
 export function createApp(deps: AppDeps): Hono<WebEnv> {
   const { data, blobs } = deps;
@@ -286,28 +316,8 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
     return second === "none" ? { kind: "not_started" } : second;
   };
 
-  app.use("*", async (c, next) => {
-    const verified = await deps.verify(c.req.raw.headers);
-    if (Result.isFailure(verified)) {
-      if (verified.error.kind === "keys_unavailable") return plain(c, 503, "IAP の公開鍵を取得できません。しばらくしてから開き直してください");
-      deps.warn("iap_rejected", { severity: "WARNING", cause: verified.error.cause, path: c.req.path });
-      return plain(c, 401, "ログインを確かめられませんでした");
-    }
-    c.set("user", verified.value);
-    await next();
-  });
-
-  // 状態を変える要求は、画面自身の origin からのものだけを受け付ける（spec §5.8）。run.app の URL が 2 系統あるので、固定値でなく Host から組む
-  app.use("*", async (c, next) => {
-    if (c.req.method === "GET" || c.req.method === "HEAD") return next();
-    const origin = c.req.header("origin");
-    const host = c.req.header("host");
-    if (origin === undefined || host === undefined || origin !== `${deps.scheme}://${host}`) {
-      deps.warn("origin_rejected", { severity: "WARNING", origin: origin ?? null, host: host ?? null, path: c.req.path });
-      return plain(c, 403, "この操作は受け付けられません。画面を開き直してください");
-    }
-    await next();
-  });
+  if ("login" in deps) installLogin(app, deps.login, deps);
+  else installHeaderCheck(app, deps, deps.warn);
 
   app.get("/static/app.css", (c) => c.body(APP_CSS, 200, { "content-type": "text/css; charset=utf-8", "x-content-type-options": "nosniff", "cache-control": "private, max-age=300" }));
   app.get("/static/app.js", (c) => c.body(APP_JS, 200, { "content-type": "text/javascript; charset=utf-8", "x-content-type-options": "nosniff", "cache-control": "private, max-age=300" }));
@@ -662,8 +672,8 @@ export function portFromEnv(env: Readonly<Record<string, string | undefined>>): 
   return port.success ? port.data : fail(`PORT は 0〜65535 の整数で指定してください: ${env["PORT"]}`);
 }
 
-/** 画面を、利用者の確かめ方と scheme だけを入口に選ばせて組み立てる */
-export async function openApp(config: PlatformConfig, login: Pick<AppDeps, "verify" | "scheme">): Promise<Readonly<{ app: Hono<WebEnv>; db: Firestore }>> {
+/** 画面を、利用者の確かめ方だけを入口に選ばせて組み立てる */
+export async function openApp(config: PlatformConfig, entrance: Entrance): Promise<Readonly<{ app: Hono<WebEnv>; db: Firestore }>> {
   // 待ち受けの前にプロジェクトを決めるのは、決まらないまま要求を受けて全てを 500 にしないため
   const { platform, db } = await openPlatform(config)
     .then((p) => ({ platform: p, db: p.db() }))
@@ -711,7 +721,7 @@ export async function openApp(config: PlatformConfig, login: Pick<AppDeps, "veri
     },
     executionState: workflow.executionState,
     ...(process.env["VG_CAPTURE_IMAGE_DIGEST"] ? { captureDigest: process.env["VG_CAPTURE_IMAGE_DIGEST"] } : {}),
-    ...login,
+    ...entrance,
   });
   return { app, db };
 }
@@ -729,13 +739,16 @@ async function main(): Promise<void> {
     return;
   }
   const port = portFromEnv(process.env);
-  const audience = process.env["VG_IAP_AUDIENCE"] ?? "";
-  if (!AUDIENCE_PATTERN.test(audience)) return fail(`VG_IAP_AUDIENCE は /projects/<番号>/locations/<region>/services/<名前> の形で指定してください: ${audience}`);
+  const entry = entryFromEnv(process.env);
+  if (Result.isFailure(entry)) return fail(entry.error);
   const keys = keyStoreFromEnv(process.env, jsonLog);
   if (Result.isFailure(keys)) return fail(keys.error);
   const config = loadPlatformConfig(process.env);
   if (Result.isFailure(config)) return fail(config.error);
-  const { app, db } = await openApp(config.value, { verify: iapVerify({ audience, keys: keys.value }), scheme: "https" });
+  const entrance: Entrance = entry.value.kind === "iap"
+    ? { verify: iapVerify({ audience: entry.value.audience, keys: keys.value }), scheme: "https" }
+    : { login: { config: entry.value.config, identify: mattermostIdentity(entry.value.config, { warn: jsonLog, onAllowed: async () => {} }) } };
+  const { app, db } = await openApp(config.value, entrance);
   listen(app.fetch, { port }, db);
 }
 

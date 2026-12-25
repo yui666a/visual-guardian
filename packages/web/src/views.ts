@@ -6,8 +6,10 @@ import { COMMENT_MAX_CODE_POINTS, decisionTargetKey, latestDecisions, touchesBas
 import { isCandidateSelector } from "@vg/shared/manifest";
 import { BEFORE_VALID_MS, FAILED_CONDITION_TEXT, resultState, type BeforeDocs, type SiteConfigNow } from "@vg/shared/release";
 import { countable } from "@vg/shared/store";
+import { tryGetContext } from "hono/context-storage";
 import { html } from "hono/html";
 import { expiresAtOf, type ApprovalRow, type BeforeDocsView, type BucketName, type ResultRow, type ResultView, type RunPage, type RunRow, type RunView, type ShardView } from "./data.ts";
+import type { WebEnv } from "./http.ts";
 import { readableUrl } from "./readable-url.ts";
 
 export type Html = ReturnType<typeof html>;
@@ -184,6 +186,13 @@ export const releasePath = (siteId: string): string => `/sites/${encodeURICompon
 export const runPath = (runId: string): string => `/runs/${encodeURIComponent(runId)}`;
 const resultPath = (runId: string, resultId: string): string => `${runPath(runId)}/results/${encodeURIComponent(resultId)}`;
 
+/** 引数で受けないのは、全ての画面の関数に利用者を渡して回らないため。ログインの前と、アプリがログアウトを受けない入口では何も出さない */
+const account = (): Html | string => {
+  const c = tryGetContext<WebEnv>();
+  if (c?.get("logout") !== true) return "";
+  return html`<div class="account"><span>${c.get("user").email}</span><form method="post" action="/auth/logout" data-logout><button>ログアウト</button></form></div>`;
+};
+
 export function layout(title: string, body: Html, opts: Readonly<{ script?: boolean }> = {}): Html {
   return html`<!doctype html>
 <html lang="ja">
@@ -195,7 +204,7 @@ export function layout(title: string, body: Html, opts: Readonly<{ script?: bool
 ${opts.script === true ? html`<script src="/static/app.js" defer></script>` : ""}
 </head>
 <body>
-<header><a href="/">見た目の守り神</a></header>
+<header><a href="/">見た目の守り神</a>${account()}</header>
 <main>
 ${body}
 </main>
