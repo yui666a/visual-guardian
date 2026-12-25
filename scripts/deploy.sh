@@ -8,7 +8,7 @@
 #                                     サイトの設定を前の世代に戻す（見守りの状態と、外したサイトの記録は今のまま）
 #   scripts/deploy.sh --infra-only    今のイメージのまま terraform apply だけ（実行中の run が終わるまで最大 60 分待つ）
 #   scripts/deploy.sh --infra-only --login-only
-#                                     画面のログインの差だけを、実行中の run を待たずに apply する（ほかの差があれば止まる）
+#                                     画面のログインの差だけを、実行中の run を待たずに apply する（ログインに関わるリソースのほかに差があれば止まる）
 #   scripts/deploy.sh --unlock        外れ損ねたデプロイのロックを、持ち主と取得時刻を確かめてから外す
 #   --force                           実行中の run や組にできる「前」があっても、一覧を出して続ける（通常と --config-only だけ）
 set -euo pipefail

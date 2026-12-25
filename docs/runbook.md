@@ -466,7 +466,7 @@ printf 'Authorization: Bearer %s\n' "$T" | curl -sS -o /dev/null -w '%{http_code
 # 対応表が要らなければ、ここで unset T
 ```
 
-- `403`: サーバーがボットにメールを見せない設定です。画面でボタンを押す人（`users_group` と `ops_group` のメンバー）を全員、対応表に書きます
+- `403`: サーバーがボットにメールを見せない設定です。IAP の環境では、画面でボタンを押す人（`users_group` と `ops_group` のメンバー）を全員、対応表に書きます
 - `200`: メールで引けるので、対応表は空（`users: {}`）でかまいません。ただし、IAP のメール（Google のアカウント）と Mattermost に登録したメールが違う人は、その人の分だけ 404 になります。そういう人は対応表に書きます
 - `404`: そのメールの利用者が見つかりません。下のコマンドで自分のユーザー名を引いて ID が出れば、Mattermost のメールが IAP のメールと違うので、対応表に書きます。出なければ、Mattermost にアカウントがありません
 
@@ -497,7 +497,7 @@ users:
 |---|---|
 | コード | `scripts/deploy.sh` |
 | `config/mattermost-users.yaml` だけ | `scripts/deploy.sh --config-only` |
-| 画面のログイン（`mattermost_login`）だけを、急いで | `scripts/deploy.sh --infra-only --login-only`（実行中のチェックを待たない。ほかの差があれば止まる。急がなければ `--infra-only`） |
+| 画面のログイン（`mattermost_login`）だけを、急いで | `scripts/deploy.sh --infra-only --login-only`（実行中のチェックを待たない。ログインに関わるリソースのほかに差があれば止まる。リソースの中の差は plan で確かめる。急がなければ `--infra-only`） |
 | サイトの設定を前の世代に戻す | `scripts/deploy.sh --config-only --restore <世代の名前>`（下の「サイトの設定を前の世代に戻す」） |
 | IAM・Terraform・枠の数（`capture_slots`）・`mattermost_token_version`・`notify_webhook_url_version` だけ | `scripts/deploy.sh --infra-only` |
 | 最初の設定の世代を作る（枠への移行と、新しい環境で 1 回だけ） | `scripts/deploy.sh --config-only --migrate`（下の「枠に移す」） |
@@ -882,7 +882,7 @@ gcloud scheduler jobs describe $J --location=asia-northeast1 --project=vg-exampl
 | vg: lock_check_failed | ロックの持ち主の Workflows の実行の状態を確かめられなかった。check-daily では後始末をしなかった run（`runId` 付き）、prepare では拒否した要求、finalize では撮らなかったシャード（`shard` 付き）。手動の unlock はこの event を出さず、`unlock_skipped` を出す | `reason` を、下の「unlock の結果を読む」の `unknown` と同じく読む。prepare・finalize のものは、時間をおいて撮り直す（`ops-` のキー）か、続くなら Workflows API の障害を疑う |
 | vg: daily_overdue | 今日の毎日の見守りが揃っていない | その日の `vg-run` の実行と、下の「`vg-run` の失敗を見る」。実行が「デプロイ中です」で拒まれていれば、外れ損ねたデプロイのロックなので、デプロイ担当に「ロックを外す」を頼み、外れた後に、計画 9 章の撮り直し（`kind: daily`、`ops-` のキー）で撮り直します |
 | vg: notify_post_failed | 通知の投稿に失敗した（`vg-ops` と、迂回の記録と記録の後の DM を投稿する `vg-web`）。`post` が `summary`（集計）と `bypass`（迂回の記録。`deploymentId` 付き）のものは、1 時間後から完了確認が 3 回まで送り直す（`vg-check-daily` を止めている間は、手で起動した完了確認だけが送り直す）。`deploy_recorded`（記録した本人あて）と `before_invalidated`（使えなくなった「前」を撮った人あて）は vg-web が出し、送り直さない。`stopped`・`rejected` などは送り直さない（止まった run は `run_failed` でも届き、拒否は画面に出る） | 通知先の状態と、通知の環境変数・シークレット（3 章）。`error` に理由。webhook では、`HTTP 403`・`404`・`410` は URL の失効か投稿先の廃止、`HTTP 429` は短い時間の送りすぎ、`HTTP 3xx` は転送（追わない）。「通知の環境変数が…」のときは、書かれた名前で直す先が違う。`VG_NOTIFY_WEBHOOK_URL`・`VG_MATTERMOST_TOKEN` はシークレットの値の誤り（webhook の URL は `https://` で、利用者名を含まないもの）なので、正しい値の版を足して版の番号を替える。ほかは Terraform の値の誤り。どちらも当日中に直す（完了確認は 3 回で送り直しを諦める。毎日の見守りの集計なら、早ければ翌朝 5:00 の回まで）。イメージが前の版のあいだは、ログの event は旧名の `mattermost_post_failed` で出る。`error` が「集計の文書を読めません」で始まるときは通知先ではなく、`runSummaries/<runId>` と `runs/<runId>/shards` の形か、`runs/<runId>/results` の問い合わせを疑う（この失敗も送り直しの回数に数えられ、3 回で諦める） |
-| vg: dm_unresolved | 本人あての DM を送れず、通知チャンネルに宛先を書いて送った（`vg-ops` と、「本番に出した」の記録の後に DM を送る `vg-web`） | `reason` が `not_found` なら `config/mattermost-users.yaml` にその人が無い（3 章「本人あての DM の宛先」）。Mattermost でログインする環境で、画面から起動した人なら、`web_login_record_failed` が出ていないかを見て、ログインし直してもらう。`lookup_error` なら Mattermost の状態と、ボットのトークンの版（無効だと 401 になる）と、設定の世代（`sites/active`）を読めるか。`dm_failed` なら Mattermost の状態と、対応表の ID が古くないか。メールに本文に書けない文字があると、宛先は「表示できない宛先」と出る（値はログにも出さない） |
+| vg: dm_unresolved | 本人あての DM を送れず、通知チャンネルに宛先を書いて送った（`vg-ops` と、「本番に出した」の記録の後に DM を送る `vg-web`） | `reason` が `not_found` なら `config/mattermost-users.yaml` にその人が無い（3 章「本人あての DM の宛先」）。Mattermost でログインする環境で、画面から起動した人なら、`web_login_record_failed` が出ていないかを見て、ログインし直してもらう。`lookup_error` なら Mattermost の状態と、ボットのトークンの版（無効だと 401 になる）と、設定の世代（`sites/active`）を読めるか。`dm_failed` なら Mattermost の状態と、対応表の ID が古くないか（Mattermost でログインした人は、ログインし直すと、先に使う記録の ID が書き直される）。メールに本文に書けない文字があると、宛先は「表示できない宛先」と出る（値はログにも出さない） |
 | vg: sitemap_failed_repeated | 同じサイトのサイトマップの取得の失敗が、毎日の見守りで 3 日続いた（`siteId`） | サイトマップの URL（`pages.sitemap`。リダイレクトは追わない。`auto` なら `/sitemap.xml`、`/sitemap_index.xml`、`/wp-sitemap.xml` の順に試し、同じ origin へのリダイレクトだけを追う。撮影ジョブのログの `sitemap_failed` に、残した失敗の URL が出る）と WAF。完了確認は 1 日 2 回（5:00・17:00）動くので、直るまで 1 日 2 通届きます |
 | vg: login_failed_repeated | 同じサイト・ロールで、全ページが「ログインの失敗」の毎日の見守りが 3 日続いた（`siteId`、`roleId`）。設定の確認待ち（`pin_mismatch`）も数えます | 結果の画面の理由が「ログインに関わる設定の変更を、デプロイ担当がまだ確かめていません」なら、「使い道を確かめて vg-pin を書く」。「ログインできませんでした」なら、撮影用アカウントのパスワード（期限切れなど。「サイトのシークレット（ロールのログインと Basic 認証）」）と、シークレットの `vg-origin`。撮影ジョブの `login_failed` の `kind` が `wrong_use` なら、ロールの `secret` に本番の Basic 認証のシークレットを書いているので、設定を直します。直るまで 1 日 2 通届きます |
 | vg: baseline_unreadable | 基準画像の文書（`baselines/<baselineKey>`）が読み取りのスキーマに合わず、撮るページの一覧から飛ばした（`baselineKey`）。そのページは後ろに回り、`maxPages` を超えるサイトでは撮られなくなりうる（見つからなくなったページにもならない） | Firestore のコンソールで `baselines/<baselineKey>` の形を見る。複数の文書に出ていれば、コードの版のずれ（読み取りのスキーマの変更）を疑う。1 件だけなら issue にする（文書 ID にはサイト id が入るので、issue には書かない） |
@@ -1007,7 +1007,7 @@ issue に残すのは、コレクションと理由のコードと `audit_resend
 |---|---|---|
 | `web_login_record_failed`（WARNING） | Mattermost でログインした人の利用者 ID を、DM の宛先のために Firestore に書けなかった。ログインはできている | その人が起動した分の DM が `dm_unresolved` になることがある。ログアウトしてログインし直してもらえば書き直す。続くなら vg-web の Firestore の権限を見る |
 | `login_record_read_failed`（WARNING。`vg-ops` も出す） | ログインの記録を読めず、メールの検索と対応表で DM の宛先を引いた | Firestore の一時的な失敗なら様子を見る。続くなら、出した側のサービスアカウントの Firestore の権限を見る |
-| `web_login_revoke_failed`（WARNING） | ログインの確かめに使った Mattermost の token を失効できなかった（`reason`）。ログインはできている。token は vg-web に残っていない | 続くなら Mattermost の状態を見る。残った token は、Mattermost の SSO のセッションの期限で切れる。本人が Mattermost の設定の「OAuth 2.0 アプリケーション」で許可を取り消しても消える |
+| `web_login_revoke_failed`（WARNING） | ログインの確かめに使った Mattermost の token を失効できなかった（`reason`）。拒んだ人や、確かめられなかった人のときにも出るので、入れたかは、同じ時刻の `web_login`・`web_login_rejected`・`web_login_failed` で見る。token は vg-web に残っていない | 続くなら Mattermost の状態を見る。残った token は、Mattermost の SSO のセッションの期限で切れる。本人が Mattermost の設定の「OAuth 2.0 アプリケーション」で許可を取り消しても消える |
 | `web_login_retried`（INFO） | 同時のログインなどで Mattermost が 5xx か 401 を返し、自動で 1 回やり直した（`reason`） | 対処は要らない。やり直しても失敗すれば、ほかの event が出る |
 | `web_login_callback_invalid`（INFO） | ログインの戻りが使えなかった（`reason`） | 「ログインできないと言われたら」 |
 | `web_site_status_failed`（WARNING） | トップの画面で、サイトごとの最新の状態を読めなかった（`siteId`、`message`）。そのサイトだけ状態が出ない | `message` が Firestore の一時的な失敗なら、開き直してもらう。続くなら、そのサイトの run の文書の形を疑う |
@@ -1108,7 +1108,7 @@ gcloud logging read 'protoPayload.serviceName="storage.googleapis.com"' --projec
 どの手順にも共通:
 
 - `mattermost_login` を変えるときは、デプロイ担当の 2 名とも手元の `infra/terraform.tfvars` に同じ値を書き、書き終えるまで、もう 1 人はデプロイしません。片方が古いままだと、次のデプロイで方法や鍵が元に戻ります
-- 「反映する」は `scripts/deploy.sh --infra-only` です。実行中のチェックが終わるのを最大 60 分待ちます。**急ぐときは `scripts/deploy.sh --infra-only --login-only`** を使います。待たない代わりに、plan にログイン以外の差があると止まります
+- 「反映する」は `scripts/deploy.sh --infra-only` です。実行中のチェックが終わるのを最大 60 分待ちます。**急ぐときは `scripts/deploy.sh --infra-only --login-only`** を使います。待たない代わりに、plan に、ログインに関わるリソースのほかの差があると止まります。見分けるのはリソースの単位なので、`google_cloud_run_v2_service.web` と `google_logging_project_sink.audit` の中の、ログインと関係の無い変更（main に入ったがまだ反映していないもの）では止まりません。plan を読み、そういう変更が混ざっていたら、`yes` と答えずに止め、その変更を先に `--infra-only` で反映するか、一緒に反映してよいかを決めます
   - 止まったら、出た差を確かめ、`--login-only` を外して流します
   - 「別のデプロイがロックを持っています」と出たら、持ち主に中断（Ctrl-C。ロックは外れます）を頼みます
 - 反映した後は、必ずシークレットウィンドウで画面を開き、ログインから試します。残ったセッションで開けると、ログインの失敗に気づけません
@@ -1180,6 +1180,7 @@ Mattermost が長く使えないときや、切り替えに失敗したときに
 
 - 足す・外すのは、Mattermost のチームのメンバーです。`users_group` は、Google に戻したときにだけ効きます
 - 外した人（Mattermost で無効にした人を含む）は、最後のログインから最長 4 時間入れます。急ぐときは、次の「全員のセッションを切る」を行います。1 人だけを切ることはできません
+- チームをアーカイブしても、メンバーはそのまま画面に入れます（Mattermost にメンバーの行が残るため）。人を外すか、「入れるチームを替える」に従います
 - チームから外すだけでは、招待リンクを控えている人は自分で入り直せ、どこにも通知されません。外した後に、チームの管理者がチームの設定で招待コードを作り直します。組織を離れた人は、Mattermost のアカウントも無効にしてもらいます
 - 自分が起動したチェックの DM は、最後のログインから 7 日のあいだ届くことがあります
 - 組織を離れた人は、`users_group` からも外し、Google に戻すために残した共用のアカウントのパスワードを替えます。Google に戻したときに入れてしまうためです
@@ -1227,7 +1228,7 @@ Mattermost のサーバーごと替えるときは、新しいサーバーで「
 Mattermost でログインする環境で、ログインのために増えた分だけを扱います。承認・デプロイ記録・基準画像などに届く範囲は、計画 4.1「`vg-web` が侵害されたとき」にあります。
 
 1. 直した版をデプロイし、最新のリビジョンだけがトラフィックを受けていることを確かめます。先に下の手順を行うと、侵害された版が新しい値を読み、宛先を書き直します
-2. 「全員のセッションを切る・鍵を替える」と「クライアントシークレットを替える」を行います。鍵を読まれていると、ログインの記録を残さずに、誰のセッションでも作られます。侵害された版が止まってから 1 時間以上たった後に、もう一度行ってから 3 に進みます。持ち出された `vg-web` のサービスアカウントの token は、版を替えても期限（既定で最長 1 時間。https://docs.cloud.google.com/docs/security/compromised-credentials ）まで使え、1 回目に足した値も読めるためです
+2. 「全員のセッションを切る・鍵を替える」と「クライアントシークレットを替える」を行います。鍵を読まれていると、ログインの記録を残さずに、誰のセッションでも作られます。1 を確かめてから 1 時間半以上たった後に、もう一度行ってから 3 に進みます。持ち出された `vg-web` のサービスアカウントの token は、版を替えても期限（既定で最長 1 時間。https://docs.cloud.google.com/docs/security/compromised-credentials ）まで使え、1 回目に足した値も読めるためです（前の版のインスタンスが、トラフィックを受けなくなった後もしばらく残る分を足しています）
 3. DM の宛先の記録を全て消します。人のアカウントは Firestore に書けないので、デプロイ担当が `vg-tf-admin` を借ります。宛先はメールの検索と対応表に戻り、次のログインで書き直されます
 
    ```sh
@@ -1254,7 +1255,7 @@ Mattermost でログインする環境で、ログインのために増えた分
 | ログインできませんでした | `web_login_callback_invalid`。`state_mismatch`・`state_expired`（時間がたった、ほかのタブと重なった）、`code_refused`・`code_shape`、`server_error`・`other_error` | もう一度ログインしてもらう。`server_error` が続くなら Mattermost の状態を見る |
 | Mattermost に確かめられませんでした | `web_login_failed`（「アラートの表」の「vg: web_login_failed」）か、`web_login_callback_invalid` の `*_rate_limited`（Mattermost の回数制限。アラートは出ない）・`*_unauthorized` | 同じ人だけ続くときは、その人に Mattermost の設定の「OAuth 2.0 アプリケーション」でこの画面の許可を取り消し、入り直してもらう |
 | ログインの設定に誤りがあります | `web_login_failed` の `client_refused` | クライアント ID・シークレット・公開クライアントの設定を確かめる |
-| Mattermost のエラーの画面で止まる | **vg-web のログにもアラートにも出ない** | クライアント ID の誤り、コールバック URL の不一致（独自ドメインを付け外しした後など）、Mattermost の OAuth 2.0 の無効化、アプリの削除を確かめる |
+| Mattermost のエラーの画面か、ログインの画面で止まる | **vg-web のログにもアラートにも出ない** | クライアント ID の誤り、コールバック URL の不一致（独自ドメインを付け外しした後など）、Mattermost の OAuth 2.0 の無効化、アプリの削除を確かめる。1 人だけなら、その人のアカウントが無効になっていないかを見る |
 | Google のエラーの画面で、全員が開けない | **event もアラートも出ない**（vg-web が起動できていない） | vg-web のリビジョンのログと、`VG_LOGIN_CLIENT_SECRET`・`VG_LOGIN_SESSION_KEY` が指すシークレットの版が有効か、`vg-web` に読む権限があるかを見る。急ぐなら「Google に戻す」 |
 
 拒まれた人を調べる: 記録に残るのは利用者 ID（`sub`）と理由だけなので、先に ID を引きます。Mattermost にログインしたブラウザで `https://<Mattermost のサーバー>/api/v4/users/username/<ユーザー名>` を開き、`id` を次のコマンドに入れます。
