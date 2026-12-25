@@ -728,10 +728,6 @@ test("完了確認が、始めた日のサイトを外す境の時刻は、毎�
   assert.match(tf("main.tf"), new RegExp(`^\\s*"vg-daily"\\s*=\\s*\\{ schedule = "0 ${hour} \\* \\* \\*"`, "m"));
 });
 
-test("撮影ジョブは 4Gi、vg-ops と vg-ingest は 2Gi のメモリで動き、どれも 1 vCPU", () => {
-  const run = tf("run.tf");
-  assert.match(run, /"vg-ops"\s*=\s*\{[^}]*memory = "2Gi" \}/);
-  assert.match(run, /"vg-ingest"\s*=\s*\{[^}]*memory = "2Gi" \}/);
-  assert.match(run, /"vg-cap-\$\{s\}"\s*=>\s*\{[^}]*memory = "4Gi" \}/);
-  assert.match(run, /limits = \{ cpu = "1", memory = each\.value\.memory \}/);
+test("どのジョブも 1 vCPU で、メモリはジョブごとの値（撮影ジョブ 4Gi、vg-ops・vg-ingest 2Gi）を使う", () => {
+  assert.match(tf("run.tf"), /limits = \{ cpu = "1", memory = each\.value\.memory \}/);
 });

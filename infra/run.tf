@@ -67,7 +67,7 @@ resource "google_cloud_run_v2_job" "jobs" {
         command = local.capture_command
 
         resources {
-          # vg-ops・vg-ingest を撮影ジョブと同じ 4Gi にしないのは、ブラウザを動かさず 2Gi に収まるため（計画 2.1-5）。撮影ジョブは、動画やスライドショーの多いページで Chromium が 2Gi を超える。1 vCPU で付けられるのは 4GiB まで
+          # vg-ops・vg-ingest を撮影ジョブと同じ 4Gi にしないのは、ブラウザを動かさず 2Gi に収まるため（計画 P2 の完了条件）。撮影ジョブは、動画やスライドショーの多いページで Chromium が 2Gi を超える。1 vCPU で付けられるのは 4GiB まで
           limits = { cpu = "1", memory = each.value.memory }
         }
 
