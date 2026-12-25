@@ -327,7 +327,7 @@ if (import.meta.main !== false) {
       out: (line) => console.log(visible(line)),
     });
   } catch (e) {
-    console.error(visible(e instanceof Error ? e.message : String(e)));
+    console.error((e instanceof Error ? e.message : String(e)).split("\n").map(visible).join("\n"));
     process.exitCode = EXIT.failed;
   }
 }
