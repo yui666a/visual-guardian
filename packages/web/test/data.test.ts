@@ -209,13 +209,13 @@ emulatorTest("beforeDocs は run と集計を読み、無ければ undefined、�
   assert.deepEqual((await data(db).beforeDocs("old")).summary, { failedShards: [] });
 });
 
-emulatorTest("afterRunsOf はその「前」を比較元にした run の ID と種類と状態を返す", async (db) => {
+emulatorTest("afterRunsOf はその「前」を比較元にした run の ID と種類と状態を、新しい順に返す", async (db) => {
   await seed(db, {
-    "runs/a1": runDoc({ kind: "update-after", beforeRunId: "b1", state: "finalized" }),
+    "runs/a1": runDoc({ kind: "update-after", beforeRunId: "b1", state: "finalized", startedAt: Timestamp.fromMillis(T0.toMillis() - 1_000) }),
     "runs/a2": runDoc({ kind: "update-after", beforeRunId: "b1", state: "rejected" }),
     "runs/a3": runDoc({ kind: "update-after", beforeRunId: "b2" }),
   });
-  assert.deepEqual((await data(db).afterRunsOf("b1")).map((r) => `${r.id}:${r.kind}:${r.state}`).sort(), ["a1:update-after:finalized", "a2:update-after:rejected"]);
+  assert.deepEqual((await data(db).afterRunsOf("b1")).map((r) => `${r.id}:${r.kind}:${r.state}`), ["a2:update-after:rejected", "a1:update-after:finalized"]);
 });
 
 emulatorTest("releaseAfters はそのサイトの release-after を新しい順に読み、形の崩れた run は外して警告を出す", async (db) => {

@@ -106,7 +106,7 @@ const noSecrets: SitesPort["secrets"] = { setOrigin: async () => {}, replaceValu
 const noSites: SitesPort = {
   config: { read: async () => ({ kind: "not_found" }), createOnce: async () => ({ kind: "exists", version: "", bytes: Buffer.alloc(0) }), replaceIf: async () => "conflict" },
   changes: { find: async () => undefined, begin: async () => "exists", revise: async () => {}, finish: async () => {} },
-  deployLock: async () => undefined, slots: [], staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => {}, secrets: noSecrets, preparations: { read: async () => undefined, clear: async () => {}, write: async () => {} },
+  deployLock: async () => undefined, slots: [], staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => {}, secrets: noSecrets, preparations: { read: async () => undefined, begin: async () => {}, finish: async () => {} },
 };
 type WebOptions = Readonly<{ seed?: (db: Firestore) => Promise<void>; objects?: Readonly<Record<string, StoredObject>>; log?: AuditLog; sites?: (db: Firestore) => SitesPort; launch?: Launcher }>;
 

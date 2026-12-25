@@ -3,6 +3,7 @@ import { RUN_KIND_NAMES, type RunKind } from "@vg/shared/models";
 import { coolsAt, needsCleanup, type SiteForm } from "@vg/shared/site-edit";
 import type { Retired } from "@vg/shared/site-generation";
 import { html } from "hono/html";
+import type { BasicStatus } from "./site-secrets.ts";
 import { layout, type Html } from "./views.ts";
 
 export const SITES_PATH = "/sites";
@@ -31,7 +32,7 @@ export function stateText(site: Pick<SiteConfig, "state" | "environments">): str
 // ---- 使えなくなる「前」 ----
 
 export type PendingBefore = Readonly<{ runId: string; kind: RunKind; startedAt: Date; by: string }>;
-export const BEFORES_TEXT = "この変更をすると、更新前・デプロイ前に撮ってある次の「前」が、「後」と比べられなくなります。「後」を撮り終えてから変えるか、使えなくなってよいことを確かめてください。";
+export const BEFORES_TEXT = "この変更をすると、更新前・デプロイ前に撮ってある次の「前」が、「後」と比べられなくなります。これから「後」を撮る・撮り直す予定や、直した版を同じ「前」で確かめ直す予定が無いことを、撮った人に確かめてください。";
 
 const beforesField = (befores: readonly PendingBefore[]): Html => html`<fieldset><legend>使えなくなる「前」</legend>
 <ul>${befores.map((b) => html`<li><a href="/runs/${encodeURIComponent(b.runId)}">${RUN_KIND_NAMES[b.kind]}</a>（${minute.format(b.startedAt)}、${b.by}）</li>`)}</ul>
@@ -103,12 +104,12 @@ ${p.link === undefined ? "" : html`<p><a href="${p.link.href}">${p.link.text}</a
 </section>`;
 
 /** 値は、送った内容を出し直すときも入れない */
-const credentialFields = html`<p><label>ユーザー名<br><input type="text" name="basicUser" autocomplete="off" autocapitalize="none" autocorrect="off" maxlength="1000"></label></p>
-<p><label>パスワード<br><input type="password" name="basicPassword" autocomplete="new-password" maxlength="1000"></label></p>`;
+const credentialFields = (attrs: Html): Html => html`<p><label>ユーザー名<br><input type="text" name="basicUser" autocomplete="off" autocapitalize="none" autocorrect="off" maxlength="1000" ${attrs}></label></p>
+<p><label>パスワード<br><input type="password" name="basicPassword" autocomplete="new-password" maxlength="1000" ${attrs}></label></p>`;
 const basicAuthFields = (form: SiteForm, note: Html): Html => html`<fieldset><legend>Basic 認証（本番）</legend>
-<label class="choice"><input type="checkbox" name="basicAuth" value="on"${form.basicAuth ? html` checked` : ""}> 要る</label>
-${credentialFields}
-<div class="note">${note}</div>
+<label class="choice"><input type="checkbox" name="basicAuth" value="on"${form.basicAuth ? html` checked` : ""} aria-describedby="basic-note"> 要る</label>
+${credentialFields(html`aria-describedby="basic-note"`)}
+<div class="note" id="basic-note">${note}</div>
 </fieldset>`;
 export const JUST_SET_TEXT = "入れた直後の撮影が Basic 認証で失敗したら、数分おいて撮り直してください。";
 
@@ -161,17 +162,25 @@ export type SitePageInput = Readonly<{
   befores?: readonly PendingBefore[];
   /** 枠の準備が済んでいるか。準備中のサイトだけで使う */
   prepared: boolean;
-  /** 本番の Basic 認証の値を画面から入れた日時と人 */
-  basicSet?: Readonly<{ at: Date; by: string }>;
+  basic: BasicStatus;
 }>;
 
-const basicNote = ({ site, basicSet }: SitePageInput): Html => site.environments.prod?.basicAuthSecret === undefined
-  ? html`<p>ブラウザがページの前にユーザー名とパスワードを聞いてくるサイトです。</p>`
-  : html`<p>設定済み${basicSet === undefined ? "" : `（${minute.format(basicSet.at)}、${basicSet.by}）`}。入れ直すときだけ、両方を書いてください。空なら変えません。URL のドメインを変えるときは、入れ直しが要ります。${JUST_SET_TEXT}</p>`;
+function basicNote({ site, basic }: SitePageInput): Html {
+  const used = site.environments.prod?.basicAuthSecret !== undefined;
+  const change = html`入れ直すときだけ、両方を書いてください。空なら変えません。URL のドメインを変えるときは、入れ直しが要ります。「要る」を外して保存すると、入れた値は使えなくなります。${JUST_SET_TEXT}`;
+  switch (basic.kind) {
+    case "unused": return html`<p>ブラウザがページの前にユーザー名とパスワードを聞いてくるサイトです。</p>`;
+    case "by_hand": return html`<p>設定済み。${change}</p>`;
+    case "set": return html`<p>設定済み（${minute.format(basic.at)}、${basic.by}）。${change}</p>`;
+    case "unfinished": return used
+      ? html`<p class="warn"><strong>まだ入れられていません。</strong>前の操作が途中で失敗しました。両方を入れて保存してください。入れるまで、撮影が Basic 認証で失敗します。</p>`
+      : html`<p class="warn"><strong>前に入れた値を、まだ使えなくできていません。</strong>「保存する」を押すと、やり直します。撮影には使いません。</p>`;
+  }
+}
 
 const prepareBlock = (input: SitePageInput): Html => html`<p><strong>枠の準備が済んでいません。</strong>済むまで、撮影と見守りを始められません。</p>
-<form method="post" action="${sitePath(input.site.id, "prepare")}" class="decide" data-decide autocomplete="off">${hidden("hash", input.hash)}
-${input.site.environments.prod?.basicAuthSecret === undefined ? "" : html`<p>Basic 認証のユーザー名とパスワードを入れてください。</p>${credentialFields}`}
+<form method="post" action="${sitePath(input.site.id, "prepare")}" class="decide" data-decide data-guard autocomplete="off">${hidden("hash", input.hash)}
+${input.site.environments.prod?.basicAuthSecret === undefined ? "" : html`<fieldset><legend>準備に使う Basic 認証</legend>${credentialFields(html`required`)}</fieldset>`}
 <p class="buttons"><button type="submit">準備をやり直す</button></p></form>`;
 
 const stopText = (site: SiteConfig): string => (site.environments.prod === undefined ? "使うのを止める" : "見守りを止める");
@@ -240,6 +249,7 @@ export function removePage(input: Readonly<{ site: SiteConfig; hash: string; bef
 <ul>
 <li>同じサイト id（${site.id}）では、もう足せません（記録と基準の画像が、この id で残るため）</li>
 <li>使っていた枠（${site.slot}）は、しばらく空きに戻りません</li>
+${site.environments.prod?.basicAuthSecret === undefined ? "" : html`<li>入れた Basic 認証のパスワードは、使えなくなります</li>`}
 ${site.state === "active" ? html`<li>しばらく止めたいだけなら、<a href="${sitePath(site.id)}">サイトの画面</a>の「${stopText(site)}」を使ってください</li>` : ""}
 </ul>
 ${input.befores === undefined ? "" : html`<p role="alert">${BEFORES_TEXT}</p>`}

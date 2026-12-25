@@ -77,11 +77,14 @@ function world(initial: unknown = generation([siteInput, bizInput]), over: Parti
   const prepared = new Map<string, Preparation>();
   const preparations: SitesPort["preparations"] = {
     read: async (slot) => prepared.get(slot),
-    clear: async (slot) => {
-      failing("clear", slot);
-      prepared.delete(slot);
+    begin: async (slot, siteId) => {
+      failing("begin", slot);
+      prepared.set(slot, { state: "pending", siteId });
     },
-    write: async (slot, record) => void prepared.set(slot, { ...record, preparedAt: new Date(NOW) }),
+    finish: async (slot, record) => {
+      failing("finish", slot);
+      prepared.set(slot, { ...record, state: "ready", preparedAt: new Date(NOW) });
+    },
   };
   const beforeAt = (id: string): Before => (befores === "unreadable" ? assert.fail(id) : befores[Number(id.replace(/^\w+-/, ""))] ?? assert.fail(id));
   const beforeRows = async (kind: string, siteId: string, env: string): Promise<readonly RunRow[]> => {
@@ -493,7 +496,7 @@ describe("直す", () => {
 describe("状態・最初の撮影・外す", () => {
   test("見守りを始めると日時が残り、止めても残る。もう一度止めても世代を作らない", async () => {
     w = world(generation([{ ...siteInput, state: "onboarding" }]));
-    w.prepared.set("s01", { siteId: "corp", preparedAt: new Date(NOW) });
+    w.prepared.set("s01", { state: "ready", siteId: "corp", preparedAt: new Date(NOW) });
     assert.equal((await w.post("/sites/corp/state", { hash: await w.hashOf("corp"), state: "active" })).location, "/sites/corp/settings?done=started");
     assert.deepEqual([(await w.active()).sites[0]?.state, (await w.active()).activated], ["active", { corp: new Date(NOW).toISOString() }]);
     assert.equal((await w.post("/sites/corp/state", { hash: await w.hashOf("corp"), state: "paused" })).location, "/sites/corp/settings?done=paused");
@@ -512,7 +515,7 @@ describe("状態・最初の撮影・外す", () => {
 
   test("最初の撮影は準備中のサイトだけで、同じ画面からの押し直しは同じ run になる", async () => {
     w = world(generation([{ ...siteInput, state: "onboarding" }, bizInput]));
-    w.prepared.set("s01", { siteId: "corp", preparedAt: new Date(NOW) });
+    w.prepared.set("s01", { state: "ready", siteId: "corp", preparedAt: new Date(NOW) });
     const key = valueOf((await w.get("/sites/corp/settings")).html, "key");
     const [a, b] = [await w.post("/sites/corp/first-capture", { key }), await w.post("/sites/corp/first-capture", { key })];
     assert.deepEqual([a.status, a.location], [303, `/runs/ops-corp-${key.slice(4)}?exec=exec-1`]);
@@ -655,12 +658,13 @@ describe("Basic 認証のパスワード", () => {
   });
 
   test("準備に失敗したサイトは、撮影も見守りも始められず、やり直すと始められる", async () => {
-    for (const step of ["setOrigin", "replaceValue", "clear"]) {
+    for (const step of ["setOrigin", "replaceValue", "begin", "finish"]) {
       w = world(undefined, { secretFails: step });
       const r = await w.post("/sites/new", adding({ ...basic, siteId: "shop" }));
       assert.equal(r.location, "/sites/shop/settings?done=added.prepare_failed", step);
       const screen = (await w.get("/sites/shop/settings")).html;
       assert.match(screen, /準備をやり直す/);
+      if (step !== "begin") assert.match(screen, /まだ入れられていません/);
       assert.doesNotMatch(screen, /見守りを始める<\/button>|最初の撮影をする<\/button>/);
       const hash = await w.hashOf("shop");
       assert.equal((await w.post("/sites/shop/state", { hash, state: "active" })).status, 409);
@@ -716,12 +720,27 @@ describe("Basic 認証のパスワード", () => {
     assert.deepEqual(audits(), ["basic_auth:applied", "edit:applied", "basic_auth:applied"]);
   });
 
+  test("値を使えなくする操作に失敗すると、そのことを出し続け、保存し直すとやり直す", async () => {
+    w = world(generation([protectedSite()]));
+    await save(basic);
+    w.box.secretFails = "disableAll";
+    const { basicAuth: _on, ...form } = editing((await w.get("/sites/corp/settings")).html) as Record<string, string | string[]>;
+    assert.equal((await w.post("/sites/corp/settings", form)).location, "/sites/corp/settings?done=saved.clear_failed");
+    assert.match((await w.get("/sites/corp/settings")).html, /まだ使えなくできていません/);
+    assert.equal((await save({})).location, "/sites/corp/settings?done=clear_failed");
+    w.box.secretFails = undefined;
+    assert.equal((await save({})).location, "/sites/corp/settings?done=unchanged");
+    assert.deepEqual(w.stored.get(S), { disabled: 1 });
+    assert.doesNotMatch((await w.get("/sites/corp/settings")).html, /まだ使えなくできていません/);
+  });
+
   test("見守り中のサイトで書き込みに失敗すると、設定は変わったことと入れ直しが要ることを出し、監査で分かる", async () => {
     w = world(generation([protectedSite()]), { secretFails: "replaceValue" });
     const r = await save({ ...basic, name: "改名" });
     assert.equal(r.location, "/sites/corp/settings?done=saved.secret_failed");
     assert.match((await w.get(r.location ?? "")).html, /入れ直すまで、撮影が Basic 認証で失敗することがあります/);
-    assert.deepEqual(audits(), ["edit:applied", "basic_auth:not_applied"]);
+    assert.match((await w.get("/sites/corp/settings")).html, /まだ入れられていません/, "開き直しても分かる");
+    assert.deepEqual(audits(), ["edit:applied", "basic_auth:unknown"], "版を足した後の失敗かもしれない");
     assert.deepEqual(w.logs.filter((l) => l.event === "site_secret_failed").map((l) => l.fields), [{ severity: "ERROR", siteId: "corp", step: "replace_value", code: 7 }]);
   });
 
@@ -731,6 +750,26 @@ describe("Basic 認証のパスワード", () => {
     w.box.secretFails = "replaceValue";
     assert.equal((await save(basic)).location, "/sites/corp/settings?done=prepare_failed");
     assert.equal((await w.post("/sites/corp/first-capture", { key: `ops-${randomUUID()}` })).status, 409);
+  });
+
+  test("何も書かずに失敗した入れ直しは、監査で「反映しなかった」と分かり、準備の済んだサイトでは保存し直すよう出す", async () => {
+    w = world(generation([protectedSite({ state: "onboarding" })]));
+    await save(basic);
+    w.box.secretFails = "begin";
+    assert.equal((await save(basic)).location, "/sites/corp/settings?done=secret_failed");
+    assert.deepEqual(audits(), ["basic_auth:applied", "basic_auth:not_applied"]);
+  });
+
+  test("「:」を含むユーザー名を断る", async () => {
+    w = world(generation([protectedSite()]));
+    assert.match((await save({ ...basic, basicUser: "a:b" })).html, /「:」は使えません/);
+  });
+
+  test("設定を読めなければ、準備を確かめずに見守りを始めない", async () => {
+    const base = world(generation([protectedSite({ state: "onboarding" })]));
+    let reads = 0;
+    w = world(undefined, { config: { ...base.config, read: async (...a) => (reads++ === 0 ? { kind: "not_found" } : base.config.read(...a)) } });
+    assert.equal((await w.post("/sites/corp/state", { hash: "0".repeat(64), state: "active" })).status, 503);
   });
 
   test("設定を切り替えられなかった保存は、シークレットに触らない", async () => {
@@ -744,6 +783,7 @@ describe("Basic 認証のパスワード", () => {
       w = world(generation([protectedSite()]), secretFails === undefined ? {} : { secretFails });
       assert.equal((await w.post("/sites/corp/remove", { hash: await w.hashOf("corp") })).location, `/sites?done=${done}`);
       assert.deepEqual((await w.active()).retired.map((r) => r.cleanupRequired), [false]);
+      assert.deepEqual(audits(), ["remove:applied", secretFails === undefined ? "basic_auth:applied" : "basic_auth:unknown"]);
     }
     assert.match((await w.get("/sites?done=removed_secret_left")).html, /無効にできませんでした/);
   });
@@ -762,8 +802,8 @@ describe("Basic 認証のパスワード", () => {
   test("前のサイトの準備の記録と、別の送り先に入れた値の記録では、準備済みにしない", async () => {
     const [site] = (await world(generation([protectedSite()])).active()).sites;
     assert.ok(site);
-    const at = { preparedAt: new Date(NOW) };
-    const cases: [Preparation | undefined, boolean][] = [[undefined, false], [{ siteId: "other", origin: "https://www.example.com", ...at }, false], [{ siteId: "corp", origin: "https://old.example.com", ...at }, false], [{ siteId: "corp", ...at }, false], [{ siteId: "corp", origin: "https://www.example.com", ...at }, true]];
+    const at = { state: "ready", preparedAt: new Date(NOW) } as const;
+    const cases: [Preparation | undefined, boolean][] = [[undefined, false], [{ state: "pending", siteId: "corp" }, false], [{ siteId: "other", origin: "https://www.example.com", ...at }, false], [{ siteId: "corp", origin: "https://old.example.com", ...at }, false], [{ siteId: "corp", ...at }, false], [{ siteId: "corp", origin: "https://www.example.com", ...at }, true]];
     for (const [record, ok] of cases) assert.equal(slotPrepared(record, site), ok, JSON.stringify(record));
   });
 });

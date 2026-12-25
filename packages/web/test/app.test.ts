@@ -257,7 +257,7 @@ const noSites: SitesPort = {
   changes: { find: async () => undefined, begin: async () => { throw new Error("設定は変えない想定"); }, revise: async () => {}, finish: async () => {} },
   deployLock: async () => undefined, slots: [], staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => {},
   secrets: { setOrigin: async () => {}, replaceValue: async () => {}, disableAll: async () => {} },
-  preparations: { read: async () => undefined, clear: async () => {}, write: async () => {} },
+  preparations: { read: async () => undefined, begin: async () => {}, finish: async () => {} },
 };
 /** 判断もチェックの起動もしないテストの createApp に渡す口 */
 const noDecisions = {

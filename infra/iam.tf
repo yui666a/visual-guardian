@@ -187,7 +187,8 @@ resource "google_storage_bucket_iam_member" "buckets" {
   role     = each.value.role
 }
 
-# 値を読む versions.access と、シークレットを作る・消す・付与を変える権限は含めない
+# 値を読む versions.access と、シークレットを作る・消す・付与を変える権限は含めない。secrets.update は annotation だけに絞れず、
+# 期限を付けて消すこともできるが、入れ物は apply で、値は画面からの入れ直しで戻るので受け入れる
 resource "google_project_iam_custom_role" "web_site_secret_writer" {
   role_id = "vgWebSiteSecretWriter"
   title   = "vg: 枠の本番の Basic 認証の値と送り先の書き込み"

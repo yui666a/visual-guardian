@@ -146,7 +146,7 @@ export type WebData = Readonly<{
   befores(kind: "update-before" | "release-before", siteId: string, env: Env, limit: number): Promise<readonly RunRow[]>;
   /** 組の条件を確かめるための「前」の run と集計。形が崩れていれば malformed（組の条件で before_failed・failed_shards にする） */
   beforeDocs(runId: string): Promise<BeforeDocsView>;
-  /** その「前」を比較元にした run */
+  /** その「前」を比較元にした run の新しい順 */
   afterRunsOf(beforeRunId: string): Promise<readonly Readonly<{ id: string; kind: string; state: string }>[]>;
   /** そのサイトの最新の本番デプロイの記録（記録が無ければ undefined）。guard や記録の形が崩れていれば例外 */
   latestDeployment(siteId: string): Promise<LatestDeployment>;
@@ -234,8 +234,10 @@ export function firestoreData(db: Firestore, sites: () => Promise<readonly SiteC
       return { run: lenient(runViewSchema, runSnap), summary: summary === undefined || summary === "malformed" ? summary : { ...summary, ...(perSite === undefined ? {} : { perSite }) } };
     },
     async afterRunsOf(beforeRunId) {
-      const snap = await runs.where("beforeRunId", "==", beforeRunId).select("kind", "state").get();
-      return snap.docs.map((d) => ({ id: d.id, kind: String(d.get("kind")), state: String(d.get("state")) }));
+      const snap = await runs.where("beforeRunId", "==", beforeRunId).select("kind", "state", "startedAt").get();
+      // 並びを問い合わせに書かないのは、複合インデックスを足さないため
+      const at = (d: DocumentSnapshot): number => timestampSchema.safeParse(d.get("startedAt")).data?.toMillis() ?? 0;
+      return snap.docs.toSorted((a, b) => at(b) - at(a)).map((d) => ({ id: d.id, kind: String(d.get("kind")), state: String(d.get("state")) }));
     },
     latestDeployment: (siteId) => readLatestDeployment(db, undefined, siteId),
     // 判定の画面の既定の SHA（deploy.ts の defaultSha）と同じ問い合わせなので、同じ複合インデックスで足りる

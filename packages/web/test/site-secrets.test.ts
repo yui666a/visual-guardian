@@ -88,15 +88,16 @@ test("手元で書いた値を、撮影の読み取りがそのまま読め、�
   assert.equal(await readFile(join(dir, "secrets", `${NAME}.json`), "utf8"), "{}");
 });
 
-emulatorTest("準備の記録は、書いたとおりに読め、消すか形が崩れていれば無いとみなす", async (db) => {
+emulatorTest("準備の記録は、書いたとおりに読め、途中の印で置き換わり、無いか形が崩れていれば無いとみなす", async (db) => {
   const p = firestorePreparations(db);
-  await p.write("s01", { siteId: "corp", origin: "https://www.example.com", by: "a@example.com" });
-  const { preparedAt, ...rest } = (await p.read("s01")) ?? assert.fail();
-  assert.deepEqual([rest, preparedAt instanceof Date], [{ siteId: "corp", origin: "https://www.example.com", by: "a@example.com" }, true]);
-  await p.write("s01", { siteId: "next" });
-  assert.equal((await p.read("s01"))?.origin, undefined, "前の記録の欄を残さない");
-  await p.clear("s01");
-  assert.equal(await p.read("s01"), undefined);
+  await p.finish("s01", { siteId: "corp", origin: "https://www.example.com", by: "a@example.com" });
+  const ready = await p.read("s01");
+  assert.ok(ready?.state === "ready");
+  const { preparedAt, ...rest } = ready;
+  assert.deepEqual([rest, preparedAt instanceof Date], [{ state: "ready", siteId: "corp", origin: "https://www.example.com", by: "a@example.com" }, true]);
+  await p.begin("s01", "next");
+  assert.deepEqual(await p.read("s01"), { state: "pending", siteId: "next" }, "前の記録の欄を残さない");
+  assert.equal(await p.read("s03"), undefined);
   await db.doc("slotPreparations/s02").set({ siteId: 1 });
   assert.equal(await p.read("s02"), undefined);
 });

@@ -108,18 +108,18 @@ export function fileWriter(dir: string): SlotSecrets {
 // ---- 枠の準備の記録 ----
 
 /** `slotPreparations/<枠>`。origin は、本番の Basic 認証の値を入れたときの送り先 */
-const preparationSchema = z.object({
-  siteId: z.string(),
-  preparedAt: timestampSchema,
-  origin: z.string().optional(),
-  by: z.string().optional(),
-});
-export type Preparation = Readonly<{ siteId: string; preparedAt: Date; origin?: string; by?: string }>;
+const preparationSchema = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("pending"), siteId: z.string() }),
+  z.object({ state: z.literal("ready"), siteId: z.string(), preparedAt: timestampSchema, origin: z.string().optional(), by: z.string().optional() }),
+]);
+type Ready = Readonly<{ siteId: string; origin?: string; by?: string }>;
+/** pending は、シークレットを書いている途中か、途中で失敗したまま */
+export type Preparation = Readonly<{ state: "pending"; siteId: string }> | (Ready & Readonly<{ state: "ready"; preparedAt: Date }>);
 export type Preparations = Readonly<{
   /** 無いか、形が崩れていれば undefined（やり直せば直る） */
   read(slot: string): Promise<Preparation | undefined>;
-  clear(slot: string): Promise<void>;
-  write(slot: string, record: Omit<Preparation, "preparedAt">): Promise<void>;
+  begin(slot: string, siteId: string): Promise<void>;
+  finish(slot: string, record: Ready): Promise<void>;
 }>;
 
 export function firestorePreparations(db: Firestore): Preparations {
@@ -128,11 +128,12 @@ export function firestorePreparations(db: Firestore): Preparations {
     async read(slot) {
       const parsed = preparationSchema.safeParse((await ref(slot).get()).data());
       if (!parsed.success) return undefined;
+      if (parsed.data.state === "pending") return parsed.data;
       const { siteId, preparedAt, origin, by } = parsed.data;
-      return { siteId, preparedAt: dateOf(preparedAt), ...(origin === undefined ? {} : { origin }), ...(by === undefined ? {} : { by }) };
+      return { state: "ready", siteId, preparedAt: dateOf(preparedAt), ...(origin === undefined ? {} : { origin }), ...(by === undefined ? {} : { by }) };
     },
-    clear: async (slot) => void (await ref(slot).delete()),
-    write: async (slot, record) => void (await ref(slot).set({ ...record, preparedAt: FieldValue.serverTimestamp() })),
+    begin: async (slot, siteId) => void (await ref(slot).set({ state: "pending", siteId })),
+    finish: async (slot, record) => void (await ref(slot).set({ ...record, state: "ready", preparedAt: FieldValue.serverTimestamp() })),
   };
 }
 
@@ -146,9 +147,24 @@ const basicOrigin = (site: SiteConfig): string | undefined => {
   return prod?.basicAuthSecret === undefined ? undefined : new URL(prod.baseUrl).origin;
 };
 
-/** 枠のシークレットが、今のサイトのものになっているか。前のサイトの記録と、別の送り先に入れた値では通さない */
+/** 枠のシークレットが、今のサイトの今の設定のものになっているか。前のサイトの記録と、別の送り先に入れた値では通さない */
 export const slotPrepared = (record: Preparation | undefined, site: SiteConfig): boolean =>
-  record?.siteId === site.id && (basicOrigin(site) === undefined || record.origin === basicOrigin(site));
+  record?.state === "ready" && record.siteId === site.id && record.origin === basicOrigin(site);
+
+/**
+ * 画面に出す、本番の Basic 認証の値の状態。by_hand は、記録の無い、枠への移行のときに手で入れた値。
+ * unfinished は、値を入れる・使えなくする操作が途中で失敗したまま
+ */
+export type BasicStatus = Readonly<{ kind: "unused" | "by_hand" | "unfinished" } | { kind: "set"; at: Date; by: string }>;
+export function basicStatus(record: Preparation | undefined, site: SiteConfig): BasicStatus {
+  const used = basicOrigin(site) !== undefined;
+  if (record?.siteId !== site.id) return { kind: used ? "by_hand" : "unused" };
+  if (!slotPrepared(record, site)) return { kind: "unfinished" };
+  return used && record.state === "ready" ? { kind: "set", at: record.preparedAt, by: record.by ?? "" } : { kind: "unused" };
+}
+
+/** 失敗の段階のうち、まだ何も使えるように・使えなくしていないと言えるもの */
+export const wroteNothing = (e: SecretWriteError): boolean => e.step === "begin_record" || e.step === "set_origin";
 
 /** 枠の Basic 認証の値を全て使えなくする */
 export async function clearBasicAuth(secrets: SlotSecrets, slot: string): Promise<Result.Result<void, SecretWriteError>> {
@@ -158,23 +174,24 @@ export async function clearBasicAuth(secrets: SlotSecrets, slot: string): Promis
 
 /**
  * 枠のシークレットを、このサイトのものにする。設定を切り替えた後にだけ呼ぶ（枠を取り合って断られた人が、先に取った人の値を消さないため）。
- * 記録を最初に消すのは、途中で失敗しても、前の記録で撮影を始められないようにするため
+ * 途中の印を最初に書くのは、途中で失敗しても、前の記録で撮影を始められず、やり直しが要ることを画面で分かるようにするため。
+ * 値を入れるときに前の版を先に全て無効にしないのは、同時に入れ直した人の、後から足した版まで無効にするため
  */
 export async function prepareSlot(deps: SecretDeps, site: SiteConfig, basic: BasicCredentials | undefined, by: string): Promise<Result.Result<void, SecretWriteError>> {
   const { secrets, preparations } = deps;
   const { slot } = site;
   const origin = basicOrigin(site);
-  const cleared = await attempt("clear_record", () => preparations.clear(slot));
-  if (Result.isFailure(cleared)) return cleared;
+  const begun = await attempt("begin_record", () => preparations.begin(slot, site.id));
+  if (Result.isFailure(begun)) return begun;
   if (origin !== undefined && basic !== undefined) {
     const bound = await attempt("set_origin", () => secrets.setOrigin(secretOf(slot), origin));
     if (Result.isFailure(bound)) return bound;
     const added = await attempt("replace_value", () => secrets.replaceValue(secretOf(slot), JSON.stringify({ username: basic.username, password: basic.password, origin })));
     if (Result.isFailure(added)) return added;
-    return attempt("write_record", () => preparations.write(slot, { siteId: site.id, origin, by }));
+    return attempt("finish_record", () => preparations.finish(slot, { siteId: site.id, origin, by }));
   }
   const emptied = await clearBasicAuth(secrets, slot);
-  return Result.isFailure(emptied) ? emptied : attempt("write_record", () => preparations.write(slot, { siteId: site.id }));
+  return Result.isFailure(emptied) ? emptied : attempt("finish_record", () => preparations.finish(slot, { siteId: site.id }));
 }
 
 /** 撮影を始めてよいか。準備中でないサイトを確かめないのは、枠へ移したサイトが記録を持たないため */

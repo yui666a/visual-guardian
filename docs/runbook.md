@@ -987,7 +987,7 @@ issue に残すのは、コレクションと理由のコードと `audit_resend
 | `audit_emit_failed`（WARNING） | 承認（`auditId` 付き）かデプロイ記録（`deploymentId` 付き）かサイトの設定の変更（`siteChangeId` 付き）は記録できたが、直後の監査ログの 1 行を出せなかったか、出した後に印（`auditPending`）を外せなかった。デプロイ記録で、記録を読み直せなかったとき（`error` が読み取りの失敗か `schema_mismatch`）は、使えなくなった「前」の DM も送られない（記録の時刻を読めないため）。印が残る（出した後なら、出し直しで同じ承認がもう 1 行出る） | 対処は要らない。次の完了確認が `reemitted: true` 付きで出し直す（`vg-check-daily` を止めている間は、手で起動した完了確認だけ）。同じ日に何件も出ていれば、`error` で切り分ける。`schema_mismatch`・`audit_id_mismatch` なら、書いた文書が読み取りのスキーマに合わないコードの不具合。それ以外なら Firestore の一時的な障害か stdout への書き出し（その間の承認は `reemitted` の行だけで監査ログに入る） |
 | `site_change_uncertain`（ERROR） | サイトの設定の切り替えが例外で終わり、切り替わったか分からない（`siteId`、`message`）。画面には「変更できたか確かめられませんでした」と出る。切り替わっていても、担当への知らせ（`site_needs_deployer`）は出ない | `/sites` の一覧とサイトの画面で、変更が入っているかを見る。入っていて、ログインや固定の IP に関わる変更なら、`site_needs_deployer` と同じ作業をする。`message` が一時的な失敗なら、入っていないときだけやり直してもらう |
 | `site_change_record_failed`（ERROR） | 監査の記録（`siteChanges`）を書けず、設定を変えなかった（`siteId`、`message`） | Firestore の一時的な失敗なら、やり直してもらう。続くなら、vg-web の Firestore の権限を見る |
-| `site_secret_failed`（ERROR） | 枠の本番の Basic 認証のシークレットか準備の記録を書けなかった（`siteId`、失敗した段階の `step`、`code`）。画面には、入れ直しか「準備をやり直す」の案内が出る。サイトを外したときのものは、次に使うサイトの準備でもう一度無効にする | `code` が 7 なら vg-web の `vgWebSiteSecretWriter` の付与、5 なら入れ物（Terraform）の有無、9・10 なら同時の書き込みなのでやり直してもらう。`step` が `clear_record`・`write_record` なら Firestore |
+| `site_secret_failed`（ERROR） | 枠の本番の Basic 認証のシークレットか準備の記録を書けなかった（`siteId`、失敗した段階の `step`、`code`）。画面には、入れ直しか、保存し直しか、「準備をやり直す」の案内が出る。サイトを外したときのものは、次に使うサイトの準備でもう一度無効にする | `code` が 7 なら vg-web の `vgWebSiteSecretWriter` の付与、5 なら入れ物（Terraform）の有無、9・10 なら、同時の書き込みか、直前の書き込みがまだ読めていないので、数分おいてやり直してもらう。`step` が `begin_record`・`finish_record` なら Firestore |
 | `site_befores_unreadable`（WARNING） | 使えなくなる「前」が残っているかを読めず、設定を変えなかった（`siteId`、`message`） | 同上。`FAILED_PRECONDITION` なら `runs` のインデックスの不足 |
 | `launch_failed`（ERROR） | 撮影を始める `vg-run` の起動が失敗した（`siteId`、`kind`、`message`）。画面には、始められなかったことが出る | Workflows の状態と、vg-web の `workflows.invoker`。直ったら押し直してもらう |
 | `deployment_failed`（ERROR） | 「本番に出した」の記録の途中で例外になった（`siteId`、`message`）。画面には「記録できたか確かめられませんでした」と出る | 記録できたかは、判定の画面 `/sites/<siteId>/release` の最新のデプロイ記録で確かめる。`message` が Firestore の一時的な失敗なら、押し直してもらう（記録できたか分からないときに戻る画面は同じ冪等キーを引き継ぐので、1 本目が記録されていても押し直しは 1 件にまとまる。1 本目が記録されていても、それが最新の記録でないか版が画面と違うときは、キーを引き継がずに「記録できていました」と出る。画面を開き直すとキーが変わり、記録済みかを画面で見分けられないので、押し直しは記録できたか分からなかった直後の画面で行う）。`message` が zod の検証エラー（`runs`・`runSummaries`・`approvals`・`deploymentGuards` の欄の名前が出る）なら、判定に使う文書の形が崩れていて、直すまで判定の画面も記録も止まる（崩れた文書を外して「大丈夫」に倒さないため）。`web_error` に同じ文書の崩れが出ていれば同じ原因。「が指す deployments/」を含むなら `deploymentGuards/<siteId>` が指す記録が無く、手で消されたものを疑う。「が別のサイトの記録」を含むなら `deploymentGuards/<siteId>` の `latestDeploymentId` が他のサイトの記録を指していて、手での書き換えを疑う（押し直しても直らない） |
@@ -1493,7 +1493,8 @@ gcloud secrets describe vg-<枠>-<環境>-<用途> --project=vg-example-123456 -
 
 - パスワードを替えるときも、同じ画面で両方を入れ直します。URL のドメインを変える保存では、入れ直しが要ります
 - 入れた直後の撮影が Basic 認証で失敗したら、数分おいて撮り直します。Secret Manager は、書いた直後に古い版を返すことがあるためです
-- 「書けませんでした」と出たら、もう一度保存します。続くなら、vg-web のログの `site_secret_failed` を見ます
+- 「書けませんでした」と出たら、両方を入れてもう一度保存します。「使えなくできませんでした」と出たら、そのままもう一度保存します。続くなら、vg-web のログの `site_secret_failed` を見ます
+- 入れてから数分以内に「要る」を外すかサイトを外すと、入れたばかりの版が一覧に出ず、有効なまま残ることがあります（Secret Manager の一覧は遅れてそろうため。送り先は消えるので撮影には使われません）。気になるときは、デプロイ担当が `gcloud secrets versions list` で確かめて無効にします
 - 無効にした版は、消すまで費用がかかります（1 版あたり月 $0.06）。気になるほど増えたら、デプロイ担当が `gcloud secrets versions destroy` で消します。有効な版は消しません
 
 画面を使えないときだけ、デプロイ担当が次を流します。`--update-annotations` は annotation 全体を置き換えますが、このシークレットの annotation は `vg-origin` だけです（`vg-pin` は付けません）。
