@@ -5,7 +5,6 @@ import type { BlobStore } from "@vg/shared/blob";
 import { configHash, isProdBasicSecret, siteSchema, type SiteConfig } from "@vg/shared/config";
 import { publishGeneration, readActiveGeneration, type ActiveGeneration } from "@vg/shared/config-store";
 import { dateOf } from "@vg/shared/models";
-import { BEFORE_VALID_MS } from "@vg/shared/release";
 import { opsRunId } from "@vg/shared/run-input";
 import type { SiteChangeAction, SiteChanges } from "@vg/shared/site-changes";
 import {
@@ -21,6 +20,8 @@ import { KEY_PATTERN, type Launcher } from "./launch.ts";
 import {
   CONFIG_UNREADABLE_TEXT, lockText, MIGRATING_TEXT, newSitePage, BEFORES_TEXT, refusedPage, removePage, sitePage, sitePath, SITES_PATH, sitesPage, viewportText, type FormProblems, type NewSiteForm, type PendingBefore,
 } from "./site-views.ts";
+import { releasePairing } from "./release-check.ts";
+import { updatePairing } from "./update-views.ts";
 import { notFoundPage } from "./views.ts";
 
 export type SitesPort = Readonly<{
@@ -35,7 +36,7 @@ export type SitesPort = Readonly<{
   forgetSites: () => void;
 }>;
 
-type Deps = SitesPort & Readonly<{ data: Pick<WebData, "befores" | "afterRunsOf">; launch: Launcher; now: () => number; warn: Warn }>;
+type Deps = SitesPort & Readonly<{ data: Pick<WebData, "befores" | "beforeDocs" | "afterRunsOf" | "summary" | "latestDeployment">; launch: Launcher; now: () => number; warn: Warn }>;
 
 // ---- 断る理由 ----
 
@@ -107,15 +108,30 @@ type Applied = Readonly<{ siteId: string; before?: unknown; after?: unknown }>;
 const CONFLICT_ATTEMPTS = 3;
 const BEFORES_CHECKED = 10;
 
-/** 「後」と組にできる見込みで、まだ「後」を撮っていない「前」。設定（configHash）が変わると、どれも組にできなくなる */
+/** 「後」と組にできるか撮影中で、まだ使う「前」。設定（configHash）が変わると、どれも組にできなくなる */
 async function pendingBefores(deps: Deps, site: SiteConfig): Promise<readonly PendingBefore[]> {
+  const { data } = deps;
   const pairs = [["release-before", "stg"], ["update-before", "stg"], ["update-before", "prod"]] as const;
-  const rows = (await Promise.all(pairs.map(([kind, env]) => deps.data.befores(kind, site.id, env, BEFORES_CHECKED)))).flat();
-  const open = rows.filter(({ run }) => run.configHashes[site.id] === configHash(site) && (
-    run.state === "active" || ((run.state === "finalized" || run.state === "notified") && run.completedAt !== undefined && deps.now() - run.completedAt.toMillis() <= BEFORE_VALID_MS)
-  ));
-  const used = await Promise.all(open.map(async ({ id }) => (await deps.data.afterRunsOf(id)).some((a) => a.state === "active" || a.state === "finalized" || a.state === "notified")));
-  return open.filter((_, i) => !used[i]).map(({ id, run }) => ({ runId: id, kind: run.kind, startedAt: dateOf(run.startedAt), by: run.triggeredBy }));
+  // 崩れたデプロイの記録で止めないのは、その記録が直るまで、サイトの設定を何も変えられなくなるため
+  const [listed, latest] = await Promise.all([
+    Promise.all(pairs.map(async ([kind, env]) => (await data.befores(kind, site.id, env, BEFORES_CHECKED)).map((row) => ({ ...row, env })))),
+    data.latestDeployment(site.id).catch(() => undefined),
+  ]);
+  const hash = configHash(site);
+  const checked = await Promise.all(listed.flat().filter(({ run }) => run.configHashes[site.id] === hash).map(async ({ id, run, env }) => {
+    const docs = await data.beforeDocs(id);
+    const failed = run.kind === "release-before" ? releasePairing(site, docs, latest, undefined, deps.now()) : updatePairing(site, env, docs, deps.now());
+    if ((failed !== undefined && failed !== "not_finished") || (await isCompared(data, id))) return [];
+    return [{ runId: id, kind: run.kind, startedAt: dateOf(run.startedAt), by: run.triggeredBy }];
+  }));
+  return checked.flat();
+}
+
+/** その「前」との比較が済んだか。撮れなかった部分のある「後」は、同じ「前」で撮り直すので数えない */
+async function isCompared(data: Deps["data"], beforeRunId: string): Promise<boolean> {
+  const afters = (await data.afterRunsOf(beforeRunId)).filter((a) => a.state === "finalized" || a.state === "notified");
+  const summaries = await Promise.all(afters.map((a) => data.summary(a.id)));
+  return summaries.some((s) => s !== undefined && s.failedShards.length === 0 && s.needsDecision.unconfirmed.length === 0);
 }
 
 /**

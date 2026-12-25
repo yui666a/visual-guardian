@@ -6,16 +6,17 @@ import { Result } from "@praha/byethrow";
 import { gcsBlobStore } from "@vg/shared/blob-gcs";
 import { configHash } from "@vg/shared/config";
 import { readActiveGeneration } from "@vg/shared/config-store";
+import type { LatestDeployment } from "@vg/shared/release";
 import { sourceFor, sourceHash } from "@vg/shared/site-edit";
 import type { SiteChangeContent, SiteChangeOutcome, SiteChanges } from "@vg/shared/site-changes";
 import { buildGeneration, type Generation } from "@vg/shared/site-generation";
 import { Hono } from "hono";
 import { FakeBucket } from "../../shared/test/gcs-fake.ts";
 import type { WebEnv } from "../src/http.ts";
-import { runViewSchema, type RunRow, type RunView } from "../src/data.ts";
+import { runViewSchema, summaryViewSchema, type RunRow, type RunView } from "../src/data.ts";
 import type { LaunchInput } from "../src/launch.ts";
 import { siteRoutes, type SitesPort } from "../src/sites.ts";
-import { bizInput, runDoc, siteInput } from "./fixtures.ts";
+import { bizInput, runDoc, siteInput, summaryDoc } from "./fixtures.ts";
 
 const NOW = Date.parse("2026-12-10T03:00:00Z");
 const SLOTS = ["s01", "s02", "s03", "s04"];
@@ -25,10 +26,10 @@ const generation = (sources: readonly unknown[], over: Partial<Pick<Generation, 
 
 type Change = { action: string; by: string; outcome: SiteChangeOutcome; generation?: string } & SiteChangeContent;
 
-/** 「前」の run。used は、その「前」と比べた「後」の状態 */
-type Before = Readonly<{ kind: "release-before" | "update-before"; env: "stg" | "prod"; run?: Partial<RunView>; used?: string }>;
+/** 「前」の run と、その「前」と比べた「後」 */
+type Before = Readonly<{ kind: "release-before" | "update-before"; env: "stg" | "prod"; run?: Partial<RunView>; failedShards?: readonly string[]; after?: Readonly<{ state: string; failedShards?: readonly string[]; unconfirmed?: readonly string[] }> }>;
 
-function world(initial: unknown = generation([siteInput, bizInput]), over: Partial<SitesPort> & { launchFails?: boolean; befores?: readonly Before[] | "unreadable" } = {}) {
+function world(initial: unknown = generation([siteInput, bizInput]), over: Partial<SitesPort> & { launchFails?: boolean; befores?: readonly Before[] | "unreadable"; latest?: LatestDeployment | Error } = {}) {
   const bucket = new FakeBucket();
   bucket.put("sites/active", "g-0");
   bucket.put("sites/g-0.json", JSON.stringify(initial));
@@ -47,7 +48,8 @@ function world(initial: unknown = generation([siteInput, bizInput]), over: Parti
   const launched: LaunchInput[] = [];
   const logs: { event: string; fields: Readonly<Record<string, unknown>> }[] = [];
   let forgotten = 0;
-  const { launchFails, befores = [], ...port } = over;
+  const { launchFails, befores = [], latest, ...port } = over;
+  const beforeAt = (id: string): Before => (befores === "unreadable" ? assert.fail(id) : befores[Number(id.replace(/^\w+-/, ""))] ?? assert.fail(id));
   const beforeRows = async (kind: string, siteId: string, env: string): Promise<readonly RunRow[]> => {
     if (befores === "unreadable") throw new Error("firestore down");
     const site = (await readActiveGeneration(config)).generation.sites.find((s) => s.id === siteId) ?? assert.fail(siteId);
@@ -66,9 +68,22 @@ function world(initial: unknown = generation([siteInput, bizInput]), over: Parti
     now: () => NOW, warn: (event, fields) => void logs.push({ event, fields }),
     data: {
       befores: beforeRows,
+      beforeDocs: async (id) => {
+        const b = beforeAt(id);
+        const rows = (await Promise.all(["corp", "biz"].map((s) => beforeRows(b.kind, s, b.env)))).flat();
+        return { run: rows.find((r) => r.id === id)?.run, summary: { failedShards: b.failedShards ?? [] } };
+      },
       afterRunsOf: async (id) => {
-        const used = befores === "unreadable" ? undefined : befores[Number(id.slice("before-".length))]?.used;
-        return used === undefined ? [] : [{ kind: "update-after", state: used }];
+        const { after } = beforeAt(id);
+        return after === undefined ? [] : [{ id: id.replace("before", "after"), kind: "update-after", state: after.state }];
+      },
+      summary: async (id) => {
+        const { after } = beforeAt(id);
+        return summaryViewSchema.parse(summaryDoc({ failedShards: after?.failedShards ?? [], needsDecision: { visual: [], health: [], unconfirmed: after?.unconfirmed ?? [] } }));
+      },
+      latestDeployment: async () => {
+        if (latest instanceof Error) throw latest;
+        return latest;
       },
     },
     launch: async (input) => {
@@ -172,7 +187,7 @@ describe("足す", () => {
     };
     const app = siteRoutes({
       config: racing, changes: w.changes, deployLock: async () => undefined, slots: SLOTS, staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => {},
-      now: () => NOW, warn: () => {}, launch: async () => "e", data: { befores: async () => [], afterRunsOf: async () => [] },
+      now: () => NOW, warn: () => {}, launch: async () => "e", data: { befores: async () => [], beforeDocs: async () => ({ run: undefined, summary: undefined }), afterRunsOf: async () => [], summary: async () => undefined, latestDeployment: async () => undefined },
     });
     const host = new Hono<WebEnv>();
     host.use("*", async (c, next) => (c.set("user", { sub: "s", email: "dev@example.com" }), next()));
@@ -393,12 +408,18 @@ describe("直す", () => {
     assert.equal((await w.post("/sites/corp/remove", { ...form, dropBefores: "yes" })).location, "/sites?done=removed");
   });
 
-  test("撮影中の「前」でも止まる。比べ終えた・期限の切れた・前から組にできない「前」と、見守りの停止では止まらない", async () => {
+  test("撮影中の「前」と、撮れなかった部分があって撮り直しに使う「前」でも止まる。比べ終えた・期限の切れた・前から組にできない「前」と、見守りの停止では止まらない", async () => {
     const rename = async () => (await w.post("/sites/corp/settings", editing((await w.get("/sites/corp/settings")).html, { name: "改名" }))).status;
-    const one = (over: Partial<Before>) => ({ befores: [{ kind: "release-before", env: "stg", ...over } as const] });
-    w = world(undefined, one({ run: { state: "active", completedAt: undefined } }));
-    assert.equal(await rename(), 409);
-    for (const over of [{ used: "notified" }, { run: { completedAt: Timestamp.fromMillis(NOW - 25 * 3_600_000) } }, { run: { configHashes: { corp: "old" } } }, { run: { state: "failed" as const } }]) {
+    const one = (over: Partial<Before>) => ({ befores: [{ kind: "release-before", env: "stg", run: { stgVersionBefore: "v1" }, ...over } as const] });
+    for (const over of [{ run: { state: "active" as const, completedAt: undefined } }, { after: { state: "active" } }, { after: { state: "rejected" } }, { after: { state: "notified", failedShards: ["corp_stg"] } }, { after: { state: "notified", unconfirmed: ["r1"] } }]) {
+      w = world(undefined, one(over));
+      assert.equal(await rename(), 409, JSON.stringify(over));
+    }
+    w = world(undefined, { ...one({}), latest: new Error("崩れた記録") });
+    assert.equal(await rename(), 409, "デプロイの記録を読めない");
+    w = world(undefined, { ...one({}), latest: { sha: "v2", recordedAt: Timestamp.fromMillis(NOW) } });
+    assert.equal(await rename(), 303, "撮った後に本番に別の版が出た");
+    for (const over of [{ after: { state: "notified" } }, { failedShards: ["corp_stg"] }, { run: { completedAt: Timestamp.fromMillis(NOW - 25 * 3_600_000) } }, { run: { configHashes: { corp: "old" } } }, { run: { state: "failed" as const } }]) {
       w = world(undefined, one(over));
       assert.equal(await rename(), 303, JSON.stringify(over));
     }

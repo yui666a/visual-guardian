@@ -183,7 +183,7 @@ function fakeData(
     },
     afterRunsOf: async (beforeRunId) => {
       reads.push(`afterRunsOf ${beforeRunId}`);
-      return Object.values(docs.runs).flatMap((d) => (d.run["beforeRunId"] === beforeRunId ? [{ kind: String(d.run["kind"]), state: String(d.run["state"]) }] : []));
+      return Object.entries(docs.runs).flatMap(([id, d]) => (d.run["beforeRunId"] === beforeRunId ? [{ id, kind: String(d.run["kind"]), state: String(d.run["state"]) }] : []));
     },
     latestDeployment: async (siteId) => {
       reads.push(`latestDeployment ${siteId}`);

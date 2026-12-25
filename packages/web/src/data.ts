@@ -146,8 +146,8 @@ export type WebData = Readonly<{
   befores(kind: "update-before" | "release-before", siteId: string, env: Env, limit: number): Promise<readonly RunRow[]>;
   /** 組の条件を確かめるための「前」の run と集計。形が崩れていれば malformed（組の条件で before_failed・failed_shards にする） */
   beforeDocs(runId: string): Promise<BeforeDocsView>;
-  /** その「前」を比較元にした run の種類と状態 */
-  afterRunsOf(beforeRunId: string): Promise<readonly Readonly<{ kind: string; state: string }>[]>;
+  /** その「前」を比較元にした run */
+  afterRunsOf(beforeRunId: string): Promise<readonly Readonly<{ id: string; kind: string; state: string }>[]>;
   /** そのサイトの最新の本番デプロイの記録（記録が無ければ undefined）。guard や記録の形が崩れていれば例外 */
   latestDeployment(siteId: string): Promise<LatestDeployment>;
   /** そのサイトの release-after の新しい順。形の崩れた run は外して警告を出す */
@@ -235,7 +235,7 @@ export function firestoreData(db: Firestore, sites: () => Promise<readonly SiteC
     },
     async afterRunsOf(beforeRunId) {
       const snap = await runs.where("beforeRunId", "==", beforeRunId).select("kind", "state").get();
-      return snap.docs.map((d) => ({ kind: String(d.get("kind")), state: String(d.get("state")) }));
+      return snap.docs.map((d) => ({ id: d.id, kind: String(d.get("kind")), state: String(d.get("state")) }));
     },
     latestDeployment: (siteId) => readLatestDeployment(db, undefined, siteId),
     // 判定の画面の既定の SHA（deploy.ts の defaultSha）と同じ問い合わせなので、同じ複合インデックスで足りる

@@ -365,6 +365,18 @@ for (const link of document.querySelectorAll("a[data-nav]")) {
     go(link);
   });
 }
+// beforeunload だけに任せないのは、出さないブラウザ（iOS の Safari）があるため
+for (const link of guards.length === 0 ? [] : document.querySelectorAll("a[href]")) {
+  link.addEventListener("click", (e) => {
+    if (e.button !== 0 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || !dirty()) return;
+    if (!confirm("書きかけの設定は保存されていません。保存せずに移りますか")) {
+      e.preventDefault();
+      return;
+    }
+    leaving = true;
+    syncDraftGuard();
+  });
+}
 const KEY_NAV = new Map([["ArrowLeft", "prev"], ["ArrowRight", "next"]]);
 addEventListener("keydown", (e) => {
   const nav = KEY_NAV.get(e.key);

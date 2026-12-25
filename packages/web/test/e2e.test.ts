@@ -1278,7 +1278,9 @@ emulatorTest("画面から足すと、二度押ししても 1 件だけ載り、
     await page.getByLabel("名前").fill("書きかけ");
     await page.getByRole("button", { name: "見守りを始める" }).click();
     await page.getByRole("link", { name: "サイトの一覧" }).click();
-    assert.deepEqual([asked, page.url(), await page.getByLabel("名前").inputValue()], [["confirm", "beforeunload"], settings, "書きかけ"]);
+    assert.deepEqual([asked, page.url(), await page.getByLabel("名前").inputValue()], [["confirm", "confirm"], settings, "書きかけ"]);
+    await page.goto(`${base}/sites`).catch(() => undefined);
+    assert.deepEqual([asked.pop(), page.url()], ["beforeunload", settings], "リンクのほかの移り方");
     await page.getByRole("button", { name: "保存する" }).click();
     await page.getByText("保存しました。").waitFor();
     assert.equal(asked.length, 2, "保存では確かめない");
