@@ -167,6 +167,18 @@ resource "google_secret_manager_secret_iam_member" "webhook_web" {
   }
 }
 
+# Mattermost のログインのシークレット（runbook の手順で手で作り、切り替えの前に同じ付与を手で付けておく）。
+# create_before_destroy が無いと、IAP に戻すときに service より先に付与が消え、前の版の新しいインスタンスが起動できない
+resource "google_secret_manager_secret_iam_member" "web_login" {
+  for_each  = toset([for s in local.login_secrets : s.secret])
+  secret_id = each.key
+  member    = google_service_account.web.member
+  role      = "roles/secretmanager.secretAccessor"
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
 # --- バケット単位の付与 ---
 
 locals {
@@ -296,6 +308,7 @@ resource "google_cloud_run_v2_job_iam_member" "ops_canceller" {
   role     = google_project_iam_custom_role.exec_canceller.id
 }
 
+# Mattermost のログインのときも、下の IAP のポリシーと合わせて残すのは、変数を戻すだけで Google で入れるようにするため（IAP を外しているあいだは、どちらも効かない）
 resource "google_cloud_run_v2_service_iam_member" "web_invoker_iap" {
   name     = google_cloud_run_v2_service.web.name
   location = local.region

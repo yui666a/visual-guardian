@@ -115,11 +115,29 @@ variable "deployers" {
   }
 }
 
-variable "iap_enabled" {
-  type = bool
-  # null を渡せるようにしないのは、tfvars の null が既定の true ではなく未設定として provider に渡り、IAP が外れうるため
-  nullable = false
-  default  = true
+variable "mattermost_login" {
+  description = "書くと、画面のログインを Google（IAP）から Mattermost に替える。null なら IAP。client_id は OAuth 2.0 のアプリ、team_id は入れる人のチーム（招待制にする）の ID。版は mattermost-login-client-secret と web-session-key のもの（docs/runbook.md 4 章「画面のログインを Mattermost にする」）"
+  # 方法の名前の変数と分けないのは、「Mattermost を選んだが設定が無い」と、IAP だけが外れた状態を書けなくするため
+  type = object({
+    client_id             = string
+    team_id               = string
+    client_secret_version = string
+    session_key_version   = string
+  })
+  default = null
+  validation {
+    condition     = var.mattermost_login == null || alltrue([for v in [var.mattermost_login.client_id, var.mattermost_login.team_id] : can(regex("^[a-z0-9]{26}$", v))])
+    error_message = "mattermost_login の client_id と team_id は、Mattermost の ID（26 文字の英小文字と数字）にしてください。"
+  }
+  validation {
+    condition     = var.mattermost_login == null || alltrue([for v in [var.mattermost_login.client_secret_version, var.mattermost_login.session_key_version] : can(regex("^[1-9][0-9]*$", v))])
+    error_message = "mattermost_login の client_secret_version と session_key_version は、版の番号（数字）にしてください。"
+  }
+  validation {
+    # アプリも起動のときに同じことを確かめるが、そこで止まると、IAP が外れたまま誰も入れなくなるため、plan で止める
+    condition     = var.mattermost_login == null || (can(regex("^https://[A-Za-z0-9.-]+(:([0-9]{1,4}|[1-5][0-9]{4}))?(/[!-~]*)?$", var.mattermost_url)) && !can(regex("[?#]", var.mattermost_url)))
+    error_message = "Mattermost でログインするには、mattermost_url を https:// で始まり、ASCII だけで、?・#・空白・ユーザー情報の無い URL にしてください（ポートは 59999 まで。日本語のドメインは xn-- の形で書く）。"
+  }
 }
 
 variable "daily_paused" {
