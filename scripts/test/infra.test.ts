@@ -17,9 +17,9 @@ const block = (src: string, header: string) => {
   return src.slice(start, src.indexOf("\n}", start) + 2);
 };
 
-test("監査ログの sink は、vg-web と vg-ops の承認・デプロイ記録の行と、SA の借用とシークレットの値の読み取りの Data Access 監査ログを、それぞれ括弧でくくって OR でつなぐ", () => {
+test("監査ログの sink は、vg-web と vg-ops の承認・デプロイ記録の行と、SA の借用とシークレットの値の読み取り、config バケットへの書き込みの Data Access 監査ログを、それぞれ括弧でくくって OR でつなぐ", () => {
   const audit = tf("audit.tf");
-  assert.match(audit, /^\s*filter\s*=\s*"\(\$\{local\.audit_app\}\) OR \(\$\{local\.audit_data_access\}\)"$/m);
+  assert.match(audit, /^\s*filter\s*=\s*"\(\$\{local\.audit_app\}\) OR \(\$\{local\.audit_data_access\}\) OR \(\$\{local\.audit_config_write\}\)"$/m);
   const app =
     '(jsonPayload.event=\\"approval\\" OR jsonPayload.event=\\"deployment\\" OR jsonPayload.event=\\"site_config_changed\\") AND ' +
     '((resource.type=\\"cloud_run_revision\\" AND resource.labels.service_name=\\"${local.web_name}\\") OR ' +
@@ -34,20 +34,33 @@ test("監査ログの sink は、vg-web と vg-ops の承認・デプロイ記�
     'logName=\\"projects/${var.project_id}/logs/cloudaudit.googleapis.com%2Fdata_access\\" AND ' +
     '(protoPayload.serviceName=\\"iamcredentials.googleapis.com\\" OR protoPayload.serviceName=\\"secretmanager.googleapis.com\\")';
   assert.match(audit, new RegExp(`^\\s*audit_data_access\\s*=\\s*"${escape(dataAccess)}"$`, "m"));
+  const configWrite =
+    'logName=\\"projects/${var.project_id}/logs/cloudaudit.googleapis.com%2Fdata_access\\" AND protoPayload.serviceName=\\"storage.googleapis.com\\" AND ' +
+    'resource.type=\\"gcs_bucket\\" AND resource.labels.bucket_name=\\"${google_storage_bucket.config.name}\\"';
+  assert.match(audit, new RegExp(`^\\s*audit_config_write\\s*=\\s*"${escape(configWrite)}"$`, "m"));
 });
 
-test("Data Access 監査ログは IAM API と Secret Manager の DATA_READ だけを、除外なしで有効にする", () => {
-  for (const [name, service] of [
-    ["iam", "iam.googleapis.com"],
-    ["secretmanager", "secretmanager.googleapis.com"],
+test("Data Access 監査ログは IAM API と Secret Manager の DATA_READ と、Cloud Storage の DATA_WRITE だけを、除外なしで有効にする", () => {
+  for (const [name, service, type] of [
+    ["iam", "iam.googleapis.com", "DATA_READ"],
+    ["secretmanager", "secretmanager.googleapis.com", "DATA_READ"],
+    ["storage", "storage.googleapis.com", "DATA_WRITE"],
   ]) {
     const config = block(tf("audit.tf"), `resource "google_project_iam_audit_config" "${name}"`);
     assert.match(config, new RegExp(`service\\s*=\\s*"${escape(service)}"`));
-    assert.match(config, /log_type\s*=\s*"DATA_READ"/);
+    assert.match(config, new RegExp(`log_type\\s*=\\s*"${type}"`));
     assert.doesNotMatch(config, /exempted_members/);
     assert.equal([...config.matchAll(/audit_log_config \{/g)].length, 1);
   }
-  assert.equal([...allTf().matchAll(/resource "google_project_iam_audit_config"/g)].length, 2);
+  assert.equal([...allTf().matchAll(/resource "google_project_iam_audit_config"/g)].length, 3);
+});
+
+test("運用チームのロールは、シークレットを作って版を足せるが、値の読み取りと、作った後の annotation の変更はできない", () => {
+  const role = block(tf("iam.tf"), 'resource "google_project_iam_custom_role" "secret_editor"');
+  assert.deepEqual([...role.matchAll(/"(secretmanager\.[^"]+)"/g)].map((m) => m[1]).sort(), [
+    "secretmanager.secrets.create", "secretmanager.secrets.get", "secretmanager.secrets.list",
+    "secretmanager.versions.add", "secretmanager.versions.get", "secretmanager.versions.list",
+  ]);
 });
 
 test("撮影ジョブは自分の枠の in/ を読むだけで、out/ には読み取りと作成だけを持つ", () => {
@@ -149,7 +162,7 @@ test("Compute Engine の既定の SA に自動で付く editor を、API の有�
   assert.match(remove, /^\s*project\s*=\s*var\.project_id$/m);
   assert.match(remove, /^\s*depends_on\s*=\s*\[google_project_service\.apis, /m);
   // ロックを取らずにポリシーを書き換えるので、同じ apply のプロジェクトの IAM の変更の後に回す
-  for (const dep of ["google_project_iam_member.project", "google_project_iam_member.cap_secrets", "google_project_iam_audit_config.iam", "google_project_iam_audit_config.secretmanager", "google_project_iam_member_remove.cloudbuild_legacy"]) {
+  for (const dep of ["google_project_iam_member.project", "google_project_iam_member.cap_secrets", "google_project_iam_audit_config.iam", "google_project_iam_audit_config.secretmanager", "google_project_iam_audit_config.storage", "google_project_iam_member_remove.cloudbuild_legacy"]) {
     assert.match(remove, new RegExp(`depends_on\\s*=\\s*\\[[^\\]]*\\b${dep.replaceAll(".", "\\.")}\\b`), dep);
   }
   assert.equal([...allTf().matchAll(/"roles\/editor"/g)].length, 1);
@@ -644,6 +657,7 @@ test("vg-web は、config の世代を読んで作れるが、書き換えられ
   ]);
   assert.match(grant, /^\s*expression = each\.value\.expression$/m);
   assert.doesNotMatch(tf("iam.tf"), /"web\/config"/, "条件の無い付与を残さない");
+  assert.equal([...allTf().replace(tf("audit.tf"), "").matchAll(/google_storage_bucket\.config\.name/g)].length, 5, "config バケットへの付与は、vg-ops の読み取りと、上の 3 つだけ");
   assert.doesNotMatch(allTf(), /secret_id\s*=\s*google_secret_manager_secret\.slot_basic/);
   const roles = [...tf("iam.tf").matchAll(/^\s*"web\/[^"]+"\s*=\s*\{ member = [^}]*role = ([^}]+?) \}$/gm)].map((m) => m[1]);
   assert.deepEqual(roles, ['"roles/datastore.user"', '"roles/workflows.invoker"'], "プロジェクト単位の付与");

@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { parseSite, type SiteInput } from "@vg/shared/config";
+import { Result } from "@praha/byethrow";
+import { credentialUseHash, parseSite, type SiteInput } from "@vg/shared/config";
 
 const script = fileURLToPath(new URL("../../src/poc/cli.ts", import.meta.url));
 const site = { id: "corp1", name: "会社 HP", kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: "https://www.example.co.jp" } }, pages: { sitemap: "/wp-sitemap.xml" } } as const satisfies Omit<SiteInput, "slot">;
@@ -216,8 +217,106 @@ test("rebuild の誤りの文に、世代の値の制御文字と書式文字を
   assert.doesNotMatch(r.stderr, /[^\P{Cc}\n]|\p{Cf}/u);
 });
 
-test("migrate と rebuild に要る引数が無ければ、使い方を出して終了コード 2", async (t) => {
-  for (const args of [["migrate", ...SLOTS], ["migrate", "--out", "g.json"], ["rebuild", "--out", "g.json", ...SLOTS], ["build", "--out", "g.json"]]) {
+// ---- パスワードの使い道 ----
+
+const bizSource = {
+  ...biz, slot: "s01", environments: { ...biz.environments, stg: { ...biz.environments.stg, basicAuthSecret: "vg-s01-stg-basic" }, prod: { ...biz.environments.prod, basicAuthSecret: "vg-s01-prod-basic" } },
+  roles: biz.roles.map((r) => ({ ...r, secret: "vg-s01-{env}-admin" })),
+};
+const built = (source: unknown) => Result.unwrap(parseSite(source));
+const generationOf = (...sources: unknown[]) => ({ sources, sites: sources.map(built), mattermostUsers: {}, retired: [] });
+const pin = async (t: TestContext, generation: unknown, env: "stg" | "prod" = "stg", id = "biz") => {
+  const { cwd } = await vgConfig(t, ["check"], { files: {} });
+  await writeFile(join(cwd, "active.json"), JSON.stringify(generation));
+  return spawnSync(process.execPath, [script, "config", "pin", "--active", "active.json", "--site", id, "--env", env], { cwd, encoding: "utf8" });
+};
+const commandsIn = (stdout: string) => [...stdout.matchAll(/^gcloud secrets update (\S+) '--update-annotations=vg-origin=(\S+),vg-pin=([0-9a-f]{64})' .*--impersonate-service-account=vg-tf-admin@/gm)].map((m) => [m[1], m[3], m[2]]);
+
+test("pin は、その環境の使い道の中身を 1 項目 1 行で出し、本番の Basic 認証を除くシークレットに、送り先と、撮影ジョブと同じハッシュを一緒に書くコマンドを示す", async (t) => {
+  const generation = generationOf(bizSource);
+  const [stg, prod] = [credentialUseHash(built(bizSource), "stg"), credentialUseHash(built(bizSource), "prod")];
+  const onStg = await pin(t, generation, "stg");
+  assert.equal(onStg.status, 0, onStg.stderr);
+  assert.deepEqual(commandsIn(onStg.stdout), [["vg-s01-stg-basic", stg, "https://stg.example.com"], ["vg-s01-stg-admin", stg, "https://stg.example.com"]]);
+  assert.match(onStg.stdout, /^ +"baseUrl": "https:\/\/stg\.example\.com",?$/m);
+  assert.match(onStg.stdout, /^ +"url": "\/login",?$/m);
+  assert.match(onStg.stdout, /^送り先の origin: https:\/\/stg\.example\.com$/m);
+  assert.match(onStg.stdout, new RegExp(`^ハッシュ: ${stg}$`, "m"));
+  assert.doesNotMatch(onStg.stdout, /注意:|biz\.example\.com\/?"/);
+  assert.deepEqual(commandsIn((await pin(t, generation, "prod")).stdout), [["vg-s01-prod-admin", prod, "https://biz.example.com"]]);
+});
+
+test("pin は、2 つのロールが同じシークレットを使っていれば、コマンドを 1 つだけ示す", async (t) => {
+  const { stdout } = await pin(t, generationOf({ ...bizSource, roles: [...bizSource.roles, { ...bizSource.roles[0], id: "member" }] }));
+  assert.deepEqual(commandsIn(stdout).map(([name]) => name), ["vg-s01-stg-basic", "vg-s01-stg-admin"]);
+});
+
+test("pin は、sources から埋め直した形のハッシュを出し、今の sites と違えばそのことを知らせる", async (t) => {
+  const stale: [string, unknown][] = [["使い道が違う", { ...built(bizSource), viewports: ["desktop"] }], ["今のスキーマに通らない", { id: "biz", droppedLater: true }]];
+  for (const [label, current] of stale) {
+    const { status, stdout } = await pin(t, { ...generationOf(bizSource), sites: [current] });
+    assert.equal(status, 0, label);
+    assert.equal(commandsIn(stdout)[0]?.[1], credentialUseHash(built(bizSource), "stg"), label);
+    assert.match(stdout, /^注意: 今の世代の設定とは、使い道が違います.*デプロイが終わるまで撮れない/m, label);
+  }
+});
+
+test("pin は、枠への移行の前の世代でも、移行の後と同じハッシュを出す", async (t) => {
+  const { cwd } = await vgConfig(t, ["migrate", "--out", "g.json", ...SLOTS], { files: { "biz.yaml": JSON.stringify(biz) }, users: "users: {}\n" });
+  const migrated = await generationIn(cwd);
+  // 移行の前の世代は、既定値を埋めた形で、slot と state が無い
+  const { slot: _slot, state: _state, ...filled } = built({ ...biz, slot: "s01", environments: { stg: { baseUrl: "https://stg.example.com", versionUrl: "/v" }, prod: { baseUrl: "https://biz.example.com" } }, roles: [] });
+  const old = { ...filled, environments: { stg: { ...filled.environments.stg, basicAuthSecret: "vg-biz-stg-basic" }, prod: { ...filled.environments.prod, basicAuthSecret: "vg-biz-prod-auth" } }, roles: biz.roles };
+  for (const env of ["stg", "prod"] as const) {
+    const before = await pin(t, { sites: [old], mattermostUsers: {} }, env);
+    assert.equal(before.status, 0, before.stderr);
+    assert.ok(commandsIn(before.stdout).length > 0, env);
+    assert.equal(before.stdout, (await pin(t, migrated, env)).stdout, env);
+  }
+});
+
+test("pin は、設定の値の日本語と英数字・記号のほかの文字を符号の形で出し、値で「ハッシュ:」の行を作らせない", async (t) => {
+  const { status, stdout } = await pin(t, generationOf({ ...bizSource, ignore: [{ selector: ".a\u001b[2K\u009b\u202e\u200b\u2028\u3164\u00a0\u3000\u2800b   c d\u00a0  e" }, { selector: "x\nハッシュ: 0" }, { selector: "[title=\"会社ページ\"] \u0430\u05d0" }] }));
+  assert.equal(status, 0);
+  assert.match(stdout, /"selector": "\.a\\u001b\[2K\\u009b\\u202e\\u200b\\u2028\\u3164\\u00a0\\u3000\\u2800b\\u0020\\u0020\\u0020c d\\u00a0\\u0020\\u0020e"/);
+  assert.doesNotMatch(stdout, /[\u001b\u009b\u202e\u200b\u2028\u3164]/);
+  assert.equal([...stdout.matchAll(/^ハッシュ: /gm)].length, 1);
+  assert.match(stdout, /会社ページ.*\\u0430\\u05d0"/);
+});
+
+test("pin は、手で作るシークレットを使わない環境では、書くものが無いことだけを出す", async (t) => {
+  const { status, stdout } = await pin(t, generationOf({ ...site, slot: "s02", environments: { prod: { baseUrl: "https://www.example.co.jp", basicAuthSecret: "vg-s02-prod-basic" } } }), "prod", "corp1");
+  assert.equal(status, 0);
+  assert.equal(stdout, "サイト corp1 の prod には、vg-pin を書くシークレットがありません\n");
+});
+
+test("pin は、サイトか環境が無い・誤りのある設定では、中身もコマンドも出さずに終了コード 1", async (t) => {
+  const prodWith = (baseUrl: string) => generationOf({ ...bizSource, environments: { ...bizSource.environments, prod: { ...bizSource.environments.prod, baseUrl } } });
+  const twice = (over: object) => ({ ...generationOf(bizSource), sources: [bizSource, { ...bizSource, ...over }] });
+  const cases: [string, unknown, string, RegExp][] = [
+    ["無いサイト", generationOf(bizSource), "other", /サイト other が active\.json にありません/],
+    ["無い環境", generationOf({ ...bizSource, environments: { stg: bizSource.environments.stg } }), "biz", /サイト biz に prod の環境がありません/],
+    ["ロールに prod-basic", generationOf({ ...bizSource, roles: bizSource.roles.map((r) => ({ ...r, secret: "vg-s01-{env}-basic" })) }), "biz", /vg-s01-prod-basic は本番の Basic 認証だけに使えます/],
+    ["ホスト名にシェルの記号", prodWith("https://biz;x.example.com"), "biz", /baseUrl のホスト名に使えない文字があります/],
+    ["ホスト名に引用符", prodWith("https://biz'x.example.com"), "biz", /baseUrl のホスト名に使えない文字があります/],
+    ["誤りのある設定", { ...generationOf(bizSource), sources: [{ ...bizSource, name: "" }] }, "biz", /1 番目のサイトの設定に誤りがあります/],
+    ["サイト id の重複", twice({ slot: "s02", environments: { prod: { baseUrl: "https://x.example.com" } }, roles: [], kind: "wordpress" }), "biz", /サイト id biz が重複しています/],
+    ["枠の重複", twice({ id: "biz2" }), "biz", /枠 s01 を 2 つのサイトが使っています/],
+  ];
+  cases.push(["外したサイトの id の使い回し", { ...generationOf(bizSource), retired: [{ siteId: "biz", slot: "s02", reason: "removed", removedAt: "2026-01-01T00:00:00Z", cleanupRequired: false }] }, "biz", /サイト id biz は、外したサイトが使っていました/]);
+  const misused = cases.find(([label]) => label === "ロールに prod-basic");
+  assert.ok(misused);
+  assert.equal((await pin(t, misused[1], "stg")).status, 1, "もう片方の環境の誤用");
+  for (const [label, generation, id, reason] of cases) {
+    const { status, stdout, stderr } = await pin(t, generation, "prod", id);
+    assert.match(stderr, reason, label);
+    assert.equal(status, 1, label);
+    assert.equal(stdout, "", label);
+  }
+});
+
+test("migrate と rebuild と pin に要る引数が無ければ、使い方を出して終了コード 2", async (t) => {
+  for (const args of [["migrate", ...SLOTS], ["migrate", "--out", "g.json"], ["rebuild", "--out", "g.json", ...SLOTS], ["build", "--out", "g.json"], ["pin", "--active", "g.json", "--env", "stg"], ["pin", "--site", "corp1", "--env", "stg"], ["pin", "--active", "g.json", "--site", "corp1"], ["pin", "--active", "g.json", "--site", "corp1", "--env", "dev"]]) {
     const r = await vgConfig(t, args, { files: { "corp1.yaml": valid }, users: "users: {}\n" });
     assert.match(r.stderr, /^使い方:/, args.join(" "));
     assert.equal(r.status, 2, args.join(" "));

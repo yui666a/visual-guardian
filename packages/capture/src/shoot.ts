@@ -4,7 +4,7 @@ import { Result } from "@praha/byethrow";
 import { errors, type BrowserContext, type Page, type Request as PwRequest, type Response as PwResponse } from "playwright";
 import { assertNever } from "@vg/shared/assert-never";
 import { launch, newContext, type Blocked, type NetLog, type RequestLogEntry, type ShootSite } from "./browser.ts";
-import { ANON_ROLE, MAX_PIXELS, MAX_SHOTS, MAX_WIDTH_FACTOR, secretName, VIEWPORTS, type EnvironmentConfig, type Viewport } from "@vg/shared/config";
+import { ANON_ROLE, credentialUseHash, isProdBasicSecret, MAX_PIXELS, MAX_SHOTS, MAX_WIDTH_FACTOR, secretName, VIEWPORTS, type EnvironmentConfig, type Viewport } from "@vg/shared/config";
 import { compare, decodePng, drawRegions, encodePng, type Image, type Region } from "@vg/shared/diff";
 import { captureImagePath, captureOutDir, pageKey, shardId } from "@vg/shared/models";
 import type { Browser } from "playwright";
@@ -636,8 +636,9 @@ async function whileConnected<T>(browser: Browser, work: Promise<T>): Promise<T>
 
 /** 撮る単位。login はロールのとき（画面幅は 1 つずつ） */
 type Unit = Readonly<{ role: string; viewports: readonly Viewport[]; login?: Role }>;
-/** ロールごとの状態。failed になったら、そのロールの残りを全て「ログインの失敗」にする */
-type RoleState = { credentials?: Credentials; failed: boolean; loggedOutInRow: number };
+type RoleFailure = "login_failed" | "pin_mismatch";
+/** ロールごとの状態。failed が付いたら、そのロールの残りを全てその理由の「確認できなかった」にする */
+type RoleState = { credentials?: Credentials; failed?: RoleFailure; loggedOutInRow: number };
 const MAX_LOGGED_OUT_IN_ROW = 3;
 
 export type JobLog = (event: string, fields?: Readonly<Record<string, unknown>>) => void;
@@ -850,7 +851,7 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
   let credentials: Credentials | undefined;
   if (env.basicAuthSecret !== undefined) {
     const name = env.basicAuthSecret;
-    const read = a.secrets ? await a.secrets.read(name, [new URL(env.baseUrl).origin]) : Result.fail({ kind: "unreadable" as const, name });
+    const read = a.secrets ? await a.secrets.read(name, [new URL(env.baseUrl).origin], isProdBasicSecret(name) ? undefined : credentialUseHash(input.site, input.env)) : Result.fail({ kind: "unreadable" as const, name });
     if (Result.isFailure(read)) {
       a.log("basic_auth_failed", { severity: "ERROR", secret: name, kind: read.error.kind, ...("code" in read.error ? { code: read.error.code } : {}) });
       return Result.fail({ kind: "basic_auth_failed", message: `Basic 認証のシークレット ${name} を使えません（${read.error.kind}）` });
@@ -917,7 +918,7 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
   const units: Unit[] = site.roles.length === 0
     ? [{ role: ANON_ROLE, viewports: site.viewports }]
     : site.roles.flatMap((login) => site.viewports.map((v) => ({ role: login.id, viewports: [v], login })));
-  const markUnit = (unit: Unit, from: number, unconfirmedReason: "timeout" | "login_failed") => {
+  const markUnit = (unit: Unit, from: number, unconfirmedReason: "timeout" | RoleFailure) => {
     for (const url of urls.selected.slice(from)) for (const v of unit.viewports) addPage(url, unit.role, v, { unconfirmedReason }, EMPTY_LISTS);
   };
   // 締め切りで timeout にしたページを 1 つ以上持つ URL
@@ -925,9 +926,9 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
   const deadlineFrom = (k: number, from: number) => {
     for (const [j, unit] of units.entries()) {
       if (j < k) continue;
-      const failed = roles.get(unit.role)?.failed === true;
+      const failed = roles.get(unit.role)?.failed;
       if (!failed) for (const url of urls.selected.slice(j === k ? from : 0)) timedOutUrls.add(url);
-      markUnit(unit, j === k ? from : 0, failed ? "login_failed" : "timeout");
+      markUnit(unit, j === k ? from : 0, failed ?? "timeout");
     }
   };
   // 締め切りの、書き込み 1 回の最長の時間だけ前からは画像を書かない。余白の 10 分は requests.ndjson と manifest.json の書き込みに残す
@@ -938,9 +939,9 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
     if (known) return known;
     const origins = [site.baseUrl, login.login.url, login.login.postUrl ?? login.login.url].map((u) => new URL(u, site.baseUrl).origin);
     const name = secretName(login.secret, input.env);
-    const read = a.secrets ? await a.secrets.read(name, origins) : Result.fail({ kind: "unreadable" as const, name });
+    const read = a.secrets ? await a.secrets.read(name, origins, credentialUseHash(input.site, input.env)) : Result.fail({ kind: "unreadable" as const, name });
     if (Result.isFailure(read)) a.log("login_failed", { severity: "ERROR", role: login.id, kind: read.error.kind, ...("code" in read.error ? { code: read.error.code } : {}) });
-    const state: RoleState = Result.isSuccess(read) ? { credentials: read.value, failed: false, loggedOutInRow: 0 } : { failed: true, loggedOutInRow: 0 };
+    const state: RoleState = Result.isSuccess(read) ? { credentials: read.value, loggedOutInRow: 0 } : { failed: read.error.kind === "pin_mismatch" ? "pin_mismatch" : "login_failed", loggedOutInRow: 0 };
     roles.set(login.id, state);
     return state;
   };
@@ -952,7 +953,7 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
     started = performance.now();
     units: for (const [k, unit] of units.entries()) {
       // 書き込みに間に合わない時刻から、本番へのログインを送らない。ログインの無い単位は、書き込みの要らない結果（404 など）を残せるので撮る。
-      // 失敗の分かっているロールは、締め切りより先に「ログインの失敗」にする（3 日続いたときのアラートから漏らさないため）
+      // 失敗の分かっているロールは、締め切りより先にその理由にする（3 日続いたときのアラートから漏らさないため）
       // まだ読んでいないロールのシークレットは、締め切りを確かめてから読む（読む時間で書き込みの余白を削らないため）
       if (unit.login && !roles.has(unit.role) && tooLateToWrite()) {
         deadlineFrom(k, 0);
@@ -960,7 +961,7 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
       }
       const state = unit.login ? await roleState(unit.login) : undefined;
       if (state?.failed) {
-        markUnit(unit, 0, "login_failed");
+        markUnit(unit, 0, state.failed);
         continue;
       }
       if (unit.login && tooLateToWrite()) {
@@ -978,7 +979,7 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
           if (failed === undefined) return true;
           a.log("login_failed", { severity: "ERROR", role: unit.role, viewport: v, kind: failed });
           // 失敗を繰り返すと撮影用アカウントがロックされるので、そのロールは他の画面幅でも試さない（spec §5.2-2）
-          state.failed = true;
+          state.failed = "login_failed";
           return false;
         };
         const shoot = async (v: Viewport, url: string): Promise<Shot | "login_failed" | "deadline"> => {
@@ -999,7 +1000,7 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
           const again = await shootPage(c.context, c.log, site, v, url, undefined, options);
           if (again.kind === "unconfirmed" && again.reason === "logged_out") {
             // ナビを持たないページが多いと、ページごとに本番へログインの送信を繰り返すので、続いたら打ち切る
-            if (++state.loggedOutInRow >= MAX_LOGGED_OUT_IN_ROW) state.failed = true;
+            if (++state.loggedOutInRow >= MAX_LOGGED_OUT_IN_ROW) state.failed = "login_failed";
           } else {
             state.loggedOutInRow = 0;
           }
@@ -1066,7 +1067,7 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
             break units;
           }
           if (state?.failed) {
-            markUnit(unit, i + 1, "login_failed");
+            markUnit(unit, i + 1, state.failed);
             continue units;
           }
         }

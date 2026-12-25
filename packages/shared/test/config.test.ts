@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Result } from "@praha/byethrow";
-import { assignSlot, configHash, loadSite, loadSiteById, parseSite, secretName, siteErrorText, type LoadSiteByIdError, type SiteConfig, type SiteInput } from "../src/config.ts";
+import { assignSlot, configHash, credentialUseHash, loadSite, loadSiteById, parseSite, secretName, siteErrorText, type LoadSiteByIdError, type SiteConfig, type SiteInput } from "../src/config.ts";
 
 const BASE = "https://www.example.co.jp";
 const minimal = { id: "corphp", slot: "s01", name: "会社 HP", kind: "wordpress", dataClass: "public", environments: { prod: { baseUrl: BASE } } } as const satisfies SiteInput;
@@ -138,6 +138,75 @@ test("slot の無い YAML のシークレット名は vg-<サイト id>- で始�
     assert.ok(Result.isFailure(loaded), name);
     assert.match(siteErrorText(loaded.error), /vg-corp2-stg- で始めてください/);
   }
+});
+
+const biz = withRole({});
+const useOf = (o: Partial<SiteInput>, env: "stg" | "prod" = "stg") => credentialUseHash(parsed({ ...biz, ...o }), env);
+
+test("パスワードの使い道のハッシュは、撮り方・撮る範囲・送り先のどれを変えても変わる", () => {
+  const stg = (e: Partial<Env>) => ({ environments: { ...biz.environments, stg: { ...biz.environments.stg, ...e } } });
+  const login = (l: Partial<Role["login"]>) => ({ roles: [{ ...role, login: { ...role.login, ...l } }] });
+  const changes: Record<string, Partial<SiteInput>> = {
+    id: { id: "biz2" },
+    dataClass: { dataClass: "public" },
+    "slot とシークレットの枠": { slot: "s03", roles: [{ ...role, secret: "vg-s03-{env}-admin" }] },
+    baseUrl: stg({ baseUrl: "https://stg2.biz.example.co.jp" }),
+    basicAuthSecret: stg({ basicAuthSecret: "vg-s02-stg-basic" }),
+    versionUrl: stg({ versionUrl: "/v2.txt" }),
+    versionHeader: stg({ versionHeader: "X-V" }),
+    apiOrigins: stg({ apiOrigins: ["https://api.example.com"] }),
+    include: { pages: { include: ["/dashboard", "/orders"] } },
+    exclude: { pages: { include: ["/dashboard"], exclude: ["/x"] } },
+    maxPages: { pages: { include: ["/dashboard"], maxPages: 5 } },
+    viewports: { viewports: ["desktop"] },
+    ignore: { ignore: [{ selector: ".x" }] },
+    allowPost: { allowPost: [{ path: "/api", form: { field: "a", values: ["b"] } }] },
+    block: { block: { hosts: ["stats.example.com"] } },
+    fixedClock: { fixedClock: false },
+    maxHeightPx: { threshold: { maxHeightPx: 1000 } },
+    "ロールの id": { roles: [{ ...role, id: "admin2" }] },
+    "ロールの secret": { roles: [{ ...role, secret: "vg-s02-{env}-other" }] },
+    "ロールを足す": { roles: [role, { ...role, id: "member", secret: "vg-s02-{env}-member" }] },
+    "login.url": login({ url: "/login2" }),
+    "login.postUrl": login({ postUrl: "/session" }),
+    "login.username": login({ username: "#u" }),
+    "login.password": login({ password: "#p" }),
+    "login.submit": login({ submit: "#s" }),
+    "login.success": login({ success: "#ok" }),
+  };
+  const hashes = Object.entries(changes).map(([what, o]) => [what, useOf(o)] as const);
+  for (const [what, hash] of hashes) assert.notEqual(hash, useOf({}), what);
+  assert.equal(new Set(hashes.map(([, h]) => h)).size, hashes.length, "変え方ごとに違う");
+  assert.notEqual(useOf({}, "prod"), useOf({}, "stg"), "環境が違えば違う");
+  const wp = (o: Partial<SiteInput>) => credentialUseHash(parsed({ ...minimal, ...o }), "prod");
+  assert.notEqual(wp({ pages: { sitemap: "/a.xml" } }), wp({ pages: { sitemap: "/b.xml" } }), "sitemap");
+  assert.notEqual(credentialUseHash({ ...parsed(minimal), kind: "app" }, "prod"), credentialUseHash(parsed(minimal), "prod"), "kind");
+});
+
+test("パスワードの使い道のハッシュは、表示の名前・状態・通知・比べ方・残し方と、もう片方の環境を変えても変わらない", () => {
+  const unchanged: Record<string, Partial<SiteInput>> = {
+    name: { name: "別の名前" },
+    label: { roles: [{ ...role, label: "別の名前" }] },
+    state: { state: "paused" },
+    notify: { notify: false },
+    "比べ方": { threshold: { pixelThreshold: 0.5, shiftTolerancePx: 3, dilatePx: 1, minRegionPx: 9 } },
+    expectedErrors: { environments: { ...biz.environments, stg: { ...biz.environments.stg, expectedErrors: [{ path: "/x", status: 404 }] } } },
+    "本番の環境": { environments: { ...biz.environments, prod: { baseUrl: "https://biz2.example.co.jp" } } },
+  };
+  for (const [what, o] of Object.entries(unchanged)) assert.equal(useOf(o), useOf({}), what);
+  assert.equal(useOf({ dataClass: "public", keepAllImages: true }), useOf({ dataClass: "public" }), "keepAllImages");
+});
+
+test("パスワードの使い道のハッシュは、サイトに無い環境では作らない", () => {
+  assert.throws(() => credentialUseHash(parsed(minimal), "stg"), /stg の環境がありません/);
+});
+
+// 値が変わったら、動いている環境の vg-pin が全て合わなくなる。この値を直す PR には、runbook の「使い道を確かめて vg-pin を書く」の書き直しが要ることを書く
+test("パスワードの使い道のハッシュは、同じ設定なら版をまたいで同じ値になる", () => {
+  assert.equal(useOf({}), "643d1ba5bd90ee07667d1588a68fd0402368ba089f201f100023340cea1f3718");
+  // 省いた項目の既定値（sitemap の auto と ignore の mode など）が変わっても気づけるようにする
+  const wp = { ...minimal, ignore: [{ selector: ".x" }], roles: [{ ...role, secret: "vg-s01-{env}-member" }] } as const satisfies SiteInput;
+  assert.equal(credentialUseHash(parsed(wp), "prod"), "48354a1ba1908e3a8a2ee50fc5a1a1d68b5da92341ac0ce884747b56ab4344eb");
 });
 
 test("シークレット名の用途が同じなら、枠が違っても configHash は変わらず、用途が違えば変わる", () => {

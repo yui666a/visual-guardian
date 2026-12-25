@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { Result } from "@praha/byethrow";
-import type { SiteInput } from "@vg/shared/config";
+import { credentialUseHash, parseSite, type SiteInput } from "@vg/shared/config";
 import { FIXED_TIME } from "@vg/shared/capture-input";
 import { pageKey, type RunKind } from "@vg/shared/models";
 import { LIST_KEYS, listItemBytes, parseManifest, type Manifest } from "@vg/shared/manifest";
@@ -285,8 +285,8 @@ test("撮らずに終える条件では、何も書かずに理由を返す", as
 
 /** 偽のシークレットの口。読んだ名前と送り先を記録する */
 function fakeSecrets(result: Awaited<ReturnType<SecretSource["read"]>>) {
-  const calls: { name: string; origins: readonly string[] }[] = [];
-  const secrets: SecretSource = { read: async (name, origins) => { calls.push({ name, origins }); return result; } };
+  const calls: { name: string; origins: readonly string[]; pin: string | undefined }[] = [];
+  const secrets: SecretSource = { read: async (name, origins, pin) => { calls.push({ name, origins, pin }); return result; } };
   return { secrets, calls };
 }
 
@@ -298,7 +298,7 @@ test("Basic 認証の環境では、シークレットを baseUrl の origin で
     site: { kind: "wordpress", pages: { sitemap: "/basic-sitemap.xml" }, allowPost: [{ path: "/basic-post", form: { field: "action", values: ["search"] } }] },
   }, { secrets });
   assert.deepEqual(result, Result.succeed("ok"));
-  assert.deepEqual(calls, [{ name: "vg-s01-prod-basic", origins: [new URL(fx.baseUrl).origin] }]);
+  assert.deepEqual(calls, [{ name: "vg-s01-prod-basic", origins: [new URL(fx.baseUrl).origin], pin: undefined }]);
   assert.deepEqual(okPages(manifest).map((p) => [new URL(p.url).pathname, p.httpStatus, p.unconfirmedReason]), [["/basic", 200, undefined]]);
   const basic = `Basic ${Buffer.from("shooter:pw-basic").toString("base64")}`;
   assert.ok(basicSeen.some((s) => s.path === "/basic-sitemap.xml" && s.authorization === basic), "サイトマップに認証が付く");
@@ -307,6 +307,17 @@ test("Basic 認証の環境では、シークレットを baseUrl の origin で
   assert.ok(posts.length > 0 && posts.every((a) => a === basic), `許した POST は 401 を待たずに認証を付けて届く: ${JSON.stringify(posts)}`);
   const other = basicSeen.filter((s) => s.path === "/basic-other.png");
   assert.ok(other.length > 0 && other.every((s) => s.authorization === null), `別の origin には送らない: ${JSON.stringify(other)}`);
+});
+
+test("本番以外の Basic 認証は、設定から作った使い道のハッシュを渡して読み、確かめられていなければ何も書かずに basic_auth_failed を返す", async () => {
+  const { secrets, calls } = fakeSecrets(Result.fail({ kind: "pin_mismatch", name: "vg-s01-stg-basic" }));
+  const o = stg({ basicAuthSecret: "vg-s01-stg-basic" });
+  const { result, files, events } = await run(o, { secrets });
+  assert.ok(Result.isFailure(result));
+  assert.equal(result.error.kind, "basic_auth_failed");
+  assert.deepEqual(files, []);
+  assert.deepEqual(events.map((e) => [e.event, e.fields?.kind]), [["basic_auth_failed", "pin_mismatch"]]);
+  assert.deepEqual(calls.map((c) => c.pin), [credentialUseHash(Result.unwrap(parseSite(o.config?.site)), "stg")]);
 });
 
 test("Basic 認証のシークレットが読めない・vg-origin が合わない・口が無いときは、何も書かずに basic_auth_failed を返し、値をログに出さない", async (t) => {

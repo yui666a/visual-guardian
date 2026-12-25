@@ -175,7 +175,7 @@ export function shardCounts(m: ShotManifest, roles: readonly string[]): ShardCou
   const blockedCount = m.pages.reduce((n, p) => n + p.blockedRequests.total, 0);
   const loginFailedRoles = roles.filter((role) => {
     const pages = m.pages.filter((p) => p.role === role);
-    return pages.length > 0 && pages.every((p) => p.unconfirmedReason === "login_failed");
+    return pages.length > 0 && pages.every((p) => p.unconfirmedReason === "login_failed" || p.unconfirmedReason === "pin_mismatch");
   });
   const withImage = m.pages.filter((p) => pageHasImage(p.unconfirmedReason)).length;
   return { blockedCount, loginFailedRoles, ...(withImage === 0 ? {} : { pageSeconds: m.shootSeconds / withImage }) };

@@ -374,19 +374,19 @@ test("チャンネルあてでは notify: false のサイトを件数から除�
   );
   assert.equal(
     msg({ run: r, summary: s, shards: { corp_prod: ok, trial_prod: { status: "ok", ingest: "failed", loginFailedRoles: ["member"] } } }),
-    "昨夜のチェック：見た目の変化はありません\n試験：ログインできないロールがあります（1 件）\n試験：撮影ジョブが失敗しました\nrun: daily-20261207-1",
+    "昨夜のチェック：見た目の変化はありません\n試験：ログインして撮れなかったロールがあります（1 件）\n試験：撮影ジョブが失敗しました\nrun: daily-20261207-1",
   );
 });
 
-test("ログインできないロールだけがあるときは、異常なしにせず、notify: false のサイトでもチャンネルに送る", () => {
+test("ログインして撮れなかったロールだけがあるときは、異常なしにせず、notify: false のサイトでもチャンネルに送る", () => {
   assert.equal(
     msg({ shards: { corp_prod: { ...ok, loginFailedRoles: ["member", "admin"] } } }),
-    "昨夜のチェック：見た目の変化はありません\n会社HP：ログインできないロールがあります（2 件）\nrun: daily-20261207-1",
+    "昨夜のチェック：見た目の変化はありません\n会社HP：ログインして撮れなかったロールがあります（2 件）\nrun: daily-20261207-1",
   );
   const trial = run({ siteIds: ["trial"], configSnapshot: { trial: site("試験", false) } });
   assert.equal(
     msg({ run: trial, summary: summary({ trial: counts({ unchanged: 5 }) }), shards: { trial_prod: { ...ok, loginFailedRoles: ["member"] } } }),
-    "昨夜のチェック：見た目の変化はありません\n試験：ログインできないロールがあります（1 件）\nrun: daily-20261207-1",
+    "昨夜のチェック：見た目の変化はありません\n試験：ログインして撮れなかったロールがあります（1 件）\nrun: daily-20261207-1",
   );
 });
 

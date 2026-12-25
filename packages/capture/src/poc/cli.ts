@@ -3,10 +3,10 @@ import { parseArgs } from "node:util";
 import { basename, join } from "node:path";
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
-import { checkConfig, checkPassed, checkUsers, EXAMPLE_SITE_FILE, loadSiteById, MATTERMOST_USERS_PATH, siteErrorText, SITES_DIR, slotSchema, type ConfigCheck, type UsersCheck } from "@vg/shared/config";
+import { canonicalJson, checkConfig, checkPassed, checkUsers, credentialUse, credentialUseHash, envSchema, EXAMPLE_SITE_FILE, isProdBasicSecret, loadSiteById, MATTERMOST_USERS_PATH, parseSite, secretName, siteErrorText, SITES_DIR, slotSchema, type ConfigCheck, type Env, type SiteConfig, type UsersCheck } from "@vg/shared/config";
 import { CONFIG_MAX_BYTES } from "@vg/shared/models";
 import { restoreErrorText, restoreSources, secretNames } from "@vg/shared/site-edit";
-import { assignSlots, buildGeneration, generationErrorText, generationSchema } from "@vg/shared/site-generation";
+import { assignSlots, buildGeneration, generationErrorText, generationSchema, parseGeneration } from "@vg/shared/site-generation";
 import { buildMessage, exitCode, notify, notifyEnvErrorText, parseNotifyEnv } from "./notify.ts";
 import { RunId, runIdErrorText } from "./run-id.ts";
 import { runSite } from "./run.ts";
@@ -23,15 +23,19 @@ const USAGE = `使い方:
                                             --sources-from を付けると、サイトの設定をその世代に戻す（見守りの状態と外した記録は今のまま）
   pnpm vg config migrate --slots <s01,s02,…> --out <path> [--sites <dir>] [--users <path>]
                                             サイト設定（YAML）に枠を割り当てて、最初の世代を書く（枠への移行と、新しい環境で使う）
+  pnpm vg config pin --active <path> --site <id> --env <stg|prod>
+                                            その環境の、ログインと本番以外の Basic 認証のパスワードの使い道を出し、確かめた印（vg-pin）を書くコマンドを示す
   pnpm vg rediff --project <projectId> --run <runId> [--site <siteId>] [閾値のオプション]
                                             保存済みの画像を別の閾値で比べ直す（pnpm vg rediff で詳しい使い方）`;
 
 // rediff の引数は rediff.ts が自分の表で読む。ここの表に混ぜると、run・adopt に渡した閾値のオプションを黙って受け付けるため
 const rediffArgs = process.argv[2] === "rediff" ? process.argv.slice(3) : undefined;
-const { positionals, values } = parseArgs({ args: rediffArgs === undefined ? process.argv.slice(2) : [], allowPositionals: true, options: { site: { type: "string" }, run: { type: "string" }, sites: { type: "string" }, users: { type: "string" }, out: { type: "string" }, active: { type: "string" }, slots: { type: "string" }, "sources-from": { type: "string" } } });
+const { positionals, values } = parseArgs({ args: rediffArgs === undefined ? process.argv.slice(2) : [], allowPositionals: true, options: { site: { type: "string" }, run: { type: "string" }, sites: { type: "string" }, users: { type: "string" }, out: { type: "string" }, active: { type: "string" }, slots: { type: "string" }, "sources-from": { type: "string" }, env: { type: "string" } } });
 const [command, subcommand] = positionals;
 // run と adopt で config のオプションを黙って無視しないのは、--sites で別の置き場所を読んだつもりでも config/sites を撮るため
-const configOptionGiven = [values.sites, values.users, values.out, values.active, values.slots, values["sources-from"]].some((v) => v !== undefined);
+const configOptionGiven = [values.sites, values.users, values.out, values.active, values.slots, values["sources-from"], values.env].some((v) => v !== undefined);
+
+const pinEnv = envSchema.safeParse(values.env);
 
 const NO_USERS = "対応表のファイルがありません。空でよければ users: {} のファイルを置いてください";
 // sites を読まないのは、作り直すものなので、サイトの欄を消す・改名する版で、古い sites のためにデプロイが止まらないようにするため
@@ -39,6 +43,8 @@ const rebuildInputSchema = generationSchema.pick({ retired: true, activated: tru
 const sourcesSchema = generationSchema.pick({ sources: true });
 const idSchema = z.looseObject({ id: z.string() });
 const slottedSchema = z.looseObject({ id: z.string(), slot: z.string() });
+
+const SHELL_SAFE_ORIGIN = /^https?:\/\/[a-z0-9._:[\]-]+$/;
 
 // run のフォルダを作る前に止まったときは、途中で止まった run が無いので、やり直しの案内を出さない
 let runStarted = false;
@@ -98,6 +104,8 @@ async function main(): Promise<void> {
     await rebuild(values.active, values.slots.split(","), values.out);
   } else if (command === "config" && positionals.length === 2 && subcommand === "migrate" && values.slots && values.out) {
     await migrate(values.slots.split(","), values.out);
+  } else if (command === "config" && positionals.length === 2 && subcommand === "pin" && values.active && values.site && pinEnv.success) {
+    await pin(values.active, values.site, pinEnv.data).catch((e: unknown) => { throw new Error(printable(e instanceof Error ? e.message : String(e))); });
   } else {
     console.error(USAGE);
     process.exitCode = 2;
@@ -165,6 +173,70 @@ async function migrate(slots: readonly string[], out: string): Promise<void> {
     }
   }
   if (await writeGeneration(out, { sources, mattermostUsers: check.users.users, retired: [], activated: {}, slots })) for (const line of moves) console.log(line);
+}
+
+/**
+ * GCP に触らないのは、中身を読んで確かめた人が、示したコマンドを自分で流すため。
+ * 環境をまとめて出さないのは、ハッシュが環境ごとなので、片方の環境だけを読んで、もう片方にも印を付けさせないため
+ */
+async function pin(activePath: string, id: string, env: Env): Promise<void> {
+  const raw: unknown = JSON.parse(await readFile(activePath, "utf8"));
+  const { sources, retired } = rebuildInputSchema.parse(raw);
+  // 今の sites を元にしないのは、デプロイが sources から作り直すため。既定値を変えた版では、デプロイの後の設定と違ってしまう
+  const site = (sources === undefined ? parseGeneration(raw).sites : sitesFrom(sources, retired)).find((s) => s.id === id);
+  if (site === undefined) throw new Error(`サイト ${id} が ${activePath} にありません`);
+  const environment = site.environments[env];
+  if (environment === undefined) throw new Error(`サイト ${id} に ${env} の環境がありません`);
+  const roleSecretsIn = (e: Env): readonly string[] => site.roles.map((r) => secretName(r.secret, e));
+  // 出す環境だけを確かめないのは、stg の印を書いた後に、prod で設定を直して、stg も確かめ直すことになるため
+  const misused = envSchema.options.filter((e) => site.environments[e] !== undefined).flatMap(roleSecretsIn).find(isProdBasicSecret);
+  if (misused !== undefined) throw new Error(`${misused} は本番の Basic 認証だけに使えます。ロールのログインには、別のシークレットを使ってください`);
+  // 引用符で囲むだけにしないのは、URL のホスト名には、引用符を含むシェルの記号も書けるため
+  const { origin } = new URL(environment.baseUrl);
+  if (!SHELL_SAFE_ORIGIN.test(origin)) throw new Error(`baseUrl のホスト名に使えない文字があります: ${origin}`);
+  const basic = environment.basicAuthSecret;
+  const names = new Set([...(basic === undefined || isProdBasicSecret(basic) ? [] : [basic]), ...roleSecretsIn(env)]);
+  if (names.size === 0) {
+    console.log(`サイト ${id} の ${env} には、vg-pin を書くシークレットがありません`);
+    return;
+  }
+  const hash = credentialUseHash(site, env);
+  console.log(printable(JSON.stringify(JSON.parse(canonicalJson(credentialUse(site, env))), null, 2)));
+  // 中身の baseUrl だけで済ませないのは、書いたままの形では、似た文字を混ぜたホスト名を見分けられないため
+  console.log(`送り先の origin: ${origin}`);
+  console.log(`ハッシュ: ${hash}`);
+  const running = sources === undefined ? site : currentSite(raw, id);
+  if (running?.environments[env] === undefined || credentialUseHash(running, env) !== hash) {
+    console.log("注意: 今の世代の設定とは、使い道が違います（既定値を変えた版など）。このハッシュは、この版をデプロイした後の撮影と一致します。書いてからデプロイが終わるまで撮れないので、毎日の見守りを避け、デプロイに続けて流してください（vg-pin を確かめない版が動いている間は、先に流しても撮れます）");
+  }
+  console.log("上の中身を確かめたら、デプロイ担当が次のコマンドを流します:");
+  // vg-pin だけを書かせないのは、gcloud の --update-annotations が、渡さなかった vg-origin を消すため（文書に無く、gcloud 556.0.0 の実装で確かめた）
+  for (const name of names) {
+    console.log(`gcloud secrets update ${name} '--update-annotations=vg-origin=${origin},vg-pin=${hash}' --project=<プロジェクト ID> --impersonate-service-account=vg-tf-admin@<プロジェクト ID>.iam.gserviceaccount.com`);
+  }
+}
+
+/** 対象のサイトだけを確かめないのは、id や枠が重なった世代で、別のサイトの設定に印を付けさせないため */
+function sitesFrom(sources: readonly unknown[], retired: Parameters<typeof buildGeneration>[0]["retired"]): readonly SiteConfig[] {
+  const slots = sources.flatMap((s) => slottedSchema.safeParse(s).data?.slot ?? []);
+  const built = buildGeneration({ sources, mattermostUsers: {}, retired, activated: {}, slots });
+  if (Result.isFailure(built)) throw new Error(generationErrorText(built.error));
+  return built.value.sites;
+}
+
+/** 今のスキーマに通らないときに例外にしないのは、デプロイが sources から作り直せば直るため */
+function currentSite(raw: unknown, id: string): SiteConfig | undefined {
+  const sites = z.object({ sites: z.array(z.unknown()) }).safeParse(raw).data?.sites ?? [];
+  const parsed = parseSite(sites.find((s) => idSchema.safeParse(s).data?.id === id));
+  return Result.isSuccess(parsed) ? parsed.value : undefined;
+}
+
+/**
+ * 値をそのまま出さないのは、画面で入れた値で、端末の表示が書き替わったり、見た目と違う中身を確かめたりしないようにするため。改行と字下げだけは残す。
+ * 危ない文字を並べないのは、見えない文字・似た文字・右から左へ書く文字を並べきれないため
+ */
+function printable(text: string): string {
+  return text.replace(/[^\n -~\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー、。「」（）：・]|(?<![ \n]) {2,}/gu, (c) => Array.from({ length: c.length }, (_, i) => `\\u${c.charCodeAt(i).toString(16).padStart(4, "0")}`).join(""));
 }
 
 async function checkConfigAndPrint(whenUsersMissing: string): Promise<ConfigCheck> {

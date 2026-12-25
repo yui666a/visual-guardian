@@ -155,7 +155,7 @@ export function summaryMessage(input: Readonly<{
 
   const loginLines = sites.flatMap((s) => {
     const roles = shardOf(s.id)?.loginFailedRoles ?? [];
-    return roles.length > 0 ? [`${s.name}：ログインできないロールがあります（${roles.length} 件）`] : [];
+    return roles.length > 0 ? [`${s.name}：ログインして撮れなかったロールがあります（${roles.length} 件）`] : [];
   });
   const failureLines = summary.failedShards.flatMap((id) => {
     const site = sites.find((s) => shardId(s.id, run.env) === id);
