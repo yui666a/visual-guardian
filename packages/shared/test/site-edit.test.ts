@@ -57,6 +57,11 @@ test("見守りを始めると日時が残り、外すと消える", () => {
   assert.deepEqual(removed.retired, [{ siteId: "corp", slot: "s01", reason: "removed", removedAt: NOW.toISOString(), cleanupRequired: false }]);
 });
 
+test("見守り中のサイトでもう一度始めても、始めた日時は変わらない", () => {
+  const g = generation([source("corp", "s01")], { activated: { corp: daysAgo(5) } });
+  assert.deepEqual(Result.unwrap(setSiteState(g, "corp", "active", NOW)).activated, { corp: daysAgo(5) });
+});
+
 test("onboarding からは止められず、見守り中なら止められる", () => {
   const g = generation([source("corp", "s01", { state: "onboarding" }), source("shop", "s02")]);
   assert.deepEqual(setSiteState(g, "corp", "paused", NOW), Result.fail("onboarding_cannot_pause"));
@@ -130,6 +135,11 @@ test("サイトの一覧・枠・本番の URL・Basic 認証の要否のどれ�
   }
 });
 
+test("本番の URL は、書き方が違うだけなら同じとみなして戻す", () => {
+  const now = generation([source("corp", "s01")]);
+  assert.ok(Result.isSuccess(restoreSources(now, { sources: [source("corp", "s01", { environments: { prod: { baseUrl: "https://CORP.example.com/" } } })] }, NOW)));
+});
+
 test("戻すとロールが減るなら、片付けを記録する", () => {
   const now = generation([source("corp", "s01", { roles: [role("s01")] })]);
   assert.deepEqual(Result.unwrap(restoreSources(now, { sources: [source("corp", "s01")] }, NOW)).retired.map((r) => r.reason), ["secrets_dropped"]);
@@ -147,6 +157,7 @@ test("開いてそのまま送ると、sources は変わらない", () => {
   for (const s of [
     app("corp", "s01"), source("corp", "s01"), source("corp", "s01", { viewports: ["mobile", "desktop"] }), source("corp", "s01", { state: "paused" }),
     source("corp", "s01", { environments: { stg: { baseUrl: "https://stg.example.com" } } }), source("corp", "s01", { ignore: [{ selector: "yes: #a", mode: "remove" }], pages: { include: ["/a?b=1"], maxPages: 5 } }),
+    source("corp", "s01", { ignore: [{ selector: "//button[@type='submit']" }, { selector: "//*[@id=\"x\"]/@href" }] }),
   ]) {
     const g = generation([s]);
     assert.deepEqual(Result.unwrap(sourceOf(formOf(s), fixedOf(g), s)), s);
@@ -183,6 +194,14 @@ test("詳細の壊れた YAML と、一覧や文字だけの YAML を断る", ()
   }
 });
 
+test("詳細の環境の形が違うときは、書いた内容を捨てずに、スキーマの検査に落とす", () => {
+  for (const details of ["environments: { prod: [https://api.example.com] }", "environments: { prod: 文字 }", "environments: [prod]"]) {
+    const made = Result.unwrap(sourceOf({ ...blank, details }, fixed, undefined));
+    assert.ok(Result.isFailure(parseSite(made)), details);
+  }
+  assert.ok(Result.isSuccess(parseSite(Result.unwrap(sourceOf({ ...blank, details: "environments:\n  prod:\n" }, fixed, undefined)))), "中身を消しただけの欄");
+});
+
 test("ユーザー名やパスワードを含む URL を断り、誤りに値を入れない", () => {
   for (const [form, path] of [
     [{ ...blank, details: "pages: { include: ['https://user:hunter2@new.example.com/'] }" }, "pages.include.0"],
@@ -216,7 +235,7 @@ test("IP アドレス・localhost・内部の名前を見つけ、公開の名�
 
 test("www. と公開サフィックスと記号を除き、20 文字に切る", () => {
   for (const [url, id] of [
-    ["https://www.example-shop.co.jp/", "exampleshop"], ["https://example.com", "example"], ["https://shop.example.com", "shopexample"], ["https://a-very-long-name-of-a-company.example.jp", "averylongnameofacomp"],
+    ["https://www.example-shop.co.jp/", "exampleshop"], ["https://example.com", "example"], ["https://example.co.jp./", "example"], ["https://shop.example.com", "shopexample"], ["https://a-very-long-name-of-a-company.example.jp", "averylongnameofacomp"],
   ] as const) assert.equal(siteIdFromUrl(url, new Set()), id);
 });
 

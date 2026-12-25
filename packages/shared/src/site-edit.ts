@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { Result } from "@praha/byethrow";
 import { parse, stringify } from "yaml";
 import { z } from "zod";
-import { ALL_SITES, canonicalJson, envSchema, parseSite, secretName, type SiteConfig, type SiteState } from "./config.ts";
+import { ALL_SITES, canonicalJson, envSchema, idSchema, parseSite, secretName, siteStateSchema, slotSchema, type SiteConfig, type SiteState } from "./config.ts";
 import type { Generation, Retired } from "./site-generation.ts";
 
 type Fields = Readonly<Record<string, unknown>>;
@@ -20,7 +20,7 @@ export const coolsAt = (r: Pick<Retired, "removedAt">): Date => new Date(Date.pa
 export const needsCleanup = (r: Pick<Retired, "cleanupRequired" | "cleanedAt">): boolean => r.cleanupRequired && r.cleanedAt === undefined;
 
 /** 自動で割り当ててよい枠。番号の順 */
-export function freeSlots(input: Readonly<{ slots: readonly string[]; staticEgressSlots: readonly string[]; generation: Pick<Editable, "sites" | "retired">; now: Date }>): readonly string[] {
+export function freeSlots(input: Readonly<{ slots: readonly string[]; staticEgressSlots: readonly string[]; generation: Pick<Generation, "sites"> & Pick<EditResult, "retired">; now: Date }>): readonly string[] {
   const { sites, retired } = input.generation;
   const taken = new Set([
     ...sites.map((s) => s.slot),
@@ -56,49 +56,46 @@ export function secretNames(source: unknown): readonly string[] {
 export const manualSecrets = secretNames;
 
 const idOf = (source: unknown): unknown => fieldsOf(source)["id"];
-const siteOf = (g: Pick<Generation, "sites">, siteId: string): SiteConfig => {
-  const site = g.sites.find((s) => s.id === siteId);
-  if (site === undefined) throw new Error(`設定に ${siteId} がありません`);
-  return site;
-};
-/** 編集の元。siteOf と同じ世代の sources には、同じサイトが必ずある */
 export const sourceFor = (g: Pick<EditResult, "sources">, siteId: string): unknown => g.sources.find((s) => idOf(s) === siteId);
+// 既定値を埋めた sites から取らないのは、設定を作り直す・戻すときに、今のスキーマに通らない古い sites で止まらないようにするため
+const placedSchema = z.looseObject({ slot: slotSchema, state: siteStateSchema.default("active") });
+const placeOf = (g: Pick<EditResult, "sources">, siteId: string): z.output<typeof placedSchema> => placedSchema.parse(sourceFor(g, siteId));
 const swapped = (g: Pick<EditResult, "sources">, siteId: string, source: unknown): readonly unknown[] => g.sources.map((s) => (idOf(s) === siteId ? source : s));
 const withState = (source: unknown, state: SiteState): Fields => ({ ...fieldsOf(source), state });
 const hasProd = (source: unknown): boolean => fieldsOf(fieldsOf(source)["environments"])["prod"] !== undefined;
 
-type Editable = Pick<Generation, "sites"> & EditResult;
+export const addSite = (g: EditResult, source: unknown): EditResult => ({ sources: [...g.sources, source], retired: g.retired, activated: g.activated });
 
-export const addSite = (g: Editable, source: unknown): EditResult => ({ sources: [...g.sources, source], retired: g.retired, activated: g.activated });
-
-export function replaceSite(g: Editable, siteId: string, source: unknown, now: Date): EditResult {
+export function replaceSite(g: EditResult, siteId: string, source: unknown, now: Date): EditResult {
   const before = sourceFor(g, siteId);
   const kept = new Set(manualSecrets(source));
   const dropped = manualSecrets(before).some((name) => !kept.has(name));
-  const record: Retired = { siteId, slot: siteOf(g, siteId).slot, reason: "secrets_dropped", removedAt: now.toISOString(), cleanupRequired: true };
+  const record: Retired = { siteId, slot: placeOf(g, siteId).slot, reason: "secrets_dropped", removedAt: now.toISOString(), cleanupRequired: true };
   // 撮ったことの無い本番を、承認を挟まずに見守りに入れないため
   const next = !hasProd(before) && hasProd(source) ? withState(source, "onboarding") : source;
   return { sources: swapped(g, siteId, next), retired: dropped ? [...g.retired, record] : g.retired, activated: g.activated };
 }
 
-export function removeSite(g: Editable, siteId: string, now: Date): EditResult {
-  const record: Retired = { siteId, slot: siteOf(g, siteId).slot, reason: "removed", removedAt: now.toISOString(), cleanupRequired: manualSecrets(sourceFor(g, siteId)).length > 0 };
+export function removeSite(g: EditResult, siteId: string, now: Date): EditResult {
+  const record: Retired = { siteId, slot: placeOf(g, siteId).slot, reason: "removed", removedAt: now.toISOString(), cleanupRequired: manualSecrets(sourceFor(g, siteId)).length > 0 };
   return { sources: g.sources.filter((s) => idOf(s) !== siteId), retired: [...g.retired, record], activated: Object.fromEntries(Object.entries(g.activated).filter(([id]) => id !== siteId)) };
 }
 
-export function setSiteState(g: Editable, siteId: string, state: "active" | "paused", now: Date): Result.Result<EditResult, "onboarding_cannot_pause"> {
+export function setSiteState(g: EditResult, siteId: string, state: "active" | "paused", now: Date): Result.Result<EditResult, "onboarding_cannot_pause"> {
   // 止めて再開する道で、枠の準備の確認を通らずに見守りを始められないようにする
-  if (state === "paused" && siteOf(g, siteId).state === "onboarding") return Result.fail("onboarding_cannot_pause");
+  const was = placeOf(g, siteId).state;
+  if (state === "paused" && was === "onboarding") return Result.fail("onboarding_cannot_pause");
   return Result.succeed({
     sources: swapped(g, siteId, withState(sourceFor(g, siteId), state)),
     retired: g.retired,
-    activated: state === "active" ? { ...g.activated, [siteId]: now.toISOString() } : g.activated,
+    // 見守り中にもう一度押しても替えないのは、その日の完了確認と、続いている失敗の数えから外さないため
+    activated: state === "active" && was !== "active" ? { ...g.activated, [siteId]: now.toISOString() } : g.activated,
   });
 }
 
 /** stray は、本番の Basic 認証のほかにシークレットが残っている枠。サイトが離れた枠の記録だけを直す */
-export function recordStraySecrets(g: Pick<Editable, "sites" | "retired">, stray: ReadonlySet<string>, now: Date, by: string): readonly Retired[] {
-  const using = new Set(g.sites.map((s) => s.slot));
+export function recordStraySecrets(g: Pick<EditResult, "sources" | "retired">, stray: ReadonlySet<string>, now: Date, by: string): readonly Retired[] {
+  const using = new Set(g.sources.map((s) => fieldsOf(s)["slot"]));
   return g.retired.map((r) => {
     if (using.has(r.slot)) return r;
     if (stray.has(r.slot)) {
@@ -125,17 +122,21 @@ export function restoreErrorText(e: RestoreError): string {
 
 const prodOf = (source: unknown): Fields => fieldsOf(fieldsOf(fieldsOf(source)["environments"])["prod"]);
 
+const prodOrigin = (source: unknown): string | undefined => URL.parse(String(prodOf(source)["baseUrl"]))?.origin;
+
 /** 枠とシークレットは設定と一緒には戻らないので、それらと食い違う戻し方は断る */
-export function restoreSources(g: Editable, old: Pick<EditResult, "sources">, now: Date): Result.Result<EditResult, RestoreError> {
+export function restoreSources(g: EditResult, old: Pick<EditResult, "sources">, now: Date): Result.Result<EditResult, RestoreError> {
   const oldIds = new Set(old.sources.map(idOf));
-  if (old.sources.length !== g.sites.length || !g.sites.every((s) => oldIds.has(s.id))) return Result.fail({ kind: "sites_differ" });
-  let edit: EditResult = { sources: g.sources, retired: g.retired, activated: g.activated };
-  for (const { id: siteId, slot, state } of g.sites) {
+  const ids = g.sources.map((s) => idSchema.parse(idOf(s)));
+  if (old.sources.length !== ids.length || !ids.every((id) => oldIds.has(id))) return Result.fail({ kind: "sites_differ" });
+  let edit = g;
+  for (const siteId of ids) {
+    const { slot, state } = placeOf(g, siteId);
     const [from, to] = [sourceFor(g, siteId), sourceFor(old, siteId)];
     if (fieldsOf(to)["slot"] !== slot) return Result.fail({ kind: "slot_differs", siteId });
-    if (prodOf(from)["baseUrl"] !== prodOf(to)["baseUrl"]) return Result.fail({ kind: "url_differs", siteId });
+    if (prodOrigin(from) !== prodOrigin(to)) return Result.fail({ kind: "url_differs", siteId });
     if (prodOf(from)["basicAuthSecret"] !== prodOf(to)["basicAuthSecret"]) return Result.fail({ kind: "basic_auth_differs", siteId });
-    edit = replaceSite({ ...edit, sites: g.sites }, siteId, withState(to, state), now);
+    edit = replaceSite(edit, siteId, withState(to, state), now);
   }
   return Result.succeed(edit);
 }
@@ -176,7 +177,8 @@ export function formOf(source: unknown): SiteForm {
   };
 }
 
-const CREDENTIALS = /\/\/[^/?#\s]*@/;
+// 角括弧と引用符を除くのは、XPath のセレクタ（//a[@href='/x']）を URL と取り違えないため
+const CREDENTIALS = /\/\/[^/?#\s[\]'"]+@/;
 const credentialsPath = (value: unknown, path: string): string | undefined => {
   if (typeof value === "string") return CREDENTIALS.test(value) ? path : undefined;
   if (value === null || typeof value !== "object") return undefined;
@@ -217,7 +219,10 @@ export function sourceOf(
   const sameViewports = before !== undefined && sameSet(viewportsOf(before), form.viewports);
   const viewports = sameViewports ? was["viewports"] : [...form.viewports];
   const state = before !== undefined && was["state"] === undefined && fixed.state === "active" ? undefined : fixed.state;
-  const withProd = form.url !== "" || "prod" in fieldsOf(details["environments"]);
+  const { prod: rawProd, ...otherEnvs } = fieldsOf(details["environments"]);
+  // 形の違うものをそのまま残すのは、書いた内容を黙って捨てず、スキーマの検査に誤りとして出させるため
+  const malformedProd = rawProd !== undefined && rawProd !== null && !isFields(rawProd);
+  const withProd = form.url !== "" || rawProd !== undefined;
   return Result.succeed({
     kind: "wordpress",
     ...details,
@@ -227,10 +232,9 @@ export function sourceOf(
     ...(state === undefined ? {} : { state }),
     dataClass: fixed.dataClass,
     ...(viewports === undefined ? {} : { viewports }),
-    // 形の違う environments をそのまま残すのは、スキーマの検査に誤りとして出させるため
     environments: details["environments"] !== undefined && !isFields(details["environments"]) ? details["environments"] : {
-      ...fieldsOf(details["environments"]),
-      ...(withProd ? { prod: { ...prod, ...(form.url === "" ? {} : { baseUrl: form.url }), ...(form.basicAuth ? { basicAuthSecret: `vg-${fixed.slot}-prod-basic` } : {}) } } : {}),
+      ...otherEnvs,
+      ...(malformedProd ? { prod: rawProd } : withProd ? { prod: { ...prod, ...(form.url === "" ? {} : { baseUrl: form.url }), ...(form.basicAuth ? { basicAuthSecret: `vg-${fixed.slot}-prod-basic` } : {}) } } : {}),
     },
   });
 }
@@ -257,7 +261,7 @@ const SECOND_LEVEL = new Set(["co", "ne", "or", "go", "ac", "com", "gr", "ed", "
 /** ponytail: 公開サフィックスは、よくある 2 区切りだけを見分ける。外れても id が長くなるだけで、利用者が直せる */
 export function siteIdFromUrl(url: string, taken: ReadonlySet<string>): string | undefined {
   if (!URL.canParse(url)) return undefined;
-  const labels = new URL(url).hostname.replace(/^www\./, "").split(".");
+  const labels = new URL(url).hostname.replace(/^www\.|\.$/g, "").split(".");
   const suffix = labels.length > 2 && SECOND_LEVEL.has(labels.at(-2) ?? "") ? 2 : 1;
   const base = labels.slice(0, -suffix).join("").replace(/[^a-z0-9]/g, "").slice(0, ID_MAX);
   if (base === "") return undefined;

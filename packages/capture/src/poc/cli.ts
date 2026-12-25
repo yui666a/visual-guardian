@@ -6,7 +6,7 @@ import { z } from "zod";
 import { checkConfig, checkPassed, checkUsers, EXAMPLE_SITE_FILE, loadSiteById, MATTERMOST_USERS_PATH, siteErrorText, SITES_DIR, slotSchema, type ConfigCheck, type UsersCheck } from "@vg/shared/config";
 import { CONFIG_MAX_BYTES } from "@vg/shared/models";
 import { restoreErrorText, restoreSources, secretNames } from "@vg/shared/site-edit";
-import { assignSlots, buildGeneration, generationErrorText, generationSchema, parseGeneration } from "@vg/shared/site-generation";
+import { assignSlots, buildGeneration, generationErrorText, generationSchema } from "@vg/shared/site-generation";
 import { buildMessage, exitCode, notify, notifyEnvErrorText, parseNotifyEnv } from "./notify.ts";
 import { RunId, runIdErrorText } from "./run-id.ts";
 import { runSite } from "./run.ts";
@@ -120,8 +120,7 @@ async function writeGeneration(out: string, input: Parameters<typeof buildGenera
 }
 
 async function rebuild(activePath: string, slots: readonly string[], out: string): Promise<void> {
-  const active: unknown = JSON.parse(await readFile(activePath, "utf8"));
-  const { sources, retired, activated } = rebuildInputSchema.parse(active);
+  const { sources, retired, activated } = rebuildInputSchema.parse(JSON.parse(await readFile(activePath, "utf8")));
   if (sources === undefined) return stop("今の世代に sources がありません（枠への移行の前の形です）。docs/runbook.md の「枠に移す」の手順で移してください");
   const users: UsersCheck = await checkUsers(values.users ?? MATTERMOST_USERS_PATH);
   if (users.kind === "missing") return stop(NO_USERS);
@@ -130,7 +129,7 @@ async function rebuild(activePath: string, slots: readonly string[], out: string
   if (from === undefined) return void (await writeGeneration(out, { sources, mattermostUsers: users.users, retired, activated, slots }));
   const old = sourcesSchema.safeParse(JSON.parse(await readFile(from, "utf8")));
   if (!old.success) return stop("戻す先の世代に sources がありません（枠への移行の前の形です）");
-  const restored = restoreSources(parseGeneration(active), old.data, new Date());
+  const restored = restoreSources({ sources, retired, activated }, old.data, new Date());
   if (Result.isFailure(restored)) return stop(restoreErrorText(restored.error));
   await writeGeneration(out, { ...restored.value, mattermostUsers: users.users, slots });
 }

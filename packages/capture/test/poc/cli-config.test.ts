@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { Result } from "@praha/byethrow";
 import { parseSite, type SiteInput } from "@vg/shared/config";
 
 const script = fileURLToPath(new URL("../../src/poc/cli.ts", import.meta.url));
@@ -188,8 +187,8 @@ test("rebuild は、sources の無い世代・対応表なし・今のスキー�
   }
 });
 
-test("rebuild --sources-from は、サイトの設定だけを前の世代に戻し、枠などが違えば書かずに止まる", async (t) => {
-  const now = { ...active, sources: [{ ...site, slot: "s02", name: "誤り", state: "paused" }], sites: [Result.unwrap(parseSite({ ...site, slot: "s02", name: "誤り", state: "paused" }))] };
+test("rebuild --sources-from は、今のスキーマに通らない sites があっても、サイトの設定だけを前の世代に戻し、枠などが違えば書かずに止まる", async (t) => {
+  const now = { ...active, sources: [{ ...site, slot: "s02", name: "誤り", state: "paused" }], sites: [{ id: "corp1", droppedLater: true }] };
   const back = await rebuild(t, now, undefined, { sources: [{ ...site, slot: "s02" }], sites: [], retired: [] });
   assert.equal(back.status, 0, back.stderr);
   const g = await generationIn(back.cwd);

@@ -155,7 +155,7 @@ test("--restore は、前の世代の設定を渡して今の世代から作り�
 });
 
 test("--restore は、--config-only と世代の名前が要り、--migrate と一緒に使えない", () => {
-  for (const args of [["--restore", "g01"], ["--config-only", "--restore"], ["--config-only", "--restore", "../x"], ["--config-only", "--migrate", "--restore", "g01"], ["--infra-only", "--restore", "g01"]]) {
+  for (const args of [["--restore", "g01"], ["--config-only", "--restore"], ["--config-only", "--restore", "../x"], ["--config-only", "--restore", "--force"], ["--config-only", "--migrate", "--restore", "g01"], ["--infra-only", "--restore", "g01"]]) {
     const r = deploy(args);
     assert.equal(r.status, 64, args.join(" "));
     assert.equal(r.log.length, 0);

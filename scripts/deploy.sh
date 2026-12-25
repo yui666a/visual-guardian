@@ -36,7 +36,7 @@ while (($#)); do
     --migrate) migrate=1 ;;
     --restore)
       # 名前を絞るのは、この値でバケットのパスを組み立てるため
-      [[ ${1:-} =~ ^[A-Za-z0-9_-]+$ ]] || usage
+      [[ ${1:-} =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]] || usage
       restore=$1
       shift
       ;;
