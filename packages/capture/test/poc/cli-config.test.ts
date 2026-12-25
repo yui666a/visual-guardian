@@ -273,6 +273,10 @@ test("pin は、サイトか環境が無い・誤りのある設定では、中�
     ["サイト id の重複", twice({ slot: "s02", environments: { prod: { baseUrl: "https://x.example.com" } }, roles: [], kind: "wordpress" }), "biz", /サイト id biz が重複しています/],
     ["枠の重複", twice({ id: "biz2" }), "biz", /枠 s01 を 2 つのサイトが使っています/],
   ];
+  cases.push(["外したサイトの id の使い回し", { ...generationOf(bizSource), retired: [{ siteId: "biz", slot: "s02", reason: "removed", removedAt: "2026-01-01T00:00:00Z", cleanupRequired: false }] }, "biz", /サイト id biz は、外したサイトが使っていました/]);
+  const misused = cases.find(([label]) => label === "ロールに prod-basic");
+  assert.ok(misused);
+  assert.equal((await pin(t, misused[1], "stg")).status, 1, "もう片方の環境の誤用");
   for (const [label, generation, id, reason] of cases) {
     const { status, stdout, stderr } = await pin(t, generation, "prod", id);
     assert.match(stderr, reason, label);

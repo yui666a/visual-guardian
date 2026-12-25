@@ -169,24 +169,25 @@ async function migrate(slots: readonly string[], out: string): Promise<void> {
 
 /**
  * GCP に触らないのは、中身を読んで確かめた人が、示したコマンドを自分で流すため。
- * 環境をまとめて出さないのは、ハッシュが環境ごとなので、片方の環境の差だけを見て、もう片方にも印を付けさせないため
+ * 環境をまとめて出さないのは、ハッシュが環境ごとなので、片方の環境だけを読んで、もう片方にも印を付けさせないため
  */
 async function pin(activePath: string, id: string, env: Env): Promise<void> {
   const raw: unknown = JSON.parse(await readFile(activePath, "utf8"));
-  const { sources } = rebuildInputSchema.parse(raw);
+  const { sources, retired } = rebuildInputSchema.parse(raw);
   // 今の sites を元にしないのは、デプロイが sources から作り直すため。既定値を変えた版では、デプロイの後の設定と違ってしまう
-  const site = (sources === undefined ? parseGeneration(raw).sites : sitesFrom(sources)).find((s) => s.id === id);
+  const site = (sources === undefined ? parseGeneration(raw).sites : sitesFrom(sources, retired)).find((s) => s.id === id);
   if (site === undefined) throw new Error(`サイト ${id} が ${activePath} にありません`);
   const environment = site.environments[env];
   if (environment === undefined) throw new Error(`サイト ${id} に ${env} の環境がありません`);
-  const roleSecrets = site.roles.map((r) => secretName(r.secret, env));
-  const misused = roleSecrets.find(isProdBasicSecret);
+  const roleSecretsIn = (e: Env): readonly string[] => site.roles.map((r) => secretName(r.secret, e));
+  // 出す環境だけを確かめないのは、stg の印を書いた後に、prod で設定を直して、stg も確かめ直すことになるため
+  const misused = envSchema.options.filter((e) => site.environments[e] !== undefined).flatMap(roleSecretsIn).find(isProdBasicSecret);
   if (misused !== undefined) throw new Error(`${misused} は本番の Basic 認証だけに使えます。ロールのログインには、別のシークレットを使ってください`);
   // 引用符で囲むだけにしないのは、URL のホスト名には、引用符を含むシェルの記号も書けるため
   const { origin } = new URL(environment.baseUrl);
   if (!SHELL_SAFE_ORIGIN.test(origin)) throw new Error(`baseUrl のホスト名に使えない文字があります: ${origin}`);
   const basic = environment.basicAuthSecret;
-  const names = new Set([...(basic === undefined || isProdBasicSecret(basic) ? [] : [basic]), ...roleSecrets]);
+  const names = new Set([...(basic === undefined || isProdBasicSecret(basic) ? [] : [basic]), ...roleSecretsIn(env)]);
   if (names.size === 0) {
     console.log(`サイト ${id} の ${env} には、vg-pin を書くシークレットがありません`);
     return;
@@ -208,9 +209,9 @@ async function pin(activePath: string, id: string, env: Env): Promise<void> {
 }
 
 /** 対象のサイトだけを確かめないのは、id や枠が重なった世代で、別のサイトの設定に印を付けさせないため */
-function sitesFrom(sources: readonly unknown[]): readonly SiteConfig[] {
+function sitesFrom(sources: readonly unknown[], retired: Parameters<typeof buildGeneration>[0]["retired"]): readonly SiteConfig[] {
   const slots = sources.flatMap((s) => slottedSchema.safeParse(s).data?.slot ?? []);
-  const built = buildGeneration({ sources, mattermostUsers: {}, retired: [], slots });
+  const built = buildGeneration({ sources, mattermostUsers: {}, retired, slots });
   if (Result.isFailure(built)) throw new Error(generationErrorText(built.error));
   return built.value.sites;
 }
