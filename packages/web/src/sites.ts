@@ -2,13 +2,13 @@ import { randomUUID } from "node:crypto";
 import { Result } from "@praha/byethrow";
 import type { Decider } from "@vg/shared/approvals";
 import type { BlobStore } from "@vg/shared/blob";
-import { siteSchema, type SiteConfig } from "@vg/shared/config";
+import { isProdBasicSecret, siteSchema, type SiteConfig } from "@vg/shared/config";
 import { publishGeneration, readActiveGeneration, type ActiveGeneration } from "@vg/shared/config-store";
 import { opsRunId } from "@vg/shared/run-input";
 import type { SiteChangeAction, SiteChanges } from "@vg/shared/site-changes";
 import {
-  addSite, formOf, freeSlots, isProdBasic, manualSecrets, privateHosts, removeSite, replaceSite, setSiteState, siteIdFromUrl, sourceFor, sourceHash, sourceOf, withoutCredentials,
-  type EditResult, type FormError, type SiteForm,
+  addSite, deployerTasks, formOf, freeSlots, manualSecrets, privateHosts, removeSite, replaceSite, setSiteState, siteIdFromUrl, sourceFor, sourceHash, sourceOf, withoutCredentials,
+  type DeployerTask, type EditResult, type FormError, type SiteForm,
 } from "@vg/shared/site-edit";
 import { buildGeneration, generationErrorText, type Generation } from "@vg/shared/site-generation";
 import { Hono, type Context } from "hono";
@@ -84,7 +84,7 @@ function formErrorTexts(e: FormError): Refusal {
 }
 
 /** デプロイ担当が作るシークレット（ログインのロールと、本番以外の Basic 認証）を使うか */
-const usesDeployerSecrets = (source: unknown): boolean => manualSecrets(source).some((name) => !isProdBasic(name));
+const usesDeployerSecrets = (source: unknown): boolean => manualSecrets(source).some((name) => !isProdBasicSecret(name));
 const originOf = (url: string | undefined): string | undefined => (url === undefined ? undefined : URL.parse(url)?.origin);
 
 // ---- 変更の共通の手順 ----
@@ -101,7 +101,7 @@ const CONFLICT_ATTEMPTS = 3;
  */
 async function change(
   deps: Deps, by: Decider, key: string, action: SiteChangeAction, plan: (g: Generation) => Result.Result<Planned, Refusal>,
-): Promise<Result.Result<Readonly<{ changed: boolean; applied?: Applied }>, Refusal | "duplicate">> {
+): Promise<Result.Result<Readonly<{ changed: boolean; applied?: Applied; tasks: readonly DeployerTask[] }>, Refusal | "duplicate">> {
   let recorded = false;
   const stop = async <T>(reason: T): Promise<Result.Result<never, T>> => {
     if (recorded) await deps.changes.finish(key, "not_applied");
@@ -115,7 +115,7 @@ async function change(
     if (lock !== undefined) return stop(refused(409, lockText(lock)));
     const planned = plan(active.generation);
     if (Result.isFailure(planned)) return stop(planned.error);
-    if (planned.value === undefined) return Result.succeed({ changed: false });
+    if (planned.value === undefined) return Result.succeed({ changed: false, tasks: [] });
     const { siteId, edit, before, after } = planned.value;
     const built = buildGeneration({ ...edit, mattermostUsers: active.generation.mattermostUsers, slots: deps.slots });
     if (Result.isFailure(built)) return stop(invalid([generationErrorText(built.error)]));
@@ -137,10 +137,12 @@ async function change(
     if (Result.isFailure(published)) continue;
     await deps.changes.finish(key, "applied", published.value.name);
     deps.forgetSites();
-    if (edit.retired.length > active.generation.retired.length && edit.retired.at(-1)?.cleanupRequired === true) {
-      deps.warn("site_needs_deployer", { severity: "WARNING", siteId, reason: "cleanup" });
-    }
-    return Result.succeed({ changed: true, applied: content });
+    const siteIn = (sites: readonly SiteConfig[]) => sites.find((s) => s.id === siteId);
+    const now = siteIn(built.value.sites);
+    const tasks = now === undefined ? [] : deployerTasks(siteIn(active.generation.sites), now, deps.staticEgressSlots);
+    const cleanup = edit.retired.length > active.generation.retired.length && edit.retired.at(-1)?.cleanupRequired === true;
+    for (const reason of [...tasks, ...(cleanup ? ["cleanup"] : [])]) deps.warn("site_needs_deployer", { severity: "WARNING", siteId, reason });
+    return Result.succeed({ changed: true, applied: content, tasks });
   }
   return stop(refused(409, "ほかの変更と重なって保存できませんでした。もう一度やり直してください。"));
 }
@@ -191,6 +193,8 @@ const NOTICES = {
   started: "始めました。次の毎朝の撮影（3:00）から見守ります。",
   used: "使用中にしました。",
   paused: "止めました。枠とシークレットは残っています。",
+  pin: "ログインか STG の Basic 認証に関わる設定が変わりました。デプロイ担当が確かめるまで、そのロール（STG の Basic 認証では、STG の全てのページ）は撮れません。",
+  egress: "固定の IP から撮るサイトの URL が変わりました。デプロイ担当が新しい URL を許すまで、その URL は撮れません。",
 } as const;
 type Notice = keyof typeof NOTICES;
 const isNotice = (v: string): v is Notice => Object.hasOwn(NOTICES, v);
@@ -348,8 +352,8 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
       if (r.error === "duplicate") return respond(c, UNCERTAIN, toSite(siteId), sentOf(sent));
       return r.error.kind === "invalid" ? siteScreen(c, siteId, { form: shown(sent, hadCredentials(r.error)), hash, problems: r.error.problems }) : respond(c, r.error, toSite(siteId), sentOf(sent));
     }
-    const { applied } = r.value;
-    const done: readonly Notice[] = applied === undefined ? ["unchanged"] : ["saved", ...(formOf(applied.before).url === "" && form.url !== "" ? ["prod_added" as const] : [])];
+    const { applied, tasks } = r.value;
+    const done: readonly Notice[] = applied === undefined ? ["unchanged"] : ["saved", ...(formOf(applied.before).url === "" && form.url !== "" ? ["prod_added" as const] : []), ...tasks];
     return c.redirect(`${sitePath(siteId)}?done=${done.join(".")}`, 303);
   });
 

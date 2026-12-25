@@ -645,6 +645,8 @@ async function capture([runId, execId, generation]: string[]): Promise<void> {
   try {
     const target = platformConfig();
     const egressWait = process.env.VG_STATIC_EGRESS === "1" ? waitForEgress : undefined;
+    // 一覧が無いときに確かめずに撮らないのは、渡し忘れで、許していない宛先を固定の IP から撮らないため
+    const egressOrigins = egressWait && (process.env.VG_STATIC_EGRESS_ORIGINS ?? "").split(",");
     if (target.kind === "gcp" && egressWait && !(await egressWait("https://storage.googleapis.com"))) captureLog("egress_wait_timeout", { severity: "WARNING", target: "gcs" });
     const platform = await openPlatform(target);
     // 1 回の要求と再試行の合計に上限を付ける。put の全体の上限は blobSink が壁時計で当てる
@@ -653,7 +655,7 @@ async function capture([runId, execId, generation]: string[]): Promise<void> {
     const openSink = (outDir: string) => blobSink(store, outDir, GCS_PUT_LIMIT_MS);
     const secrets = target.kind === "local" ? fileSource(join(target.dir, "secrets")) : secretManagerSource(new SecretManagerServiceClient(), platform.project);
     captureLog("capture_started", { runId, execId, slot, execution });
-    const done = await runCaptureJob({ runId, slot, execution, imageDigest: process.env.VG_IMAGE_DIGEST, config, openSink, secrets, deadline, log: captureLog, writeLimitMs: GCS_PUT_LIMIT_MS, egressWait });
+    const done = await runCaptureJob({ runId, slot, execution, imageDigest: process.env.VG_IMAGE_DIGEST, config, openSink, secrets, deadline, log: captureLog, writeLimitMs: GCS_PUT_LIMIT_MS, egressWait, egressOrigins });
     if (Result.isFailure(done)) {
       console.log(JSON.stringify({ severity: "ERROR", message: done.error.message, event: "capture_refused", reason: done.error.kind }));
       process.exitCode = 1;

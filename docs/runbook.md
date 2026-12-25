@@ -696,7 +696,7 @@ P4 の変更が入った main をデプロイする前に、1〜3 を済ませ�
 
    - `値だけ <前の名前> → vg-<枠>-prod-basic`: **ここでは作りません。** 4 の Terraform が同じ名前で作るので、先にあると apply が失敗します
    - 「別々のシークレット … が、同じ … になります」で止まったら、YAML のロールの `secret` の用途の名前を変える PR をマージし、取り込むブランチに main を取り込んでから流し直します。このとき `作る` の行の左側は、変えた後の名前です。値は、変える前の名前のシークレットと同じにします。5 が終わるまで、そのサイトは撮りません
-   - 固定の IP を使っていれば、2 名とも tfvars の `static_egress_sites = ["<サイト id>"]` を、`static_egress_slots = ["<そのサイトの枠>"]` に書き替えます
+   - 固定の IP を使っていれば、2 名とも tfvars の `static_egress_sites = ["<サイト id>"]` を、`static_egress_slots = { "<そのサイトの枠>" = ["<本番の origin>", "<STG の origin>"] }` に書き替えます（origin は `https://` からドメインまで。STG が無ければ本番だけ）
 
 3. 更新前後チェックとリリース前チェックの「前」を撮った人に、「後」まで終えてもらいます。撮影ジョブのイメージが変わるので、リリース前チェックの「前」は、移した後は組にできません。更新前後チェックの「前」は組にできますが、撮影の版の違いが差に出ることがあります（本番の Basic 認証の名前が `vg-<サイト id>-prod-basic` でなかったサイトは、設定が変わった扱いになり、組にできません）。まだリリースや更新をしていなければ、どちらも 6 の後に撮り直します。この版を取り込む PR をマージします。`vg-ci` は、動いているトリガーが古いコマンドを呼ぶので失敗します。想定どおりで、4 の apply で直ります（複製の main で `vg-ci` を必須のチェックにしていれば、このマージのあいだだけ外します）。
 4. `scripts/deploy.sh`（通常のデプロイ）を流します。
@@ -865,7 +865,7 @@ gcloud scheduler jobs describe $J --location=asia-northeast1 --project=vg-exampl
 | vg: baseline_orphans_exhausted | 承認で基準画像の次の版のファイルを作ろうとして、既にあるファイル（前に落ちた承認の孤児）に 5 つ続けて当たった（`baselineKey`、`skipped` に飛ばしたファイルのパスと作成時刻）。同じ結果の承認が何度押しても失敗する | 同じ鍵の承認が 6 件以上同時に進んでいたのでなければ、承認し直しても直らない。`skipped` のファイルのうち、作ってから 1 時間を過ぎたものを、デプロイ担当が `gcloud storage rm gs://vg-example-123456-baselines/<パス> --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で消してから承認し直す。1 時間を過ぎていないものがあれば、過ぎるまで待つ（待つ間に承認し直しても直らない）。承認は、ファイルを作ってから 10 分を超えた試行では書かないので、1 時間を過ぎたファイルを指す版が後からコミットされることはない。消すのは `skipped` に出たパスだけ（パスにはサイト id が入るので、issue には書かない）。消す前に Console で `baselines/<baselineKey>` の `version`・`object` を確かめ、`object` と同じパスと、`version` 以下の番号のパスは除く（`skipped` を記録した後に、同時に進んでいた承認がそのファイルを現行の版にしていることがあるため）。作成時刻が `unknown` のパスは既に消えているので触らない。`skipped` には、写しの応答が失われてクライアントがやり直したときの、承認自身が作ったファイルが入ることもある（それも孤児なので同じ条件で消してよい） |
 | vg: web_error | 画面の要求が例外で 500 になった（`path`、`message`） | `message` で切り分ける。Firestore・GCS の一時的な失敗なら様子を見る。続くなら、直前にデプロイした版と、vg-web のサービスアカウントの権限を確かめる |
 | vg: decision_failed | 判断の記録の途中で例外になった（`runId`、`scope`、`resultId`（ID の形でなければ null）、一括承認なら要求の中の `index`、`message`）。画面には「記録できたか確かめられませんでした」と出る | 記録できたかは、比較の画面 `/runs/<runId>/results/<resultId>` の判断の記録で確かめる。`message` が Firestore・GCS の一時的な失敗なら、利用者に開き直して送り直してもらう。`message` が「結果の baselineKey（…）が」で始まるなら取り込みの不具合で、送り直しても直らないので issue にする（結果の ID とサイトは issue に書かない） |
-| vg: site_needs_deployer | 画面でサイトの設定が変わり、デプロイ担当の作業が要る（`siteId`・`reason`） | `reason: pin` は、ログインや STG の Basic 認証の使い道を決める項目が変わった。確かめて固定を書き直すまで、そのロールは撮れない（6 章「サイトのシークレット」）。`reason: cleanup` は、設定から外れたシークレットが残っている。6 章「離れた枠を片付ける」 |
+| vg: site_needs_deployer | 画面でサイトの設定が変わり、デプロイ担当の作業が要る（`siteId`・`reason`） | `reason: pin` は、ログインや STG の Basic 認証の使い道を決める項目が変わった。確かめて固定を書き直すまで、そのロールは撮れない（6 章「サイトのシークレット」）。`reason: egress` は、固定の IP から撮るサイトの URL が変わった。許すまで撮れない（4 章「撮影ジョブの出口の IP を固定する」の「サイトの URL が変わったとき」）。`reason: cleanup` は、設定から外れたシークレットが残っている。6 章「離れた枠を片付ける」 |
 | vg: iap_keys_fetch_failed | IAP の JWT を検証する公開鍵（`https://www.gstatic.com/iap/verify/public_key`）を取得できなかった（`message`、`hasKeys`） | `hasKeys: true` は前に取れた鍵で動いていて、1 回だけなら次の取得で直るので様子を見てよい。続くと、最後に取れてから 24 時間で全員が 503（「IAP の公開鍵を取得できません」）になる。`hasKeys: false` は今、全員が 503。vg-web からその URL に届くか（外への通信）を確かめる |
 | vg: iap_rejected | IAP の JWT を拒み、401（「ログインを確かめられませんでした」）を返した（`cause`、`path`）。`cause` は、`shape`（JWT の形が崩れている）、`kid`（鍵の ID が公開鍵に無い。鍵の入れ替えの直後なら次の取得で直る）、`signature`（署名が合わない）、`iss`（発行者が IAP でない）、`aud`（audience が `VG_IAP_AUDIENCE` と違う）、`time`（期限切れか未来の時刻）、`email`（メールが無い） | IAP を通らない経路は無いので、利用者の操作では出ない。デプロイの直後に全員が 401 で `aud` なら、Terraform の `VG_IAP_AUDIENCE`（`infra/run.tf`）を確かめる。`signature`・`iss`・`aud` が続くなら、設定の誤りか改ざんを疑い、組織管理者に知らせる |
 | vg: Workflows の失敗 | `vg-run` の実行が失敗したか、撮影の種類で例外を後始末した（`workflow_error`・`cleanup_failed`・`ingest_cancel_failed`・`stop_failed` の ERROR のログ）。check-daily・unlock では、vg-ops が 1 で終わった（下の「vg-ops のログの event」の表の event）ときも届く。ロックを外した後も撮影ジョブが本番を撮り続けているかもしれない `orphan_capture_cancel_failed`・`orphan_capture_check_failed` も、check-daily・unlock ではここで届く（prepare で出たときは vg-ops を 1 で終えない（新しい run を失敗にしないため）ので届かず、ログの検索でだけ見つかる） | 下の「`vg-run` の失敗を見る」。同じ時刻の vg-ops のログで、下の表の event と `orphan_capture_*` を探す。`orphan_capture_*` なら、ログの `job` の撮影ジョブ（`orphan_capture_check_failed` のログには `job` が無いので、`runId` の Firestore の `runs/<runId>` の `slots` にある枠の `vg-cap-<枠>` の全て）について、`gcloud run jobs executions list --job=vg-cap-<枠> --region=asia-northeast1 --project=vg-example-123456` で終わっていない実行を確かめ、`gcloud run jobs executions describe <実行名> --region=asia-northeast1 --project=vg-example-123456` の引数にログの `runId` があるものだけを（ロックを外した後なので、同じ枠で次の run の正常な撮影が動いていることがある）、デプロイ担当が `gcloud run jobs executions cancel <実行名> --region=asia-northeast1 --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で取り消す（運用チームの権限では取り消せない） |
@@ -1126,13 +1126,13 @@ plan にマッピングの置き換え（`-/+`）・削除・作成が出たら:
 
 ### 撮影ジョブの出口の IP を固定する
 
-撮影ジョブは、ふだん Cloud Run の共用の出口の IP から外へ出ます。この IP からの接続を落とすサイトや、送信元 IP の許可が要るサイトは、撮影ジョブの通信を Cloud NAT の固定の IP から出します（spec 7 章）。対象は `infra/terraform.tfvars` の `static_egress_slots` に書いた枠（`s01` など）の撮影ジョブだけです。サイトがどの枠を使うかは、今の世代で見ます。
+撮影ジョブは、ふだん Cloud Run の共用の出口の IP から外へ出ます。この IP からの接続を落とすサイトや、送信元 IP の許可が要るサイトは、撮影ジョブの通信を Cloud NAT の固定の IP から出します（spec 7 章）。対象は `infra/terraform.tfvars` の `static_egress_slots` に書いた枠（`s01` など）の撮影ジョブだけで、枠ごとに書いた origin だけを撮ります。サイトがどの枠と URL を使うかは、今の世代で見ます。
 
 ```sh
 I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
 A=$(gcloud storage cat gs://vg-example-123456-config/sites/active $I)
 [[ $A =~ ^[A-Za-z0-9_-]+$ ]] || { A=; echo "世代の名前の形ではありません。進めずに確かめてください"; }
-[[ -n $A ]] && gcloud storage cat "gs://vg-example-123456-config/sites/$A.json" $I | jq -a '.sites[] | "\(.id) \(.slot) \(.state)"' | tr -d '"'
+[[ -n $A ]] && gcloud storage cat "gs://vg-example-123456-config/sites/$A.json" $I | jq -a '.sites[] | "\(.id) \(.slot) \(.state) \([.environments[].baseUrl] | join(" "))"' | tr -d '"'
 ```
 
 前提:
@@ -1163,8 +1163,8 @@ A=$(gcloud storage cat gs://vg-example-123456-config/sites/active $I)
    gcloud compute networks delete default --project=vg-example-123456 $I
    ```
 
-3. 2 名とも、手元の `infra/terraform.tfvars` に `static_egress_slots = ["<枠>"]` を書きます。もう 1 人の値が空のままだと、そのデプロイの plan が `Instance cannot be destroyed` で止まります（IP を守るため）。空でなくても中身が違うと、plan は止まらず、そのデプロイで対象の枠が変わります。枠を足す・外すときも、2 名の値をそろえてから流します
-4. `scripts/deploy.sh --infra-only` を流します。plan に出てよいのは、`vg-egress` の作成（VPC・サブネット・IP・Router・NAT）、`google_project_service.compute` の作成、対象の `vg-cap-<枠>` の変更（`vpc_access` と `VG_STATIC_EGRESS`）、`compute_default_editor` の作成（既定の SA の `roles/editor` を外す）、output の追加です
+3. 2 名とも、手元の `infra/terraform.tfvars` に `static_egress_slots = { "<枠>" = ["<本番の origin>", "<STG の origin>"] }` を書きます。origin は、撮ってよいと自分で確かめたサイトのものを、`https://` からドメインまで（末尾の `/` なし）で書きます。もう 1 人の値が空のままだと、そのデプロイの plan が `Instance cannot be destroyed` で止まります（IP を守るため）。空でなくても中身が違うと、plan は止まらず、そのデプロイで対象の枠や origin が変わります。枠や origin を足す・外すときも、2 名の値をそろえてから流します
+4. `scripts/deploy.sh --infra-only` を流します。plan に出てよいのは、`vg-egress` の作成（VPC・サブネット・IP・Router・NAT）、`google_project_service.compute` の作成、対象の `vg-cap-<枠>` の変更（`vpc_access`・`VG_STATIC_EGRESS`・`VG_STATIC_EGRESS_ORIGINS`）、`compute_default_editor` の作成（既定の SA の `roles/editor` を外す）、output の追加です
 5. 2 章の段 D の全てのロールの表で、既定の SA に `roles/editor` が無いことを確かめます。付与が遅れて後から付くことがあるので、残っていれば `scripts/deploy.sh --infra-only` をもう一度流します。Google が管理する `<プロジェクト番号>@cloudservices.gserviceaccount.com` の `roles/editor` と、`service-<プロジェクト番号>@compute-system.iam.gserviceaccount.com` の `roles/compute.serviceAgent` は、出てかまいません。2 の `gcloud compute networks list` ももう一度流し、`vg-egress` だけであることを確かめます
 6. 1 章「手で terraform を流すとき」の準備をして、IP を読みます
 
@@ -1180,6 +1180,12 @@ A=$(gcloud storage cat gs://vg-example-123456-config/sites/active $I)
 - 伝えるのは、6 の IP（1 つ）、User-Agent に `visual-guardian` が入ること、撮る時刻（毎日 3:00 ごろと、手で撮るとき）です。IP は公開の場（公開のリポジトリの issue・PR など）に書きません
 - 許可は、その IP から出る全ての撮影に効きます。1 サイトだけでも、本番のページに載った第三者の JS から、同じ IP を許可した STG に要求が届きます。IP の許可だけで非公開の環境を守らず、Basic 認証かログインを必ず併用してもらいます
 - 使わなくなったときは、こちらから知らせるので、許可を消して返答をもらえるよう頼んでおきます
+
+サイトの URL が変わったとき（アラート `site_needs_deployer` の `reason: egress`、撮影ジョブのログの `capture_refused` の `reason: egress_origin_mismatch`）:
+
+1. 変えた人に、そのサイトの新しい URL で正しいかを確かめます
+2. 許可が要るサイトなら、新しい宛先でも許可してもらいます
+3. 2 名の tfvars の `static_egress_slots` の origin を書き替え、`scripts/deploy.sh --infra-only` を流します。流し終わるまで、その URL は撮れません
 
 つながらないとき:
 
@@ -1206,7 +1212,7 @@ A=$(gcloud storage cat gs://vg-example-123456-config/sites/active $I)
    vg_tf state rm 'google_compute_address.egress[0]'
    ```
 
-5. `scripts/deploy.sh --infra-only` を流します。plan に出てよいのは、撮影ジョブの `vpc_access` と `VG_STATIC_EGRESS` の削除と、`vg-egress` の削除、`google_project_service.compute` の削除（API は有効のまま残ります）、output の削除です。撮影ジョブが先に VPC から離れ、その後に削除が走ります。サブネットの削除は、Cloud Run がアドレスを離すまで失敗するので、失敗したら 1〜2 時間後に流し直します
+5. `scripts/deploy.sh --infra-only` を流します。plan に出てよいのは、撮影ジョブの `vpc_access`・`VG_STATIC_EGRESS`・`VG_STATIC_EGRESS_ORIGINS` の削除と、`vg-egress` の削除、`google_project_service.compute` の削除（API は有効のまま残ります）、output の削除です。撮影ジョブが先に VPC から離れ、その後に削除が走ります。サブネットの削除は、Cloud Run がアドレスを離すまで失敗するので、失敗したら 1〜2 時間後に流し直します
 6. IP を解放します。使っていない固定の IP は $0.01/時と、使用中の 2 倍かかるので、NAT が消えたらすぐ行います
 
    ```sh
@@ -1550,7 +1556,7 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add $N --data-file=- --
 撮影に失敗したら、サイトの画面で設定を直し、「最初の撮影をする」を押し直します。
 
 - **ログインのロールと STG の Basic 認証のあるサイト**: 足した後に、サイトの画面に出る枠の名前（`s03` など）で、デプロイ担当が `vg-<枠>-` のシークレットを作ります（上の「サイトのシークレット」）。その後で、サイトの画面の「詳細」にロールや STG の設定を書きます
-- **固定の出口の IP が要るサイト**: 足した後に、デプロイ担当がそのサイトの枠を `static_egress_slots` に足して `scripts/deploy.sh --infra-only` を流します（4 章「撮影ジョブの出口の IP を固定する」）
+- **固定の出口の IP が要るサイト**: 足した後に、デプロイ担当がそのサイトの枠と origin を `static_egress_slots` に足して `scripts/deploy.sh --infra-only` を流します（4 章「撮影ジョブの出口の IP を固定する」）
 - **本番の無いサイト**: 毎朝の撮影の対象になりません。業務システムは下の「STG の通信確認」を行い、WordPress のサイトは更新前後チェックを使います
 - 空き枠が無いと出たら、`capture_slots` を増やして `scripts/deploy.sh --infra-only` を流します（上限は 50）。使っていない枠に費用はかからないので、余りを持たせておきます
 

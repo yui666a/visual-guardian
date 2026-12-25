@@ -55,7 +55,7 @@ function waitingSlots(input: SitesPageInput): readonly Readonly<{ slot: string; 
 export function sitesPage(input: SitesPageInput): Html {
   const waiting = waitingSlots(input);
   return layout("サイト", html`<h1>サイト</h1>
-${input.notice === undefined ? "" : html`<p class="box warn" role="status">${input.notice}</p>`}
+${input.notice === undefined ? "" : html`<p class="box" role="status">${input.notice}</p>`}
 ${input.beforeSlots
   ? html`<p class="box warn">${MIGRATING_TEXT}</p>`
   : html`<p>空き枠：${input.free.length} / ${input.slots.length}</p>

@@ -651,3 +651,20 @@ test("固定の IP から出すサイトは、Basic 認証の情報を読む前�
   );
   assert.deepEqual(order, ["wait", "secret"]);
 });
+
+test("固定の IP から出す枠は、許した origin でなければ、待ちもサイトへの要求もせず、何も書かずに失敗する", async () => {
+  const touched: string[] = [];
+  const spy: Partial<CaptureJobArgs> = {
+    egressWait: async () => { touched.push("wait"); return true; },
+    fetcher: async (url, init) => { touched.push("fetch"); return fetch(url, init); },
+    secrets: { read: async (name) => { touched.push("secret"); return Result.fail({ kind: "unreadable", name }); } },
+  };
+  const site = { kind: "wordpress" as const, pages: { sitemap: "/sitemap.xml" } };
+  for (const egressOrigins of [["https://www.example.com"], [""]]) {
+    const { result, files } = await run({ site, env: { basicAuthSecret: "vg-s01-prod-basic" } }, { ...spy, egressOrigins });
+    assert.ok(Result.isFailure(result) && result.error.kind === "egress_origin_mismatch", egressOrigins.join());
+    assert.deepEqual([files, touched], [[], []]);
+  }
+  const allowed = await run({ site }, { ...spy, egressOrigins: ["https://www.example.com", new URL(fx.baseUrl).origin] });
+  assert.deepEqual(allowed.result, Result.succeed("ok"));
+});

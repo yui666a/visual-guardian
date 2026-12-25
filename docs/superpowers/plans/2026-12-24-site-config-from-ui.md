@@ -299,7 +299,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 `packages/web/src/views.ts` の `UNCONFIRMED_TEXT` と `packages/shared/src/config.ts` は変えない。
 
 **Interfaces:**
-- Consumes: Task 7 の `readActiveGeneration`・`publishGeneration`、Task 9 の関数、`store.ts` の `readDeployLock`、既存の `launch.ts`。固定（設計 10 節）の `credentialUseHash(site, env)`・`pinnedSecrets(site, env)`（`@vg/shared/config`）。
+- Consumes: Task 7 の `readActiveGeneration`・`publishGeneration`、Task 9 の関数、`store.ts` の `readDeployLock`、既存の `launch.ts`。固定（設計 10 節）の `credentialUseHash(site, env)`・`isProdBasicSecret(name)`（`@vg/shared/config`）。
 - Produces（ルート）:
   - `GET /sites`: サイトの一覧（名前・URL・状態・枠）と「空き枠 n / 全部」。空きが 0 のとき、足すボタンを出さず「エンジニアに枠の追加を頼んでください」。片付け待ちの枠も、離れたサイト・離れた日時・空きに戻る見込みの日・消すシークレットの接頭辞と一緒に出す。片付けの要る枠には「デプロイ担当がシークレットを消してデプロイした後に空きに戻ります」、固定の IP の枠には「デプロイ担当が `static_egress_slots` から外すまで使いません」と出し、空き枠の数に入れない。
   - `GET /sites/new`・`POST /sites/new`: 欄は設計 5 節のとおり。Basic 認証の欄は Task 11 で足す。保存は `state: "onboarding"`、`freeSlots` の先頭の枠。本番があれば続けて最初の撮影を起動し、その run の画面（`/runs/<runId>?exec=<実行 ID>`。準備が run を作る前でも「準備中」を出せる）へ移る。本番が無ければサイトの画面へ移る。起動だけが失敗したら、サイトの画面へ移って「足しました。最初の撮影を始められませんでした。「最初の撮影をする」を押してください」と出す。
@@ -313,7 +313,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
   - 直す・外す・状態の変更のフォームは、開いたときの `sourceHash` を持つ。
   - 変更の共通の手順（1 つの関数に置く）: 今の世代を直接読む（60 秒の写しは使わない）→ 移行の前の世代なら 409「移行が済むまで変更できません」→ デプロイのロックがあれば 409（持ち主と始めた時刻、長く続くときの連絡先）→ `sourceHash` が違えば 409（今の設定を開くリンクを置く）→ 検査に落ちたら 400（送った内容を入れたままのフォーム、先頭に誤りの要約、詳細の誤りなら詳細を開く）→ 差が無ければ世代を作らずに成功 → 記録を `unknown` で作る → `publishGeneration`。`conflict` なら最初からやり直し（3 回まで。足すときは枠と id が変わりうるので、同じ記録の `siteId`・`before`・`after` を今回の値に書き換える）、それでも合わなければ 409。記録を作った後に 400・409 で終えるときは `not_applied` を書く。409 は、どの理由でも、送った内容（パスワードを除く）を読むだけの形で一緒に出す。認証情報を含む URL の 400 では、その部分を消してから出し直す。例外なら、記録は `unknown` のまま 502「変更できたか確かめられませんでした。一覧を開き直して確かめてください」。
   - `mattermostUsers` は今の世代から写す。
-  - `credentialUseHash` が `pinnedSecrets` のある環境で前後で変わったら、保存の後の画面に「デプロイ担当が確かめるまで、そのロールは撮れません」と出し、`site_needs_deployer`（`siteId`、`reason: "pin"`）を WARNING のログに出す。片付けの要る枠ができたときも `reason: "cleanup"` で出す。
+  - 変更の後に、本番の Basic 認証のほかのシークレットを使う環境があり、その `credentialUseHash` が前と違うか前が無ければ、保存の後の画面に「デプロイ担当が確かめるまで、そのロールは撮れません」と出し、`site_needs_deployer`（`siteId`、`reason: "pin"`）を WARNING のログに出す。片付けの要る枠ができたときも `reason: "cleanup"` で出す。
 - Produces（監査）: Firestore の `siteChanges/{key}` に `{ auditId, auditPending: true, siteId, action: "add" | "edit" | "state" | "remove" | "basic_auth", by: { sub, email }, at, before?, after?, generation?, outcome: "unknown" | "applied" | "not_applied" }`。`before`・`after` は `sources` の JSON の文字列、`generation` は切り替えた世代の名前（`--restore` で指すため）。切り替えの前に `unknown` で作り（作れなければ変更を断る）、切り替えの後に `outcome` を書き、`event: "site_config_changed"` の 1 行を出して `auditPending` を外す。途中で落ちたものは、`resendAuditLogs` の対象に足して出し直す。
 - [ ] **Step 1: 失敗するテストを書く** — `sites.test.ts`:
   - 足す: 「足すと onboarding で空き枠に載り、最初の撮影を起動する」「最初の撮影の入力は vg-run の検証を通る」（`validateRunInput` に当てる）「同じキーの 2 回目は、1 回目が済んだ後でも、検査に落ちずにそのサイトの画面へ移り、サイトも run も増やさない」「反映されなかったキーを送り直すと、足せていないと出す」「形の違うキーを断る」「別の人の追加と重なって枠が変わっても、監査の記録は実際の枠になる」「ロールと STG の Basic 認証は、足す画面では断る」「同じ URL のサイトがあれば、id を作らずに案内する」「起動に失敗しても、サイトの画面からやり直せる」「本番の無いサイトでは撮影を始めない」「空き枠が無ければ足すボタンを出さない」「片付けの要る枠は、デプロイの後に空きに戻ると出す」「内部の宛先を断る」
@@ -325,7 +325,22 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 - [ ] **Step 5: 画面を実物で確かめる** — 手元の compose（`docs/development.md`）で、撮る対象のサイトを足し、最初の撮影・一括承認・見守りを始める・止める・外すまでを通し、PC とスマホの幅の画面写しを撮る（リポジトリには入れない）。比較の画面と同じ部品と余白にそろえる。
 - [ ] **Step 6: コミット** — `feat: サイトを画面から足す・直す・止める・外せるようにする`
 
-**PR 2 はここまで。** 固定の関数を使うので、固定の PR が main に入ってから origin/main を取り込んで仕上げる。
+### Task 10b: 固定の出口の枠は、許した origin だけを撮る
+
+**Files:**
+- Modify: `infra/variables.tf`・`infra/run.tf`・`infra/terraform.tfvars.example`、`packages/capture/src/main.ts`・`packages/capture/src/shoot.ts`、`packages/shared/src/site-edit.ts`、`packages/web/src/sites.ts`
+- Test: `packages/capture/test/capture-job.test.ts`、`packages/web/test/sites.test.ts`、`scripts/test/infra.test.ts`
+- Docs: `docs/runbook.md`（4 章「撮影ジョブの出口の IP を固定する」、6 章「追加する」、アラートの表）、`docs/spec.md` 7 章、`docs/implementation-plan.md` 4 章
+
+**Interfaces:**
+- `static_egress_slots` は `map(set(string))`（枠 → 撮ってよい origin）。origin の形と、1 つ以上あることを plan で確かめる。撮影ジョブには `VG_STATIC_EGRESS=1` と一緒に `VG_STATIC_EGRESS_ORIGINS`（カンマ区切り）を渡す。vg-web の `VG_STATIC_EGRESS_SLOTS` は枠の名前だけのまま。
+- `runCaptureJob` の `egressOrigins` に `baseUrl` の origin が無ければ、出口の待ち・シークレットの読み取り・サイトマップの取得のどれよりも前に `egress_origin_mismatch` で失敗にする。`VG_STATIC_EGRESS=1` なのに一覧が渡らなければ、撮らない。
+- 固定の IP の枠のサイトに、今までに無い origin を入れて保存したら、「デプロイ担当が新しい URL を許すまで、その URL は撮れません」と出し、`site_needs_deployer`（`reason: "egress"`）を WARNING のログに出す。
+
+- [ ] **Step 1〜4** — Run: `node --test packages/capture/test/capture-job.test.ts packages/web/test/sites.test.ts scripts/test/infra.test.ts && terraform -chdir=infra fmt -check && terraform -chdir=infra validate` / Expected: FAIL → 実装 → PASS
+- [ ] **Step 5: コミット** — `feat: 固定の出口の枠は、許した origin だけを撮る`
+
+**PR 2 はここまで。**
 
 ### Task 11: Basic 認証のパスワードを画面から入れる
 

@@ -27,6 +27,8 @@ a { color: #0969da; }
 .note { color: #59636e; font-size: 0.9rem; }
 .warn { color: #9a3412; }
 .box { border: 1px solid #d0d7de; border-radius: 6px; padding: 0.5rem 1rem; }
+.box + .box { margin-top: 1rem; }
+.box > .buttons:last-child { margin-bottom: 0.5rem; }
 .box.warn { border-color: #f0b37e; background: #fff8f2; }
 .badge { display: inline-block; font-size: 0.8rem; padding: 0 0.5rem; border-radius: 999px; background: #eef1f4; }
 .badge.warn { background: #ffe7d1; }

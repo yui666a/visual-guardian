@@ -201,13 +201,18 @@ variable "capture_slots" {
 }
 
 variable "static_egress_slots" {
-  description = "撮影ジョブの外への通信を Cloud NAT の固定の IP から出す枠の名前（docs/runbook.md 4 章「撮影ジョブの出口の IP を固定する」）。空なら何も作らない"
-  type        = set(string)
+  description = "撮影ジョブの外への通信を Cloud NAT の固定の IP から出す枠の名前と、その枠で撮ってよい origin（docs/runbook.md 4 章「撮影ジョブの出口の IP を固定する」）。空なら何も作らない"
+  type        = map(set(string))
   nullable    = false
-  default     = []
+  default     = {}
   validation {
     # 無い枠を無視しないのは、書き間違えた枠のサイトが共用の IP から出続けることに気づけないため
-    condition     = length(setsubtract(var.static_egress_slots, local.slots)) == 0
+    condition     = length(setsubtract(keys(var.static_egress_slots), local.slots)) == 0
     error_message = "static_egress_slots には、作ってある枠の名前（s01 から capture_slots の数まで）だけを書いてください。"
+  }
+  validation {
+    # 書き方の違いを読み替えないのは、撮影ジョブが URL の origin と文字どおりに比べるため
+    condition     = alltrue([for origins in values(var.static_egress_slots) : length(origins) > 0 && alltrue([for o in origins : can(regex("^https?://[a-z0-9.-]+(:[0-9]+)?$", o))])])
+    error_message = "static_egress_slots の枠ごとに、撮ってよい origin を 1 つ以上、https:// からドメインまで（末尾の / なし、英小文字）で書いてください。"
   }
 }

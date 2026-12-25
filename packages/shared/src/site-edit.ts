@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { Result } from "@praha/byethrow";
 import { parse, stringify } from "yaml";
 import { z } from "zod";
-import { ALL_SITES, canonicalJson, envSchema, idSchema, parseSite, secretName, siteStateSchema, slotSchema, type SiteConfig, type SiteState } from "./config.ts";
+import { ALL_SITES, canonicalJson, credentialUseHash, envSchema, idSchema, isProdBasicSecret, parseSite, secretName, siteStateSchema, slotSchema, type Env, type SiteConfig, type SiteState } from "./config.ts";
 import type { Generation, Retired } from "./site-generation.ts";
 
 type Fields = Readonly<Record<string, unknown>>;
@@ -52,11 +52,22 @@ export function secretNames(source: unknown): readonly string[] {
   });
 }
 
-/** 本番の Basic 認証のシークレットか（入れ物は Terraform が枠ごとに作る。ほかはデプロイ担当が作る） */
-export const isProdBasic = (name: string): boolean => /^vg-s[0-9]{2}-prod-basic$/.test(name);
-
 /** サイトが枠を離れるときに、デプロイ担当が片付けるシークレット。本番の Basic 認証も含むのは、画面から値を無効にできないため */
 export const manualSecrets = secretNames;
+
+/** 変更の後に要る、デプロイ担当の作業。pin は使い道の確認（vg-pin）の書き直し、egress は固定の出口から撮ってよい origin の書き直し */
+export type DeployerTask = "pin" | "egress";
+
+const usesPinned = (site: SiteConfig, env: Env): boolean => secretNames({ environments: { [env]: site.environments[env] }, roles: site.roles }).some((name) => !isProdBasicSecret(name));
+
+export function deployerTasks(before: SiteConfig | undefined, after: SiteConfig, staticEgressSlots: readonly string[]): readonly DeployerTask[] {
+  const envs = envSchema.options.filter((env) => after.environments[env] !== undefined);
+  const pin = envs.some((env) => usesPinned(after, env) && (before?.environments[env] === undefined || credentialUseHash(before, env) !== credentialUseHash(after, env)));
+  const origins = (site: SiteConfig | undefined): readonly string[] => Object.values(site?.environments ?? {}).flatMap((e) => (e === undefined ? [] : [new URL(e.baseUrl).origin]));
+  const known = new Set(origins(before));
+  const egress = staticEgressSlots.includes(after.slot) && origins(after).some((o) => !known.has(o));
+  return [...(pin ? ["pin" as const] : []), ...(egress ? ["egress" as const] : [])];
+}
 
 const idOf = (source: unknown): unknown => fieldsOf(source)["id"];
 export const sourceFor = (g: Pick<EditResult, "sources">, siteId: string): unknown => g.sources.find((s) => idOf(s) === siteId);

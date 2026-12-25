@@ -307,6 +307,41 @@ describe("直す", () => {
     }
   });
 
+  const needs = () => w.logs.filter((l) => l.event === "site_needs_deployer").map((l) => l.fields["reason"]);
+
+  test("ロールのあるサイトで、パスワードの使い道を決める項目を変えると、デプロイ担当の確認が要ることを画面とログに出す", async () => {
+    const { html } = await w.get("/sites/biz/settings");
+    const r = await w.post("/sites/biz/settings", editing(html, { viewports: ["tablet"] }));
+    assert.equal(r.location, "/sites/biz/settings?done=saved.pin");
+    assert.match((await w.get(r.location ?? "")).html, /デプロイ担当が確かめるまで、そのロール/);
+    assert.deepEqual(needs(), ["pin"]);
+  });
+
+  test("初めてロールを足しても、確認が要ることを出す", async () => {
+    const { html } = await w.get("/sites/biz/settings");
+    const details = valueOf(html, "details");
+    w = world(generation([siteInput, { ...bizInput, roles: [] }]));
+    const without = (await w.get("/sites/biz/settings")).html;
+    assert.equal((await w.post("/sites/biz/settings", editing(without, { details }))).location, "/sites/biz/settings?done=saved.pin");
+    assert.deepEqual(needs(), ["pin"]);
+  });
+
+  test("使い道に関わらない項目だけの変更と、手で作るシークレットの無いサイトの変更では、確認を求めない", async () => {
+    await w.post("/sites/biz/settings", editing((await w.get("/sites/biz/settings")).html, { name: "業務" }));
+    await w.post("/sites/corp/settings", editing((await w.get("/sites/corp/settings")).html, { viewports: ["tablet"] }));
+    assert.deepEqual([(await w.active()).sites.map((s) => s.name).includes("業務"), needs()], [true, []]);
+  });
+
+  test("固定の IP の枠のサイトの URL を変えると、デプロイ担当が許すまで撮れないことを画面とログに出し、ほかの枠では出さない", async () => {
+    const move = async () => w.post("/sites/corp/settings", editing((await w.get("/sites/corp/settings")).html, { url: "https://moved.example.com" }));
+    assert.equal((await move()).location, "/sites/corp/settings?done=saved");
+    w = world(undefined, { staticEgressSlots: ["s01"] });
+    const r = await move();
+    assert.equal(r.location, "/sites/corp/settings?done=saved.egress");
+    assert.match((await w.get(r.location ?? "")).html, /デプロイ担当が新しい URL を許すまで/);
+    assert.deepEqual(needs(), ["egress"]);
+  });
+
   test("ロールを消すと、片付けが要ることを記録し、担当に知らせるログを出す", async () => {
     const { html } = await w.get("/sites/biz/settings");
     const details = valueOf(html, "details").replace(/^roles:[\s\S]*?(?=^\w|(?![\s\S]))/m, "");
