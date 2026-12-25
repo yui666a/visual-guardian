@@ -1115,7 +1115,7 @@ gcloud logging read 'protoPayload.serviceName="storage.googleapis.com"' --projec
 
 #### Mattermost に切り替える
 
-1. `mattermost_url` が、ログインに使うサーバーであることを確かめます。通知を webhook に送る環境では、形だけ合う仮の値のことがあります。違えば 2 名とも直します。そのうえで、`mattermost_login` は書かずに `scripts/deploy.sh` でデプロイし、最後まで成功させます。切り替えた後に別のサーバーへ替えるときは、4 のチームと 3 のアプリも新しいサーバーのものにし、利用者にログインし直してもらいます（それまでは、最長 7 日、前のサーバーの利用者 ID あての DM が失敗し、通知チャンネルに出ます）。切り替えと同時に `mattermost_url` を変えると全ての Job に差が出て、失敗したときに `--login-only` を使えません
+1. `mattermost_url` が、ログインに使うサーバーであることを確かめます。通知を webhook に送る環境では、形だけ合う仮の値のことがあります。違えば 2 名とも直します。そのうえで、`mattermost_login` は書かずに `scripts/deploy.sh` でデプロイし、最後まで成功させます。切り替えと同時に `mattermost_url` を変えると全ての Job に差が出て、失敗したときに `--login-only` を使えません。切り替えた後に別のサーバーへ替えるときは、「入れるチームを替える」に従います
 2. 画面の正規の URL を決めます。`web_domain` があれば `https://<web_domain>`、無ければ `https://vg-web-<プロジェクト番号>.asia-northeast1.run.app` です（番号は `gcloud projects describe vg-example-123456 --format='value(projectNumber)'`。`gcloud run services describe` が返すもう 1 つの run.app の URL ではありません。そちらを開いた人は、正規の URL へ送られます）
 3. Mattermost のシステム管理者に頼み、システムコンソールで OAuth 2.0 サービスプロバイダーが有効なことを確かめ（無効だとアプリを作れません）、「統合機能」で OAuth 2.0 アプリケーションを作ります。コールバック URL は `<正規の URL>/auth/callback` の 1 つだけにし、公開クライアント（public client）にはしません。クライアント ID を控えます。クライアントシークレットは、5 でデプロイ担当が入れるまで画面を開いたままにし、チャットやメールで送りません（アプリを作った人がデプロイ担当でなければ、同じ画面の前で入れます）。アプリを消したりシークレットを作り直したりすると誰も入れなくなることを、管理者に伝えます
 4. 入れる人のチームを確かめます。Mattermost にログインしたブラウザで `https://<Mattermost のサーバー>/api/v4/teams/name/<URL に出るチーム名>` を開き、`id`（26 文字）を控えます。**`allow_open_invite` が `false` であること**を確かめます。`true` のチームには、サーバーのアカウントを持つ全員が自分で参加でき、この画面にも入れてしまいます。チームの管理者には、次の 2 つを伝えます。このチームを誰でも参加できる設定に変えないこと（変えると画面も全員に開き、どこにも通知されません）、チームに人を招ける人と、チームの招待リンクを持つ人は、画面に入れる人を増やせること（リンクは、作り直すまで何度でも使えます。https://docs.mattermost.com/end-user-guide/collaborate/invite-people ）。設定は、2 名のデプロイ担当のどちらかが、デプロイ担当を替えるときと、半年に 1 回、同じ URL で見直します
@@ -1216,9 +1216,32 @@ Mattermost でシークレットを作り直すと、古い値はその場で使
 
 新しいチームが招待制であることを、「Mattermost に切り替える」の 4 と同じように確かめます。「全員のセッションを切る・鍵を替える」の 1 で `web-session-key` に版を足し、2 名とも `team_id` と `session_key_version` を一緒に替えて反映します。鍵も替えるのは、前のチームの人のセッションが最長 4 時間残るためです。
 
+Mattermost のサーバーごと替えるときは、新しいサーバーで「Mattermost に切り替える」の 3・4 を行い、`mattermost-login-client-secret` にも版を足し、`mattermost_url`・`client_id`・`client_secret_version` も同じ反映で一緒に替えます（通知の bot とチャンネルも新しいサーバーのものにします。3 章）。全ての Job に差が出るので、`--login-only` は使えません。対応表 `config/mattermost-users.yaml` に書いた人がいれば、利用者 ID も新しいサーバーのものに直します（3 章「本人あての DM の宛先」）。まだログインし直していない人への DM は、最長 7 日、前のサーバーの利用者 ID あてになって失敗し、通知チャンネルに出ます。
+
 #### 鍵・クライアントシークレット・チームを替える反映が失敗したら
 
 同じ番号のまま流し直しません。差なしで成功に見え、古い値の版が応え続けることがあります。正しい値で版を足し、その番号に替えて反映し、`gcloud run services describe vg-web --region=asia-northeast1 --project=vg-example-123456 --format='yaml(status.latestCreatedRevisionName,status.latestReadyRevisionName,status.traffic)'` で、最新のリビジョンが Ready で、トラフィックを受けていることを確かめます。
+
+#### `vg-web` が侵害された後に、ログインを立て直す
+
+Mattermost でログインする環境で、ログインのために増えた分だけを扱います。承認・デプロイ記録・基準画像などに届く範囲は、計画 4.1「`vg-web` が侵害されたとき」にあります。
+
+1. 直した版をデプロイし、最新のリビジョンだけがトラフィックを受けていることを確かめます。先に下の手順を行うと、侵害された版が新しい値を読み、宛先を書き直します
+2. 「全員のセッションを切る・鍵を替える」と「クライアントシークレットを替える」を行います。鍵を読まれていると、ログインの記録を残さずに、誰のセッションでも作られます。侵害された版が止まってから 1 時間以上たった後に、もう一度行ってから 3 に進みます。持ち出された `vg-web` のサービスアカウントの token は、版を替えても期限（既定で最長 1 時間。https://docs.cloud.google.com/docs/security/compromised-credentials ）まで使え、1 回目に足した値も読めるためです
+3. DM の宛先の記録を全て消します。人のアカウントは Firestore に書けないので、デプロイ担当が `vg-tf-admin` を借ります。宛先はメールの検索と対応表に戻り、次のログインで書き直されます
+
+   ```sh
+   T=$(gcloud auth print-access-token --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com)
+   D='https://firestore.googleapis.com/v1/projects/vg-example-123456/databases/(default)/documents'
+   curl -s -H "Authorization: Bearer $T" "$D/mattermostLogins?pageSize=300" | jq '{writes: [.documents[]? | {delete: .name}]}' \
+     | curl -s -X POST -H "Authorization: Bearer $T" -H 'Content-Type: application/json' --data @- "${D}:commit"
+   curl -s -H "Authorization: Bearer $T" "$D/mattermostLogins"
+   unset T
+   ```
+
+   最後の `curl` が `{}` を返せば、残っていません。返らなければ、もう一度流します
+4. 画面を使う全員と、侵害されているあいだにログインを試して拒まれた人に、Mattermost の設定の「OAuth 2.0 アプリケーション」で、この画面の許可を取り消してもらいます。クライアントシークレットを替えても、発行済みの token は消えません。侵害された版は記録を残さないこともできるので、ログインの記録の有無で人を絞りません
+5. Mattermost のシステム管理者に、侵害されていたあいだの、身に覚えの無い操作（新しい統合機能やボットなど）を見てもらいます。token は本人の権限をほぼそのまま持つためです
 
 #### ログインできないと言われたら
 
@@ -1307,7 +1330,7 @@ GET は、`302` で `https://accounts.google.com/` へ送られることを確�
 plan にマッピングの置き換え（`-/+`）・削除・作成が出たら: マッピングの属性の差は、`deletion_policy` のほかは全て置き換えになります。作成は、ほかのプロジェクトで同じドメインのマッピングが作られ、こちらが消えたときに出ます。どれも `yes` を押さずに止め、次の順で Terraform の管理から外します（マッピングそのものは消えません）。作成が出たときは、ほかのプロジェクトがこのドメインを受けているので、1 の前に DNS のレコードを消し、組織管理者に知らせて、`SECURITY.md` の「メンテナーの扱い」の 1（Security Advisory の下書き）で扱います。過去の通知のリンクとブックマークが、そのプロジェクトのサービスに届き続けるためです。
 
 1. 1 章「手で terraform を流すとき」で `vg_tf state rm 'google_cloud_run_domain_mapping.web[0]'`
-2. Mattermost でログインする環境では、先に Mattermost のアプリのコールバック URL を、`run.app` の正規の URL の `/auth/callback` に置き換えます（独自ドメインの方は残しません）。続けて、2 名の tfvars から `web_domain` を消し、`scripts/deploy.sh --infra-only` で `VG_WEB_URL` を `run.app` に戻します
+2. Mattermost でログインする環境では、先に Mattermost のアプリのコールバック URL に、`run.app` の正規の URL の `/auth/callback` を足します。作成が出たときは、独自ドメインの方をここで消します（反映が終わるまで、新しいログインはできません）。続けて、2 名の tfvars から `web_domain` を消し、`scripts/deploy.sh --infra-only` で `VG_WEB_URL` を `run.app` に戻します。Mattermost でログインする環境で、作成のほかのときは、入れることを確かめてから、独自ドメインのコールバック URL を消します
 3. 差の出た属性か、作成が出た経緯（Cloud Run のマッピングの一覧とドメインの所有者の一覧）を調べ、issue にします。攻撃が疑われるときは、公開の issue にせず `SECURITY.md` の「メンテナーの扱い」に従います
 
 外す:
