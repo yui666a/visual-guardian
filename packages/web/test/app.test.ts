@@ -819,6 +819,9 @@ describe("本番デプロイの判定と記録", () => {
     const muted = releaseHarness(undefined, [{ ...biz, notify: false }]);
     await muted.post("/sites/biz/deployments", form({}));
     assert.deepEqual(muted.records.map((r) => r.site), [{ name: "業務システム", notify: false }]);
+    const paused = releaseHarness(undefined, [{ ...biz, state: "paused" }]);
+    await paused.post("/sites/biz/deployments", form({}));
+    assert.equal(paused.records[0]?.site.notify, false, "停止中のサイト");
   });
 
   test("導入時のフォームと、invalid_sha・malformed の戻り先には SHA を付けない", async () => {

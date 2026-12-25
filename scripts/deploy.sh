@@ -235,8 +235,11 @@ read_active() {
     die "今の設定の世代 $active_name を読めません。上の gcloud のエラーが、無いことを表していれば docs/runbook.md の「消えた設定を戻す」で戻し、通信や認証の失敗なら流し直してください"
 }
 
-# 人が確かめる差では、見えない文字（制御文字と、向きを変えるなどの書式文字）を置き換える
-visible() { jq -S 'walk(if type == "string" then gsub("[\\p{Cc}\\p{Cf}]"; "\ufffd") else . end)'; }
+# 人が確かめる差では、見えない文字（制御文字と、向きを変えるなどの書式文字）を符号位置で出す
+visible() {
+  jq -Rr 'def hex: [while(. > 0; . / 16 | floor) % 16] | reverse | map(. as $d | "0123456789ABCDEF"[$d:$d + 1]) | add | "0" * (4 - length) + .;
+    gsub("(?<c>[\\p{Cc}\\p{Cf}])"; "<U+\(.c | explode[0] | hex)>")'
+}
 json_or_empty() { if [[ -s $1 ]]; then jq -S . "$1"; else echo '{}'; fi; }
 
 # ロックを取ってから読むのは、その間は画面が設定の変更を断り、作り直しの元が変わらないため。
@@ -333,7 +336,7 @@ if ((built)); then
     # 同じ中身の世代を増やさないのは、残す 20 個を使い切り、間違えた変更を戻す元が消えるため
     echo "設定は今の世代と同じなので、切り替えません。" >&2
   else
-    diff -u --label "今の設定（sites/active）" --label "新しい設定" <(json_or_empty "$tmp/current.json" | visible) <(json_or_empty "$tmp/sites.json" | visible) || true
+    diff -u --label "今の設定（sites/active）" --label "新しい設定" <(json_or_empty "$tmp/current.json") <(json_or_empty "$tmp/sites.json") | visible || true
     # 止めないのは、最初の移行が世代を置いた後に失敗した環境でも、流し直せるようにするため
     left=
     if [[ $config_state == none ]] && ! left=$(gcloud storage ls "$config_bucket/sites/*.json" 2>"$tmp/left.err"); then
@@ -371,6 +374,7 @@ if [[ $mode != config-only ]]; then
   # 移行の前の世代では、サイトの数だけ s01 から要る（移行のコマンドと同じ割り当て）
   if [[ $config_state != none ]]; then
     jq -r 'if has("sources") then .sites[].slot else range(1; (.sites | length) + 1) | if . < 10 then "s0\(.)" else "s\(.)" end end' "$tmp/current.json" | sort >"$tmp/used"
+    ! LC_ALL=C grep -qvE '^s[0-9]{2}$' "$tmp/used" || die "今の設定の世代の slot が、枠の形ではありません。docs/runbook.md の「消えた設定を戻す」で確かめてください"
     missing=$(comm -23 "$tmp/used" "$tmp/planned" | paste -sd' ' -)
     [[ -z $missing ]] || die "サイトが使う枠が、この plan の後に無くなります: ${missing}。infra/terraform.tfvars の capture_slots を増やしてください"
   fi
@@ -378,7 +382,11 @@ if [[ $mode != config-only ]]; then
   # 画面は、ロックを確かめた直後にデプロイが始まると、その後でサイトを足しうる。足したサイトの枠を消さないため
   generation_before=$active_generation
   read_active "$tmp/latest.json"
-  [[ $active_generation == "$generation_before" ]] || die "plan を確かめている間に設定が変わりました。apply せずに止めました。流し直してください"
+  if [[ $active_generation != "$generation_before" ]]; then
+    # 使わない世代が、残す 20 個に数えられたり、戻す先に選ばれたりしないようにする
+    ((!publish)) || gcloud storage rm "$config_bucket/sites/$token.json" || true
+    die "plan を確かめている間に設定が変わりました。apply せずに止めました。流し直してください"
+  fi
   still_mine
   tf apply -input=false "$tmp/tfplan"
 fi

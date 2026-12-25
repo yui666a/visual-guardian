@@ -177,8 +177,8 @@ export function formOf(source: unknown): SiteForm {
   };
 }
 
-// scheme の無い形でだけ角括弧と引用符を除くのは、XPath のセレクタ（//a[@href='/x']）を URL と取り違えないため
-const CREDENTIALS = /[a-z][a-z0-9+.-]*:\/\/[^/?#\s]*@|\/\/[^/?#\s[\]'"]+@/i;
+// 文字列が scheme で始まるときのほかは角括弧と引用符を除くのは、セレクタ（//a[@href='/x']、a[href="https://…"]）を URL と取り違えないため
+const CREDENTIALS = /^\s*[a-z][a-z0-9+.-]*:\/\/[^/?#\s]*@|\/\/[^/?#\s[\]'"]+@/i;
 const credentialsPath = (value: unknown, path: string): string | undefined => {
   if (typeof value === "string") return CREDENTIALS.test(value) ? path : undefined;
   if (value === null || typeof value !== "object") return undefined;

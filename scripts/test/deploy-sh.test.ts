@@ -172,11 +172,21 @@ test("古い世代の削除は、世代の名前の形でないオブジェク�
   assert.deepEqual(removedOf(r), removedOf(deploy(["--config-only"], { STUB_ACTIVE: "old", STUB_GENERATIONS: `${TOKEN} old ${MANY.join(" ")}` })));
 });
 
-test("設定の差では、見えない文字を置き換えて出す", () => {
-  const sites = JSON.stringify({ sources: [{ name: "会社\u202e\u009b" }], sites: [], mattermostUsers: {}, retired: [] });
+test("設定の差では、値とキーの見えない文字を、符号位置で出す", () => {
+  const sites = JSON.stringify({ sources: [{ name: "会社\u202e\u009b", "odd\u2066": 1 }], sites: [], mattermostUsers: {}, retired: [] });
   const r = deploy(["--config-only"], { STUB_ACTIVE: "old", STUB_SITES: sites, STUB_GENERATIONS: TOKEN });
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /会社\ufffd\ufffd/);
+  assert.match(r.stdout, /会社<U\+202E><U\+009B>/);
+  assert.match(r.stdout, /odd<U\+2066>/);
+  assert.doesNotMatch(r.stdout, /[^\P{Cc}\n]|\p{Cf}/u);
+});
+
+test("今の世代の枠が枠の形でなければ、その値を出さずに、plan の後で止める", () => {
+  const odd = "s01\u001b[31m";
+  const r = deploy(["--infra-only"], { STUB_ACTIVE: "old", STUB_CURRENT: JSON.stringify({ sources: [], sites: [{ id: "a", slot: odd }], mattermostUsers: {} }) }, "yes\n");
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /枠の形ではありません/);
+  assert.ok(!r.stderr.includes(odd) && !has(r, "terraform -chdir=infra apply"));
 });
 
 test("--restore は、--config-only と世代の名前が要り、--migrate と一緒に使えない", () => {
@@ -309,6 +319,9 @@ test("plan を確かめている間に設定が変わっていれば、apply せ
   assert.equal(r.status, 1);
   assert.match(r.stderr, /設定が変わりました/);
   assert.ok(!has(r, "terraform -chdir=infra apply"));
+  const full = deploy([], { STUB_ACTIVE: "old", STUB_ACTIVE_GENERATIONS: "7 8" });
+  assert.equal(full.status, 1);
+  assert.ok(full.log.some((l) => l.startsWith("gcloud storage rm ") && l.endsWith(`/sites/${TOKEN}.json`)), "使わない世代を残さない");
 });
 
 test("作業ツリーが main の最新と一致しないか、未コミットのファイルがあれば、ロックを取らずに止める", () => {

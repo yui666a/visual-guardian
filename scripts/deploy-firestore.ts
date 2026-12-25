@@ -253,6 +253,9 @@ const latestDeployment = async (deps: Deps, siteId: string): Promise<Deployment 
   return { recordedAt: String(f.recordedAt), sha: String(f.sha) };
 };
 
+/** run の値は画面も書くので、制御文字と書式文字を端末に出さない */
+export const visible = (line: string): string => line.replace(/[\p{Cc}\p{Cf}]/gu, "\ufffd");
+
 const activeSlots = async (deps: Deps): Promise<number> => {
   const slots = (await activeRuns(deps)).flatMap((doc) => Object.values((decodeFields(doc.fields).slots as Record<string, string> | undefined) ?? {}));
   for (const slot of [...new Set(slots)].filter((s) => /^s[0-9]{2}$/.test(s)).sort()) deps.out(slot);
@@ -321,10 +324,10 @@ if (import.meta.main !== false) {
       token: () => execFileSync("gcloud", ["auth", "print-access-token"], { encoding: "utf8" }).trim(),
       now: () => new Date(),
       sleep: (ms) => delay(ms),
-      out: (line) => console.log(line),
+      out: (line) => console.log(visible(line)),
     });
   } catch (e) {
-    console.error(e instanceof Error ? e.message : String(e));
+    console.error(visible(e instanceof Error ? e.message : String(e)));
     process.exitCode = EXIT.failed;
   }
 }

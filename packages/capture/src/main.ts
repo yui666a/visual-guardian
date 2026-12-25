@@ -313,7 +313,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
           // 拒否の理由で決めないのは、通知を切ったサイトでも、環境や種類が合わないときは設定に無いサイトと同じ理由になるため
           const targets = req.siteId === undefined ? watchedSites(bundle.sites, req.env) : bundle.sites.filter((s) => s.id === req.siteId);
           // 全サイトの撮影を止めている間、毎朝の拒否の投稿を出し続けないため
-          if (req.siteId === undefined && targets.length === 0) log("daily_no_sites", { severity: "INFO", runId: req.runId });
+          if (req.kind === "daily" && req.siteId === undefined && targets.length === 0) log("daily_no_sites", { severity: "INFO", runId: req.runId });
           else await postRejection(req.runId, req.kind, result.rejectReason, req.triggeredBy, anyNotify(targets.map((s) => ({ notify: notifiesChannel(s) }))));
         }
         // 古い run の投稿に失敗しても 1 にしないのは、Workflows が新しい run を例外の経路で failed にしてしまうため（finished_post_failed は出る）

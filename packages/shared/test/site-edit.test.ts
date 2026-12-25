@@ -157,7 +157,7 @@ test("開いてそのまま送ると、sources は変わらない", () => {
   for (const s of [
     app("corp", "s01"), source("corp", "s01"), source("corp", "s01", { viewports: ["mobile", "desktop"] }), source("corp", "s01", { state: "paused" }),
     source("corp", "s01", { environments: { stg: { baseUrl: "https://stg.example.com" } } }), source("corp", "s01", { ignore: [{ selector: "yes: #a", mode: "remove" }], pages: { include: ["/a?b=1"], maxPages: 5 } }),
-    source("corp", "s01", { ignore: [{ selector: "//button[@type='submit']" }, { selector: "//*[@id=\"x\"]/@href" }] }),
+    source("corp", "s01", { ignore: [{ selector: "//button[@type='submit']" }, { selector: "//*[@id=\"x\"]/@href" }, { selector: "//a[contains(@href,'http://')][@rel]" }, { selector: 'a[href="https://x.example"]:not([data-mail="a@b.example"])' }] }),
   ]) {
     const g = generation([s]);
     assert.deepEqual(Result.unwrap(sourceOf(formOf(s), fixedOf(g), s)), s);

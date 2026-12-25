@@ -43,7 +43,8 @@ const slottedSchema = z.looseObject({ id: z.string(), slot: z.string() });
 // run のフォルダを作る前に止まったときは、途中で止まった run が無いので、やり直しの案内を出さない
 let runStarted = false;
 // 設定の世代から読んだ値が混ざりうるので、制御文字（改行を除く）と書式文字を端末に出さない
-const visible = (text: string): string => text.replace(/[^\P{Cc}\n]|\p{Cf}/gu, "\ufffd");
+// 2 行目から字下げするのは、値の中の改行で、別の案内の行に見せないため
+const visible = (text: string): string => text.replace(/[^\P{Cc}\n]|\p{Cf}/gu, "\ufffd").replaceAll("\n", "\n  ");
 const stop = (text: string): void => {
   console.error(`止まりました: ${visible(text)}`);
   process.exitCode = 1;

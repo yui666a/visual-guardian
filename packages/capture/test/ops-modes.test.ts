@@ -161,6 +161,12 @@ for (const [name, sites] of [["サイトが 0 件", []], ["準備中と停止中
   });
 }
 
+emulatorTest("見守り中のサイトが無くても、サイトの指定の無いほかの種類の拒否は投稿する", async (db) => {
+  const w = world(db, { bundle: { sites: [], mattermostUsers: {}, activated: {} } });
+  assert.equal(await runMode(w.ctx, prepare({ kind: "update-before", runId: "ui-x" })), 0);
+  assert.deepEqual(w.metas.map((m) => m.event), ["rejected"]);
+});
+
 for (const [name, configSnapshot, expected] of [
   ["通知を切っていない", { corp: CORP }, true],
   ["通知を切った", { corp: { ...CORP, notify: false } }, false],

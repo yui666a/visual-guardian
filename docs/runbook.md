@@ -552,14 +552,14 @@ users:
 | 設定の世代が残っているかを確かめられません | 何も変えていません。上に出た gcloud のエラー（通信や認証）を直して流し直します |
 | 枠への移行は済んでいます | `--migrate` は使えません。YAML から作り直すと、移行の後の変更が消えるためです |
 | サイトが使う枠が、この plan の後に無くなります | 表示された枠をサイトが使っています（移行の前は、サイトの数だけ `s01` から使います）。2 名の tfvars の `capture_slots` を増やして流し直します。Job も `sites/active` も変えていません |
-| 動いている run が使う枠が、この plan の後に無くなります | `capture_slots` を減らした分の枠で、撮影中の run があります。run が終わるのを待って流し直します。`--force` でも続けません。撮影ジョブが先に消えると、その run の後始末が止まり、ロックが残るためです |
+| 動いている run が使う枠が、この plan の後に無くなります | `capture_slots` を減らした分の枠で、撮影中の run があります。run が終わるのを待って流し直します。待っても終わらなければ、止まった run が残っているので、完了確認を手で起動してから流し直します（下の「毎朝の完了確認を手で起動する」）。`--force` でも続けません。撮影ジョブが先に消えると、その run の後始末が止まり、ロックが残るためです |
 | plan を確かめている間に設定が変わりました | 画面で設定が変わりました。何も apply していません。流し直すと、新しい設定から作り直します |
 | 枠 … はありません（移行の後）、枠の撮影ジョブが 1 つもありません | サイトが使う枠の撮影ジョブ（`vg-cap-<枠>`）が、消えているか、apply の途中の失敗でできていません。`scripts/deploy.sh --infra-only` で作ってから流し直します |
 | … 番目のサイトの設定に誤りがあります | 今の世代（`--restore` では戻す先の世代）の `sources` が、新しい版の検査を通りません。表示された項目が、その版で変わった所です。版を戻すか、`sources` をそのまま受け付ける版に直します。設定も Job も変えていません |
 | ロックが残りました | 下の「ロックを外す」 |
 | デプロイのロックが外されています・別の人が取り直しています | 誰かが `--unlock` しました。`sites/active` は前の世代のままです（通常のデプロイで apply の後なら、Job と service はもう新しいイメージです）。ロックの持ち主に確かめてから、`scripts/deploy.sh` を流し直します |
 | 切り替えは済んでいます。ロックが自分のものと確かめられないので、古い世代の削除だけを飛ばしました | デプロイは終わっています（終了コードは 0）。残った世代は次のデプロイが消します |
-| sites/active が切り替わったかを確かめられません | 書き込みの後に通信が切れました。`gcloud storage cat gs://vg-example-123456-config/sites/active --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com ｜ grep -Fx '<表示された名前>'`（`｜` は半角の縦線）が名前を出せば、切り替わっています。違えば、同じモードで流し直します |
+| sites/active が切り替わったかを確かめられません | 書き込みの後に通信が切れました。`gcloud storage cat gs://vg-example-123456-config/sites/active --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com \| grep -Fx '<表示された名前>'` が名前を出せば、切り替わっています。違えば、同じモードで流し直します |
 | `sites/active` の書き込みで `412`（Precondition Failed）などのエラーが出て、「切り替えられませんでした」で止まった | 設定を作り直した後に、別の書き込みがありました。`sites/active` は前の世代のままです（通常のデプロイなら apply は済んでいて、Job と service はもう新しいイメージです。`--config-only` はイメージも Terraform も変えていません）。ほかのデプロイが動いていないことを確かめてから、同じモードで流し直します（新しい設定から作り直すので、あいだに入った変更は残ります） |
 | 環境変数 `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`・`CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` があります、gcloud の設定に `auth/...` があります | gcloud が `gcloud auth login` のアカウントと別の主体の token を返すので、Terraform が借りる元とロックの持ち主が食い違います。表示された環境変数を `unset` するか、設定を `gcloud config unset <プロパティ>` で外してから実行し直します（1 章の「認証」） |
 | gcloud の設定 … を読めません | `gcloud config get` が失敗しました。`gcloud` が動くか（`gcloud info`）と、設定のファイルを読めるかを確かめてから実行し直します。ロックを取る前に止まっています |
@@ -655,8 +655,8 @@ P4 の変更が入った main をデプロイする前に、1〜3 を済ませ�
    ```sh
    I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
    A=$(gcloud storage cat gs://vg-example-123456-config/sites/active $I)
-   [[ $A =~ ^[A-Za-z0-9_-]+$ ]] && echo "$A" || echo "世代の名前の形ではありません。進めずに確かめてください"
-   gcloud storage cat "gs://vg-example-123456-config/sites/${A//[^A-Za-z0-9_-]/}.json" $I | jq -a '.sites[].id' | tr -d '"' | sort
+   [[ $A =~ ^[A-Za-z0-9_-]+$ ]] && echo "$A" || { A=; echo "世代の名前の形ではありません。進めずに確かめてください"; }
+   [[ -n $A ]] && gcloud storage cat "gs://vg-example-123456-config/sites/$A.json" $I | jq -a '.sites[].id' | tr -d '"' | sort
    ls config/sites/*.yaml | grep -v '/example.yaml' | xargs -n1 basename | sed 's/\.yaml$//' | sort
    ```
 
@@ -756,7 +756,11 @@ scripts/deploy.sh --config-only --restore <戻したい世代の名前>
 - ログインのロールと STG の設定は、前の内容に戻ります。差に出たら、書いてあるシークレットが今もあることを確かめ、戻した後にそのサイトを撮って、ログインと Basic 認証が通ることを見ます。
 - 使っている世代を含めて、新しい順に 20 個が残っています。名前と日時は、上の「消えた設定を戻す」の 1 つ目のコマンドで確かめます。
 
-コードを、`retired` の理由 `secrets_dropped` を知らない前の版に戻すと、その理由の記録がある世代を読めず、撮影と画面が止まります。今の世代を `gcloud storage cat` で見て、`secrets_dropped` があれば、前の版には戻さずに直した版を出します。
+コードを、`retired` の理由 `secrets_dropped` を知らない前の版に戻すと、その理由の記録がある世代を読めず、撮影と画面が止まります。次のコマンドが 0 でない数を出したら、前の版には戻さずに直した版を出します（`A` は「枠に移す」の 1 と同じコマンドで入れます）。
+
+```sh
+gcloud storage cat "gs://vg-example-123456-config/sites/$A.json" $I | grep -c secrets_dropped
+```
 
 ### 最初の撮影の結果を基準画像にする
 
@@ -1098,8 +1102,8 @@ plan にマッピングの置き換え（`-/+`）・削除・作成が出たら:
 ```sh
 I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
 A=$(gcloud storage cat gs://vg-example-123456-config/sites/active $I)
-[[ $A =~ ^[A-Za-z0-9_-]+$ ]] || echo "世代の名前の形ではありません。進めずに確かめてください"
-gcloud storage cat "gs://vg-example-123456-config/sites/${A//[^A-Za-z0-9_-]/}.json" $I | jq -a '.sites[] | "\(.id) \(.slot) \(.state)"' | tr -d '"'
+[[ $A =~ ^[A-Za-z0-9_-]+$ ]] || { A=; echo "世代の名前の形ではありません。進めずに確かめてください"; }
+[[ -n $A ]] && gcloud storage cat "gs://vg-example-123456-config/sites/$A.json" $I | jq -a '.sites[] | "\(.id) \(.slot) \(.state)"' | tr -d '"'
 ```
 
 前提:
