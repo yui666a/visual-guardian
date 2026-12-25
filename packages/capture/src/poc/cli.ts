@@ -3,9 +3,9 @@ import { parseArgs } from "node:util";
 import { basename, join } from "node:path";
 import { Result } from "@praha/byethrow";
 import { z } from "zod";
-import { checkConfig, checkPassed, checkUsers, envSchema, EXAMPLE_SITE_FILE, loadSiteById, MATTERMOST_USERS_PATH, secretName, siteErrorText, SITES_DIR, slotSchema, type ConfigCheck, type UsersCheck } from "@vg/shared/config";
+import { canonicalJson, checkConfig, checkPassed, checkUsers, credentialUse, credentialUseHash, envSchema, EXAMPLE_SITE_FILE, isProdBasicSecret, loadSiteById, MATTERMOST_USERS_PATH, parseSite, secretName, siteErrorText, SITES_DIR, slotSchema, type ConfigCheck, type Env, type SiteConfig, type UsersCheck } from "@vg/shared/config";
 import { CONFIG_MAX_BYTES } from "@vg/shared/models";
-import { assignSlots, buildGeneration, generationErrorText, retiredSchema } from "@vg/shared/site-generation";
+import { assignSlots, buildGeneration, generationErrorText, parseGeneration, retiredSchema } from "@vg/shared/site-generation";
 import { buildMessage, exitCode, notify, notifyEnvErrorText, parseNotifyEnv } from "./notify.ts";
 import { RunId, runIdErrorText } from "./run-id.ts";
 import { runSite } from "./run.ts";
@@ -21,6 +21,8 @@ const USAGE = `使い方:
                                             今の世代のサイトと手元の対応表から、設定の新しい世代を書く（scripts/deploy.sh が使う）
   pnpm vg config migrate --slots <s01,s02,…> --out <path> [--sites <dir>] [--users <path>]
                                             サイト設定（YAML）に枠を割り当てて、最初の世代を書く（枠への移行と、新しい環境で使う）
+  pnpm vg config pin --active <path> --site <id>
+                                            ログインと本番以外の Basic 認証のパスワードの使い道を出し、確かめた印（vg-pin）を書くコマンドを示す
   pnpm vg rediff --project <projectId> --run <runId> [--site <siteId>] [閾値のオプション]
                                             保存済みの画像を別の閾値で比べ直す（pnpm vg rediff で詳しい使い方）`;
 
@@ -44,7 +46,7 @@ const secretsSchema = z.looseObject({
 // run のフォルダを作る前に止まったときは、途中で止まった run が無いので、やり直しの案内を出さない
 let runStarted = false;
 const stop = (text: string): void => {
-  console.error(`止まりました: ${text}`);
+  console.error(`止まりました: ${printable(text)}`);
   process.exitCode = 1;
 };
 try {
@@ -97,6 +99,8 @@ async function main(): Promise<void> {
     await rebuild(values.active, values.slots.split(","), values.out);
   } else if (command === "config" && positionals.length === 2 && subcommand === "migrate" && values.slots && values.out) {
     await migrate(values.slots.split(","), values.out);
+  } else if (command === "config" && positionals.length === 2 && subcommand === "pin" && values.active && values.site) {
+    await pin(values.active, values.site);
   } else {
     console.error(USAGE);
     process.exitCode = 2;
@@ -157,6 +161,62 @@ async function migrate(slots: readonly string[], out: string): Promise<void> {
     }
   }
   if (await writeGeneration(out, { sources, mattermostUsers: check.users.users, retired: [], slots })) for (const line of moves) console.log(line);
+}
+
+/** GCP に触らないのは、中身を読んで確かめた人が、示したコマンドを自分で流すため */
+async function pin(activePath: string, id: string): Promise<void> {
+  const raw: unknown = JSON.parse(await readFile(activePath, "utf8"));
+  const { sources } = rebuildInputSchema.parse(raw);
+  const source = sources?.find((s) => idSchema.safeParse(s).data?.id === id);
+  // 今の sites を元にしないのは、デプロイが sources から作り直すため。既定値を変えた版では、デプロイの後の設定と違ってしまう
+  const site = sources === undefined ? parseGeneration(raw).sites.find((s) => s.id === id) : source === undefined ? undefined : siteFrom(source);
+  if (site === undefined) return stop(`サイト ${id} が ${activePath} にありません`);
+  const running = sources === undefined ? site : currentSite(raw, id);
+  const roleSecretsIn = (env: Env): readonly string[] => site.roles.map((r) => secretName(r.secret, env));
+  // 環境ごとに出しながら確かめないのは、stg のコマンドを出した後に prod の誤りで止まると、誤りのある設定に印を付けられるため
+  const misused = envSchema.options.filter((env) => site.environments[env] !== undefined).flatMap(roleSecretsIn).find(isProdBasicSecret);
+  if (misused !== undefined) return stop(`${misused} は本番の Basic 認証だけに使えます。ロールのログインには、別のシークレットを使ってください`);
+  let shown = false;
+  for (const env of envSchema.options) {
+    const e = site.environments[env];
+    if (e === undefined) continue;
+    const names = new Set([...(e.basicAuthSecret === undefined || isProdBasicSecret(e.basicAuthSecret) ? [] : [e.basicAuthSecret]), ...roleSecretsIn(env)]);
+    if (names.size === 0) continue;
+    shown = true;
+    const hash = credentialUseHash(site, env);
+    console.log(`== ${env} で使うパスワードの使い道 ==`);
+    console.log(printable(JSON.stringify(JSON.parse(canonicalJson(credentialUse(site, env))), null, 2)));
+    // 中身の baseUrl だけで済ませないのは、書いたままの形では、似た文字を混ぜたホスト名を見分けられないため
+    console.log(`送り先の origin: ${new URL(e.baseUrl).origin}`);
+    console.log(`ハッシュ: ${hash}`);
+    if (running?.environments[env] === undefined || credentialUseHash(running, env) !== hash) {
+      console.log("注意: 今の世代の設定とは、使い道が違います（既定値を変えた版など）。このハッシュは、この版をデプロイした後の撮影と一致します。書いてからデプロイが終わるまで撮れないので、毎日の見守りを避け、デプロイに続けて流してください（vg-pin を確かめない版が動いている間は、先に流しても撮れます）");
+    }
+    console.log("上の中身を確かめたら、デプロイ担当が次のコマンドを流します:");
+    for (const name of names) {
+      console.log(`gcloud secrets update ${name} --update-annotations=vg-pin=${hash} --project=<プロジェクト ID> --impersonate-service-account=vg-tf-admin@<プロジェクト ID>.iam.gserviceaccount.com`);
+    }
+    console.log("");
+  }
+  if (!shown) console.log(`サイト ${id} には、vg-pin を書くシークレットがありません`);
+}
+
+function siteFrom(source: unknown): SiteConfig {
+  const parsed = parseSite(source);
+  if (Result.isFailure(parsed)) throw new Error(`サイトの設定に誤りがあります\n${siteErrorText(parsed.error)}`);
+  return parsed.value;
+}
+
+/** 今のスキーマに通らないときに例外にしないのは、デプロイが sources から作り直せば直るため */
+function currentSite(raw: unknown, id: string): SiteConfig | undefined {
+  const sites = z.object({ sites: z.array(z.unknown()) }).safeParse(raw).data?.sites ?? [];
+  const parsed = parseSite(sites.find((s) => idSchema.safeParse(s).data?.id === id));
+  return Result.isSuccess(parsed) ? parsed.value : undefined;
+}
+
+/** 値をそのまま出さないのは、画面で入れた値で、端末の表示が書き替わったり、見た目と違う中身を確かめたりしないようにするため。改行と字下げだけは残す */
+function printable(text: string): string {
+  return text.replace(/[^\P{C}\n]|[^\P{Z} ]|[\u2800\p{Default_Ignorable_Code_Point}]|(?<![ \n]) {2,}/gu, (c) => Array.from({ length: c.length }, (_, i) => `\\u${c.charCodeAt(i).toString(16).padStart(4, "0")}`).join(""));
 }
 
 /** サイトが使うシークレットの名前。環境ごとに、Basic 認証、ロールの順 */
