@@ -32,7 +32,7 @@ type Change = { action: string; by: string; outcome: SiteChangeOutcome; generati
 /** 「前」の run と、その「前」と比べた「後」 */
 type Before = Readonly<{ kind: "release-before" | "update-before"; env: "stg" | "prod"; run?: Partial<RunView>; failedShards?: readonly string[]; after?: Readonly<{ state: string; failedShards?: readonly string[]; unconfirmed?: readonly string[]; visual?: readonly string[] }> }>;
 
-function world(initial: unknown = generation([siteInput, bizInput]), over: Partial<SitesPort> & { lastRunFails?: boolean; launchFails?: boolean; secretFails?: string; befores?: readonly Before[] | "unreadable"; latest?: LatestDeployment | Error } = {}) {
+function world(initial: unknown = generation([siteInput, bizInput]), over: Partial<SitesPort> & { lastRunFails?: boolean; lastRunState?: string; launchFails?: boolean; secretFails?: string; befores?: readonly Before[] | "unreadable"; latest?: LatestDeployment | Error } = {}) {
   const bucket = new FakeBucket();
   bucket.put("sites/active", "g-0");
   bucket.put("sites/g-0.json", JSON.stringify(initial));
@@ -50,7 +50,7 @@ function world(initial: unknown = generation([siteInput, bizInput]), over: Parti
   };
   const launched: LaunchInput[] = [];
   const logs: { event: string; fields: Readonly<Record<string, unknown>> }[] = [];
-  const { lastRunFails, launchFails, secretFails, befores = [], latest, ...port } = over;
+  const { lastRunFails, lastRunState = "finalized", launchFails, secretFails, befores = [], latest, ...port } = over;
   // 失敗の文に値を入れるのは、画面・ログ・記録に例外の文が漏れないことを確かめるため
   const failing = (step: string, detail: unknown) => {
     if (box.secretFails === step) throw Object.assign(new Error(`${step} ${String(detail)}`), { code: 7 });
@@ -119,7 +119,7 @@ function world(initial: unknown = generation([siteInput, bizInput]), over: Parti
         const { after } = beforeAt(id);
         return summaryViewSchema.parse(summaryDoc({ failedShards: after?.failedShards ?? [], needsDecision: { visual: after?.visual ?? [], health: [], unconfirmed: after?.unconfirmed ?? [] } }));
       },
-      latestDailyRuns: async (siteId) => lastRunFails === true ? Promise.reject(new Error("firestore down")) : [{ id: `ops-${siteId}-1`, run: runViewSchema.parse(runDoc({ siteIds: [siteId] })) }],
+      latestDailyRuns: async (siteId) => lastRunFails === true ? Promise.reject(new Error("firestore down")) : lastRunState === "none" ? [] : [{ id: `ops-${siteId}-1`, run: runViewSchema.parse(runDoc({ siteIds: [siteId], state: lastRunState })) }],
       latestDeployment: async () => {
         if (latest instanceof Error) throw latest;
         return latest;
@@ -527,6 +527,14 @@ describe("直す", () => {
     assert.doesNotMatch((await w.get("/sites/biz/settings")).html, /一番新しい撮影の結果/);
   });
 
+  test("準備中のサイトの一番新しい撮影が失敗か拒否なら、案内のとおり「最初の撮影をする」を主なボタンにする", async () => {
+    for (const [state, primary] of [["failed", true], ["rejected", true], ["active", false], ["finalized", false], [undefined, true]] as const) {
+      w = world(generation([{ ...siteInput, state: "onboarding" }]), { lastRunState: state ?? "none" });
+      w.prepared.set("s01", { state: "ready", siteId: "corp", preparedAt: new Date(NOW) });
+      assert.equal(primaryButtons((await w.get("/sites/corp/settings")).html).includes("最初の撮影をする"), primary, String(state));
+    }
+  });
+
   test("準備中のサイトの一番新しい撮影を読めなくても画面を出し、撮り直しを勧めない", async () => {
     w = world(generation([{ ...siteInput, state: "onboarding" }]), { lastRunFails: true });
     w.prepared.set("s01", { state: "ready", siteId: "corp", preparedAt: new Date(NOW) });
@@ -669,9 +677,9 @@ describe("断る条件", () => {
 
   test("設定を読めない画面は、変更に失敗したとは言わず、同じ URL を開き直すリンクを出す", async () => {
     w = world(undefined, { config: { ...w.config, read: async () => ({ kind: "not_found" }) } });
-    for (const path of ["/sites?done=saved", "/sites/new", "/sites/corp/settings", "/sites/corp/remove"]) {
+    for (const [path, expected] of [["/sites?done=saved", 503], ["/sites/new", 200], ["/sites/corp/settings", 503], ["/sites/corp/remove", 503]] as const) {
       const { status, html } = await w.get(path);
-      assert.equal(status, 503, path);
+      assert.equal(status, expected, path);
       assert.match(html, /<h1>画面を表示できませんでした<\/h1>\n<p class="box danger" role="alert">サイト設定を読めませんでした。しばらくしてから開き直してください。</, path);
       assert.ok(html.includes(`<a class="button" href="${path}">もう一度開く</a><a class="button" href="/">トップに戻る</a>`), path);
     }
@@ -703,7 +711,7 @@ describe("断る条件", () => {
   test("誤りを直させるあいだに空き枠が無くなったら、送った内容を残して、枠が無いことを出す", async () => {
     w = world(undefined, { slots: ["s01", "s02"] });
     const r = await w.post("/sites/new", adding({ basicAuth: "on", basicUser: "viewer-name", name: "書いた名前" }));
-    assert.equal(r.status, 409);
+    assert.equal(r.status, 400);
     assert.match(r.html, /空いている枠がありません/);
     assert.match(r.html, /<h2>送った内容（保存していません）<\/h2>[\s\S]*書いた名前/);
     assert.doesNotMatch(r.html, /viewer-name/);
@@ -739,8 +747,8 @@ describe("断る条件", () => {
       return w.post(path, fieldsOf(html));
     };
     const half = { basicAuth: "on", basicUser: "viewer-name", details };
-    for (const r of [await failing("/sites/new", () => adding(half)), await failing("/sites/corp/settings", (html) => editing(html, half))]) {
-      assert.equal(r.status, 503);
+    for (const [r, status] of [[await failing("/sites/new", () => adding(half)), 400], [await failing("/sites/corp/settings", (html) => editing(html, half)), 503]] as const) {
+      assert.equal(r.status, status);
       assert.match(r.html, /<h2>送った内容（保存していません）<\/h2>/);
       assert.doesNotMatch(r.html, /pa ss|viewer-name/);
       assert.match(r.html, /<dt>詳細（認証情報のように見える部分を消しました。写す前に確かめてください）<\/dt>/);
@@ -1052,7 +1060,7 @@ describe("サイトの画面のボタン・枠・必須の印", () => {
   const problems = { texts: ["URL：https:// から書いてください"], detailsOpen: false };
   const befores = [{ runId: "b1", kind: "update-before", startedAt: new Date(NOW), by: "dev@example.com" }] as const;
   const screen = async (over: Partial<SitePageInput> = {}) => String(await sitePage({
-    site, form, hash: "h", captureKey: "k", beforeSlots: false, notices: [], prepared: true, basic: { kind: "unused" }, ...over,
+    site, form, hash: "h", captureKey: "k", beforeSlots: false, notices: [], prepared: true, basic: { kind: "unused" }, shootNext: true, ...over,
   }));
 
   test("主なボタンは「保存する」と、準備中に次に押すものだけ。撮った後の「見守りを始める」は、結果を承認する前に押させないよう主にしない", async () => {
@@ -1061,8 +1069,8 @@ describe("サイトの画面のボタン・枠・必須の印", () => {
       ["見守り中", {}, ["保存する"]],
       ["停止中", { site: { ...site, state: "paused" } }, ["保存する"]],
       ["準備中で撮影の前", { site: onboarding }, ["最初の撮影をする", "保存する"]],
-      ["準備中で撮影したかを読めない", { site: onboarding, lastRunUnread: true }, ["保存する"]],
-      ["準備中で撮影の後", { site: onboarding, lastRunId: "r1" }, ["保存する"]],
+      ["準備中で撮影の後", { site: onboarding, lastRunId: "r1", shootNext: false }, ["保存する"]],
+      ["準備中で撮影の失敗の後", { site: onboarding, lastRunId: "r1" }, ["最初の撮影をする", "保存する"]],
       ["枠の準備の前", { site: { ...withPassword, state: "onboarding" }, prepared: false }, ["準備をやり直す", "保存する"]],
     ];
     for (const [name, over, expected] of cases) {

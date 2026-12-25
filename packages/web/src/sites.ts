@@ -18,7 +18,7 @@ import type { Warn, WebData } from "./data.ts";
 import { page, PAGE_HEADERS, type WebEnv } from "./http.ts";
 import { KEY_PATTERN, type Launcher } from "./launch.ts";
 import {
-  CHECK_STARTED_TEXT, CONFIG_UNREADABLE_TEXT, JUST_SET_TEXT, lockText, MIGRATING_TEXT, newSitePage, NOT_PREPARED_TEXT, BEFORES_TEXT, notPreparedPage, refusedPage, removePage, SHOW_FAILED_TITLE, START_FAILED_TITLE, sitePage, sitePath, SITES_PATH, sitesPage, TO_TOP, viewportText, type FormProblems, type NewSiteForm, type Notice, type PendingBefore,
+  CHECK_STARTED_TEXT, CONFIG_UNREADABLE_TEXT, JUST_SET_TEXT, lockText, MIGRATING_TEXT, newSitePage, NO_SLOT_TEXT, NOT_PREPARED_TEXT, BEFORES_TEXT, notPreparedPage, refusedPage, removePage, SHOW_FAILED_TITLE, START_FAILED_TITLE, sitePage, sitePath, SITES_PATH, sitesPage, TO_TOP, viewportText, type FormProblems, type NewSiteForm, type Notice, type PendingBefore,
 } from "./site-views.ts";
 import { releasePairing } from "./release-check.ts";
 import { basicStatus, clearBasicAuth, prepareSlot, slotPrepared, slotReady, wroteNothing, type BasicCredentials, type Preparations, type SecretWriteError, type SlotSecrets } from "./site-secrets.ts";
@@ -53,7 +53,7 @@ const invalid = (texts: readonly string[], detailsOpen = false, link?: FormProbl
 
 const STALE = refused(409, "先に別の変更が入りました。今の設定を開き直して、もう一度直してください。");
 const UNREADABLE = refused(503, CONFIG_UNREADABLE_TEXT);
-const NO_SLOT = refused(409, "空いている枠がありません。エンジニアに枠の追加を頼んでください。");
+const NO_SLOT = refused(409, NO_SLOT_TEXT);
 const NOT_RECORDED = refused(503, "変更の記録を書けなかったので、何も変えていません。しばらくしてからやり直してください。");
 const BEFORES_UNREADABLE = refused(503, "更新前・デプロイ前の撮影が残っているかを確かめられなかったので、何も変えていません。しばらくしてからやり直してください。");
 const NOT_PREPARED = refused(409, NOT_PREPARED_TEXT);
@@ -265,7 +265,7 @@ const bodyOf = async <T>(c: Context, schema: z.ZodType<T>): Promise<T | undefine
 
 /** 画面に戻す形。パスワードを含む URL は、その部分を消してから戻す（strict は、含んでいたと分かっているとき） */
 const shown = <F extends SiteForm>(form: F, strict = false): F => ({ ...form, url: withoutCredentials(form.url, true), details: withoutCredentials(form.details, strict) });
-/** strict は、認証情報を見つける検査の前に止まったとき（含んでいるか分からないため）。セレクタの一部まで消えることがあるので、消したら見出しに書く */
+/** strict は、認証情報を見つける検査の前に止まったとき（含んでいるか分からないため）。セレクタの一部まで消えることがあるので、消したら見出しに書く。前からある断る画面を strict にしないのは、消し方を #646 でまとめて決めるため */
 const sentOf = (form: SiteForm, strict = false): Readonly<Record<string, string>> => {
   const f = shown(form, strict);
   return { 名前: f.name, URL: f.url, "Basic 認証": f.basicAuth ? "要る（ユーザー名とパスワードは出しません）" : "要らない", 画面の幅: f.viewports.map(viewportText).join("、"), [strict && f.details !== form.details ? "詳細（認証情報のように見える部分を消しました。写す前に確かめてください）" : "詳細"]: f.details };
@@ -387,10 +387,10 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
 
   const newForm = async (c: Context, form: NewSiteForm, problems?: FormProblems) => {
     const active = await readActive(deps);
-    if (active === undefined) return problems === undefined ? page(c, showFailedPage(c, CONFIG_UNREADABLE_TEXT), 503) : respond(c, UNREADABLE, toList, sentNewOf(form, true));
+    if (active === undefined) return problems === undefined ? page(c, showFailedPage(c, CONFIG_UNREADABLE_TEXT)) : page(c, refusedPage({ text: CONFIG_UNREADABLE_TEXT, next: toList, sent: sentNewOf(form, true) }), 400);
     const free = freeOf(active.generation).length;
     // 直している間に最後の枠を使われると、足すフォームを出せないので、書いた内容だけを残す
-    if (problems !== undefined && free === 0) return respond(c, NO_SLOT, toList, sentNewOf(form, true));
+    if (problems !== undefined && free === 0) return page(c, refusedPage({ text: NO_SLOT_TEXT, next: toList, sent: sentNewOf(form, true) }), 400);
     const blocked = active.beforeSlots ? MIGRATING_TEXT : undefined;
     return page(c, newSitePage({
       form, key: `ui-${randomUUID()}`, free, ...(problems === undefined ? {} : { problems }), ...(blocked === undefined ? {} : { blocked }),
@@ -467,7 +467,9 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
     const lastRuns = site.state === "onboarding" ? await deps.data.latestDailyRuns(siteId, 1).catch(() => undefined) : [];
     const lastRun = lastRuns?.[0];
     return page(c, sitePage({
-      prepared: slotPrepared(record, site), basic: basicStatus(record, site), ...(lastRun === undefined ? {} : { lastRunId: lastRun.id }), lastRunUnread: lastRuns === undefined,
+      prepared: slotPrepared(record, site), basic: basicStatus(record, site), ...(lastRun === undefined ? {} : { lastRunId: lastRun.id }), 
+      // 読めなかったときに勧めないのは、撮影済みでも撮り直させてしまうため
+      shootNext: lastRuns !== undefined && (lastRun === undefined || lastRun.run.state === "failed" || lastRun.run.state === "rejected"),
       site, form: over.form ?? formOf(source), hash: over.hash ?? sourceHash(source), captureKey: newCaptureKey(), beforeSlots: active.beforeSlots, notices: noticesOf(c.req.query("done")),
       ...(over.problems === undefined ? {} : { problems: over.problems }), ...(over.befores === undefined ? {} : { befores: over.befores }),
     }), over.befores !== undefined ? 409 : over.problems === undefined ? 200 : 400);

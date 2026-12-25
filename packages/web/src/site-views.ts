@@ -16,7 +16,7 @@ export const viewportText = (v: string): string => {
 };
 export const MIGRATING_TEXT = "移行が済むまで変更できません。デプロイ担当が枠への移行を終えると、ここから変えられるようになります。";
 export const CONFIG_UNREADABLE_TEXT = "サイト設定を読めませんでした。しばらくしてから開き直してください。";
-const NO_SLOT_TEXT = "空いている枠がありません。エンジニアに枠の追加を頼んでください。";
+export const NO_SLOT_TEXT = "空いている枠がありません。エンジニアに枠の追加を頼んでください。";
 
 const day = new Intl.DateTimeFormat("ja-JP", { timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit" });
 const minute = new Intl.DateTimeFormat("ja-JP", { timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
@@ -170,8 +170,8 @@ export type SitePageInput = Readonly<{
   basic: BasicStatus;
   /** 準備中のサイトの、一番新しい撮影 */
   lastRunId?: string;
-  /** 一番新しい撮影を読めなかった。撮影の前と区別するのは、撮り直しを勧めないため */
-  lastRunUnread?: boolean;
+  /** 準備中のサイトで、次にするのが最初の撮影か（まだ撮っていないか、一番新しい撮影が失敗か拒否） */
+  shootNext: boolean;
 }>;
 
 function basicNote({ site, basic }: SitePageInput): Html {
@@ -203,7 +203,7 @@ function stateBlock(input: SitePageInput): Html {
   const buttons = ((): Html => {
     switch (site.state) {
       case "onboarding":
-        return html`${prod ? html`<form method="post" action="${sitePath(site.id, "first-capture")}" data-decide>${hidden("key", input.captureKey)}<button type="submit"${buttonClass(input.lastRunId === undefined && input.lastRunUnread !== true)}>最初の撮影をする</button></form>` : ""}
+        return html`${prod ? html`<form method="post" action="${sitePath(site.id, "first-capture")}" data-decide>${hidden("key", input.captureKey)}<button type="submit"${buttonClass(input.shootNext)}>最初の撮影をする</button></form>` : ""}
 ${stateForm(input, "active", start)}`;
       case "active":
         return stateForm(input, "paused", stopText(site));

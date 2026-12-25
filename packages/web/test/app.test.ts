@@ -1681,6 +1681,21 @@ describe("エラーの画面", () => {
     }
   });
 
+  test("撮り直しを始められなければ、撮り直しのまま開き直し、使用済みの「前」の警告に変えない", async () => {
+    const docs: Docs = { runs: {
+      [BEFORE]: { run: runDoc({ kind: "update-before", configHashes: { corp: configHash(site) } }), summary: summaryDoc(), shards: { corp_prod: shardDoc() }, results: {} },
+      [AFTER]: { run: runDoc({ kind: "update-after", beforeRunId: BEFORE }), shards: {}, results: {} },
+    } };
+    const h = harness(docs, { launch: down });
+    const path = `/sites/corp/update?env=prod&before=${BEFORE}&retake=1`;
+    const action = /<form method="post" action="([^"]*)">\n<input type="hidden" name="kind" value="update-after">/.exec(await (await h.get(path)).text())?.[1] ?? assert.fail("後のフォームが無い");
+    const e = await errorOf(await h.post(action, form({ kind: "update-after", env: "prod", key: KEY, beforeRunId: BEFORE })));
+    assert.deepEqual(e.links, [["チェックの画面を開く", path], TOP]);
+    const again = await (await h.get(path)).text();
+    assert.match(again, /撮り直しなら問題ありません/);
+    assert.deepEqual(primaryButtons(again), ["更新後を撮って比べる"]);
+  });
+
   test("リリース前チェックを始められなければ、書いたリリース ID を出し、読めるものだけをリンクに引き継ぐ", async () => {
     const body = { kind: "release-after", key: KEY, beforeRunId: "rb1", releaseId: SHA };
     const BACK = `/sites/biz/release-check?before=rb1&sha=${SHA}`;

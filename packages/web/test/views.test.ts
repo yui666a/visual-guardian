@@ -13,7 +13,7 @@ import {
   isBroadSelector, NOTICE_TEXT, pendingFor, REJECT_TEXT, resultPage, runPage, sections, shardReasonText, siteCounts, siteStatus, topPage, UNCONFIRMED_TEXT,
 } from "../src/views.ts";
 import { APP_CSS, APP_JS } from "../src/static.ts";
-import { approvalDoc, biz, counts as resultCounts, LATER, resultDoc, rid, runDoc, shardDoc, site, siteInput, summaryDoc, T0, T1, unlabeledCells } from "./fixtures.ts";
+import { approvalDoc, biz, counts as resultCounts, LATER, resultDoc, rid, runDoc, shardDoc, site, siteInput, summaryDoc, T0, T1, unlabeledCells, primaryButtons } from "./fixtures.ts";
 
 const render = async (v: unknown): Promise<string> => String(await v);
 const RUN = "daily-20261201-1";
@@ -234,7 +234,7 @@ describe("色と余白", () => {
       ["accent-strong", ["page", "surface", "accent-soft"]],
       ["ok", ["ok-soft", "surface"]],
       ["warn", ["warn-soft", "surface", "page"]],
-      ["danger", ["danger-soft", "surface"]],
+      ["danger", ["danger-soft", "surface", "page"]],
       ["surface", ["accent", "accent-strong", "danger", "danger-strong"]],
     ];
     for (const [text, grounds] of pairs) for (const ground of grounds) assert.ok(ratio(text, ground) >= 4.5, `${text} と ${ground}: ${ratio(text, ground).toFixed(2)}`);
@@ -350,6 +350,8 @@ describe("siteStatus と topPage", () => {
   test("停止中のサイトを数えないという注記は、サイト設定を読めて、そのとおりに分けたときだけ出す", async () => {
     const statuses = [{ siteId: "corp", status: siteStatus([runRow("d1")], counts(1)) }];
     assert.match(await render(topPage({ sites: [site], statuses, recent: [] })), /停止中のサイトと本番の無いサイトは、状態を読めないときを除いて「確認が要る」に数えません/);
+    const quiet = [{ siteId: "corp", status: siteStatus([runRow("d1")], counts(0)) }];
+    assert.doesNotMatch(await render(topPage({ sites: undefined, statuses: quiet, recent: [] })), /確認が要るサイトはありません/, "最近の実行に出たサイトしか分からないので、無いと言い切らない");
     const unreadable = await render(topPage({ sites: undefined, statuses, recent: [] }));
     assert.doesNotMatch(unreadable, /停止中のサイト/);
     assert.doesNotMatch(await render(topPage({ sites: undefined, statuses: [], recent: [] })), /サイトはまだありません/, "読めないだけで、無いとは言わない");
@@ -707,6 +709,15 @@ describe("判断のフォームと一括承認", () => {
     ];
     const buttons = outs.flatMap((o) => [...o.matchAll(/<button([^>]*)>([^<]+)<\/button>/g)]).map((m) => [m[2]!, m[1]!.includes('class="primary"')] as const);
     assert.deepEqual([...new Set(buttons.map(([text, primary]) => `${text}:${primary}`))].sort(), ["差し戻す:false", "承認する:true", "確認不要にする:false", "選んだ結果を承認する:true"].sort());
+  });
+
+  test("基準が新しくなって承認できないと伝える画面では、「承認する」を主なボタンにしない", async () => {
+    const r = row(ID.changed, { status: "changed" });
+    const summary = { needsDecision: { visual: [r.id], health: [], unconfirmed: [] } };
+    const out = (done?: string) => render(resultPage({ results: [], page: page({ summary }), id: r.id, result: r.result, images: {}, approvals: [], sites: [site], now: T1.toMillis(), ...(done === undefined ? {} : { done }) }));
+    assert.deepEqual(primaryButtons(await out()), ["承認する", "承認する"]);
+    assert.deepEqual(primaryButtons(await out("stale_baseline")), []);
+    assert.deepEqual(primaryButtons(await out("stale_latest")), ["承認する", "承認する"], "先に別の判断があっただけなら、確かめて承認できる");
   });
 
   test("サイトごとの節の先頭に、トップと同じ言い方の件数を出し、判断が無ければ「確認待ち 0 件」と出す", async () => {

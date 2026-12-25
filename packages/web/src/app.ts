@@ -32,7 +32,7 @@ import { RELEASE_AFTERS_READ, releaseCheckable, releaseCheckPage, releaseLaunchI
 import { releasePage } from "./release-page.ts";
 import { page500, showFailedPage, siteRoutes, type SitesPort } from "./sites.ts";
 import { fileWriter, firestorePreparations, launchable, secretManagerWriter } from "./site-secrets.ts";
-import { CHECK_STARTED_TEXT, notPreparedPage, onboardingGuide, refusedPage, sitePath, START_FAILED_TITLE, TO_TOP, type FirstShot, type NextLink } from "./site-views.ts";
+import { CHECK_STARTED_TEXT, CONFIG_UNREADABLE_TEXT, notPreparedPage, onboardingGuide, refusedPage, sitePath, START_FAILED_TITLE, TO_TOP, type FirstShot, type NextLink } from "./site-views.ts";
 import { APP_CSS, APP_JS } from "./static.ts";
 import { pendingPage, runExtras, updatePage, updatePairing, type BeforeEntry, type Pending } from "./update-views.ts";
 import {
@@ -219,9 +219,9 @@ const beforeOf = (body: FormBody): string | undefined => {
   return typeof v === "string" && BEFORE_RUN_ID_PATTERN.test(v) ? v : undefined;
 };
 /** 環境が分からなければトップへ（環境の無い URL は「見つかりません」になる） */
-const updateLink = (siteId: string, body: FormBody): NextLink => {
+const updateLink = (siteId: string, body: FormBody, retake: boolean): NextLink => {
   const env = envOf(body?.["env"]);
-  return env === undefined ? TO_TOP : linkTo(sitePath(siteId, "update"), "チェックの画面を開く", { env, before: beforeOf(body) });
+  return env === undefined ? TO_TOP : linkTo(sitePath(siteId, "update"), "チェックの画面を開く", { env, before: beforeOf(body), retake: retake ? "1" : undefined });
 };
 const releaseCheckLink = (siteId: string, body: FormBody): NextLink => {
   const releaseId = body?.["releaseId"];
@@ -454,7 +454,7 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
     const siteId = c.req.param("siteId");
     const env = envOf(c.req.query("env"));
     const sites = await data.sites();
-    if (sites === undefined) return page(c, showFailedPage(c, "サイト設定を読めませんでした。しばらくしてから開き直してください"), 503);
+    if (sites === undefined) return page(c, showFailedPage(c, CONFIG_UNREADABLE_TEXT), 503);
     const site = sites.find((s) => s.id === siteId);
     if (site === undefined || env === undefined || site.environments[env] === undefined) return page(c, notFoundPage(), 404);
     const param = c.req.query("before");
@@ -480,7 +480,7 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
     const siteId = c.req.param("siteId");
     const body = await c.req.parseBody().catch(() => undefined);
     const input = body === undefined ? undefined : updateLaunchInput(siteId, body, c.get("user").email);
-    const next = updateLink(siteId, body);
+    const next = updateLink(siteId, body, c.req.query("retake") === "1");
     if (input === undefined) return notStarted(c, 400, "送った内容を読めませんでした。画面を開き直してください", next);
     const sites = await data.sites();
     if (sites === undefined) return notStarted(c, 503, "サイト設定を読めませんでした。しばらくしてから押し直してください", next);
@@ -551,7 +551,7 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
   app.get("/sites/:siteId/release-check", async (c) => {
     const siteId = c.req.param("siteId");
     const sites = await data.sites();
-    if (sites === undefined) return page(c, showFailedPage(c, "サイト設定を読めませんでした。しばらくしてから開き直してください"), 503);
+    if (sites === undefined) return page(c, showFailedPage(c, CONFIG_UNREADABLE_TEXT), 503);
     const site = sites.find((s) => s.id === siteId);
     if (!releaseCheckable(site)) return page(c, notFoundPage(), 404);
     const param = c.req.query("before");

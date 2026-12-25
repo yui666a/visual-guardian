@@ -98,7 +98,7 @@ ${listed.map((r) => {
 
   const afterForm = pairable.length === 0
     ? html`<p class="warn">組にできる「前」がありません。${capturing ? (requestedFailed === "not_finished" ? "" : "撮影中の「前」は、終わるのを待ってから開き直してください。") : rows.length === 0 ? "更新の前なら「更新前を撮る」から撮ってください。" : updateRedoNext(env)}</p>`
-    : html`<form method="post" action="${action}">
+    : html`<form method="post" action="${action}${input.retake ? "?retake=1" : ""}">
 ${hidden("kind", "update-after")}${hidden("env", env)}${hidden("key", input.keys.after)}
 <fieldset><legend>組にする「前」${REQUIRED}</legend>
 ${pairable.map((r) => {

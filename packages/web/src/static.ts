@@ -23,6 +23,7 @@ export const APP_CSS = `
 body { margin: 0; color: var(--ink); background: var(--page); }
 :focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
 header { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s3); padding: var(--s2) max(var(--s3), calc((100% - var(--page-width)) / 2)); background: var(--surface); border-bottom: 1px solid var(--line); }
+h1, h2, ul.status strong, ul.sites a, .box, td[data-label="サイト"], td > a:not([href^="/runs/"]) { min-width: 0; overflow-wrap: anywhere; }
 header > a { display: inline-flex; align-items: center; min-height: 44px; color: inherit; font-weight: bold; text-decoration: none; }
 header .account { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s2); margin-left: auto; font-size: 0.875rem; overflow-wrap: anywhere; }
 main { padding: var(--s4) var(--s3) var(--s5); max-width: var(--page-width); margin: 0 auto; }

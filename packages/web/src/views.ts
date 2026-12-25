@@ -308,7 +308,7 @@ function statusLine(s: SiteStatus): Html {
 
 type SiteStatusRow = Readonly<{ siteId: string; status: SiteStatus | undefined }>;
 
-/** 緑の枠で「ありません」と出さないのは、見守りが止まって古い結果が残っていても、済んだように見えるため（日時は一覧に出る）。確認が要るサイトを先に出す。異常なしのサイトに混ぜると、開いて最初に見る場所が決まらないため */
+/** 設定を読めないときに「ありません」と言わないのは、最近の実行に出たサイトしか分からないため。緑の枠で出さないのは、見守りが止まって古い結果が残っていても、済んだように見えるため（日時は一覧に出る）。確認が要るサイトを先に出す。異常なしのサイトに混ぜると、開いて最初に見る場所が決まらないため */
 function statusBlocks(sites: readonly SiteConfig[] | undefined, statuses: readonly SiteStatusRow[]): Html {
   const list = (rows: readonly SiteStatusRow[], cls: string) => html`<ul class="${cls}">
 ${rows.map((s) => html`<li><strong>${siteName(sites, s.siteId)}</strong>${stoppedBadge(sites, s.siteId)} ${s.status === undefined ? html`<span class="warn">状態を読めませんでした</span>` : statusLine(s.status)}</li>`)}
@@ -320,7 +320,7 @@ ${rows.map((s) => html`<li><strong>${siteName(sites, s.siteId)}</strong>${stoppe
   const todo = statuses.filter((s) => needsAction(s.status, noDaily(s.siteId)));
   const rest = statuses.filter((s) => !todo.includes(s));
   return html`${todo.length === 0
-    ? statuses.length === 0 ? sites === undefined ? "" : html`<p class="box">サイトはまだありません</p>` : html`<p class="box">${statuses.some((s) => s.status?.kind === "summary") ? "最新の毎日の見守りで、確認が要るサイトはありません" : "毎日の見守りの結果は、まだありません"}</p>`
+    ? sites === undefined ? "" : statuses.length === 0 ? html`<p class="box">サイトはまだありません</p>` : html`<p class="box">${statuses.some((s) => s.status?.kind === "summary") ? "最新の毎日の見守りで、確認が要るサイトはありません" : "毎日の見守りの結果は、まだありません"}</p>`
     : html`<h2>確認が要るサイト（${todo.length}）</h2>
 ${list(todo, "status todo")}`}
 ${statuses.length === 0 ? "" : html`<p class="note">毎日の見守りの結果です${sites === undefined ? "" : "（停止中のサイトと本番の無いサイトは、状態を読めないときを除いて「確認が要る」に数えません）"}。更新前後チェックとリリース前チェックの結果は「最近のチェック」から開いてください</p>`}
@@ -429,8 +429,8 @@ const BUTTON_TEXT = { approve: "承認する", reject: "差し戻す", waive: "�
 const VISUAL_FORM_ID = "f-visual";
 
 /** 判断のボタン。form はフォームの外（比較の画面の帯）に置くときに結び付けるフォームの id、describedBy は「承認する」の説明にする文の id */
-const decisionButtons = (decisions: readonly Decision[], opts: Readonly<{ form?: string; describedBy?: string }> = {}): Html =>
-  html`<p class="buttons">${decisions.map((d) => html`<button type="submit"${d === "approve" ? html` class="primary"` : ""}${opts.form === undefined ? "" : html` form="${opts.form}"`} name="decision" value="${d}"${d === "approve" && opts.describedBy !== undefined ? html` aria-describedby="${opts.describedBy}"` : ""}>${BUTTON_TEXT[d]}</button>`)}</p>`;
+const decisionButtons = (decisions: readonly Decision[], opts: Readonly<{ form?: string; describedBy?: string; approveFirst?: boolean }> = {}): Html =>
+  html`<p class="buttons">${decisions.map((d) => html`<button type="submit"${buttonClass(d === "approve" && opts.approveFirst !== false)}${opts.form === undefined ? "" : html` form="${opts.form}"`} name="decision" value="${d}"${d === "approve" && opts.describedBy !== undefined ? html` aria-describedby="${opts.describedBy}"` : ""}>${BUTTON_TEXT[d]}</button>`)}</p>`;
 
 /**
  * 判断を送るフォーム。expectedLatest は画面に出したこの対象の最新の判断（無ければ空）。labelledBy はフォームの名前にする見出しの id
@@ -439,7 +439,7 @@ const decisionButtons = (decisions: readonly Decision[], opts: Readonly<{ form?:
  * コメント欄の下のボタンには同じ文を添える。帯にボタンがあってもコメント欄の下のボタンを省かないのは、省くと、見た目のコメント欄のすぐ下が
  * 注意ありのフォームのボタンになり、見た目のつもりで注意ありの判断を記録させるため
  */
-function decisionForm(runId: string, target: Readonly<{ scope: ApprovalScope; resultId?: string }>, expected: string | undefined, decisions: readonly Decision[], labelledBy: string, barEffect?: string): Html {
+function decisionForm(runId: string, target: Readonly<{ scope: ApprovalScope; resultId?: string }>, expected: string | undefined, decisions: readonly Decision[], labelledBy: string, barEffect?: string, approveFirst = true): Html {
   const reasonOnly = decisions.length === 1 && decisions[0] === "waive";
   const label = reasonOnly ? "理由（必須）" : decisions.includes("waive") ? "コメント（確認不要にするときは必須）" : "コメント";
   // autocomplete="off" にするのは、Firefox が再読み込みで hidden の scope・expectedLatest を前の画面の並びのまま戻し、別の対象や古い最新の判断で送らせないため。
@@ -449,7 +449,7 @@ function decisionForm(runId: string, target: Readonly<{ scope: ApprovalScope; re
 ${target.resultId === undefined ? "" : html`<input type="hidden" name="resultId" value="${target.resultId}">`}
 <input type="hidden" name="expectedLatest" value="${expected ?? ""}">
 <label>${label}<br><textarea name="comment" maxlength="${COMMENT_MAX_CODE_POINTS}" rows="2"${reasonOnly ? html` required` : ""}></textarea></label>
-${barEffect === undefined ? decisionButtons(decisions) : html`<div class="side-decide"><p class="note" id="effect-side">${barEffect}</p>${decisionButtons(decisions, { describedBy: "effect-side" })}</div>`}
+${barEffect === undefined ? decisionButtons(decisions) : html`<div class="side-decide"><p class="note" id="effect-side">${barEffect}</p>${decisionButtons(decisions, { describedBy: "effect-side", approveFirst })}</div>`}
 </form>`;
 }
 
@@ -802,6 +802,8 @@ ${isBroadSelector(c.selector) ? html`<p class="warn">class も id も無いか�
   const visualExpired = expired || expiresAt === undefined;
   const visualForm = needsVisual && !baselined && !visualExpired;
   const approveEffect = approveEffectText(page.run, r.status);
+  // 承認できないと伝えている画面で、承認を勧めない
+  const approveFirst = input.done !== "stale_baseline";
   const newestVisual = needsVisual ? latestFor(latest, "visual", id) : undefined;
   const formOf = (scope: "visual" | "health" | "unconfirmed"): Html | string => {
     const expected = latestFor(latest, scope, id)?.auditId;
@@ -809,7 +811,7 @@ ${isBroadSelector(c.selector) ? html`<p class="warn">class も id も無いか�
       case "visual":
         if (baselined) return html`<p class="box">${r.status === "missing" ? RETIRED_TEXT : BASELINED_TEXT}</p>`;
         if (visualExpired) return html`<p class="box warn">${EXPIRED_TEXT}</p>`;
-        return decisionForm(page.id, { scope, resultId: id }, expected, ["approve", "reject"], `h-${scope}`, approveEffect);
+        return decisionForm(page.id, { scope, resultId: id }, expected, ["approve", "reject"], `h-${scope}`, approveEffect, approveFirst);
       case "health":
         return decisionForm(page.id, { scope, resultId: id }, expected, ["approve", "reject", "waive"], `h-${scope}`);
       case "unconfirmed":
@@ -850,7 +852,7 @@ ${pager(page, id, input.results)}
 <div class="bar-status"><h1 tabindex="-1">${STATUS_TEXT[r.status]}${attention ? html` <span class="badge warn">注意あり</span>` : ""}</h1>
 ${visualBadge(newestVisual)}${needsVisual && !baselined && visualExpired ? html`<span class="badge warn">期限切れ</span>` : ""}</div>
 ${visualForm
-  ? html`<div class="bar-decide" role="group" aria-label="${SCOPE_HEADING.visual}">${decisionButtons(["approve", "reject"], { form: VISUAL_FORM_ID, describedBy: "effect-bar" })}<p class="note" id="effect-bar">${approveEffect}</p></div>`
+  ? html`<div class="bar-decide" role="group" aria-label="${SCOPE_HEADING.visual}">${decisionButtons(["approve", "reject"], { form: VISUAL_FORM_ID, describedBy: "effect-bar", approveFirst })}<p class="note" id="effect-bar">${approveEffect}</p></div>`
   : ""}
 </div>
 <div class="bar-row">
