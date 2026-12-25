@@ -953,7 +953,7 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
     started = performance.now();
     units: for (const [k, unit] of units.entries()) {
       // 書き込みに間に合わない時刻から、本番へのログインを送らない。ログインの無い単位は、書き込みの要らない結果（404 など）を残せるので撮る。
-      // 失敗の分かっているロールは、締め切りより先に「ログインの失敗」にする（3 日続いたときのアラートから漏らさないため）
+      // 失敗の分かっているロールは、締め切りより先にその理由にする（3 日続いたときのアラートから漏らさないため）
       // まだ読んでいないロールのシークレットは、締め切りを確かめてから読む（読む時間で書き込みの余白を削らないため）
       if (unit.login && !roles.has(unit.role) && tooLateToWrite()) {
         deadlineFrom(k, 0);

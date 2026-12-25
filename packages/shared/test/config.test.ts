@@ -204,6 +204,9 @@ test("パスワードの使い道のハッシュは、サイトに無い環境�
 // 値が変わったら、動いている環境の vg-pin が全て合わなくなる。この値を直す PR には、runbook の「使い道を確かめて vg-pin を書く」の書き直しが要ることを書く
 test("パスワードの使い道のハッシュは、同じ設定なら版をまたいで同じ値になる", () => {
   assert.equal(useOf({}), "643d1ba5bd90ee07667d1588a68fd0402368ba089f201f100023340cea1f3718");
+  // 省いた項目の既定値（sitemap の auto と ignore の mode など）が変わっても気づけるようにする
+  const wp = { ...minimal, ignore: [{ selector: ".x" }], roles: [{ ...role, secret: "vg-s01-{env}-member" }] } as const satisfies SiteInput;
+  assert.equal(credentialUseHash(parsed(wp), "prod"), "48354a1ba1908e3a8a2ee50fc5a1a1d68b5da92341ac0ce884747b56ab4344eb");
 });
 
 test("シークレット名の用途が同じなら、枠が違っても configHash は変わらず、用途が違えば変わる", () => {

@@ -51,7 +51,7 @@ visual-guardian/
 │  │  ├─ src/main.ts            # Job のエントリ。args[0] = prepare|capture|ingest|finalize|check-daily|unlock|cleanup（capture は枠別の vg-cap-<枠>、他は vg-ops で動く。イメージは同じ）
 │  │  ├─ src/ingest.ts          # ingest モード。シャードごとの task で撮影の出力を取り込む（検証、比較、results の作成、artifacts への写し。vg-ops）
 │  │  ├─ src/browser.ts         # コンテキストの生成（§5.2-3 と §5.3 の制約一式）
-│  │  ├─ src/secrets.ts         # シークレットの読み込みと vg-origin の検証（§6）
+│  │  ├─ src/secrets.ts         # シークレットの読み込みと、vg-pin・vg-origin の検証（§6）
 │  │  ├─ src/shoot.ts           # URL 収集、ログイン、安定化、撮影、記録（capture バケットにだけ書く。Firestore には触れない）
 │  │  ├─ src/notify.ts          # 通知の文の組み立て（投稿は shared/src/notifier.ts）
 │  │  ├─ src/rediff.ts          # 保存済みの画像を別の閾値で比べ直す（vg rediff。運用チームが手元で使う）

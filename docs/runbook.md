@@ -677,15 +677,15 @@ P4 の変更が入った main をデプロイする前に、1〜3 を済ませ�
    ```
 
    - `枠   <サイト id> → <枠>`: サイトは id の順に `s01` から割り当てます。サイトが `capture_slots` より多ければ、2 名の tfvars の `capture_slots` を増やします（増やす前の確かめ方は 6 章「サイトを追加する・削除する」）。多いときは「枠 … はありません」で止まり、対応は出ません。`--slots` にもサイトの数まで足して流し直します
-   - `作る <前の名前> → <後の名前>`: 運用チームが、後の名前でシークレットを作ります（6 章「サイトのシークレット（ロールのログインと Basic 認証）」）。値と `vg-origin` は前のものと同じにします。値は運用チームにも読めないので、控えが無ければ、業務システムの側でパスワードを変えて新しい値を入れます。`vg-pin` は付けません。作り終えたら、デプロイ担当が、4 のデプロイの前に、次のコマンドで使い道を出し、6 章「使い道を確かめて vg-pin を書く」の 2〜4 のとおりに確かめて、作った全てのシークレットへ `vg-pin` を書きます（前に確かめた世代は無いので、中身を全て確かめます）。書くまで、そのロールは撮れません
+   - `作る <前の名前> → <後の名前>`: 運用チームが、後の名前でシークレットを作ります（6 章「サイトのシークレット（ロールのログインと Basic 認証）」）。値と `vg-origin` は前のものと同じにします。値は運用チームにも読めないので、控えが無ければ、業務システムの側でパスワードを変えて新しい値を入れます。`vg-pin` は付けません。作り終えたら、デプロイ担当が、4 のデプロイの前に、次のコマンドで使い道を出し、6 章「使い道を確かめて vg-pin を書く」の 2〜4 のとおりに確かめて、作った全てのシークレットへ `vg-pin` を書きます。書くまで、そのロールは撮れません
 
      ```sh
      I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
      D=$(mktemp -d); pnpm vg config migrate --slots s01,s02,s03,s04,s05,s06,s07,s08,s09,s10 --out "$D/active.json"
-     pnpm -s vg config pin --active "$D/active.json" --site <サイト id>
+     pnpm -s vg config pin --active "$D/active.json" --site <サイト id> --env <stg か prod>
      ```
 
-     最後のコマンドは、`作る` と出たサイトごとに流します。
+     最後のコマンドは、`作る` と出たサイトと環境ごとに流します。
 
    - `値だけ <前の名前> → vg-<枠>-prod-basic`: **ここでは作りません。** 4 の Terraform が同じ名前で作るので、先にあると apply が失敗します
    - 「別々のシークレット … が、同じ … になります」で止まったら、YAML のロールの `secret` の用途の名前を変える PR をマージし、取り込むブランチに main を取り込んでから流し直します。このとき `作る` の行の左側は、変えた後の名前です。値は、変える前の名前のシークレットと同じにします。5 が終わるまで、そのサイトは撮りません
@@ -830,7 +830,7 @@ gcloud scheduler jobs describe $J --location=asia-northeast1 --project=vg-exampl
 | vg: notify_post_failed | 通知の投稿に失敗した（`vg-ops` と、迂回の記録と記録の後の DM を投稿する `vg-web`）。`post` が `summary`（集計）と `bypass`（迂回の記録。`deploymentId` 付き）のものは、1 時間後から完了確認が 3 回まで送り直す（`vg-check-daily` を止めている間は、手で起動した完了確認だけが送り直す）。`deploy_recorded`（記録した本人あて）と `before_invalidated`（使えなくなった「前」を撮った人あて）は vg-web が出し、送り直さない。`stopped`・`rejected` などは送り直さない（止まった run は `run_failed` でも届き、拒否は画面に出る） | 通知先の状態と、通知の環境変数・シークレット（3 章）。`error` に理由。webhook では、`HTTP 403`・`404`・`410` は URL の失効か投稿先の廃止、`HTTP 429` は短い時間の送りすぎ、`HTTP 3xx` は転送（追わない）。「通知の環境変数が…」のときは、書かれた名前で直す先が違う。`VG_NOTIFY_WEBHOOK_URL`・`VG_MATTERMOST_TOKEN` はシークレットの値の誤り（webhook の URL は `https://` で、利用者名を含まないもの）なので、正しい値の版を足して版の番号を替える。ほかは Terraform の値の誤り。どちらも当日中に直す（完了確認は 3 回で送り直しを諦める。毎日の見守りの集計なら、早ければ翌朝 5:00 の回まで）。イメージが前の版のあいだは、ログの event は旧名の `mattermost_post_failed` で出る。`error` が「集計の文書を読めません」で始まるときは通知先ではなく、`runSummaries/<runId>` と `runs/<runId>/shards` の形か、`runs/<runId>/results` の問い合わせを疑う（この失敗も送り直しの回数に数えられ、3 回で諦める） |
 | vg: dm_unresolved | 本人あての DM を送れず、通知チャンネルに宛先を書いて送った（`vg-ops` と、「本番に出した」の記録の後に DM を送る `vg-web`） | `reason` が `not_found` なら `config/mattermost-users.yaml` にその人が無い（3 章「本人あての DM の宛先」）。`lookup_error` なら Mattermost の状態と、ボットのトークンの版（無効だと 401 になる）と、設定の世代（`sites/active`）を読めるか。`dm_failed` なら Mattermost の状態と、対応表の ID が古くないか。メールに本文に書けない文字があると、宛先は「表示できない宛先」と出る（値はログにも出さない） |
 | vg: sitemap_failed_repeated | 同じサイトのサイトマップの取得の失敗が、毎日の見守りで 3 日続いた（`siteId`） | サイトマップの URL（`pages.sitemap`。リダイレクトは追わない。`auto` なら `/sitemap.xml`、`/wp-sitemap.xml` の順に試し、撮影ジョブのログの `sitemap_failed` に、残した失敗の URL が出る）と WAF。完了確認は 1 日 2 回（5:00・17:00）動くので、直るまで 1 日 2 通届きます |
-| vg: login_failed_repeated | 同じサイト・ロールで、全ページが「ログインの失敗」の毎日の見守りが 3 日続いた（`siteId`、`roleId`）。設定の確認待ち（`pin_mismatch`）も数えます | 結果の画面の理由が「ログインに関わる設定の変更を、デプロイ担当がまだ確かめていません」なら、「使い道を確かめて vg-pin を書く」。「ログインできませんでした」なら、撮影用アカウントのパスワード（期限切れなど。「サイトのシークレット（ロールのログインと Basic 認証）」）と、シークレットの `vg-origin`。直るまで 1 日 2 通届きます |
+| vg: login_failed_repeated | 同じサイト・ロールで、全ページが「ログインの失敗」の毎日の見守りが 3 日続いた（`siteId`、`roleId`）。設定の確認待ち（`pin_mismatch`）も数えます | 結果の画面の理由が「ログインに関わる設定の変更を、デプロイ担当がまだ確かめていません」なら、「使い道を確かめて vg-pin を書く」。「ログインできませんでした」なら、撮影用アカウントのパスワード（期限切れなど。「サイトのシークレット（ロールのログインと Basic 認証）」）と、シークレットの `vg-origin`。撮影ジョブの `login_failed` の `kind` が `wrong_use` なら、ロールの `secret` に本番の Basic 認証のシークレットを書いているので、設定を直します。直るまで 1 日 2 通届きます |
 | vg: baseline_unreadable | 基準画像の文書（`baselines/<baselineKey>`）が読み取りのスキーマに合わず、撮るページの一覧から飛ばした（`baselineKey`）。そのページは後ろに回り、`maxPages` を超えるサイトでは撮られなくなりうる（見つからなくなったページにもならない） | Firestore のコンソールで `baselines/<baselineKey>` の形を見る。複数の文書に出ていれば、コードの版のずれ（読み取りのスキーマの変更）を疑う。1 件だけなら issue にする（文書 ID にはサイト id が入るので、issue には書かない） |
 | vg: run_unreadable | 毎日の見守りの run の文書（`runs/<runId>`）を読めず、完了確認の数えから外した（`runId`）。今日の揃いの確認では揃っていない側（`daily_overdue` が鳴る側）、3 日続きの確認では続いたとみなさない側（鳴らない側）に倒れる | Firestore のコンソールで `runs/<runId>` の形を見る。複数の run に出ていれば、コードの版のずれを疑う |
 | vg: orphan_capture | ロックの後始末で、ロックの外で動いていた撮影ジョブの実行を見つけ、取り消した（`runId`、`job`、`execution`） | 同じ時刻の unlock・check-daily・prepare のログ。取り消しに失敗したときは、別に `orphan_capture_cancel_failed` が出る（「vg: Workflows の失敗」の行） |
@@ -980,7 +980,7 @@ gcloud logging read 'protoPayload.serviceName="secretmanager.googleapis.com"' --
   --format='table(timestamp,protoPayload.authenticationInfo.principalEmail,protoPayload.resourceName,protoPayload.methodName)'
 gcloud logging read 'protoPayload.serviceName="storage.googleapis.com"' --project=vg-example-123456 \
   --bucket=vg-audit --location=asia-northeast1 --view=_AllLogs --freshness=30d \
-  --format='table(timestamp,protoPayload.authenticationInfo.principalEmail,protoPayload.authenticationInfo.serviceAccountDelegationInfo,protoPayload.resourceName,protoPayload.methodName)'
+  --format='json(timestamp,protoPayload.authenticationInfo,protoPayload.resourceName,protoPayload.methodName)'
 ```
 
 - 承認の行は監査 ID（`jsonPayload.auditId`）、デプロイ記録の行は記録の ID（`jsonPayload.deploymentId`）で重複を見分けます。毎朝の完了確認が、出し損ねた行を `reemitted: true` を付けて出し直すためです（計画 2.4）
@@ -1439,7 +1439,7 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add vg-<枠>-<環境>-<
 gcloud secrets describe vg-<枠>-<環境>-<用途> --project=vg-example-123456 --format='value(annotations)'
 ```
 
-`vg-origin` を直すのはデプロイ担当の作業です。「使い道を確かめて vg-pin を書く」の手順で出るコマンドが、`vg-origin` と `vg-pin` を一緒に書きます。手で片方だけを `gcloud secrets update --update-annotations` に渡しません。このコマンドは annotation 全体を置き換え、渡さなかった方が消えて、そのロールが撮れなくなるためです。
+`vg-origin` を直すのはデプロイ担当の作業です。「使い道を確かめて vg-pin を書く」の手順で出るコマンドが、`vg-origin` と `vg-pin` を一緒に書きます。手で片方だけを `gcloud secrets update --update-annotations` に渡しません。このコマンドは annotation 全体を置き換え（公式の文書に無く、gcloud 556.0.0 の実装で確かめました）、渡さなかった方が消えて、そのロールが撮れなくなるためです。
 
 撮影ジョブは、最新の版（`latest`。最後に足した版）を読みます。値は `{"username": "…", "password": "…"}` の JSON です。
 
@@ -1472,30 +1472,22 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add $N --data-file=- --
 
    ```sh
    I=--impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com
-   D=$(mktemp -d); A=$(gcloud storage cat gs://vg-example-123456-config/sites/active $I)
+   D=$(mktemp -d); A=$(gcloud storage cat gs://vg-example-123456-config/sites/active $I | LC_ALL=C tr -cd '0-9A-Za-z_-')
    gcloud storage cat "gs://vg-example-123456-config/sites/$A.json" $I > "$D/active.json"
-   pnpm -s vg config pin --active "$D/active.json" --site <サイト id>
+   pnpm -s vg config pin --active "$D/active.json" --site <サイト id> --env <stg か prod>
    ```
 
    「vg-pin を書くシークレットがありません」と出たら、することはありません。
 
-2. 出た中身を、環境ごとに確かめます。既に `vg-pin` が付いていても、信用せずに確かめます（作るときに付けられるためです）。
+2. 出た中身を、全て読んで確かめます。日本語と英数字のほかの文字は `\u` で始まる符号で出るので、あれば、その文字が要る理由を確かめます。既に `vg-pin` が付いていても、信用せずに確かめます（作るときに付けられるためです）。
    - 「送り先の origin」が、そのサイトの正しい origin であること（この値が `vg-origin` になります）
    - `roles` の `login` の URL・送信先・セレクタが、ログインのページとその入力欄を指すこと。`secret` が、そのロールのシークレットであること
    - `pages` の範囲が、そのロールで撮ってよいページだけであること（`include` は、開いただけでデータが変わらないページだけ。spec 4.1）
-   - `allowPost` が、読み取りの POST だけであること。`block`・`ignore`・`apiOrigins`・`dataClass` の変更に、サイトの担当者に聞いて分かる理由があること
+   - `allowPost` が、読み取りの POST だけであること。`block`・`ignore`・`apiOrigins`・`dataClass` の値に、サイトの担当者に聞いて分かる理由があること
 
-   前に確かめた世代が残っていれば、差だけを見て済ませられます。前に確かめた世代は、出たハッシュが今の `vg-pin` と同じになる世代です。直前の世代とは限りません（続けて直すと、先の変更が差に出ないためです）。次のコマンドで探し、見つからなければ中身を全て確かめます。
+   前の世代との差だけを見て済ませません。残っている世代には、誰も確かめていないものが混ざるためです。
 
-   ```sh
-   N=<シークレットの名前>
-   P=$(gcloud secrets describe "$N" --project=vg-example-123456 --format='value(annotations.vg-pin)' $I); echo "今の vg-pin: $P"
-   gcloud storage cp 'gs://vg-example-123456-config/sites/*.json' "$D/" $I
-   for f in "$D"/*.json; do pnpm -s vg config pin --active "$f" --site <サイト id> > "$f.txt" 2>/dev/null; [ -n "$P" ] && grep -qF "ハッシュ: $P" "$f.txt" && echo "$f"; done
-   diff "<出た世代のファイル>.txt" "$D/active.json.txt"
-   ```
-
-3. 確かめたら、1 で出た `gcloud secrets update …` の `<プロジェクト ID>` を埋めて、環境ごとに全て流します。確かめた後に設定が変わっていれば、ハッシュが合わず、撮れないだけで済みます。
+3. 確かめたら、1 で出た `gcloud secrets update …` の `<プロジェクト ID>` を埋めて、全て流します。サイトに両方の環境があれば、`--env` を替えて 1 から 3 を繰り返します。確かめた後に設定が変わっていれば、ハッシュが合わず、撮れないだけで済みます。
 4. `rm -r "$D"` で消します。
 5. 次の撮影で、そのロールが撮れることを確かめます。STG は毎日の見守りで撮らないので、STG の `vg-pin` を書いたら、画面から STG の「前」を撮って確かめます。
 
