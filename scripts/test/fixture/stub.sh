@@ -96,6 +96,7 @@ case $cmd in
     lock_token=${STUB_LOCK_TOKEN:-abcdef-0001}
     if [[ $sub == show && -n ${STUB_LOCK_LOST_AT:-} ]] && (($(grep -c ' show$' "$STUB_LOG") >= STUB_LOCK_LOST_AT)); then lock_token=someone-else; fi
     [[ $sub == show && ${!var:-0} == 0 ]] && printf '持ち主: other@example.com  取得時刻: 2026-12-06T10:00:00Z  token: %s\n2026-12-06T10:00:01.123Z\n' "$lock_token"
+    [[ $sub != active-slots ]] || printf '%s\n' ${STUB_RUN_SLOTS:-}
     exit "${!var:-0}"
     ;;
   gcloud)

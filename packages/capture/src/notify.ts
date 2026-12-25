@@ -1,17 +1,17 @@
 import { z } from "zod";
-import type { Env } from "@vg/shared/config";
+import { siteStateSchema, type Env } from "@vg/shared/config";
 import type { Escape } from "@vg/shared/notifier";
 import { RUN_KIND_NAMES, shardId, type FailedCondition, type RejectReason, type RunKind } from "@vg/shared/models";
 import {
   BEFORE_VALID_MS, FAILED_CONDITION_TEXT, RELEASE_BEFORE_DEPLOYED_TEXT, RELEASE_BEFORE_PAIRABLE_TEXT, RELEASE_BEFORE_STOPPED_TEXT, RELEASE_BEFORE_UNUSABLE_TEXT,
   UPDATE_BEFORE_PAIRABLE_TEXT, UPDATE_BEFORE_UNUSABLE_TEXT,
 } from "@vg/shared/release";
-import type { NotifyShard, NotifySummary } from "@vg/shared/store";
+import { notifiesChannel, type NotifyShard, type NotifySummary } from "@vg/shared/store";
 
 // ---- 投稿の文 ----
 
 // run の configSnapshot は siteSchema の出力だが、スキーマが変わった後の古い run も通知できるよう、使う欄だけを読む
-const siteViewSchema = z.object({ name: z.string(), notify: z.boolean().default(true) });
+const siteViewSchema = z.object({ name: z.string(), notify: z.boolean().default(true), state: siteStateSchema.default("active") });
 type SiteView = Readonly<{ id: string; name: string; notify: boolean }>;
 
 export type SummaryView = NotifySummary;
@@ -24,7 +24,7 @@ const siteSettings = (run: Pick<RunView, "siteIds" | "configSnapshot">): readonl
   run.siteIds.map((id) => {
     const parsed = siteViewSchema.safeParse(run.configSnapshot[id]);
     // 読めないサイトを notify: true にしないのは、notify: false のサイトの件数をチャンネルに出しうるため（撮影ジョブの失敗の行は notify にかかわらず出る）
-    return parsed.success ? { id, ...parsed.data } : { id, notify: false };
+    return parsed.success ? { id, name: parsed.data.name, notify: notifiesChannel(parsed.data) } : { id, notify: false };
   });
 
 // サイト id は書式を検証済み（英小文字と数字）なので、名前の代わりにそのまま出せる

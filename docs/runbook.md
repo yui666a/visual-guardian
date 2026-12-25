@@ -552,6 +552,8 @@ users:
 | 設定の世代が残っているかを確かめられません | 何も変えていません。上に出た gcloud のエラー（通信や認証）を直して流し直します |
 | 枠への移行は済んでいます | `--migrate` は使えません。YAML から作り直すと、移行の後の変更が消えるためです |
 | サイトが使う枠が、この plan の後に無くなります | 表示された枠をサイトが使っています（移行の前は、サイトの数だけ `s01` から使います）。2 名の tfvars の `capture_slots` を増やして流し直します。Job も `sites/active` も変えていません |
+| 動いている run が使う枠が、この plan の後に無くなります | `capture_slots` を減らした分の枠で、撮影中の run があります。run が終わるのを待って流し直します。`--force` でも続けません。撮影ジョブが先に消えると、その run の後始末が止まり、ロックが残るためです |
+| plan を確かめている間に設定が変わりました | 画面で設定が変わりました。何も apply していません。流し直すと、新しい設定から作り直します |
 | 枠 … はありません（移行の後）、枠の撮影ジョブが 1 つもありません | サイトが使う枠の撮影ジョブ（`vg-cap-<枠>`）が、消えているか、apply の途中の失敗でできていません。`scripts/deploy.sh --infra-only` で作ってから流し直します |
 | … 番目のサイトの設定に誤りがあります | 今の世代（`--restore` では戻す先の世代）の `sources` が、新しい版の検査を通りません。表示された項目が、その版で変わった所です。版を戻すか、`sources` をそのまま受け付ける版に直します。設定も Job も変えていません |
 | ロックが残りました | 下の「ロックを外す」 |
@@ -823,7 +825,7 @@ gcloud scheduler jobs describe $J --location=asia-northeast1 --project=vg-exampl
 | vg: daily_overdue | 今日の毎日の見守りが揃っていない | その日の `vg-run` の実行と、下の「`vg-run` の失敗を見る」。実行が「デプロイ中です」で拒まれていれば、外れ損ねたデプロイのロックなので、デプロイ担当に「ロックを外す」を頼み、外れた後に、計画 9 章の撮り直し（`kind: daily`、`ops-` のキー）で撮り直します |
 | vg: notify_post_failed | 通知の投稿に失敗した（`vg-ops` と、迂回の記録と記録の後の DM を投稿する `vg-web`）。`post` が `summary`（集計）と `bypass`（迂回の記録。`deploymentId` 付き）のものは、1 時間後から完了確認が 3 回まで送り直す（`vg-check-daily` を止めている間は、手で起動した完了確認だけが送り直す）。`deploy_recorded`（記録した本人あて）と `before_invalidated`（使えなくなった「前」を撮った人あて）は vg-web が出し、送り直さない。`stopped`・`rejected` などは送り直さない（止まった run は `run_failed` でも届き、拒否は画面に出る） | 通知先の状態と、通知の環境変数・シークレット（3 章）。`error` に理由。webhook では、`HTTP 403`・`404`・`410` は URL の失効か投稿先の廃止、`HTTP 429` は短い時間の送りすぎ、`HTTP 3xx` は転送（追わない）。「通知の環境変数が…」のときは、書かれた名前で直す先が違う。`VG_NOTIFY_WEBHOOK_URL`・`VG_MATTERMOST_TOKEN` はシークレットの値の誤り（webhook の URL は `https://` で、利用者名を含まないもの）なので、正しい値の版を足して版の番号を替える。ほかは Terraform の値の誤り。どちらも当日中に直す（完了確認は 3 回で送り直しを諦める。毎日の見守りの集計なら、早ければ翌朝 5:00 の回まで）。イメージが前の版のあいだは、ログの event は旧名の `mattermost_post_failed` で出る。`error` が「集計の文書を読めません」で始まるときは通知先ではなく、`runSummaries/<runId>` と `runs/<runId>/shards` の形か、`runs/<runId>/results` の問い合わせを疑う（この失敗も送り直しの回数に数えられ、3 回で諦める） |
 | vg: dm_unresolved | 本人あての DM を送れず、通知チャンネルに宛先を書いて送った（`vg-ops` と、「本番に出した」の記録の後に DM を送る `vg-web`） | `reason` が `not_found` なら `config/mattermost-users.yaml` にその人が無い（3 章「本人あての DM の宛先」）。`lookup_error` なら Mattermost の状態と、ボットのトークンの版（無効だと 401 になる）と、設定の世代（`sites/active`）を読めるか。`dm_failed` なら Mattermost の状態と、対応表の ID が古くないか。メールに本文に書けない文字があると、宛先は「表示できない宛先」と出る（値はログにも出さない） |
-| vg: sitemap_failed_repeated | 同じサイトのサイトマップの取得の失敗が、毎日の見守りで 3 日続いた（`siteId`） | サイトマップの URL（`pages.sitemap`。リダイレクトは追わない。`auto` なら `/sitemap.xml`、`/wp-sitemap.xml` の順に試し、撮影ジョブのログの `sitemap_failed` に、残した失敗の URL が出る）と WAF。完了確認は 1 日 2 回（5:00・17:00）動くので、直るまで 1 日 2 通届きます |
+| vg: sitemap_failed_repeated | 同じサイトのサイトマップの取得の失敗が、毎日の見守りで 3 日続いた（`siteId`） | サイトマップの URL（`pages.sitemap`。リダイレクトは追わない。`auto` なら `/sitemap.xml`、`/sitemap_index.xml`、`/wp-sitemap.xml` の順に試し、同じ origin へのリダイレクトだけを追う。撮影ジョブのログの `sitemap_failed` に、残した失敗の URL が出る）と WAF。完了確認は 1 日 2 回（5:00・17:00）動くので、直るまで 1 日 2 通届きます |
 | vg: login_failed_repeated | 同じサイト・ロールで、全ページが「ログインの失敗」の毎日の見守りが 3 日続いた（`siteId`、`roleId`） | 撮影用アカウントのパスワード（期限切れなど。「サイトのシークレット（ロールのログインと Basic 認証）」）と、シークレットの `vg-origin`。直るまで 1 日 2 通届きます |
 | vg: baseline_unreadable | 基準画像の文書（`baselines/<baselineKey>`）が読み取りのスキーマに合わず、撮るページの一覧から飛ばした（`baselineKey`）。そのページは後ろに回り、`maxPages` を超えるサイトでは撮られなくなりうる（見つからなくなったページにもならない） | Firestore のコンソールで `baselines/<baselineKey>` の形を見る。複数の文書に出ていれば、コードの版のずれ（読み取りのスキーマの変更）を疑う。1 件だけなら issue にする（文書 ID にはサイト id が入るので、issue には書かない） |
 | vg: run_unreadable | 毎日の見守りの run の文書（`runs/<runId>`）を読めず、完了確認の数えから外した（`runId`）。今日の揃いの確認では揃っていない側（`daily_overdue` が鳴る側）、3 日続きの確認では続いたとみなさない側（鳴らない側）に倒れる | Firestore のコンソールで `runs/<runId>` の形を見る。複数の run に出ていれば、コードの版のずれを疑う |
@@ -915,6 +917,8 @@ gcloud workflows run vg-run --location=asia-northeast1 --project=vg-example-1234
 
 #### 監査ログの出し直しの失敗
 
+| `daily_no_sites`（INFO） | 見守り中（`active`）のサイトが 1 つも無いので、毎日の見守りを投稿せずに終えた（`runId` 付き） | 全サイトを止めている間なら想定どおり |
+| `job_args_unreadable`（WARNING） | 撮影ジョブか取り込みの実行の引数を読めず、どの run のものか分からないので取り消さなかった（`job`・`execution`） | その実行がまだ動いていれば、`gcloud run jobs executions describe <実行名>` の args の runId で、終わった run のものかを確かめてから取り消す |
 `audit_resend_failed` の `error` で分けます。
 
 - `write_failed`: ログの出力か印の更新の一時的な失敗。次の完了確認に任せます。同じ文書で 2 回続けて出たら、vg-ops の `datastore.user`（プロジェクトの IAM）と Firestore の状態を確かめます。

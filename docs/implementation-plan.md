@@ -896,7 +896,7 @@ GitHub Actions での実行方法は次のとおりです。
 - 毎日 3:00 ごろ、UA に `visual-guardian` を含むアクセスで撮影してよいか
 - WAF やセキュリティ plugin（SiteGuard、Wordfence など）の有無と、許可設定ができるか
 - STG の Basic 認証の情報
-- サイトマップの場所（リダイレクトする場合は最終の URL。取得はリダイレクトを追わないため）
+- サイトマップの場所（`pages.sitemap` に URL を書く場合は最終の URL。リダイレクトを追うのは `auto` だけのため）
 - 読み取りに `admin-ajax.php` を使うテーマや plugin があるか
 - 定期メンテナンスの時間帯
 

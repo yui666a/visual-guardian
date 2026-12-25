@@ -1,5 +1,5 @@
 // scripts/deploy.sh が使う Firestore の操作（docs/implementation-plan.md 10.2-2）。
-// 使い方: node scripts/deploy-firestore.ts <project> <acquire|release|show|delete-if|check|wait-idle> [引数]
+// 使い方: node scripts/deploy-firestore.ts <project> <acquire|release|show|delete-if|check|active-slots|wait-idle> [引数]
 import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import type { RunKind } from "../packages/shared/src/models.ts";
@@ -253,6 +253,12 @@ const latestDeployment = async (deps: Deps, siteId: string): Promise<Deployment 
   return { recordedAt: String(f.recordedAt), sha: String(f.sha) };
 };
 
+const activeSlots = async (deps: Deps): Promise<number> => {
+  const slots = (await activeRuns(deps)).flatMap((doc) => Object.values((decodeFields(doc.fields).slots as Record<string, string> | undefined) ?? {}));
+  for (const slot of [...new Set(slots)].sort()) deps.out(slot);
+  return EXIT.ok;
+};
+
 export const waitIdle = async (deps: Deps): Promise<number> => {
   const start = deps.now().getTime();
   for (;;) {
@@ -296,6 +302,9 @@ export const main = async (argv: string[], deps: Omit<Deps, "project">): Promise
     case "check":
       need(0);
       return check(d);
+    case "active-slots":
+      need(0);
+      return activeSlots(d);
     case "wait-idle":
       need(0);
       return waitIdle(d);

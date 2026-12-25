@@ -357,12 +357,16 @@ if [[ $mode != config-only ]]; then
   # 移行の前の世代では、サイトの数だけ s01 から要る（移行のコマンドと同じ割り当て）
   if [[ $config_state != none ]]; then
     jq -r 'if has("sources") then .sites[].slot else range(1; (.sites | length) + 1) | if . < 10 then "s0\(.)" else "s\(.)" end end' "$tmp/current.json" | sort >"$tmp/used"
-    tf show -json "$tmp/tfplan" | jq -r '.planned_values.root_module.resources[] | select(.type == "google_cloud_run_v2_job") | .values.name' | sed -n 's/^vg-cap-//p' | sort >"$tmp/planned"
     missing=$(comm -23 "$tmp/used" "$tmp/planned" | paste -sd' ' -)
     [[ -z $missing ]] || die "サイトが使う枠が、この plan の後に無くなります: ${missing}。infra/terraform.tfvars の capture_slots を増やしてください"
   fi
   confirm "上の plan を apply します。" || die "apply せずに止めました"
   still_mine
+  tf show -json "$tmp/tfplan" | jq -r '.planned_values.root_module.resources[] | select(.type == "google_cloud_run_v2_job") | .values.name' | sed -n 's/^vg-cap-//p' | sort >"$tmp/planned"
+  # 撮影ジョブが先に消えると、その run の後始末が、消えたジョブの参照に失敗して止まり、ロックが残る。--force でも続けないのは、待てば済むため
+  fs active-slots >"$tmp/running" || die "動いている run の枠を確かめられませんでした"
+  missing=$(sort "$tmp/running" | comm -23 - "$tmp/planned" | paste -sd' ' -)
+  [[ -z $missing ]] || die "動いている run が使う枠が、この plan の後に無くなります: ${missing}。run が終わるのを待って流し直してください"
   tf apply -input=false "$tmp/tfplan"
 fi
 
@@ -371,6 +375,10 @@ fi
 # --- 6. 疎通確認と、設定の世代の切り替え ---
 if [[ $mode == full ]]; then
   gcloud run services describe vg-web --region "$region" --format=json | jq -e '
+  # 画面は、ロックを確かめた直後にデプロイが始まると、その後でサイトを足しうる。足したサイトの枠を消さないため
+  generation_before=$active_generation
+  read_active "$tmp/latest.json"
+  [[ $active_generation == "$generation_before" ]] || die "plan を確かめている間に設定が変わりました。apply せずに止めました。流し直してください"
     (.status.conditions[] | select(.type == "Ready") | .status == "True")
     and .status.latestReadyRevisionName == .status.latestCreatedRevisionName
     and ([.status.traffic[] | select(.latestRevision == true) | .percent] | add) == 100' >/dev/null ||

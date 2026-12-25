@@ -22,7 +22,7 @@ import { notifierFromEnv, type Log, type Notifier, type PostMeta } from "@vg/sha
 import { deployedSinceBefore } from "@vg/shared/release";
 import { captureConfigPath, CONFIG_MAX_BYTES, dateOf, shardId, type RejectReason, type RunKind, type RunState } from "@vg/shared/models";
 import {
-  cleanupActiveRuns, cleanupRun, finalizeRun, markNotified, missingDailySites, prepareRun, repeatedFailures,
+  cleanupActiveRuns, cleanupRun, finalizeRun, markNotified, missingDailySites, notifiesChannel, prepareRun, repeatedFailures,
   readChangedResults, readDeployLock, readLatestDeployment, readNotifyShards, readNotifySummary, readObservedVersion, readRun, resendNotifications, unlockSites, watchedSites, type CleanupOutcome, type Deps, type PrepareRequest, type RunDoc,
 } from "@vg/shared/store";
 import { launch } from "./browser.ts";
@@ -148,7 +148,7 @@ export type ModeContext = Omit<Deps, "warn"> &
   Readonly<{
     log: Log;
     /** 今の設定の世代 */
-    loadBundle: () => Promise<Pick<Generation, "sites" | "mattermostUsers">>;
+    loadBundle: () => Promise<Pick<Generation, "sites" | "mattermostUsers" | "activated">>;
     notifier: Notifier;
     /** 通知に添付する画像（results の images.notify）を読む artifacts バケット */
     artifacts: Pick<BlobStore, "read">;
@@ -312,7 +312,9 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
         if (rejected && result.rejectReason !== undefined) {
           // 拒否の理由で決めないのは、通知を切ったサイトでも、環境や種類が合わないときは設定に無いサイトと同じ理由になるため
           const targets = req.siteId === undefined ? watchedSites(bundle.sites, req.env) : bundle.sites.filter((s) => s.id === req.siteId);
-          await postRejection(req.runId, req.kind, result.rejectReason, req.triggeredBy, anyNotify(targets));
+          // 全サイトの撮影を止めている間、毎朝の拒否の投稿を出し続けないため
+          if (req.siteId === undefined && targets.length === 0) log("daily_no_sites", { severity: "INFO", runId: req.runId });
+          else await postRejection(req.runId, req.kind, result.rejectReason, req.triggeredBy, anyNotify(targets.map((s) => ({ notify: notifiesChannel(s) }))));
         }
         // 古い run の投稿に失敗しても 1 にしないのは、Workflows が新しい run を例外の経路で failed にしてしまうため（finished_post_failed は出る）
         for (const owner of result.releasedOwners) {
@@ -437,7 +439,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
         await send({ event: "check_unconfirmed" }, (meta) => notifier.postChannel(checkUnconfirmedMessage(), meta));
         throw e;
       });
-      const missing = await missingDailySites(deps, sites.sites);
+      const missing = await missingDailySites(deps, sites);
       if (missing.length > 0) {
         log("daily_overdue", { severity: "ERROR", siteIds: missing });
         const names = missing.map((id) => sites.sites.find((s) => s.id === id)?.name ?? id);
@@ -446,7 +448,7 @@ export async function runMode(ctx: ModeContext, args: ModeArgs): Promise<number>
       return true;
     });
     await step(4, async () => {
-      const repeated = await repeatedFailures(deps, (await loadBundle()).sites);
+      const repeated = await repeatedFailures(deps, await loadBundle());
       for (const siteId of repeated.sitemapFailed) log("sitemap_failed_repeated", { severity: "ERROR", siteId });
       for (const { siteId, roleId } of repeated.loginFailed) log("login_failed_repeated", { severity: "ERROR", siteId, roleId });
       return true;

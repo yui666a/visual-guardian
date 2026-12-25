@@ -69,7 +69,7 @@ function world(db: Firestore, over: Partial<ModeContext> & Readonly<{ failPosts?
       sleep: async () => {},
       log: (event, fields) => void logs.push({ event, fields }),
       loadBundle: async () => {
-        const b = bundle ?? { sites: [CORP], mattermostUsers: {} };
+        const b = bundle ?? { sites: [CORP], mattermostUsers: {}, activated: {} };
         if (b instanceof Error) throw b;
         return b;
       },
@@ -140,14 +140,24 @@ const prepareSiteNotify: readonly Readonly<{ name: string; sites: readonly SiteC
   { name: "一部だけ通知を切った全サイト", sites: [CORP, MUTED], req: {}, expected: true },
   { name: "通知を切ったサイトだけの全サイト", sites: [MUTED], req: {}, expected: false },
   { name: "見守り中のサイトが通知を切っていて、止めたサイトは切っていない全サイト", sites: [{ ...CORP, state: "paused" }, MUTED], req: {}, expected: false },
-  { name: "その環境を持つサイトが無い全サイト", sites: [MUTED], req: { env: "stg" }, expected: true },
+  { name: "停止中のサイト", sites: [{ ...CORP, state: "paused" }], req: { runId: "ops-corp-a", siteId: "corp" }, expected: false },
+  { name: "準備中のサイト", sites: [{ ...CORP, state: "onboarding" }], req: { runId: "ops-corp-a", siteId: "corp" }, expected: false },
 ];
 for (const c of prepareSiteNotify) {
   emulatorTest(`prepare の拒否は、${c.name}なら siteNotify: ${c.expected} で投稿する`, async (db) => {
     await db.doc("systemLocks/deploy").set({ holder: "deployer@example.com", token: "t", acquiredAt: Timestamp.now() });
-    const w = world(db, { bundle: { sites: [...c.sites], mattermostUsers: {} } });
+    const w = world(db, { bundle: { sites: [...c.sites], mattermostUsers: {}, activated: {} } });
     assert.equal(await runMode(w.ctx, prepare(c.req)), 0);
     assert.deepEqual([w.metas.map((m) => m.event), w.siteNotifies], [["rejected"], [c.expected]]);
+  });
+}
+
+for (const [name, sites] of [["サイトが 0 件", []], ["準備中と停止中だけ", [{ ...CORP, state: "onboarding" }, { ...MUTED, state: "paused" }]]] as [string, SiteConfig[]][]) {
+  emulatorTest(`見守り中のサイトが無い日（${name}）の毎日の見守りは、投稿せずに INFO のログだけで終わる`, async (db) => {
+    const w = world(db, { bundle: { sites, mattermostUsers: {}, activated: {} } });
+    assert.equal(await runMode(w.ctx, prepare()), 0);
+    assert.deepEqual([w.posts, w.metas, severityOf(w, "daily_no_sites")], [[], [], "INFO"]);
+    assert.equal((await db.doc("prepareOutcomes/exec-new").get()).get("outcome"), "rejected", "Workflows が見る記録は変えない");
   });
 }
 
@@ -365,6 +375,19 @@ emulatorTest("finalize は、全てのサイトが notify: false で失敗も無
   assert.equal(await stateOf(db, "daily-20261207-1"), "notified");
 });
 
+emulatorTest("finalize は、準備中と停止中のサイトの集計を、通知を切ったサイトと同じくチャンネルに出さず、撮影ジョブの失敗は出す", async (db) => {
+  for (const state of ["onboarding", "paused"]) {
+    await seedFinalizable(db, `ops-corp-${state}`, { configSnapshot: { corp: { ...CORP, state } } });
+    const quiet = world(db);
+    assert.equal(await runMode(quiet.ctx, finalize(`ops-corp-${state}`)), 0);
+    assert.deepEqual(quiet.posts, [], state);
+    await seedFinalizable(db, `ops-corp-${state}-ng`, { configSnapshot: { corp: { ...CORP, state } } }, { status: "failed", ingest: "failed", error: "no_manifest" });
+    const failed = world(db);
+    assert.equal(await runMode(failed.ctx, finalize(`ops-corp-${state}-ng`)), 0);
+    assert.equal(failed.posts.length, 1, state);
+  }
+});
+
 emulatorTest("finalize は、撮影ジョブの失敗のシャードに shard_failed を出し、失敗の行を投稿する", async (db) => {
   await seedFinalizable(db, "daily-20261207-1", {}, { status: "failed", ingest: "failed", error: "no_manifest" });
   const w = world(db);
@@ -423,12 +446,12 @@ emulatorTest("check-daily は、止まった run を failed にして投稿し�
 
 emulatorTest("check-daily は、notify: false のサイトだけが欠けていても、完了確認の欠けを投稿する。投稿が失敗しても daily_overdue は先に出ていて、0 で終わる", async (db) => {
   const trial = site({ id: "trial", name: "試験", notify: false });
-  const w = world(db, { bundle: { sites: [trial], mattermostUsers: {} } });
+  const w = world(db, { bundle: { sites: [trial], mattermostUsers: {}, activated: {} } });
   assert.equal(await runMode(w.ctx, checkDaily), 0);
   assert.equal(severityOf(w, "daily_overdue"), "ERROR");
   assert.deepEqual(w.posts, [{ to: "channel", message: "今朝のチェックが完了していません（試験）" }]);
   assert.deepEqual(w.metas, [{ event: "overdue" }]);
-  const failing = world(db, { failPosts: true, bundle: { sites: [trial], mattermostUsers: {} } });
+  const failing = world(db, { failPosts: true, bundle: { sites: [trial], mattermostUsers: {}, activated: {} } });
   assert.equal(await runMode(failing.ctx, checkDaily), 0);
   const order = events(failing);
   assert.ok(order.indexOf("daily_overdue") < order.indexOf("notify_post_failed"));

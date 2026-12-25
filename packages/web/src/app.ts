@@ -14,7 +14,7 @@ import { deployedSinceBefore } from "@vg/shared/release";
 import { notifierFromEnv } from "@vg/shared/notifier";
 import { baselineObjectPath, deploymentId, type ApprovalScope } from "@vg/shared/models";
 import { loadPlatformConfig, openPlatform, type PlatformConfig } from "@vg/shared/platform";
-import { BEFORE_RUN_ID_PATTERN, isEndedState } from "@vg/shared/store";
+import { BEFORE_RUN_ID_PATTERN, isEndedState, notifiesChannel } from "@vg/shared/store";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
@@ -552,7 +552,7 @@ export function createApp(deps: AppDeps): Hono<Env> {
     const sites = await data.sites();
     if (sites === undefined) return { kind: "unknown", name: siteId } as const;
     const site = sites.find((s) => s.id === siteId);
-    return site?.kind === "app" ? ({ kind: "app", name: site.name, notify: site.notify, releaseCheck: releaseCheckable(site) } as const) : ({ kind: "not_found" } as const);
+    return site?.kind === "app" ? ({ kind: "app", name: site.name, notify: notifiesChannel(site), releaseCheck: releaseCheckable(site) } as const) : ({ kind: "not_found" } as const);
   };
 
   app.get("/sites/:siteId/release", async (c) => {
