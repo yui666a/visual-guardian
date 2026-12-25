@@ -143,26 +143,17 @@ test("設定は、今の世代と手元の対応表から、今ある枠の一�
   assert.equal(r.status, 0, r.stderr);
   const [line, ...rest] = r.log.filter((l) => l.startsWith("pnpm "));
   assert.deepEqual(rest, []);
-  assert.match(line ?? "", /^pnpm vg config rebuild --active \S+ --slots s01,s02 --stray-slots  --by dev@example\.com --out \S+$/);
+  assert.match(line ?? "", /^pnpm vg config rebuild --active \S+ --slots s01,s02 --secrets \S+\/secrets --by dev@example\.com --out \S+$/);
 });
 
-test("枠のシークレットの残る枠を、本番の Basic 認証の入れ物とほかのシークレットを除いて渡し、片付け待ちの枠に残る名前だけを出す", () => {
-  const retired = (slot: string, over = {}) => ({ siteId: "gone", slot, reason: "removed", removedAt: "2026-01-01T00:00:00Z", cleanupRequired: true, ...over });
-  const r = deploy(["--config-only"], {
-    STUB_ACTIVE: "old", STUB_GENERATIONS: TOKEN,
-    STUB_SECRETS: "mattermost-bot-token vg-s01-stg-admin vg-s01-prod-basic projects/1/secrets/vg-s02-stg-basic vg-s02-prod-admin vg-s03-prod-basic vg-corp-prod-admin vg-s04-stg-old",
-    STUB_SITES: JSON.stringify({ sources: [{ id: "a", slot: "s01" }], sites: [], mattermostUsers: {}, retired: [retired("s01"), retired("s02"), retired("s04", { cleanedAt: "2026-01-02T00:00:00Z" })] }),
-  });
+test("作り直しのときに出た注意を、終わりにもう一度出す", () => {
+  const out = "g.json に 1 サイトを書きました\n片付け済みにする枠: s03\n注意: 枠に残っています\n  vg-s02-stg-admin";
+  const r = deploy([], { STUB_ACTIVE: "old", STUB_GENERATIONS: TOKEN, STUB_PNPM_OUT: out });
   assert.equal(r.status, 0, r.stderr);
-  assert.ok(r.log.some((l) => l.startsWith("pnpm vg config rebuild ") && l.includes(" --stray-slots s01,s02,s04 --by dev@example.com ")), r.log.join("\n"));
-  assert.match(r.stderr, /残っています[^\n]*\nvg-s02-prod-admin\nvg-s02-stg-basic\n/);
-  assert.doesNotMatch(r.stderr, /vg-s0[134]-/);
-});
-
-test("片付け待ちの枠が無ければ、残っているシークレットの名前を出さない", () => {
-  const r = deploy(["--config-only"], { STUB_ACTIVE: "old", STUB_GENERATIONS: TOKEN, STUB_SECRETS: "vg-s01-stg-admin" });
-  assert.equal(r.status, 0, r.stderr);
-  assert.doesNotMatch(r.stderr, /残っています/);
+  assert.ok(r.stdout.includes(out));
+  assert.ok(r.stderr.endsWith("注意: 枠に残っています\n  vg-s02-stg-admin\n") || /注意: 枠に残っています\n {2}vg-s02-stg-admin\n/.test(r.stderr.slice(r.stderr.indexOf("切り替えました"))), r.stderr);
+  const quiet = deploy(["--config-only"], { STUB_ACTIVE: "old", STUB_GENERATIONS: TOKEN, STUB_PNPM_OUT: "g.json に 1 サイトを書きました" });
+  assert.deepEqual([quiet.status, /注意/.test(quiet.stderr)], [0, false]);
 });
 
 test("シークレットの一覧を読めなければ、設定を作り直さずに止め、ロックを外す", () => {
@@ -179,7 +170,7 @@ test("--restore は、前の世代の設定を渡して今の世代から作り�
   const r = deploy(["--config-only", "--restore", "g01"], { STUB_ACTIVE: "old", STUB_GENERATIONS: TOKEN });
   assert.equal(r.status, 0, r.stderr);
   assert.ok(has(r, "gcloud storage cat gs://vg-example-123456-config/sites/g01.json"));
-  assert.ok(r.log.some((l) => /^pnpm vg config rebuild --active \S+current\.json --slots s01,s02 --sources-from \S+restore\.json --stray-slots  --by dev@example\.com --out \S+$/.test(l)));
+  assert.ok(r.log.some((l) => /^pnpm vg config rebuild --active \S+current\.json --slots s01,s02 --sources-from \S+restore\.json --secrets \S+\/secrets --by dev@example\.com --out \S+$/.test(l)));
   assert.ok(switched(r));
 });
 

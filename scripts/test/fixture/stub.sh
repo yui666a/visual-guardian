@@ -62,6 +62,7 @@ case $cmd in
     sites=${STUB_SITES:-}
     [[ -n $sites ]] || sites='{"sources":[],"sites":[{"id":"a","slot":"s01"}],"mattermostUsers":{},"retired":[]}'
     [[ "$*" == "vg config "*" --out "* ]] && echo "$sites" >"${!#}"
+    [[ -z ${STUB_PNPM_OUT:-} ]] || printf '%s\n' "$STUB_PNPM_OUT"
     exit "${STUB_PNPM_RC:-0}"
     ;;
   docker)

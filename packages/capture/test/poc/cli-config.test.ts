@@ -202,24 +202,38 @@ test("rebuild --sources-from は、今のスキーマに通らない sites が�
   }
 });
 
-test("rebuild は、サイトの離れた枠のうち、シークレットの残る枠を片付け待ちに、残らない枠を片付け済みにして、済んだ枠を出す。使用中の枠には触らない", async (t) => {
-  const gone = (slot: string, cleanupRequired: boolean) => ({ siteId: `gone${slot}`, slot, reason: "removed", removedAt: "2026-01-01T00:00:00Z", cleanupRequired });
+const gone = (slot: string, cleanupRequired: boolean) => ({ siteId: `gone${slot}`, slot, reason: "removed", removedAt: "2026-01-01T00:00:00Z", cleanupRequired });
+const withSecrets = async (t: TestContext, current: unknown, secrets: readonly string[], by: readonly string[] = ["--by", "dev@example.com"]) => {
+  const dir = await mkdtemp(join(tmpdir(), "vg-secrets-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, "list"), secrets.map((s) => `${s}\n`).join(""));
+  return rebuild(t, current, undefined, undefined, ["--secrets", join(dir, "list"), ...by]);
+};
+
+test("rebuild は、サイトの離れた枠のうち、シークレットの残る枠を片付け待ちに、残らない枠を片付け済みにする。使用中の枠と、本番の Basic 認証の入れ物では変えない", async (t) => {
   const now = { ...active, retired: [gone("s01", true), gone("s02", true), gone("s03", false)] };
-  const r = await rebuild(t, now, undefined, undefined, ["--stray-slots", "s02,s03", "--by", "dev@example.com"]);
+  const r = await withSecrets(t, now, ["mattermost-bot-token", "vg-s01-prod-basic", "projects/1/secrets/vg-s03-stg-admin", "vg-s02-stg-basic"]);
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /^片付け済みにした枠: s01$/m);
+  assert.match(r.stdout, /^片付け済みにする枠: s01$/m);
   const [s01, ...rest] = (await generationIn(r.cwd)).retired;
   assert.deepEqual([s01?.["slot"], s01?.["cleanedBy"], typeof s01?.["cleanedAt"]], ["s01", "dev@example.com", "string"]);
   assert.deepEqual(rest, [gone("s02", true), gone("s03", true)]);
-  const none = await rebuild(t, now, undefined, undefined, ["--stray-slots", "", "--by", "dev@example.com"]);
-  assert.match(none.stdout, /^片付け済みにした枠: s01$/m, "残りが無ければ空で渡す。s02 は使用中");
+  assert.match((await withSecrets(t, now, [])).stdout, /^片付け済みにする枠: s01$/m, "シークレットが 1 つも無い");
   assert.deepEqual((await generationIn((await rebuild(t, now)).cwd)).retired, now.retired, "渡さなければ変えない");
 });
 
-test("rebuild は、--stray-slots と --by の片方だけか、枠の形でない名前では、書かずに止まる", async (t) => {
-  for (const more of [["--stray-slots", "s01"], ["--by", "dev@example.com"], ["--stray-slots", "s1", "--by", "dev@example.com"]]) {
-    const r = await rebuild(t, active, undefined, undefined, more);
-    assert.equal(r.status, 1, more.join(" "));
+test("rebuild は、どのサイトの設定にも無い枠のシークレットを、使用中・離れた・一度も使っていない枠のどれでも出し、設定にあるものは出さない", async (t) => {
+  const biz1 = { ...biz, slot: "s01", environments: { stg: { ...biz.environments.stg, basicAuthSecret: "vg-s01-stg-basic" } }, roles: biz.roles.map((r) => ({ ...r, secret: "vg-s01-{env}-admin" })) };
+  const now = { ...active, sources: [biz1], activated: {}, retired: [gone("s02", true)] };
+  const r = await withSecrets(t, now, ["vg-s01-stg-admin", "vg-s01-stg-basic", "vg-s01-stg-old", "vg-s02-stg-admin", "vg-s03-prod-admin", "vg-s03-prod-basic", "vg-corp-prod-admin"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^注意: どのサイトの設定にも無い[^\n]*\n {2}vg-s01-stg-old\n {2}vg-s02-stg-admin\n {2}vg-s03-prod-admin\n$/m);
+  assert.doesNotMatch((await withSecrets(t, now, ["vg-s01-stg-admin", "vg-s03-prod-basic"])).stdout, /注意/);
+});
+
+test("rebuild は、--secrets と --by の片方だけでは、書かずに止まる", async (t) => {
+  for (const r of [await withSecrets(t, active, [], []), await withSecrets(t, active, [], ["--by", ""]), await rebuild(t, active, undefined, undefined, ["--by", ""])]) {
+    assert.equal(r.status, 1);
     assert.ok(!(await readdir(r.cwd)).includes("g.json"));
   }
 });
@@ -392,12 +406,13 @@ test("deploy.sh が渡す形の引数で、migrate の結果を rebuild で作�
   const files = { "corp1.yaml": yaml({ pages: {} }), "biz.yaml": JSON.stringify(biz) };
   const argsOf = (sub: string): string[] => {
     const line = new RegExp(`pnpm vg config (${sub} .*?)(?: \\|\\|)?$`, "m").exec(deploySh)?.[1] ?? "";
-    return line.replace(/ \$\{restore_args\S*\}/, "").replaceAll('"', "").replace("$slots", "s01,s02").replace("$stray", "s01").replace("$holder", "dev@example.com").replace("$tmp/current.json", "current.json").replace("$tmp/sites.json", "sites.json").split(" ");
+    return line.replace(/ \$\{restore_args\S*\}/, "").replaceAll('"', "").replace("$slots", "s01,s02").replace("$tmp/secrets", "secrets.txt").replace("$holder", "dev@example.com").replace(/ >\$tmp\/rebuild\.out.*$/, "").replace("$tmp/current.json", "current.json").replace("$tmp/sites.json", "sites.json").split(" ");
   };
   const m = await vgConfig(t, argsOf("migrate"), { files, users: "users: {}\n" });
   assert.equal(m.status, 0, m.stderr);
   const migrated = await readFile(join(m.cwd, "sites.json"), "utf8");
   await writeFile(join(m.cwd, "current.json"), migrated);
+  await writeFile(join(m.cwd, "secrets.txt"), "vg-s01-prod-basic\n");
   const r = spawnSync(process.execPath, [script, "config", ...argsOf("rebuild")], { cwd: m.cwd, encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(await readFile(join(m.cwd, "sites.json"), "utf8"), migrated);
