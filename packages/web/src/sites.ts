@@ -131,10 +131,10 @@ async function pendingBefores(deps: Deps, site: SiteConfig): Promise<readonly Pe
   return checked.flat();
 }
 
-/** その「前」との比較が済んだか。最後に終わった「後」で決める。撮れなかった部分や変化のあった「後」は、同じ「前」で撮り直すか、直した版を確かめ直すので数えない */
+/** その「前」との比較が済んだか。撮影中のものを含めて、最新の「後」で決める。撮れなかった部分や変化のあった「後」は、同じ「前」で撮り直すか、直した版を確かめ直すので数えない */
 async function isCompared(data: Deps["data"], beforeRunId: string): Promise<boolean> {
-  const last = (await data.afterRunsOf(beforeRunId)).find((a) => a.state === "finalized" || a.state === "notified");
-  const summary = last === undefined ? undefined : await data.summary(last.id);
+  const last = (await data.afterRunsOf(beforeRunId)).find((a) => a.state === "active" || a.state === "finalized" || a.state === "notified");
+  const summary = last === undefined || last.state === "active" ? undefined : await data.summary(last.id);
   return summary !== undefined && summary.failedShards.length === 0 && Object.values(summary.needsDecision).every((ids) => ids.length === 0);
 }
 
@@ -266,6 +266,7 @@ const NOTICES = {
   prepared: "枠の準備が済みました。",
   secret_saved: `Basic 認証の設定を書きました。${JUST_SET_TEXT}`,
   secret_failed: "Basic 認証のユーザー名とパスワードを書けませんでした。ほかの設定は保存してあります。もう一度、両方を入れて保存してください。入れ直すまで、撮影が Basic 認証で失敗することがあります。",
+  secret_cleared: "前に入れた Basic 認証の値を使えなくしました。",
   clear_failed: "前に入れた Basic 認証の値を使えなくできませんでした。ほかの設定は保存してあります。もう一度「保存する」を押すと、やり直します。",
   capture_failed: "最初の撮影を始められませんでした。「最初の撮影をする」を押してください。",
   prod_added: "本番の URL を足したので、準備中に戻りました。最初の撮影と承認の後に「見守りを始める」を押すまで、毎朝の撮影と通知チャンネルへの投稿はありません。",
@@ -310,21 +311,25 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
     });
     if (!recorded && mustRecord) return false;
     const r = await work();
-    if (Result.isFailure(r)) secretFailed(siteId, r.error);
     if (recorded && (Result.isSuccess(r) || wroteNothing(r.error))) await deps.changes.finish(key, Result.isSuccess(r) ? "applied" : "not_applied");
     return Result.isSuccess(r);
   };
 
   /** 枠を準備する。record は、値を入れるか使えなくするので監査に残すか */
   const prepare = async (site: SiteConfig, sent: SentCredentials, by: Decider, record: boolean): Promise<boolean> => {
-    const work = () => prepareSlot(deps, site, sent.kind === "given" ? sent.value : undefined, by.email);
+    const work = async () => {
+      const r = await prepareSlot(deps, site, sent.kind === "given" ? sent.value : undefined, by.email);
+      if (Result.isFailure(r)) secretFailed(site.id, r.error);
+      return r;
+    };
     // 使えなくする方だけは記録できなくても行う。残る値を減らす操作で、止める方が危ない
     if (record) return audited(site.id, by, work, sent.kind === "given");
-    const r = await work();
-    if (Result.isFailure(r)) secretFailed(site.id, r.error);
-    return Result.isSuccess(r);
+    return Result.isSuccess(await work());
   };
   const preparedNow = async (site: SiteConfig): Promise<boolean> => slotPrepared(await deps.preparations.read(site.slot), site);
+
+  /** 設定を切り替えた後に使う。記録を読めないだけで 500 にすると、設定が変わったことが伝わらない */
+  const statusOf = (site: SiteConfig) => deps.preparations.read(site.slot).then((record) => basicStatus(record, site).kind, () => "unreadable" as const);
 
   const freeOf = (g: Generation): readonly string[] => freeSlots({ slots: deps.slots, staticEgressSlots: deps.staticEgressSlots, generation: g, now: new Date(deps.now()) });
 
@@ -480,13 +485,13 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
     const dropped = usesBasic(was) && !usesBasic(site);
     const prodAdded = was?.environments.prod === undefined && site?.environments.prod !== undefined;
     // 使えなくする操作が前に途中で失敗していれば、保存のたびにやり直す
-    const leftover = site !== undefined && !usesBasic(site) && basicStatus(await deps.preparations.read(site.slot), site).kind === "unfinished";
+    const leftover = site !== undefined && !usesBasic(site) && (await statusOf(site)) === "unfinished";
     const secret: Notice[] = [];
     if (site !== undefined && (sent.kind === "given" || dropped || prodAdded || leftover)) {
       const written = await prepare(site, sent, c.get("user"), sent.kind === "given" || dropped || leftover);
-      if (written && sent.kind === "given") secret.push("secret_saved");
+      if (written && (sent.kind === "given" || dropped || leftover)) secret.push(sent.kind === "given" ? "secret_saved" : "secret_cleared");
       // 前の記録が残っていれば、準備中のサイトの画面にも「準備をやり直す」は出ない
-      if (!written) secret.push(site.state === "onboarding" && !(await preparedNow(site)) ? "prepare_failed" : sent.kind === "given" ? "secret_failed" : "clear_failed");
+      if (!written) secret.push(site.state === "onboarding" && !(await preparedNow(site).catch(() => false)) ? "prepare_failed" : sent.kind === "given" ? "secret_failed" : "clear_failed");
     }
     const done: readonly Notice[] = applied === undefined ? (secret.length > 0 ? secret : ["unchanged"]) : ["saved", ...secret, ...(formOf(applied.before).url === "" && form.url !== "" ? ["prod_added" as const] : []), ...tasks];
     return c.redirect(`${sitePath(siteId)}?done=${done.join(".")}`, 303);
@@ -579,9 +584,16 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
     }
     if (Result.isFailure(r)) return respond(c, r.error === "duplicate" ? UNCERTAIN : r.error, toList);
     // 失敗しても外したことにするのは、この枠を次に使うサイトの準備で、もう一度無効にするため
-    const { slot, environments } = site ?? { slot: undefined, environments: {} };
-    const left = slot !== undefined && environments.prod?.basicAuthSecret !== undefined && !(await audited(siteId, c.get("user"), () => clearBasicAuth(deps.secrets, slot), false));
-    return c.redirect(`${SITES_PATH}?done=${left ? "removed_secret_left" : "removed"}`, 303);
+    if (site === undefined) return c.redirect(`${SITES_PATH}?done=removed`, 303);
+    const { slot } = site;
+    const work = async () => {
+      const r = await clearBasicAuth(deps.secrets, slot);
+      if (Result.isFailure(r)) secretFailed(siteId, r.error);
+      return r;
+    };
+    // 使っていなかったサイトでも行うが、変えた値が無いので監査には残さない
+    const cleared = (await statusOf(site)) === "unused" ? Result.isSuccess(await work()) : await audited(siteId, c.get("user"), work, false);
+    return c.redirect(`${SITES_PATH}?done=${cleared ? "removed" : "removed_secret_left"}`, 303);
   });
 
   return app;

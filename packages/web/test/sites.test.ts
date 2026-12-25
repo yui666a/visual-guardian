@@ -664,7 +664,7 @@ describe("Basic 認証のパスワード", () => {
       assert.equal(r.location, "/sites/shop/settings?done=added.prepare_failed", step);
       const screen = (await w.get("/sites/shop/settings")).html;
       assert.match(screen, /準備をやり直す/);
-      if (step !== "begin") assert.match(screen, /まだ入れられていません/);
+      assert.match(screen, /まだ入れられていません/);
       assert.doesNotMatch(screen, /見守りを始める<\/button>|最初の撮影をする<\/button>/);
       const hash = await w.hashOf("shop");
       assert.equal((await w.post("/sites/shop/state", { hash, state: "active" })).status, 409);
@@ -715,7 +715,7 @@ describe("Basic 認証のパスワード", () => {
     w = world(generation([protectedSite()]));
     await save(basic);
     const { basicAuth: _on, ...form } = editing((await w.get("/sites/corp/settings")).html) as Record<string, string | string[]>;
-    assert.equal((await w.post("/sites/corp/settings", form)).location, "/sites/corp/settings?done=saved");
+    assert.equal((await w.post("/sites/corp/settings", form)).location, "/sites/corp/settings?done=saved.secret_cleared");
     assert.deepEqual([w.stored.get(S), (await w.active()).sites[0]?.environments.prod?.basicAuthSecret], [{ disabled: 1 }, undefined]);
     assert.deepEqual(audits(), ["basic_auth:applied", "edit:applied", "basic_auth:applied"]);
   });
@@ -729,7 +729,7 @@ describe("Basic 認証のパスワード", () => {
     assert.match((await w.get("/sites/corp/settings")).html, /まだ使えなくできていません/);
     assert.equal((await save({})).location, "/sites/corp/settings?done=clear_failed");
     w.box.secretFails = undefined;
-    assert.equal((await save({})).location, "/sites/corp/settings?done=unchanged");
+    assert.equal((await save({})).location, "/sites/corp/settings?done=secret_cleared");
     assert.deepEqual(w.stored.get(S), { disabled: 1 });
     assert.doesNotMatch((await w.get("/sites/corp/settings")).html, /まだ使えなくできていません/);
   });
@@ -750,6 +750,29 @@ describe("Basic 認証のパスワード", () => {
     w.box.secretFails = "replaceValue";
     assert.equal((await save(basic)).location, "/sites/corp/settings?done=prepare_failed");
     assert.equal((await w.post("/sites/corp/first-capture", { key: `ops-${randomUUID()}` })).status, 409);
+  });
+
+  test("値を使えなくできないままのサイトを外すと、もう一度使えなくし、監査に残す。使っていなかったサイトでも枠を空にする", async () => {
+    w = world(generation([protectedSite()]));
+    await save(basic);
+    w.box.secretFails = "disableAll";
+    const { basicAuth: _on, ...form } = editing((await w.get("/sites/corp/settings")).html) as Record<string, string | string[]>;
+    await w.post("/sites/corp/settings", form);
+    w.box.secretFails = undefined;
+    assert.equal((await w.post("/sites/corp/remove", { hash: await w.hashOf("corp") })).location, "/sites?done=removed");
+    assert.deepEqual([w.stored.get(S), audits().slice(-2)], [{ disabled: 1 }, ["remove:applied", "basic_auth:applied"]]);
+    w = world();
+    w.stored.set(S, { value: "{}", origin: "https://www.example.com", disabled: 0 });
+    await w.post("/sites/corp/remove", { hash: await w.hashOf("corp") });
+    assert.deepEqual([w.stored.get(S), audits()], [{ disabled: 1 }, ["remove:applied"]]);
+  });
+
+  test("途中の印を書けなくても、使えなくする操作は行う", async () => {
+    w = world(generation([protectedSite()]), { secretFails: "begin" });
+    w.stored.set(S, { value: "{}", origin: "https://www.example.com", disabled: 0 });
+    const { basicAuth: _on, ...form } = editing((await w.get("/sites/corp/settings")).html) as Record<string, string | string[]>;
+    assert.equal((await w.post("/sites/corp/settings", form)).location, "/sites/corp/settings?done=saved.secret_cleared");
+    assert.deepEqual(w.stored.get(S), { disabled: 1 });
   });
 
   test("何も書かずに失敗した入れ直しは、監査で「反映しなかった」と分かり、準備の済んだサイトでは保存し直すよう出す", async () => {

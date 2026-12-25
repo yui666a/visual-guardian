@@ -173,7 +173,7 @@ function basicNote({ site, basic }: SitePageInput): Html {
     case "by_hand": return html`<p>設定済み。${change}</p>`;
     case "set": return html`<p>設定済み（${minute.format(basic.at)}、${basic.by}）。${change}</p>`;
     case "unfinished": return used
-      ? html`<p class="warn"><strong>まだ入れられていません。</strong>前の操作が途中で失敗しました。両方を入れて保存してください。入れるまで、撮影が Basic 認証で失敗します。</p>`
+      ? html`<p class="warn"><strong>まだ入れられていません。</strong>前の操作が途中で失敗しました。両方を入れて保存してください。入れるまで、撮影が Basic 認証で失敗することがあります。</p>`
       : html`<p class="warn"><strong>前に入れた値を、まだ使えなくできていません。</strong>「保存する」を押すと、やり直します。撮影には使いません。</p>`;
   }
 }

@@ -158,7 +158,7 @@ export const slotPrepared = (record: Preparation | undefined, site: SiteConfig):
 export type BasicStatus = Readonly<{ kind: "unused" | "by_hand" | "unfinished" } | { kind: "set"; at: Date; by: string }>;
 export function basicStatus(record: Preparation | undefined, site: SiteConfig): BasicStatus {
   const used = basicOrigin(site) !== undefined;
-  if (record?.siteId !== site.id) return { kind: used ? "by_hand" : "unused" };
+  if (record?.siteId !== site.id) return { kind: !used ? "unused" : site.state === "onboarding" ? "unfinished" : "by_hand" };
   if (!slotPrepared(record, site)) return { kind: "unfinished" };
   return used && record.state === "ready" ? { kind: "set", at: record.preparedAt, by: record.by ?? "" } : { kind: "unused" };
 }
@@ -182,14 +182,15 @@ export async function prepareSlot(deps: SecretDeps, site: SiteConfig, basic: Bas
   const { slot } = site;
   const origin = basicOrigin(site);
   const begun = await attempt("begin_record", () => preparations.begin(slot, site.id));
-  if (Result.isFailure(begun)) return begun;
   if (origin !== undefined && basic !== undefined) {
+    if (Result.isFailure(begun)) return begun;
     const bound = await attempt("set_origin", () => secrets.setOrigin(secretOf(slot), origin));
     if (Result.isFailure(bound)) return bound;
     const added = await attempt("replace_value", () => secrets.replaceValue(secretOf(slot), JSON.stringify({ username: basic.username, password: basic.password, origin })));
     if (Result.isFailure(added)) return added;
     return attempt("finish_record", () => preparations.finish(slot, { siteId: site.id, origin, by }));
   }
+  // 使えなくする方は、途中の印を書けなくても行う。残る値を減らす操作で、止める方が危ない
   const emptied = await clearBasicAuth(secrets, slot);
   return Result.isFailure(emptied) ? emptied : attempt("finish_record", () => preparations.finish(slot, { siteId: site.id }));
 }
