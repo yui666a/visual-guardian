@@ -183,7 +183,7 @@ gcloud projects get-iam-policy vg-example-123456 \
 
 Terraform が付けたもの（`infra/iam.tf`。`vg-cap-*` のシークレットの付与は条件付き）と Google のサービスエージェントだけであることを確かめます。ただし、Cloud Build のサービスエージェント（`service-<プロジェクト番号>@gcp-sa-cloudbuild`）に `roles/secretmanager.admin` が無いことも確かめます。6 章「Cloud Build の CI」の 1 で一時的に付けるもので、残るとプロジェクトの全てのシークレットを読めるためです。あわせて、Compute Engine の既定の SA（`<プロジェクト番号>-compute@developer.gserviceaccount.com`）に `roles/editor` が無いことも確かめます（`infra/iam.tf` が外します。残っていれば、段 E の前なら段 C の最後の plan と apply を、段 E の後なら `scripts/deploy.sh --infra-only` を流します。段 E の後に段 C のコマンドを流すと、Job と service がスタブのイメージに戻ります）。この SA を使うリソースは無いので、外しても本システムは動きます。SA を指定せずに手元から流す `gcloud builds submit`・`gcloud run deploy --source` などは、この SA の権限が無くなって失敗します。
 
-フォルダや組織から継承した権限と、プロジェクトの中の個々のリソース（SA、バケット、Job）への付与は、Policy Analyzer で確かめます。シークレット単体への付与は、Policy Analyzer の結果に頼らず、下の「Policy Analyzer で見えないもの」で直接見ます。Secret Manager の文書はグローバル・リージョンのどちらのシークレットも Policy Analyzer と統合されていないとし（https://docs.cloud.google.com/secret-manager/docs/analyze-resources ）、Cloud Asset Inventory の文書はシークレットを分析の対象から外しておらず、結果に出るかを文書から決められないためです。`--expand-resources` を付けてプロジェクトを問うと、プロジェクトとその下のリソースで権限を持つ主体が全て結果に入ります（https://docs.cloud.google.com/asset-inventory/docs/reference/rest/v1/savedQueries の `expandResources`）。範囲は組織なので、祖先のポリシーも入ります。祖先のポリシーは、`vg-tf-admin` の権限では読めません。組織の `roles/cloudasset.viewer` と `roles/iam.roleViewer`（カスタムロールの中身を読むため）を持ち、Cloud Asset API を有効にしたプロジェクトで `serviceusage.serviceUsageConsumer` を持つ組織管理者に、次のコマンドを自分の権限で実行してもらい、結果を受け取ります（1 回に問える権限は 10 個までで、確かめる理由ごとに組を分けて 5 回にします）。ロールの名前ではなく権限で問うのは、同じ結果に届くロール（カスタムロールを含む）を一覧で取りこぼさないためです。
+フォルダや組織から継承した権限と、プロジェクトの中の個々のリソース（SA、バケット、Job）への付与は、Policy Analyzer で確かめます。シークレット単体への付与は、Policy Analyzer の結果に頼らず、下の「Policy Analyzer で見えないもの」で直接見ます。Secret Manager の文書はグローバル・リージョンのどちらのシークレットも Policy Analyzer と統合されていないとし（https://docs.cloud.google.com/secret-manager/docs/analyze-resources ）、Cloud Asset Inventory の文書はシークレットを分析の対象から外しておらず、結果に出るかを文書から決められないためです。`--expand-resources` を付けてプロジェクトを問うと、プロジェクトとその下のリソースで権限を持つ主体が全て結果に入ります（https://docs.cloud.google.com/asset-inventory/docs/reference/rest/v1/savedQueries の `expandResources`）。範囲は組織なので、祖先のポリシーも入ります。祖先のポリシーは、`vg-tf-admin` の権限では読めません。組織の `roles/cloudasset.viewer` と `roles/iam.roleViewer`（カスタムロールの中身を読むため）を持ち、Cloud Asset API を有効にしたプロジェクトで `serviceusage.serviceUsageConsumer` を持つ組織管理者に、次のコマンドを自分の権限で実行してもらい、結果を受け取ります（1 回に問える権限は 10 個までで、確かめる理由ごとに組を分けて 6 回にします）。ロールの名前ではなく権限で問うのは、同じ結果に届くロール（カスタムロールを含む）を一覧で取りこぼさないためです。
 
 ```sh
 for P in \
@@ -191,7 +191,8 @@ for P in \
   'run.jobs.runWithOverrides,run.jobs.update,workflows.workflows.update,secretmanager.versions.access,datastore.entities.update,storage.objects.create,logging.logEntries.create,logging.sinks.update,logging.views.access,iap.webServiceVersions.accessViaIAP' \
   'iap.web.setIamPolicy,iap.webTypes.setIamPolicy,iap.webServices.setIamPolicy,iap.webServiceVersions.setIamPolicy,logging.views.setIamPolicy,storage.managedFolders.setIamPolicy,run.services.setIamPolicy,run.services.update,logging.sinks.delete' \
   'iap.web.updateSettings,iap.webTypes.updateSettings,iap.webServices.updateSettings,iap.webServiceVersions.updateSettings,iap.projects.updateSettings' \
-  'cloudbuild.repositories.accessReadWriteToken,cloudbuild.repositories.accessReadToken,cloudbuild.connections.create,cloudbuild.connections.update,cloudbuild.connections.setIamPolicy'; do
+  'cloudbuild.repositories.accessReadWriteToken,cloudbuild.repositories.accessReadToken,cloudbuild.connections.create,cloudbuild.connections.update,cloudbuild.connections.setIamPolicy' \
+  'secretmanager.secrets.update'; do
   gcloud asset analyze-iam-policy --organization=<組織 ID> --billing-project=<Cloud Asset API を有効にしたプロジェクト> \
     --full-resource-name=//cloudresourcemanager.googleapis.com/projects/vg-example-123456 \
     --permissions="$P" --expand-groups --expand-resources
@@ -215,12 +216,13 @@ done
 | `logging.views.access` | `vg-tf-admin`（owner）、サービスエージェント、組織管理者の付与の分 | 全てのログビューを読める（監査ログを含む） |
 | `iap.webServiceVersions.accessViaIAP` | 組織管理者の付与の分だけ（owner は含まない。`vg-tf-admin` が出たら付与を確かめる） | プロジェクト・フォルダ・組織の段で画面に入れる |
 
-3〜5 つ目の組に届く主体は、`vg-tf-admin`（owner）、サービスエージェント、組織管理者として認められた主体だけであることを確かめます。ロールの名前（`roles/iap.admin`・`roles/iam.securityAdmin` など）では判断せず、この組の権限に届くほかの主体が出たら、組織管理者に確かめます。
+3〜6 つ目の組に届く主体は、`vg-tf-admin`（owner）、サービスエージェント、組織管理者として認められた主体だけであることを確かめます。ロールの名前（`roles/iap.admin`・`roles/iam.securityAdmin` など）では判断せず、この組の権限に届くほかの主体が出たら、組織管理者に確かめます。
 - 3 つ目の組: IAP・ログビュー・managed folder のポリシーを書き換える権限。この 3 つは分析の対象外で、Terraform が次の apply で戻すまでのあいだ、書き換えた付与が効くためです。`run.services.setIamPolicy`・`run.services.update` は `vg-web` を IAP の外に開けられる（invoker の付与、`iap_enabled` の切り替え）ため、`logging.sinks.delete` は監査ログの sink を消せる（次の apply まで行が `vg-audit` に入らない）ためです
 - 4 つ目の組: IAP の設定を変える権限。OAuth のクライアント、外部 ID、Workforce Identity Federation に替えると、組織外のアカウントを画面に通せるためです。IAP の設定は Terraform で決めていないので、変えられた設定は apply でも戻りません（今の値は「Policy Analyzer で見えないもの」で見ます）。組織・フォルダの段の設定を変える権限（`iap.organizations.updateSettings`・`iap.folders.updateSettings`）はこの問いに出ないので、フォルダの `setIamPolicy` と同じく組織管理者の信頼の範囲として扱います
 - 5 つ目の組: Cloud Build の GitHub との接続（6 章「Cloud Build の CI」）の token を取る・差し替える権限と、接続を作る権限。複製（App の入れ方によっては組織の全てのリポジトリ）の中身を読み、Checks と commit status を書ける token に届き、PR の CI の結果を偽れるためです。接続を作れると、Cloud Build のサービスエージェントが読めるシークレットを token に指定して、外部のホストに向けた接続を作れます。CI を作っていない環境では、権限を持つ主体が出ても届く接続がありません
+- 6 つ目の組: シークレットの annotation を変える権限。送り先（`vg-origin`）と、使い道を確かめた印（`vg-pin`。6 章「使い道を確かめて vg-pin を書く」）を書けるのを、デプロイ担当が借りる `vg-tf-admin` だけにするためです
 
-運用チームは、2 つ目の組の最後の 4 つと 3〜5 つ目の組のどの権限にも出ません（`logging.viewer` は `logging.views.access` を含まず、`vg-audit` のビューと IAP への付与は分析の対象外で、運用チームのロールは `setIamPolicy`・`updateSettings`・`run.services.update`・`logging.sinks.delete` と Cloud Build の権限を含まないため）。出たら、付与を確かめます。運用チームが 2 つ目の組の `secretmanager.versions.access`（シークレットの値）に届かないことは、この結果に加えて、「Policy Analyzer で見えないもの」のシークレットの付与でも見ます（シークレット単体の付与は、結果に出ないことがあるため）。
+運用チームは、2 つ目の組の最後の 4 つと 3〜6 つ目の組のどの権限にも出ません（`logging.viewer` は `logging.views.access` を含まず、`vg-audit` のビューと IAP への付与は分析の対象外で、運用チームのロールは `setIamPolicy`・`updateSettings`・`run.services.update`・`logging.sinks.delete`・`secretmanager.secrets.update` と Cloud Build の権限を含まないため）。出たら、付与を確かめます。運用チームが 2 つ目の組の `secretmanager.versions.access`（シークレットの値）に届かないことは、この結果に加えて、「Policy Analyzer で見えないもの」のシークレットの付与でも見ます（シークレット単体の付与は、結果に出ないことがあるため）。
 
 これ以外の主体がいると、上書き付きの起動で環境変数を差し込んで Secret を読めるか、`vg-run` や撮影ジョブの定義を書き換えられるか、Firestore や設定・tfstate のバケットに書けるか、自分に権限を付け直せます（計画 4.1）。見つけたら、組織管理者に外してもらいます。
 
@@ -647,6 +649,7 @@ P4 の変更が入った main をデプロイする前に、1〜3 を済ませ�
 2. この版を取り込む PR をマージし、`scripts/deploy.sh` を流します。plan には、`storage.googleapis.com` の監査の設定（`google_project_iam_audit_config`）の作成、sink（`google_logging_project_sink.audit`）の条件の変更、`vgSecretEditor` からの `secretmanager.secrets.update` の削除が出ます。画面に設定を書く権限を付ける版は、このデプロイが成功してから取り込みます。
 3. 終わったら、次を確かめます。
    - ロールか STG の Basic 認証のあるサイトを 1 つずつ撮り、撮れること。STG のシークレットに `vg-pin` を書いたサイトは、画面から STG の「前」を撮って確かめます
+   - 2 章の段 D の Policy Analyzer の 6 つ目の組を流し（組織管理者に依頼）、運用チームが出ないこと。IAM の変更の反映を待ってから流します（段 D の「結果が合わないとき」）
    - 10 分ほど置いてから `scripts/deploy.sh --config-only` などで設定の世代を書いた後に、「監査ログを見る」の 4 つ目のコマンドに `config` バケットの行が出て、ほかのバケットの行が出ないこと。設定が変わらず世代を書かなかったときは、次に設定を変えたときに確かめます
 
 この版より前に戻すときは、先に、画面に設定を書く権限を付けた版を戻してデプロイします（確認の無い版と、その権限を同時に動かさないためです）。戻した版の画面は、理由が「設定の確認待ち」の結果を読めず、その行を出しません。
@@ -1479,7 +1482,7 @@ read -rs T && printf '%s' "$T" | gcloud secrets versions add $N --data-file=- --
 
    「vg-pin を書くシークレットがありません」と出たら、その環境ですることはありません。もう片方の環境があれば、`--env` を替えて流します。
 
-2. 出た中身を、全て読んで確かめます。日本語と英数字のほかの文字は `\u` で始まる符号で出るので、あれば、その文字が要る理由を確かめます。既に `vg-pin` が付いていても、信用せずに確かめます（作るときに付けられるためです）。
+2. 出た中身を、全て読んで確かめます。日本語と英数字のほかの文字は `\u` で始まる符号で出るので、あれば、その文字が要る理由を確かめます。`vg-pin` の今の値にかかわらず、毎回確かめてから書きます。
    - 「送り先の origin」が、そのサイトの正しい origin であること（この値が `vg-origin` になります）
    - `roles` の `login` の URL・送信先・セレクタが、ログインのページとその入力欄を指すこと。`secret` が、そのロールのシークレットであること
    - `pages` の範囲が、そのロールで撮ってよいページだけであること（`include` は、開いただけでデータが変わらないページだけ。spec 4.1）
