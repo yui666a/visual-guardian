@@ -54,6 +54,16 @@ export const PAGES: Record<string, Handler> = {
   "/sw.js": (_q, r) => send(r, 200, `fetch("/sw-post", { method: "POST", body: "s" });`, "text/javascript"),
   "/tracker.html": (_q, r) => send(r, 200, html(`<h1>計測</h1><script src="/gtag/js?id=G-1"></script>`)),
   "/lazy-hidden.html": (_q, r) => send(r, 200, html(`<h1>隠れた画像</h1><div style="display:none"><img loading="lazy" src="/never.png" width="10" height="10"></div>`)),
+  "/image-hang.html": (_q, r) => send(r, 200, html(`<h1>届かない画像</h1><div style="height:1500px"></div><img loading="lazy" src="/hang.svg?a=1#x" width="200" height="200">`)),
+  "/hang.svg": () => {},
+  "/image-hang-once.html": (_q, r) => send(r, 200, html(`<h1>1 回目だけ届かない画像</h1><div style="height:1500px"></div><img loading="lazy" src="/hang-once.svg" width="200" height="200">`)),
+  "/hang-once.svg": (q, r, n) => { if (n > 1) PAGES["/red.svg"](q, r, n); },
+  "/image-hang-redirect.html": (_q, r) => send(r, 200, html(`<h1>転送先が届かない画像</h1><img loading="lazy" src="/to-hang.svg" width="200" height="200">`)),
+  "/to-hang.svg": (_q, r) => { r.writeHead(302, { location: "/hang.svg" }); r.end(); },
+  "/image-hang-srcset.html": (_q, r) => send(r, 200, html(`<h1>srcset の画像が届かない</h1><picture><source media="print" srcset="/print.svg"><img loading="lazy" src="/red.svg" srcset="/red.svg 100w, /hang.svg 3000w" sizes="3000px" width="200" height="200"></picture>`)),
+  "/image-missing.html": (_q, r) => send(r, 200, html(`<h1>404 の画像</h1><img loading="lazy" src="/missing.png" width="200" height="200">`)),
+  // スクロールする枠の中で遠くにある lazy 画像は、ページを下まで送っても読み込みが始まらない（近ければ、切り取られていても始まる）
+  "/image-far-in-box.html": (_q, r) => send(r, 200, html(`<h1>スクロール枠</h1><div style="height:200px;overflow:auto"><div style="height:8000px"></div><img loading="lazy" src="/hang.svg" width="200" height="200"></div>`)),
   // lazysizes などと同じく、画面に入ってから遅れて data-src を src に移す。差し替えの時点で画面から外れていたら移さず、次に入るのを待つ。
   // 遅れはスクロールの間より長くし、通り過ぎると仮の画像が complete のまま残る状態を作る
   "/lazy-js.html": (_q, r) => send(r, 200, html(`<h1>JS の遅延読み込み</h1><div style="height:4000px"></div>
