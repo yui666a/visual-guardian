@@ -663,6 +663,30 @@ test("vg-web は、枠の本番の Basic 認証のシークレットだけに、
   assert.equal([...allTf().matchAll(/"secretmanager\.secrets\.update"/g)].length, 1);
 });
 
+test("vg-web への付与は、ここに並べたものだけ。定義済みのロールで secrets.update を渡す付与も、ここに現れる", () => {
+  const grants = allTf().split(/^\}$/m).flatMap((b) => {
+    const uses = [...b.matchAll(/^.*google_service_account\.web\b.*$/gm)].map(([line]) => line.trim().replace(/\s+/g, " "));
+    const header = /^resource "([^"]+)" "([^"]+)" \{$/m.exec(b);
+    if (header === null) return uses;
+    const role = /^\s*role\s*=\s*(.+)$/m.exec(b)?.[1];
+    return uses.map((line) => `${header[1]}.${header[2]}: ${line}${role === undefined ? "" : `, role = ${role}`}`);
+  });
+  const member = "member = google_service_account.web.member";
+  assert.deepEqual(grants.sort(), [
+    `"web/artifacts" = { bucket = google_storage_bucket.artifacts.name, ${member}, role = "roles/storage.objectViewer" }`,
+    `"web/baselines" = { bucket = google_storage_bucket.baselines.name, ${member}, role = "roles/storage.objectAdmin" }`,
+    `"web/datastore.user" = { ${member}, role = "roles/datastore.user" }`,
+    `"web/workflows.invoker" = { ${member}, role = "roles/workflows.invoker" }`,
+    "google_cloud_run_v2_service.web: service_account = google_service_account.web.email",
+    `google_secret_manager_secret_iam_member.token_web: ${member}, role = "roles/secretmanager.secretAccessor"`,
+    `google_secret_manager_secret_iam_member.web_slot_basic: ${member}, role = google_project_iam_custom_role.web_site_secret_writer.id`,
+    `google_secret_manager_secret_iam_member.webhook_web: ${member}, role = "roles/secretmanager.secretAccessor"`,
+    `google_storage_bucket_iam_member.web_config: ${member}, role = each.value.role`,
+    `google_storage_bucket_iam_member.web_config_switch: ${member}, role = "roles/storage.objectUser"`,
+  ].sort());
+  assert.doesNotMatch(allTf(), /serviceAccount:vg-web@/, "メールアドレスを直に書いた付与で、上の一覧から漏らさない");
+});
+
 test("vg-web は、config の世代を読んで作れるが、書き換えられるのは sites/active だけ", () => {
   const grant = block(tf("iam.tf"), 'resource "google_storage_bucket_iam_member" "web_config"');
   const objects = "projects/_/buckets/${google_storage_bucket.config.name}/objects/sites/";
