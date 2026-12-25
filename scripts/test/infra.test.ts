@@ -684,7 +684,7 @@ test("vg-web への付与は、ここに並べたものだけ。定義済みの�
     `google_storage_bucket_iam_member.web_config: ${member}, role = each.value.role`,
     `google_storage_bucket_iam_member.web_config_switch: ${member}, role = "roles/storage.objectUser"`,
   ].sort());
-  assert.doesNotMatch(allTf(), /serviceAccount:vg-web@/, "メールアドレスを直に書いた付与で、上の一覧から漏らさない");
+  assert.doesNotMatch(allTf(), /serviceAccount:(vg-web|\$\{local\.web_name\})@/, "メールアドレスを組み立てた付与で、上の一覧から漏らさない");
 });
 
 test("vg-web は、config の世代を読んで作れるが、書き換えられるのは sites/active だけ", () => {
