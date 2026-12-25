@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Firestore } from "@google-cloud/firestore";
-import { LOGIN_RECORD_VALID_MS, recordedUserId, recordLogin } from "../src/login-records.ts";
+import { LOGIN_RECORD_TIMEOUT_MS, LOGIN_RECORD_VALID_MS, recordedUserId, recordLogin } from "../src/login-records.ts";
 import { emulatorTest } from "./emulator.ts";
 
 const NOW = new Date("2026-12-26T03:00:00Z");
@@ -40,6 +40,7 @@ emulatorTest("形の崩れた記録は、無いものとして扱う", async (db
 });
 
 test("Firestore が応答しないときは、打ち切って例外にする", async () => {
+  assert.equal(LOGIN_RECORD_TIMEOUT_MS, 3_000);
   const never = () => new Promise<never>(() => {});
   const db = { collection: () => ({ doc: () => ({ get: never, set: never }) }) } as unknown as Firestore;
   await assert.rejects(recordLogin(db, "dev@example.com", A, NOW, 20), /応答がありません/);

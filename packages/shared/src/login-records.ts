@@ -9,7 +9,7 @@ import { timestampSchema } from "./models.ts";
  * DM を送るのは起動から長くても 48 時間のうち（使えなくなった「前」の知らせ）で、起動の前 4 時間以内にログインしているので、7 日あれば足りる
  */
 export const LOGIN_RECORD_VALID_MS = 7 * 24 * 60 * 60 * 1000;
-const TIMEOUT_MS = 3_000;
+export const LOGIN_RECORD_TIMEOUT_MS = 3_000;
 
 const recordSchema = z.object({ userId: z.string().regex(/^[a-z0-9]{26}$/), at: timestampSchema });
 
@@ -26,11 +26,11 @@ async function within<T>(ms: number, work: Promise<T>): Promise<T> {
   }
 }
 
-export async function recordLogin(db: Firestore, email: string, userId: string, at: Date, timeoutMs = TIMEOUT_MS): Promise<void> {
+export async function recordLogin(db: Firestore, email: string, userId: string, at: Date, timeoutMs = LOGIN_RECORD_TIMEOUT_MS): Promise<void> {
   await within(timeoutMs, refOf(db, email).set({ userId, at }));
 }
 
-export async function recordedUserId(db: Firestore, email: string, now: Date, timeoutMs = TIMEOUT_MS): Promise<string | undefined> {
+export async function recordedUserId(db: Firestore, email: string, now: Date, timeoutMs = LOGIN_RECORD_TIMEOUT_MS): Promise<string | undefined> {
   const record = recordSchema.safeParse((await within(timeoutMs, refOf(db, email).get())).data());
   return record.success && now.getTime() - record.data.at.toMillis() < LOGIN_RECORD_VALID_MS ? record.data.userId : undefined;
 }

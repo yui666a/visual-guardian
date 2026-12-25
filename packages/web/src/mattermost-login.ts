@@ -18,7 +18,7 @@ export type FailureReason =
 export type LoginFailure = Readonly<{ outcome: "stale" | "unconfirmed" | "failed" | "misconfigured"; retry: boolean; reason: FailureReason }>;
 export type Identify = (code: string, verifier: string) => Result.ResultAsync<Verdict, LoginFailure>;
 
-const REQUEST_TIMEOUT_MS = 10_000;
+export const REQUEST_TIMEOUT_MS = 10_000;
 export const callbackUrl = (origin: string): string => `${origin}/auth/callback`;
 
 const userIdSchema = z.string().regex(/^[a-z0-9]{26}$/);
@@ -97,6 +97,8 @@ export function mattermostIdentity(
     // 入っていないチームは、見る権限が無いので 403 になる
     const outside = member.status === 403 || member.status === 404;
     if (member.status !== 200 && !outside) return apiFailure("member", member.status);
+    // 手前のプロキシや WAF の拒否まで「メンバーでない」にすると、全員が拒まれてもアラートが出ない
+    if (outside && !errorSchema.safeParse(member.json).success) return failure("failed", "member_unexpected_body");
     const m = outside ? undefined : memberSchema.safeParse(member.json).data;
     if (!outside && m === undefined) return failure("failed", "member_unexpected_body");
 

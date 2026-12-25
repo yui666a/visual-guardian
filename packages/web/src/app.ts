@@ -483,7 +483,7 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
     if (body === undefined) return back("malformed");
     const comment = body["comment"] ?? "";
     const expected = body["expectedLatest"];
-    // 本文の by などを入力に入れないのは、判断した人を本文から決める道を作らないため（判断した人は verify が返す利用者。本番では IAP で検証した値、手元では local: の値）
+    // 本文の by などを入力に入れないのは、判断した人を本文から決める道を作らないため（判断した人は、入口が確かめた利用者）
     const input = {
       runId,
       target: scope === "run" ? { scope } : { scope, resultId },

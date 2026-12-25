@@ -8,6 +8,7 @@ const OTHER_KEY = "x".repeat(43);
 const NOW = Date.UTC(2026, 11, 26, 3, 0, 0);
 const USER = { sub: `mattermost:${"u".repeat(26)}`, email: "dev@example.com" };
 const BROWSER = newBrowser();
+const ORIGIN = "https://vg.example.com";
 
 /** 中身を差し替え、元の署名を付けた値 */
 const tampered = (value: string, change: (payload: Record<string, unknown>) => void): string => {
@@ -27,29 +28,30 @@ describe("署名", () => {
 
 describe("セッション", () => {
   test("発行した利用者を返し、4 時間ちょうどで無効になる", () => {
-    const value = signSession(KEY, USER, NOW);
+    const value = signSession(KEY, ORIGIN, USER, NOW);
     assert.equal(SESSION_TTL_MS, 4 * 60 * 60 * 1000);
-    assert.deepEqual(readSession(KEY, value, NOW), USER);
-    assert.deepEqual(readSession(KEY, value, NOW + SESSION_TTL_MS - 1), USER);
-    assert.equal(readSession(KEY, value, NOW + SESSION_TTL_MS), undefined);
+    assert.deepEqual(readSession(KEY, ORIGIN, value, NOW), USER);
+    assert.deepEqual(readSession(KEY, ORIGIN, value, NOW + SESSION_TTL_MS - 1), USER);
+    assert.equal(readSession(KEY, ORIGIN, value, NOW + SESSION_TTL_MS), undefined);
   });
 
   test("発行の時刻が 60 秒を超えて先なら無効にする", () => {
-    assert.deepEqual(readSession(KEY, signSession(KEY, USER, NOW + 60_000), NOW), USER);
-    assert.equal(readSession(KEY, signSession(KEY, USER, NOW + 60_001), NOW), undefined);
+    assert.deepEqual(readSession(KEY, ORIGIN, signSession(KEY, ORIGIN, USER, NOW + 60_000), NOW), USER);
+    assert.equal(readSession(KEY, ORIGIN, signSession(KEY, ORIGIN, USER, NOW + 60_001), NOW), undefined);
   });
 
-  test("別の鍵・改ざん・壊れた値を通さない", () => {
-    const value = signSession(KEY, USER, NOW);
-    assert.equal(readSession(OTHER_KEY, value, NOW), undefined);
-    assert.equal(readSession(KEY, tampered(value, (p) => { p["sub"] = "mattermost:other"; }), NOW), undefined);
-    assert.equal(readSession(KEY, tampered(value, (p) => { p["iat"] = NOW + 1; }), NOW), undefined);
-    for (const bad of [undefined, "", ".", "a", "a.b", `${value}.x`, value.slice(0, -1), `${value}x`]) assert.equal(readSession(KEY, bad, NOW), undefined, String(bad));
+  test("別の鍵・別の origin・改ざん・壊れた値を通さない", () => {
+    const value = signSession(KEY, ORIGIN, USER, NOW);
+    assert.equal(readSession(OTHER_KEY, ORIGIN, value, NOW), undefined);
+    assert.equal(readSession(KEY, "https://vg-web.example.com", value, NOW), undefined);
+    assert.equal(readSession(KEY, ORIGIN, tampered(value, (p) => { p["sub"] = "mattermost:other"; }), NOW), undefined);
+    assert.equal(readSession(KEY, ORIGIN, tampered(value, (p) => { p["iat"] = NOW + 1; }), NOW), undefined);
+    for (const bad of [undefined, "", ".", "a", "a.b", `${value}.x`, value.slice(0, -1), `${value}x`]) assert.equal(readSession(KEY, ORIGIN, bad, NOW), undefined, String(bad));
   });
 
   test("state をセッションとして、セッションを state として通さない", () => {
-    assert.equal(readSession(KEY, newState(KEY, BROWSER, { path: "/", retry: false }, NOW), NOW), undefined);
-    assert.equal(readState(KEY, BROWSER, signSession(KEY, USER, NOW), NOW), undefined);
+    assert.equal(readSession(KEY, ORIGIN, newState(KEY, ORIGIN, { path: "/", retry: false }, NOW), NOW), undefined);
+    assert.equal(readState(KEY, ORIGIN, signSession(KEY, ORIGIN, USER, NOW), NOW), undefined);
   });
 });
 

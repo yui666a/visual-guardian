@@ -37,10 +37,11 @@ function open<T>(schema: z.ZodType<T>, key: string, label: Label, value: string 
 
 const sessionSchema = z.object({ sub: z.string().min(1), email: z.string().min(1), iat: z.number() });
 
-export const signSession = (key: string, user: WebUser, nowMs: number): string => seal(key, "session", { sub: user.sub, email: user.email, iat: nowMs });
+/** origin を署名に入れるのは、独自ドメインを付け外しした後に、前のドメインで届いた cookie を通さないため */
+export const signSession = (key: string, origin: string, user: WebUser, nowMs: number): string => seal(key, "session", { sub: user.sub, email: user.email, iat: nowMs }, origin);
 
-export function readSession(key: string, value: string | undefined, nowMs: number): WebUser | undefined {
-  const s = open(sessionSchema, key, "session", value);
+export function readSession(key: string, origin: string, value: string | undefined, nowMs: number): WebUser | undefined {
+  const s = open(sessionSchema, key, "session", value, origin);
   if (s === undefined || nowMs >= s.iat + SESSION_TTL_MS || s.iat > nowMs + SKEW_MS) return undefined;
   return { sub: s.sub, email: s.email };
 }

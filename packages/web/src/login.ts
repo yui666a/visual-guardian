@@ -43,7 +43,7 @@ export function installLogin(app: Hono<WebEnv>, { config, identify }: Mattermost
   // 相対の Location にしないのは、// で始まるパスが別のホストを指すため
   const own = (path: string): string => `${config.origin}${path}`;
 
-  const sessionOf = (c: Context) => readSession(key, getCookie(c, SESSION_COOKIE, "host"), deps.now());
+  const sessionOf = (c: Context) => readSession(key, config.origin, getCookie(c, SESSION_COOKIE, "host"), deps.now());
   const setSession = (c: Context, value: string, maxAge: number) => setCookie(c, SESSION_COOKIE, value, { ...COOKIE, maxAge });
 
   // 303 で送らないのは、フォームの送信から続くリダイレクトを、Chrome が CSP の form-action で止めるため
@@ -137,7 +137,7 @@ export function installLogin(app: Hono<WebEnv>, { config, identify }: Mattermost
       return page(c, rejectedPage(verdict.value.reason, user.email, again), 403);
     }
     deps.warn("web_login", { severity: "INFO", sub: user.sub, email: user.email });
-    setSession(c, signSession(key, user, deps.now()), SESSION_TTL_MS / 1000);
+    setSession(c, signSession(key, config.origin, user, deps.now()), SESSION_TTL_MS / 1000);
     return c.redirect(again, 303);
   });
 

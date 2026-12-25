@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test, type TestContext } from "node:test";
 import { Result } from "@praha/byethrow";
 import { challengeOf } from "../src/login-token.ts";
-import { mattermostIdentity, type LoginFailure, type Verdict } from "../src/mattermost-login.ts";
+import { mattermostIdentity, REQUEST_TIMEOUT_MS, type LoginFailure, type Verdict } from "../src/mattermost-login.ts";
 import { CLIENT_ID, CLIENT_SECRET, fakeMattermost, TEAM_ID, USER_ID, type Call, type FakeMattermost, type Override } from "./fake-mattermost.ts";
 
 const ORIGIN = "https://vg.example.com";
@@ -118,6 +118,8 @@ describe("失敗の分け方", () => {
     ["users/me の形が違う", "me", { status: 200, body: "{}" }, { outcome: "failed", retry: false }],
     ["members/me の 429", "member", { status: 429 }, { outcome: "unconfirmed", retry: false }],
     ["members/me の 500", "member", error(500, "x"), { outcome: "failed", retry: false }],
+    ["members/me の 403（HTML）", "member", { status: 403, body: "<html>blocked</html>" }, { outcome: "failed", retry: false }],
+    ["members/me の 404（id が無い）", "member", { status: 404, body: "{}" }, { outcome: "failed", retry: false }],
     ["members/me の形が違う", "member", { status: 200, body: "[]" }, { outcome: "failed", retry: false }],
   ];
   for (const [name, call, override, expected] of cases) {
@@ -147,6 +149,7 @@ describe("失敗の分け方", () => {
   });
 
   test("届かない・応答が無いなら、やり直さずに失敗にする", async (t) => {
+    assert.equal(REQUEST_TIMEOUT_MS, 10_000);
     const slow = await setup(t, { timeoutMs: 200 });
     slow.mm.overrides.token.push("hang");
     assert.deepEqual(await failure(slow.login()), { outcome: "failed", retry: false, reason: "token_unreachable" });

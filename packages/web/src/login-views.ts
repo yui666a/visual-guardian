@@ -48,7 +48,7 @@ export const stalePage = (href: string): Html =>
 ${retryLink(href)}`);
 
 export const unconfirmedPage = (href: string): Html =>
-  layout("ログインを確かめられませんでした", html`<h1>Mattermost に確かめられませんでした</h1>
+  layout("Mattermost に確かめられませんでした", html`<h1>Mattermost に確かめられませんでした</h1>
 <p class="box warn">しばらくしてから、もう一度ログインしてください。続くときは運用チームに連絡してください。</p>
 ${retryLink(href)}`);
 
