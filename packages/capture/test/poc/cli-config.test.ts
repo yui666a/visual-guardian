@@ -200,13 +200,13 @@ const pin = async (t: TestContext, generation: unknown, id = "biz") => {
   await writeFile(join(cwd, "active.json"), JSON.stringify(generation));
   return spawnSync(process.execPath, [script, "config", "pin", "--active", "active.json", "--site", id], { cwd, encoding: "utf8" });
 };
-const commandsIn = (stdout: string) => [...stdout.matchAll(/^gcloud secrets update (\S+) --update-annotations=vg-pin=([0-9a-f]{64}) .*--impersonate-service-account=vg-tf-admin@/gm)].map((m) => [m[1], m[2]]);
+const commandsIn = (stdout: string) => [...stdout.matchAll(/^gcloud secrets update (\S+) '--update-annotations=vg-origin=(\S+),vg-pin=([0-9a-f]{64})' .*--impersonate-service-account=vg-tf-admin@/gm)].map((m) => [m[1], m[3], m[2]]);
 
-test("pin は、環境ごとに使い道の中身を 1 項目 1 行で出し、本番の Basic 認証を除くシークレットに、撮影ジョブと同じハッシュを書くコマンドを示す", async (t) => {
+test("pin は、環境ごとに使い道の中身を 1 項目 1 行で出し、本番の Basic 認証を除くシークレットに、送り先と、撮影ジョブと同じハッシュを一緒に書くコマンドを示す", async (t) => {
   const { status, stdout, stderr } = await pin(t, generationOf(bizSource));
   assert.equal(status, 0, stderr);
   const [stg, prod] = [credentialUseHash(built(bizSource), "stg"), credentialUseHash(built(bizSource), "prod")];
-  assert.deepEqual(commandsIn(stdout), [["vg-s01-stg-basic", stg], ["vg-s01-stg-admin", stg], ["vg-s01-prod-admin", prod]]);
+  assert.deepEqual(commandsIn(stdout), [["vg-s01-stg-basic", stg, "https://stg.example.com"], ["vg-s01-stg-admin", stg, "https://stg.example.com"], ["vg-s01-prod-admin", prod, "https://biz.example.com"]]);
   assert.match(stdout, /^ +"baseUrl": "https:\/\/stg\.example\.com",?$/m);
   assert.match(stdout, /^ +"url": "\/login",?$/m);
   assert.deepEqual([...stdout.matchAll(/^送り先の origin: (.*)$/gm)].map((m) => m[1]), ["https://stg.example.com", "https://biz.example.com"]);
@@ -257,6 +257,8 @@ test("pin は、世代に無いサイト・ロールに本番の Basic 認証の
   const cases: [string, unknown, string, RegExp][] = [
     ["無いサイト", generationOf(bizSource), "other", /サイト other が active\.json にありません/],
     ["ロールに prod-basic", generationOf({ ...bizSource, roles: bizSource.roles.map((r) => ({ ...r, secret: "vg-s01-{env}-basic" })) }), "biz", /vg-s01-prod-basic は本番の Basic 認証だけに使えます/],
+    ["ホスト名にシェルの記号", generationOf({ ...bizSource, environments: { ...bizSource.environments, prod: { ...bizSource.environments.prod, baseUrl: "https://biz;x.example.com" } } }), "biz", /baseUrl のホスト名に使えない文字があります/],
+    ["ホスト名に引用符", generationOf({ ...bizSource, environments: { ...bizSource.environments, prod: { ...bizSource.environments.prod, baseUrl: "https://biz'x.example.com" } } }), "biz", /baseUrl のホスト名に使えない文字があります/],
     ["誤りのある設定", { ...generationOf(bizSource), sources: [{ ...bizSource, name: "" }] }, "biz", /サイトの設定に誤りがあります/],
   ];
   for (const [label, generation, id, reason] of cases) {

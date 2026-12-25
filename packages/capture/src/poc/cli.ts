@@ -43,6 +43,8 @@ const secretsSchema = z.looseObject({
   roles: z.array(z.looseObject({ secret: z.string() })).default([]),
 });
 
+const SHELL_SAFE_ORIGIN = /^https?:\/\/[a-z0-9._:[\]-]+$/;
+
 // run のフォルダを作る前に止まったときは、途中で止まった run が無いので、やり直しの案内を出さない
 let runStarted = false;
 const stop = (text: string): void => {
@@ -176,6 +178,9 @@ async function pin(activePath: string, id: string): Promise<void> {
   // 環境ごとに出しながら確かめないのは、stg のコマンドを出した後に prod の誤りで止まると、誤りのある設定に印を付けられるため
   const misused = envSchema.options.filter((env) => site.environments[env] !== undefined).flatMap(roleSecretsIn).find(isProdBasicSecret);
   if (misused !== undefined) return stop(`${misused} は本番の Basic 認証だけに使えます。ロールのログインには、別のシークレットを使ってください`);
+  // 引用符で囲むだけにしないのは、URL のホスト名には、引用符を含むシェルの記号も書けるため
+  const unsafe = envSchema.options.flatMap((env) => site.environments[env] ?? []).map((e) => new URL(e.baseUrl).origin).find((origin) => !SHELL_SAFE_ORIGIN.test(origin));
+  if (unsafe !== undefined) return stop(`baseUrl のホスト名に使えない文字があります: ${unsafe}`);
   let shown = false;
   for (const env of envSchema.options) {
     const e = site.environments[env];
@@ -187,14 +192,16 @@ async function pin(activePath: string, id: string): Promise<void> {
     console.log(`== ${env} で使うパスワードの使い道 ==`);
     console.log(printable(JSON.stringify(JSON.parse(canonicalJson(credentialUse(site, env))), null, 2)));
     // 中身の baseUrl だけで済ませないのは、書いたままの形では、似た文字を混ぜたホスト名を見分けられないため
-    console.log(`送り先の origin: ${new URL(e.baseUrl).origin}`);
+    const origin = new URL(e.baseUrl).origin;
+    console.log(`送り先の origin: ${origin}`);
     console.log(`ハッシュ: ${hash}`);
     if (running?.environments[env] === undefined || credentialUseHash(running, env) !== hash) {
       console.log("注意: 今の世代の設定とは、使い道が違います（既定値を変えた版など）。このハッシュは、この版をデプロイした後の撮影と一致します。書いてからデプロイが終わるまで撮れないので、毎日の見守りを避け、デプロイに続けて流してください（vg-pin を確かめない版が動いている間は、先に流しても撮れます）");
     }
     console.log("上の中身を確かめたら、デプロイ担当が次のコマンドを流します:");
+    // vg-pin だけを書かせないのは、gcloud の --update-annotations が annotation 全体を置き換え、指定しない vg-origin を消すため
     for (const name of names) {
-      console.log(`gcloud secrets update ${name} --update-annotations=vg-pin=${hash} --project=<プロジェクト ID> --impersonate-service-account=vg-tf-admin@<プロジェクト ID>.iam.gserviceaccount.com`);
+      console.log(`gcloud secrets update ${name} '--update-annotations=vg-origin=${origin},vg-pin=${hash}' --project=<プロジェクト ID> --impersonate-service-account=vg-tf-admin@<プロジェクト ID>.iam.gserviceaccount.com`);
     }
     console.log("");
   }

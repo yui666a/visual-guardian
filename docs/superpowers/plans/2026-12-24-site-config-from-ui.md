@@ -164,7 +164,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
   - `variable "capture_slots"`（number、既定 10、1〜50。枠 1 つに条件付きの付与が 2 つ要り、1 つのポリシーに 100 個までが推奨のため）、`local.slots = toset([for i in range(1, var.capture_slots + 1) : format("s%02d", i)])`
   - 今 `local.site_ids` で作っている撮影ジョブ・サービスアカウント・managed folder とその付与・シークレットの条件付きの付与を、`local.slots` で作る。条件は `resource.name.startsWith("projects/<番号>/secrets/vg-<枠>-")`。
   - `google_secret_manager_secret.slot_basic`（枠ごと、`secret_id = "vg-${each.key}-prod-basic"`、`lifecycle { ignore_changes = [annotations] }`、版は作らない）
-  - vg-web に、設定とシークレットを書く権限（次の 2 つ）は付けない。権限は、使う画面と一緒に付ける
+  - vg-web に、設定とシークレットを書く権限（次の 2 つ）は付けない。権限は、使う画面と一緒に、設計 10 節の確認（`vg-pin`）を持つ版をデプロイした後に付ける
     - カスタムロール `vgWebSiteSecretWriter`（`secretmanager.secrets.get`・`secretmanager.secrets.update`・`secretmanager.versions.add`・`secretmanager.versions.list`・`secretmanager.versions.disable`。権限の名前は公式の一覧で確かめる）を、vg-web に `slot_basic` ごとに付ける
     - vg-web の `config` バケットの付与を `objectViewer` から、`sites/` の下に限った `roles/storage.objectUser` に替える（IAM Conditions の `resource.name.startsWith("projects/_/buckets/<bucket>/objects/sites/")`）
   - vg-ops と vg-web に環境変数 `VG_CAPTURE_SLOTS`（`join(",", sort(local.slots))`）
