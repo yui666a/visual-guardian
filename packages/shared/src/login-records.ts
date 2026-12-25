@@ -32,5 +32,7 @@ export async function recordLogin(db: Firestore, email: string, userId: string, 
 
 export async function recordedUserId(db: Firestore, email: string, now: Date, timeoutMs = LOGIN_RECORD_TIMEOUT_MS): Promise<string | undefined> {
   const record = recordSchema.safeParse((await within(timeoutMs, refOf(db, email).get())).data());
-  return record.success && now.getTime() - record.data.at.toMillis() < LOGIN_RECORD_VALID_MS ? record.data.userId : undefined;
+  if (!record.success) return undefined;
+  const age = now.getTime() - record.data.at.toMillis();
+  return age >= 0 && age < LOGIN_RECORD_VALID_MS ? record.data.userId : undefined;
 }

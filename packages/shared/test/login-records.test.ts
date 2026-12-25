@@ -8,12 +8,13 @@ const NOW = new Date("2026-12-26T03:00:00Z");
 const [A, B] = ["a".repeat(26), "b".repeat(26)] as const;
 const later = (ms: number) => new Date(NOW.getTime() + ms);
 
-emulatorTest("ログインの記録を、メールの大文字と小文字を区別せずに引き、7 日ちょうどで使わなくする", async (db) => {
+emulatorTest("ログインの記録を、メールの大文字と小文字を区別せずに引き、7 日ちょうどで使わなくする。先の時刻の記録も使わない", async (db) => {
   await recordLogin(db, "Dev@Example.com", A, NOW);
   assert.equal(LOGIN_RECORD_VALID_MS, 7 * 24 * 60 * 60 * 1000);
   assert.equal(await recordedUserId(db, "dev@example.com", NOW), A);
   assert.equal(await recordedUserId(db, "DEV@example.com", later(LOGIN_RECORD_VALID_MS - 1)), A);
   assert.equal(await recordedUserId(db, "dev@example.com", later(LOGIN_RECORD_VALID_MS)), undefined);
+  assert.equal(await recordedUserId(db, "dev@example.com", later(-1)), undefined);
   assert.equal(await recordedUserId(db, "other@example.com", NOW), undefined);
 });
 

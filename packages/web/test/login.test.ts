@@ -113,7 +113,8 @@ describe("ログイン", () => {
     w.clock.now = T0 + SESSION_TTL_MS;
     assert.ok(isMoving(await b.send("/")));
     w.clock.now = T0;
-    for (const value of [signSession("x".repeat(43), ORIGIN, { sub: SUB, email: "dev@example.com" }, T0), `${b.jar.get("__Host-vg_session")}x`]) {
+    const user = { sub: SUB, email: "dev@example.com" };
+    for (const value of [signSession("x".repeat(43), ORIGIN, user, T0), signSession(KEY, "https://old.example.com", user, T0), `${b.jar.get("__Host-vg_session")}x`]) {
       b.jar.set("__Host-vg_session", value);
       assert.ok(isMoving(await b.send("/")));
     }
