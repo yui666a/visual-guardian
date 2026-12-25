@@ -4,7 +4,7 @@ import type { Browser } from "playwright";
 import { launch, newContext, type RequestLogEntry } from "../src/browser.ts";
 import type { Viewport } from "@vg/shared/config";
 import { decodePng, type Image } from "@vg/shared/diff";
-import { matchesVersion, shootAll, shootPage, versionHeaderName, versionHeaders, type Shot, type VersionCheck } from "../src/shoot.ts";
+import { healthIssues, matchesVersion, shootAll, shootPage, versionHeaderName, versionHeaders, type Shot, type ShootOptions, type VersionCheck } from "../src/shoot.ts";
 import { slow, startFixture } from "./fixture/server.ts";
 import { testSite, type TestSiteInput } from "./site.ts";
 
@@ -16,11 +16,11 @@ after(async () => { await browser?.close(); await fx?.close(); });
 
 const site = (extra: Partial<TestSiteInput> = {}) => testSite({ id: "t", name: "t", kind: "app", baseUrl: fx.baseUrl, pages: { include: ["/"] }, ...extra });
 
-async function shoot(path: string, opts: { viewport?: Viewport; extra?: Partial<TestSiteInput>; baseline?: Image } = {}): Promise<Shot> {
+async function shoot(path: string, opts: { viewport?: Viewport; extra?: Partial<TestSiteInput>; baseline?: Image; options?: ShootOptions } = {}): Promise<Shot> {
   const s = site(opts.extra);
   const { context, log } = await newContext(browser, s, opts.viewport ?? "desktop");
   try {
-    return await shootPage(context, log, s, opts.viewport ?? "desktop", new URL(path, fx.baseUrl).href, opts.baseline);
+    return await shootPage(context, log, s, opts.viewport ?? "desktop", new URL(path, fx.baseUrl).href, opts.baseline, opts.options);
   } finally {
     await context.close();
   }
@@ -80,6 +80,40 @@ test("JS で遅れて差し替わる画像（data-src）も、読み込まれて
   let red = 0;
   for (let i = 0; i < img.data.length; i += 4) if (img.data[i] > 200 && img.data[i + 1] < 50 && img.data[i + 2] < 50) red++;
   assert.ok(red > 30_000, `赤い画素 ${red}`);
+});
+
+const imageWait = { options: { imagesMs: 500 } };
+const redPixels = (s: Shot) => {
+  const { data } = decodePng(imageOf(s));
+  let red = 0;
+  for (let i = 0; i < data.length; i += 4) if (data[i] > 200 && data[i + 1] < 50 && data[i + 2] < 50) red++;
+  return red;
+};
+
+for (const [name, path, src] of [["届かない", "/image-hang.html", "/hang.svg?a=1#x"], ["転送先が届かない", "/image-hang-redirect.html", "/to-hang.svg"], ["srcset で選ばれた画像が届かない", "/image-hang-srcset.html", "/hang.svg"]] as const) {
+  test(`見えている画像が${name}ページは、空白のまま撮らずに時間切れにし、画像の URL を「注意あり」に残す`, async () => {
+    const s = await shoot(path, imageWait);
+    assert.deepEqual([s.kind, reasonOf(s), s.timedOut, "image" in s], ["unconfirmed", "error", true, false]);
+    const url = new URL(src, fx.baseUrl);
+    url.hash = "";
+    assert.deepEqual(healthIssues(s.net!, site()).map((i) => [i.cause, i.url]), [["request_failed", url.href]]);
+  });
+}
+
+test("1 回目に届かなかった画像が開き直して届けば、画像の写った 1 枚を結果にする", async () => {
+  const s = await shoot("/image-hang-once.html", imageWait);
+  assert.equal(s.kind, "ok");
+  assert.equal(s.shots, 2, "空白の 1 枚を数えない");
+  assert.ok(redPixels(s) > 30_000);
+  assert.equal(s.failedResources.total, 0);
+});
+
+test("404 の画像、枠の中の遠くにあって読み込みの始まらない画像、ignore した画像では、時間切れにしない", async () => {
+  assert.equal((await shoot("/image-missing.html", imageWait)).kind, "ok");
+  assert.equal((await shoot("/image-far-in-box.html", imageWait)).kind, "ok");
+  for (const mode of ["mask", "remove"] as const) {
+    assert.equal((await shoot("/image-hang.html", { ...imageWait, extra: { ignore: [{ selector: "img", mode }] } })).kind, "ok", mode);
+  }
 });
 
 test("block.paths は iframe の文書にも当て、撮るページの本文の文書には当てない", async () => {

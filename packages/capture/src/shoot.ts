@@ -38,7 +38,7 @@ const PAGE_CLOSE_LIMIT_MS = 10_000;
 const MAX_IGNORE_CANDIDATES = 50;
 
 /** ページの JS に止められうる処理の、Node 側の期限。テストで短くする。settleMs を渡さなければ、ページの高さの上限から決める（settleLimitMs）。 */
-export type ShootLimits = Readonly<{ settleMs?: number; measureMs: number; candidatesMs: number; loginCheckMs: number }>;
+export type ShootLimits = Readonly<{ settleMs?: number; imagesMs: number; measureMs: number; candidatesMs: number; loginCheckMs: number }>;
 /**
  * ログインが切れたかを確かめる手がかり（spec §5.2-2）。url はログインのページの絶対 URL、success はその画面幅の成功の要素のセレクタ、
  * password はログインのフォームのパスワードの入力欄のセレクタ
@@ -56,7 +56,7 @@ export type VersionCheck = Readonly<{
 }>;
 /** ignoreCandidates は、安定しないページで ignore の候補を探すか。PoC は候補を使わないので、既定では探さない。 */
 export type ShootOptions = Partial<ShootLimits> & Readonly<{ ignoreCandidates?: boolean; loginCheck?: LoginCheck; versionCheck?: VersionCheck }>;
-const DEFAULT_LIMITS: ShootLimits = { measureMs: 10_000, candidatesMs: 10_000, loginCheckMs: 10_000 };
+const DEFAULT_LIMITS: ShootLimits = { imagesMs: IMAGE_WAIT_MS, measureMs: 10_000, candidatesMs: 10_000, loginCheckMs: 10_000 };
 
 /**
  * settle の中の待ちの合計の上限（段の数 × 1 段の待ちの上限 + 画像の待ち）に、1 分の余裕を足した値。段の高さを画面の高さの半分で数えるのは、
@@ -77,7 +77,7 @@ type ShotRecord = Readonly<{
   finalUrl?: string;
   error?: string;
   shots: number;
-  /** error が Playwright の TimeoutError（ページを操作する処理の時間切れ。読み込み・撮影と、settle・測定・時計の巻き戻しの期限）によるものか。 */
+  /** error が Playwright の TimeoutError（ページを操作する処理の時間切れ。読み込み・撮影と、settle・測定・時計の巻き戻しの期限）か、画像の読み込みの時間切れによるものか。 */
   timedOut?: boolean;
   blocked: Capped<Blocked>;
   failedResources: Capped<string>;
@@ -102,7 +102,8 @@ function cap<T>(items: T[]): Capped<T> {
 }
 
 /** 再試行してよい、そのページだけの失敗（poc.md 3.2-7 の「ページの失敗」と 5xx）。 */
-type PageFailure = Readonly<{ kind: "server_error"; httpStatus: number }> | Readonly<{ kind: "page_error"; message: string; timedOut: boolean }>;
+type PageFailure = Readonly<{ kind: "server_error"; httpStatus: number }> | Readonly<{ kind: "page_error"; message: string; timedOut: boolean }>
+  | Readonly<{ kind: "images_pending"; urls: readonly string[] }>;
 
 // Playwright が公開するエラーのクラスは TimeoutError だけで、ほかの種類では見分けられない。ページを操作する範囲から出た例外は全てページの失敗にする
 const tryOnPage = <T>(operate: () => Promise<T>): Result.ResultAsync<T, PageFailure> => Result.try({
@@ -119,6 +120,13 @@ function withTimeout<T>(work: Promise<T>, ms: number, what: string): Promise<T> 
   });
   return Promise.race([work, expired]).finally(() => clearTimeout(timer));
 }
+
+const withoutHash = (url: string): string => url.split("#", 1)[0]!;
+/** リダイレクトの前の、ページが求めた URL。img の属性の URL と突き合わせるため、転送先は使わない */
+const requestedUrl = (r: PwRequest): string => {
+  const from = r.redirectedFrom();
+  return from ? requestedUrl(from) : withoutHash(r.url());
+};
 
 const isMainNavigation = (r: PwRequest, page: Page): boolean => {
   try {
@@ -166,10 +174,13 @@ async function measure(page: Page, removeCss: string, limitMs: number): Promise<
   return size;
 }
 
-/** 最下部まで画面の高さずつ送って遅延読み込みを発火させ、先頭に戻してフォントと画像を待つ。 */
-async function settle(page: Page, maxHeight: number, limitMs: number): Promise<void> {
+/**
+ * 最下部まで画面の高さずつ送って遅延読み込みを発火させ、先頭に戻してフォントと画像を待つ。
+ * 待っても読み込み終わらなかった、撮る範囲に見えている画像の URL の候補を返す。ignored（ignore の selector）に当たる画像は、写らないので除く。
+ */
+async function settle(page: Page, maxHeight: number, limitMs: number, imagesMs: number, ignored: string[]): Promise<string[]> {
   // 中の待ちはページの setTimeout を使うので、ページの JS が差し替えると返らない。Node 側の期限で打ち切る
-  await withTimeout(page.evaluate(async ([limit, waitMs, pauseMs, stepMaxMs]) => {
+  const unfinished: unknown = await withTimeout(page.evaluate(async ([limit, waitMs, pauseMs, stepMaxMs, ignoredSelectors]) => {
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
     // data-src を持ち仮の data: 画像を出している画像は、complete でも差し替え待ちとみなす
     const swapping = (img: HTMLImageElement) => (img.dataset.src || img.dataset.srcset) && img.currentSrc.startsWith("data:");
@@ -200,7 +211,26 @@ async function settle(page: Page, maxHeight: number, limitMs: number): Promise<v
       img.addEventListener("error", r, { once: true });
     })));
     await Promise.race([Promise.all([document.fonts.ready, images]), new Promise((r) => setTimeout(r, waitMs))]);
-  }, [maxHeight, IMAGE_WAIT_MS, SCROLL_PAUSE_MS, SCROLL_STEP_MAX_MS] as const), limitMs, "スクロールと読み込みの待ち");
+    const isIgnored = (img: HTMLImageElement) => ignoredSelectors.some((selector) => {
+      try {
+        return img.closest(selector) !== null;
+      } catch {
+        // mask の selector は Playwright の書式でもよく、CSS として読めないことがある
+        return false;
+      }
+    });
+    // currentSrc だけを返さないのは、Chromium では応答が届き始めるまで空のため。srcset は空白で分けるだけにし、"300w" などが混ざってもよい
+    const candidates = (img: HTMLImageElement) => {
+      const sources = img.parentElement?.localName === "picture" ? [...img.parentElement.querySelectorAll("source")] : [];
+      return [img.currentSrc, img.src, ...[img, ...sources].flatMap((e) => e.srcset.split(/\s+/).map((u) => u.replace(/,+$/, "")))]
+        .flatMap((u) => (u !== "" && URL.canParse(u, document.baseURI) ? [new URL(u, document.baseURI).href] : []));
+    };
+    return [...document.images]
+      .filter((img) => !img.complete && img.getClientRects().length > 0 && scrolled(img) && acrossView(img.getBoundingClientRect()) && !isIgnored(img))
+      .flatMap(candidates);
+  }, [maxHeight, imagesMs, SCROLL_PAUSE_MS, SCROLL_STEP_MAX_MS, ignored] as const), limitMs, "スクロールと読み込みの待ち");
+  // 戻り値の型を信じないのは、サイトの JS が Array.prototype.map などを書き換えられるため
+  return Array.isArray(unfinished) ? unfinished.filter((u) => typeof u === "string") : [];
 }
 
 /**
@@ -235,7 +265,7 @@ type Skipped = Readonly<{ kind: "skipped"; reason: "http_error" | "off_origin" |
 type Capture = { image: Image; png: Buffer; cut: "none" | "too_tall" | "too_large"; httpStatus: number };
 
 /** ここから出た例外はページの失敗になる。撮った画像の処理は、誤りがあれば run を止めるように、ここに入れない。 */
-async function captureOnce(page: Page, site: ShootSite, viewport: Viewport, url: string, removeCss: string, limits: ShootLimits & ShootOptions): Result.ResultAsync<Raw | Skipped, PageFailure> {
+async function captureOnce(page: Page, site: ShootSite, viewport: Viewport, url: string, removeCss: string, limits: ShootLimits & ShootOptions, loading: ReadonlyMap<PwRequest, string>): Result.ResultAsync<Raw | Skipped, PageFailure> {
   // 前の文書の中で評価されるので、ページの JS に止められうる
   if (site.fixedClock) await withTimeout(page.clock.setSystemTime(FIXED_TIME), limits.measureMs, "時計の巻き戻し");
   const res = await page.goto(url, { waitUntil: "load", timeout: PAGE_TIMEOUT_MS });
@@ -254,7 +284,12 @@ async function captureOnce(page: Page, site: ShootSite, viewport: Viewport, url:
 
   const maxH = site.threshold.maxHeightPx[viewport];
   const vw = VIEWPORTS[viewport].width;
-  await settle(page, maxH, limits.settleMs ?? settleLimitMs(maxH, VIEWPORTS[viewport].height));
+  const unfinished = await settle(page, maxH, limits.settleMs ?? settleLimitMs(maxH, VIEWPORTS[viewport].height), limits.imagesMs, site.ignore.map((i) => i.selector));
+  // complete でないだけで失敗にしないのは、スクロールする枠の中の遠くにある画像のように、読み込みが始まらない lazy 画像があるため
+  const inFlight = new Set(loading.values());
+  const missing = [...new Set(unfinished.map(withoutHash))].filter((u) => inFlight.has(u));
+  // 空白のまま撮ると、開き直しても同じ空白になったときに「変化あり」と決まり、承認されれば基準画像になる
+  if (missing.length > 0) return Result.fail({ kind: "images_pending", urls: missing });
   const before = await measure(page, removeCss, limits.measureMs);
   const clipW = Math.min(before.w, MAX_WIDTH_FACTOR * vw);
   const clipH = Math.min(maxH, Math.floor(MAX_PIXELS / clipW));
@@ -378,8 +413,14 @@ async function shootWithRetries(
       let navigation = 0;
       const startedAt = new WeakMap<PwRequest, number>();
       const responded = new WeakSet<PwRequest>();
-      page.on("request", (r) => startedAt.set(r, navigation));
+      const loadingImages = new Map<PwRequest, string>();
+      page.on("request", (r) => {
+        startedAt.set(r, navigation);
+        if (r.resourceType() === "image") loadingImages.set(r, requestedUrl(r));
+      });
+      page.on("requestfinished", (r) => loadingImages.delete(r));
       page.on("requestfailed", (r) => {
+        loadingImages.delete(r);
         // 本文の遷移が通信の失敗で終わっても、エラーページに切り替わり、前の文書の通信は打ち切られる
         if (isMainNavigation(r, page) && !responded.has(r)) navigation++;
         const errorText = r.failure()?.errorText ?? "failed";
@@ -412,7 +453,7 @@ async function shootWithRetries(
         log.blocked.length = 0;
         failed.length = 0;
         consoleErrors.length = 0;
-        const visited = Result.pipe(await tryOnPage(() => captureOnce(page, site, viewport, url, removeCss.value, limits)), Result.andThen((inner) => inner));
+        const visited = Result.pipe(await tryOnPage(() => captureOnce(page, site, viewport, url, removeCss.value, limits, loadingImages)), Result.andThen((inner) => inner));
         // 読み込みの後にページの JS が別の origin へ移そうとしたページは、止めた遷移の後の画面（エラーの画面）を撮るか、
         // 文書が入れ替わって撮る途中の処理が落ちる。どちらも撮り直さずに「別のドメインへ移動した」にする（spec §5.2-2）
         // origin を持たない URL（ブラウザが落ちた後の about:blank など）では見ない。落ちたことを「移動した」と取り違えないため
@@ -422,6 +463,9 @@ async function shootWithRetries(
         // 撮っている途中（文書が入れ替わって落ちる）か撮り終えた時点で URL がログインのページなら、ログイン切れにする
         const backToLogin = !left && limits.loginCheck !== undefined && onLoginUrl(page, limits.loginCheck);
         if (Result.isFailure(visited) && !left && !backToLogin) {
+          if (visited.error.kind === "images_pending") {
+            for (const u of visited.error.urls) failed.push({ cause: "request_failed", method: "GET", url: u, resourceType: "image", errorText: "読み込みが時間内に終わりませんでした" });
+          }
           await fail(visited.error);
           continue attempts;
         }
@@ -577,6 +621,8 @@ function failedShot(base: Pick<Shot, "url" | "viewport">, f: PageFailure, rec: R
       return { ...failed, reason: "http_error", httpStatus: f.httpStatus, error: `HTTP ${f.httpStatus}` };
     case "page_error":
       return { ...failed, reason: "error", error: f.message, timedOut: f.timedOut };
+    case "images_pending":
+      return { ...failed, reason: "error", error: `画像の読み込みが時間内に終わりませんでした（${f.urls.length} 件）`, timedOut: true };
     default:
       return assertNever(f);
   }
