@@ -936,7 +936,7 @@ GCP の認証を持ちません（`id-token: write` を付けない）。外部�
 
 - `pnpm install --frozen-lockfile`、typecheck、`node --test`、`pnpm check:config`（`pnpm vg config check` と同じ）
 - Playwright のコンテナでのテスト、Firestore emulator でのテスト
-- `terraform fmt -check`、`terraform validate`（`-backend=false`）
+- `terraform fmt -check`、`terraform validate`（`-backend=false`）、`terraform test`（`infra/tests/`。偽の provider だけを使い、GCP に触れない。画面のログインの方法の切り替えに限る）
 
 ### 10.2 `scripts/deploy.sh`（デプロイ担当が手元で実行）
 

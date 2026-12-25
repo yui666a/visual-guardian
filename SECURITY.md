@@ -18,7 +18,7 @@
 
 1. このリポジトリの Security Advisory の下書きに書きます（外部からの報告は、届いた advisory をそのまま使います）。直す人とデプロイ担当がメンテナーでなければ、advisory の共同作業者に足します（共同作業者は報告の本文を見られるので、足すのは要る人だけにします）
 2. 運用する組織の private な複製の clone で、複製の `main` から切ったブランチで直し、複製の PR でレビューしてマージし、デプロイします。advisory の一時的な private fork は使いません。報告者が書き込め、CI も動かず、advisory の Merge は fork の PR をまとめてマージするためです。報告者の修正の案は読むだけにし、メンテナーが自分で書き直します
-   - 複製の Cloud Build の CI（`docs/runbook.md` 6 章「Cloud Build の CI」）はサイト設定しか確かめないので、マージの前に `.github/workflows/ci.yml` と同じ検査（型検査、Firestore の emulator を使うテストを含めたテスト、サイト設定、Terraform の fmt と validate）を手元で流します
+   - 複製の Cloud Build の CI（`docs/runbook.md` 6 章「Cloud Build の CI」）はサイト設定しか確かめないので、マージの前に `.github/workflows/ci.yml` と同じ検査（型検査、Firestore の emulator を使うテストを含めたテスト、サイト設定、Terraform の fmt・validate・test）を手元で流します
 3. デプロイが済んでから、`docs/runbook.md` 6 章「汎用の修正を upstream に出す」の手順（upstream の `main` から切り、複製のコミットを cherry-pick する）で `main` に出します。ブランチ名、コミットメッセージ、PR、コードのコメント、テスト名には修正の内容だけを書き、攻撃の手順と、動いている環境を特定できる情報（サイト・顧客の名前や URL、プロジェクト ID、サービスアカウント・バケットの名前など）を書きません。次に複製へ upstream を取り込むときは、同じ修正が重なるので、取り込んだ後に修正の触れたファイルを `git diff upstream/main -- <ファイル>` で見て、差が無いことを確かめます
 4. `main` にマージしてから、advisory の本文から動いている環境を特定できる情報を消し、advisory を公開します
 
