@@ -41,7 +41,7 @@ a.button { display: inline-flex; align-items: center; min-height: 44px; box-sizi
 .choice { display: inline-flex; align-items: center; gap: 0.5rem; min-height: 44px; margin-right: 1.5rem; }
 .choice input { width: 24px; height: 24px; margin: 0; }
 .decide summary { min-height: 44px; box-sizing: border-box; padding: 0.6rem 0; cursor: pointer; }
-.decide textarea.code, pre.code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.9rem; }
+.decide textarea.code, pre.code { font-family: ui-monospace, Menlo, Consolas, monospace; }
 pre.code { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
 dl.sent dd { margin: 0 0 1rem; }
 input[data-pick], input[data-select-all] { width: 24px; height: 24px; margin: 0 0.5rem 0 0; vertical-align: middle; }
@@ -216,10 +216,19 @@ for (const form of forms) {
   if (comment !== null && typeof saved === "string" && comment.value === "") comment.value = saved;
 }
 let sending = false;
+// 設定のフォーム。unsaved は、送った内容を保存せずに出し直した画面で、最初の値も書きかけになる
+const guards = forms.filter((f) => f.dataset.guard !== undefined);
+const edited = (form) => form.dataset.guard === "unsaved" || [...form.elements].some((el) =>
+  el instanceof HTMLTextAreaElement ? el.value !== el.defaultValue
+  : el instanceof HTMLInputElement && el.type !== "hidden" && (el.type === "checkbox" || el.type === "radio" ? el.checked !== el.defaultChecked : el.value !== el.defaultValue));
 for (const form of forms) {
   form.addEventListener("submit", (e) => {
     // 別のフォームを続けて送ると、前の送信の結果が画面に出ないまま上書きされるので、画面の全てのフォームで 1 回だけにする
     if (sending) {
+      e.preventDefault();
+      return;
+    }
+    if (guards.some((f) => f !== form && edited(f)) && !confirm("書きかけの設定は保存されていません。保存せずに続けますか")) {
       e.preventDefault();
       return;
     }
@@ -310,9 +319,9 @@ const navStatus = document.querySelector("[data-nav-status]");
 let leaving = false;
 /**
  * 書きかけ。送信中と移ると決めた後は、その遷移で確認を出さないために偽にする。
- * 数えるのは判断のフォームのコメント欄だけ（textOf が拾うリリースの画面の迂回の理由には、離れるときの確認を広げない）
+ * 数えるのは判断のフォームのコメント欄と設定のフォームだけ（textOf が拾うリリースの画面の迂回の理由には、離れるときの確認を広げない）
  */
-const dirty = () => !sending && !leaving && forms.some((f) => (fieldOf(f, "comment")?.value ?? "") !== "");
+const dirty = () => !sending && !leaving && (forms.some((f) => (fieldOf(f, "comment")?.value ?? "") !== "") || guards.some(edited));
 // 一括承認の holdPage と分けるのは、一括承認の終わりで外したときに書きかけの確認まで外さないため
 const holdDraft = (e) => {
   if (!dirty()) return;
@@ -329,6 +338,7 @@ const syncDraftGuard = () => {
   else removeEventListener("beforeunload", holdDraft);
 };
 for (const f of forms) fieldOf(f, "comment")?.addEventListener("input", syncDraftGuard);
+for (const f of guards) f.addEventListener("input", syncDraftGuard);
 syncDraftGuard();
 const go = (link) => {
   if (sending) {

@@ -587,7 +587,7 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
     return c.redirect(`/sites/${encodeURIComponent(siteId)}/release?${sha === undefined ? "" : `sha=${sha}&`}${key === undefined ? "" : `key=${key}&`}done=${done}`, 303);
   });
 
-  app.route("/", siteRoutes({ ...deps.sites, launch: deps.launch, now: deps.now, warn: deps.warn }));
+  app.route("/", siteRoutes({ ...deps.sites, data: deps.data, launch: deps.launch, now: deps.now, warn: deps.warn }));
 
   app.notFound((c) => page(c, notFoundPage(), 404));
   app.onError((e, c) => {

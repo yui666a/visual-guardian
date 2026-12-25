@@ -1,4 +1,5 @@
-import type { SiteConfig, Viewport } from "@vg/shared/config";
+import { viewportSchema, type SiteConfig, type Viewport } from "@vg/shared/config";
+import { RUN_KIND_NAMES, type RunKind } from "@vg/shared/models";
 import { coolsAt, needsCleanup, type SiteForm } from "@vg/shared/site-edit";
 import type { Retired } from "@vg/shared/site-generation";
 import { html } from "hono/html";
@@ -8,6 +9,11 @@ export const SITES_PATH = "/sites";
 export const sitePath = (siteId: string, tail = "settings"): string => `/sites/${encodeURIComponent(siteId)}/${tail}`;
 
 const VIEWPORT_LABEL = { desktop: "PC", mobile: "スマホ", tablet: "タブレット" } as const satisfies Record<Viewport, string>;
+/** 送られてきた値を文にする。知らない値はそのまま出す */
+export const viewportText = (v: string): string => {
+  const known = viewportSchema.safeParse(v);
+  return known.success ? VIEWPORT_LABEL[known.data] : v;
+};
 export const MIGRATING_TEXT = "移行が済むまで変更できません。デプロイ担当が枠への移行を終えると、ここから変えられるようになります。";
 export const CONFIG_UNREADABLE_TEXT = "サイト設定を読めませんでした。しばらくしてから開き直してください。";
 const NO_SLOT_TEXT = "空いている枠がありません。エンジニアに枠の追加を頼んでください。";
@@ -21,6 +27,16 @@ export function stateText(site: Pick<SiteConfig, "state" | "environments">): str
   if (site.state === "paused") return "停止中（毎朝は撮りません）";
   return site.environments.prod === undefined ? "使用中（毎朝の撮影はありません）" : "見守り中";
 }
+
+// ---- 使えなくなる「前」 ----
+
+export type PendingBefore = Readonly<{ runId: string; kind: RunKind; startedAt: Date; by: string }>;
+export const BEFORES_TEXT = "この変更をすると、更新前・デプロイ前に撮ってある次の「前」が、「後」と比べられなくなります。「後」を撮り終えてから変えるか、使えなくなってよいことを確かめてください。";
+
+const beforesField = (befores: readonly PendingBefore[]): Html => html`<fieldset><legend>使えなくなる「前」</legend>
+<ul>${befores.map((b) => html`<li><a href="/runs/${encodeURIComponent(b.runId)}">${RUN_KIND_NAMES[b.kind]}</a>（${minute.format(b.startedAt)}、${b.by}）</li>`)}</ul>
+<label class="choice"><input type="checkbox" name="dropBefores" value="yes" required> 使えなくなってよい（撮った人に確かめました）</label>
+</fieldset>`;
 
 const hidden = (name: string, value: string): Html => html`<input type="hidden" name="${name}" value="${value}">`;
 const hostOf = (site: SiteConfig): string => {
@@ -70,7 +86,7 @@ ${waiting.length === 0 ? "" : html`<h2>空きに戻るのを待っている枠</
 <ul>
 ${waiting.map((w) => html`<li><strong>${w.slot}</strong>${w.records.length === 0 ? "" : html`（${w.records.map((r) => `${r.siteId}：${day.format(new Date(r.removedAt))}`).join("、")}）`}
 ${w.until > input.now ? html`<br>${day.format(w.until)} までは使いません（前のサイトの画像が消えるのを待ちます）` : ""}
-${w.cleanup ? html`<br>デプロイ担当が、名前が <code>vg-${w.slot}-</code> で始まるシークレットを消してデプロイした後に、空きに戻ります` : ""}
+${w.cleanup ? html`<br>デプロイ担当が、名前が <code>vg-${w.slot}-</code> で始まるシークレット（<code>vg-${w.slot}-prod-basic</code> は除く）を消してデプロイした後に、空きに戻ります` : ""}
 ${w.fixedIp ? html`<br>固定の IP の枠です。デプロイ担当が <code>static_egress_slots</code> から外すまで使いません` : ""}</li>`)}
 </ul>`}`);
 }
@@ -92,7 +108,7 @@ const commonFields = (form: SiteForm): Html => html`<p><label>名前<br><input t
 ${(["desktop", "mobile", "tablet"] as const).map((v) => html`<label class="choice"><input type="checkbox" name="viewports" value="${v}"${form.viewports.includes(v) ? html` checked` : ""}> ${VIEWPORT_LABEL[v]}</label>`)}
 </fieldset>`;
 
-const detailsField = (form: SiteForm, note: Html): Html => html`<p><label>設定（YAML）<br><textarea name="details" rows="14" spellcheck="false" class="code" aria-describedby="details-note">${form.details}</textarea></label></p>
+const detailsField = (form: SiteForm, note: Html): Html => html`<p><label>設定（YAML）<br><textarea name="details" rows="14" spellcheck="false" autocapitalize="none" autocorrect="off" class="code" aria-describedby="details-note">${form.details}</textarea></label></p>
 <div class="note" id="details-note">${note}
 <p>パスワードは書かないでください（<code>login.password</code> に書くのは、入力欄のセレクタです）。書き方は設定の見本（config/sites/example.yaml）と同じです。</p></div>`;
 
@@ -105,7 +121,7 @@ export function newSitePage(input: Readonly<{ form: NewSiteForm; key: string; fr
   if (input.free === 0) return layout(title, html`<h1>${title}</h1><p class="box warn">${NO_SLOT_TEXT}</p><p><a href="${SITES_PATH}">サイトの一覧に戻る</a></p>`);
   return layout(title, html`<h1>${title}</h1>
 ${problemsBlock(input.problems)}
-<form method="post" action="/sites/new" class="decide" data-decide autocomplete="off">
+<form method="post" action="/sites/new" class="decide" data-decide data-guard="${input.problems === undefined ? "" : "unsaved"}" autocomplete="off">
 ${hidden("key", input.key)}
 ${commonFields(form)}
 <fieldset><legend>ログインした人しか見られない情報（個人情報など）が写りますか</legend>
@@ -114,7 +130,7 @@ ${commonFields(form)}
 <p class="note">足した後は変えられません</p>
 </fieldset>
 <details${input.problems?.detailsOpen === true || form.details !== "" || form.siteId !== "" ? html` open` : ""}><summary>詳細（サイト id・撮らないページ・無視する部分・STG など）</summary>
-<p><label>サイト id<br><input type="text" name="siteId" value="${form.siteId}" pattern="[a-z0-9]{1,20}" aria-describedby="id-note"></label><br><span class="note" id="id-note">英小文字と数字で 20 文字まで。空なら URL から作ります。足した後は変えられません</span></p>
+<p><label>サイト id<br><input type="text" name="siteId" value="${form.siteId}" pattern="[a-z0-9]{1,20}" autocapitalize="none" autocorrect="off" aria-describedby="id-note"></label><br><span class="note" id="id-note">英小文字と数字で 20 文字まで。空なら URL から作ります。足した後は変えられません</span></p>
 ${detailsField(form, html`<p>ログインのロールと、STG の Basic 認証は、足した後にサイトの画面で書いてください（名前に、足したときに決まる枠の名前が要ります）。</p>`)}
 </details>
 <p class="buttons"><button type="submit">足して最初の撮影をする</button></p>
@@ -131,8 +147,10 @@ export type SitePageInput = Readonly<{
   beforeSlots: boolean;
   notices: readonly string[];
   problems?: FormProblems;
+  befores?: readonly PendingBefore[];
 }>;
 
+const stopText = (site: SiteConfig): string => (site.environments.prod === undefined ? "使うのを止める" : "見守りを止める");
 const stateForm = (input: SitePageInput, state: "active" | "paused", text: string): Html => html`<form method="post" action="${sitePath(input.site.id, "state")}" data-decide>
 ${hidden("hash", input.hash)}${hidden("state", state)}<button type="submit">${text}</button></form>`;
 
@@ -146,7 +164,7 @@ function stateBlock(input: SitePageInput): Html {
         return html`${prod ? html`<form method="post" action="${sitePath(site.id, "first-capture")}" data-decide>${hidden("key", input.captureKey)}<button type="submit">最初の撮影をする</button></form>` : ""}
 ${stateForm(input, "active", start)}`;
       case "active":
-        return stateForm(input, "paused", prod ? "見守りを止める" : "使うのを止める");
+        return stateForm(input, "paused", stopText(site));
       case "paused":
         return stateForm(input, "active", start);
     }
@@ -176,19 +194,20 @@ ${stateBlock(input)}
 <dt>枠</dt><dd>${site.slot}</dd>
 <dt>ログインした人しか見られない情報</dt><dd>${site.dataClass === "confidential" ? "写る（画像を 30 日で消す）" : "写らない（画像を 90 日残す）"}</dd>
 </dl>
-${input.beforeSlots ? html`<p class="box warn">${MIGRATING_TEXT}</p>` : html`<form method="post" action="${sitePath(site.id)}" class="decide" data-decide autocomplete="off">
+${input.beforeSlots ? html`<p class="box warn">${MIGRATING_TEXT}</p>` : html`<form method="post" action="${sitePath(site.id)}" class="decide" data-decide data-guard="${input.problems === undefined ? "" : "unsaved"}" autocomplete="off">
 ${hidden("hash", input.hash)}
 ${commonFields(form)}
 <details${input.problems?.detailsOpen === true ? html` open` : ""}><summary>詳細（撮らないページ・無視する部分・ログインのロール・STG など）</summary>
 ${detailsField(form, html`<p>ロールと STG の Basic 認証のシークレットの名前は、<code>vg-${site.slot}-</code> で始めます。</p>`)}
 </details>
+${input.befores === undefined ? "" : beforesField(input.befores)}
 <p class="buttons"><button type="submit">保存する</button></p>
 </form>
 <h2>サイトを外す</h2>
 <p><a href="${sitePath(site.id, "remove")}">このサイトを外す</a></p>`}`, { script: true });
 }
 
-export function removePage(input: Readonly<{ site: SiteConfig; hash: string }>): Html {
+export function removePage(input: Readonly<{ site: SiteConfig; hash: string; befores?: readonly PendingBefore[] }>): Html {
   const { site } = input;
   const title = `サイトを外す（${site.name}）`;
   return layout(title, html`<h1>${title}</h1>
@@ -197,9 +216,10 @@ export function removePage(input: Readonly<{ site: SiteConfig; hash: string }>):
 <ul>
 <li>同じサイト id（${site.id}）では、もう足せません（記録と基準の画像が、この id で残るため）</li>
 <li>使っていた枠（${site.slot}）は、しばらく空きに戻りません</li>
-<li>しばらく止めたいだけなら、<a href="${sitePath(site.id)}">サイトの画面</a>の「見守りを止める」を使ってください</li>
+${site.state === "active" ? html`<li>しばらく止めたいだけなら、<a href="${sitePath(site.id)}">サイトの画面</a>の「${stopText(site)}」を使ってください</li>` : ""}
 </ul>
-<form method="post" action="${sitePath(site.id, "remove")}" data-decide>${hidden("hash", input.hash)}<p class="buttons"><button type="submit">外す</button></p></form>
+${input.befores === undefined ? "" : html`<p role="alert">${BEFORES_TEXT}</p>`}
+<form method="post" action="${sitePath(site.id, "remove")}" class="decide" data-decide>${hidden("hash", input.hash)}${input.befores === undefined ? "" : beforesField(input.befores)}<p class="buttons"><button type="submit">外す</button></p></form>
 </section>
 <p><a href="${sitePath(site.id)}">外さずに戻る</a></p>`, { script: true });
 }
@@ -210,12 +230,14 @@ export const onboardingGuide = (site: SiteConfig): Html => html`<section class="
 // ---- 断る画面 ----
 
 /** 送った内容を読むだけの形で出す。送り直せるフォームにしないのは、押し直すだけでほかの人の変更を上書きできてしまうため */
-export const refusedPage = (input: Readonly<{ text: string; next: Readonly<{ href: string; text: string }>; sent?: Readonly<Record<string, string>> }>): Html =>
-  layout("変更できませんでした", html`<h1>変更できませんでした</h1>
+export const refusedPage = (input: Readonly<{ text: string; next: Readonly<{ href: string; text: string }>; sent?: Readonly<Record<string, string>>; uncertain?: boolean }>): Html => {
+  const title = input.uncertain === true ? "変更できたか分かりません" : "変更できませんでした";
+  return layout(title, html`<h1>${title}</h1>
 <p class="box warn" role="alert">${input.text}</p>
 <p><a href="${input.next.href}">${input.next.text}</a></p>
-${input.sent === undefined ? "" : html`<h2>送った内容（保存していません）</h2>
+${input.sent === undefined ? "" : html`<h2>送った内容${input.uncertain === true ? "" : "（保存していません）"}</h2>
 <dl class="sent">${Object.entries(input.sent).map(([k, v]) => html`<dt>${k}</dt><dd><pre class="code">${v === "" ? "（空）" : v}</pre></dd>`)}</dl>`}`);
+};
 
 export const lockText = (lock: Readonly<{ holder: string; acquiredAt: Date }>): string =>
   `デプロイ中です。終わってからやり直してください（${lock.holder} が ${minute.format(lock.acquiredAt)} に始めました）。長く続くときは、この人かデプロイ担当に連絡してください。`;

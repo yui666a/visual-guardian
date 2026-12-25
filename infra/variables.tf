@@ -212,7 +212,7 @@ variable "static_egress_slots" {
   }
   validation {
     # 書き方の違いを読み替えないのは、撮影ジョブが URL の origin と文字どおりに比べるため
-    condition     = alltrue([for origins in values(var.static_egress_slots) : length(origins) > 0 && alltrue([for o in origins : can(regex("^https?://[a-z0-9.-]+(:[0-9]+)?$", o))])])
-    error_message = "static_egress_slots の枠ごとに、撮ってよい origin を 1 つ以上、https:// からドメインまで（末尾の / なし、英小文字）で書いてください。"
+    condition     = alltrue([for origins in values(var.static_egress_slots) : length(origins) > 0 && alltrue([for o in origins : can(regex("^https?://[a-z0-9.-]+(:[0-9]+)?$", o)) && !can(regex("^(https://.*:443|http://.*:80)$", o))])])
+    error_message = "static_egress_slots の枠ごとに、撮ってよい origin を 1 つ以上、https:// からドメインまで（末尾の / と既定のポートなし、英小文字）で書いてください。"
   }
 }

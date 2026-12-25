@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, test } from "node:test";
+import { Timestamp } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { gcsBlobStore } from "@vg/shared/blob-gcs";
+import { configHash } from "@vg/shared/config";
 import { readActiveGeneration } from "@vg/shared/config-store";
 import { sourceFor, sourceHash } from "@vg/shared/site-edit";
 import type { SiteChangeContent, SiteChangeOutcome, SiteChanges } from "@vg/shared/site-changes";
@@ -10,9 +12,10 @@ import { buildGeneration, type Generation } from "@vg/shared/site-generation";
 import { Hono } from "hono";
 import { FakeBucket } from "../../shared/test/gcs-fake.ts";
 import type { WebEnv } from "../src/http.ts";
+import { runViewSchema, type RunRow, type RunView } from "../src/data.ts";
 import type { LaunchInput } from "../src/launch.ts";
 import { siteRoutes, type SitesPort } from "../src/sites.ts";
-import { bizInput, siteInput } from "./fixtures.ts";
+import { bizInput, runDoc, siteInput } from "./fixtures.ts";
 
 const NOW = Date.parse("2026-12-10T03:00:00Z");
 const SLOTS = ["s01", "s02", "s03", "s04"];
@@ -22,7 +25,10 @@ const generation = (sources: readonly unknown[], over: Partial<Pick<Generation, 
 
 type Change = { action: string; by: string; outcome: SiteChangeOutcome; generation?: string } & SiteChangeContent;
 
-function world(initial: unknown = generation([siteInput, bizInput]), over: Partial<SitesPort> & { launchFails?: boolean } = {}) {
+/** 「前」の run。used は、その「前」と比べた「後」の状態 */
+type Before = Readonly<{ kind: "release-before" | "update-before"; env: "stg" | "prod"; run?: Partial<RunView>; used?: string }>;
+
+function world(initial: unknown = generation([siteInput, bizInput]), over: Partial<SitesPort> & { launchFails?: boolean; befores?: readonly Before[] | "unreadable" } = {}) {
   const bucket = new FakeBucket();
   bucket.put("sites/active", "g-0");
   bucket.put("sites/g-0.json", JSON.stringify(initial));
@@ -41,7 +47,15 @@ function world(initial: unknown = generation([siteInput, bizInput]), over: Parti
   const launched: LaunchInput[] = [];
   const logs: { event: string; fields: Readonly<Record<string, unknown>> }[] = [];
   let forgotten = 0;
-  const { launchFails, ...port } = over;
+  const { launchFails, befores = [], ...port } = over;
+  const beforeRows = async (kind: string, siteId: string, env: string): Promise<readonly RunRow[]> => {
+    if (befores === "unreadable") throw new Error("firestore down");
+    const site = (await readActiveGeneration(config)).generation.sites.find((s) => s.id === siteId) ?? assert.fail(siteId);
+    return befores.flatMap((b, i) => b.kind === kind && b.env === env ? [{ id: `before-${i}`, run: runViewSchema.parse(runDoc({
+      kind: b.kind, env: b.env, siteIds: [siteId], state: "notified", triggeredBy: "taker@example.com", configHashes: { [siteId]: configHash(site) },
+      startedAt: Timestamp.fromMillis(NOW - 3_600_000), completedAt: Timestamp.fromMillis(NOW - 3_000_000), ...b.run,
+    })) }] : []);
+  };
   const app = new Hono<WebEnv>();
   app.use("*", async (c, next) => {
     c.set("user", { sub: "s", email: "dev@example.com" });
@@ -50,6 +64,13 @@ function world(initial: unknown = generation([siteInput, bizInput]), over: Parti
   app.route("/", siteRoutes({
     config, changes, deployLock: async () => undefined, slots: SLOTS, staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => void forgotten++,
     now: () => NOW, warn: (event, fields) => void logs.push({ event, fields }),
+    data: {
+      befores: beforeRows,
+      afterRunsOf: async (id) => {
+        const used = befores === "unreadable" ? undefined : befores[Number(id.slice("before-".length))]?.used;
+        return used === undefined ? [] : [{ kind: "update-after", state: used }];
+      },
+    },
     launch: async (input) => {
       if (launchFails === true) throw new Error("workflows down");
       launched.push(input);
@@ -110,7 +131,7 @@ describe("足す", () => {
     const form = adding();
     await w.post("/sites/new", form);
     const r = await w.post("/sites/new", form);
-    assert.deepEqual([r.status, r.location], [303, "/sites/newshopexample/settings"]);
+    assert.deepEqual([r.status, r.location], [303, "/sites/newshopexample/settings?done=already_added"]);
     assert.deepEqual([(await w.active()).sites.length, w.launched.length, w.generations()], [3, 1, 2]);
   });
 
@@ -151,7 +172,7 @@ describe("足す", () => {
     };
     const app = siteRoutes({
       config: racing, changes: w.changes, deployLock: async () => undefined, slots: SLOTS, staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => {},
-      now: () => NOW, warn: () => {}, launch: async () => "e",
+      now: () => NOW, warn: () => {}, launch: async () => "e", data: { befores: async () => [], afterRunsOf: async () => [] },
     });
     const host = new Hono<WebEnv>();
     host.use("*", async (c, next) => (c.set("user", { sub: "s", email: "dev@example.com" }), next()));
@@ -342,12 +363,63 @@ describe("直す", () => {
     assert.deepEqual(needs(), ["egress"]);
   });
 
-  test("ロールを消すと、片付けが要ることを記録し、担当に知らせるログを出す", async () => {
+  test("ロールを消すと片付けが要ることを記録し、担当には、サイトが枠を離れたときに知らせる", async () => {
     const { html } = await w.get("/sites/biz/settings");
     const details = valueOf(html, "details").replace(/^roles:[\s\S]*?(?=^\w|(?![\s\S]))/m, "");
     assert.equal((await w.post("/sites/biz/settings", editing(html, { details }))).status, 303);
     assert.deepEqual((await w.active()).retired.map((r) => [r.slot, r.reason, r.cleanupRequired]), [["s02", "secrets_dropped", true]]);
+    assert.ok(!needs().includes("cleanup"), "使っている枠では求めない");
+    w.logs.length = 0;
+    await w.post("/sites/biz/remove", { hash: await w.hashOf("biz") });
     assert.deepEqual(w.logs.filter((l) => l.event === "site_needs_deployer").map((l) => l.fields), [{ severity: "WARNING", siteId: "biz", reason: "cleanup" }]);
+  });
+
+  test("「後」を撮っていない「前」が使えなくなる変更は、撮った人を出して止まり、承知すれば保存する", async () => {
+    w = world(undefined, { befores: [{ kind: "update-before", env: "prod" }] });
+    const form = editing((await w.get("/sites/corp/settings")).html, { name: "改名" });
+    const stopped = await w.post("/sites/corp/settings", form);
+    assert.equal(stopped.status, 409);
+    assert.match(stopped.html, /href="\/runs\/before-0"[\s\S]*taker@example\.com[\s\S]*name="dropBefores"/);
+    assert.equal(valueOf(stopped.html, "name"), "改名");
+    assert.deepEqual([w.generations(), w.records.size], [1, 0]);
+    assert.equal((await w.post("/sites/corp/settings", { ...form, dropBefores: "yes" })).location, "/sites/corp/settings?done=saved");
+  });
+
+  test("外すときも、使えなくなる「前」を出して止まる", async () => {
+    w = world(undefined, { befores: [{ kind: "update-before", env: "prod" }] });
+    const form = { hash: await w.hashOf("corp") };
+    const stopped = await w.post("/sites/corp/remove", form);
+    assert.deepEqual([stopped.status, /taker@example\.com/.test(stopped.html), (await w.active()).sites.length], [409, true, 2]);
+    assert.equal((await w.post("/sites/corp/remove", { ...form, dropBefores: "yes" })).location, "/sites?done=removed");
+  });
+
+  test("撮影中の「前」でも止まる。比べ終えた・期限の切れた・前から組にできない「前」と、見守りの停止では止まらない", async () => {
+    const rename = async () => (await w.post("/sites/corp/settings", editing((await w.get("/sites/corp/settings")).html, { name: "改名" }))).status;
+    const one = (over: Partial<Before>) => ({ befores: [{ kind: "release-before", env: "stg", ...over } as const] });
+    w = world(undefined, one({ run: { state: "active", completedAt: undefined } }));
+    assert.equal(await rename(), 409);
+    for (const over of [{ used: "notified" }, { run: { completedAt: Timestamp.fromMillis(NOW - 25 * 3_600_000) } }, { run: { configHashes: { corp: "old" } } }, { run: { state: "failed" as const } }]) {
+      w = world(undefined, one(over));
+      assert.equal(await rename(), 303, JSON.stringify(over));
+    }
+    w = world(undefined, one({}));
+    assert.equal((await w.post("/sites/corp/state", { hash: await w.hashOf("corp"), state: "paused" })).status, 303);
+  });
+
+  test("「前」が残っているかを読めなければ、何も変えない", async () => {
+    w = world(undefined, { befores: "unreadable" });
+    assert.equal((await w.post("/sites/corp/settings", editing((await w.get("/sites/corp/settings")).html, { name: "改名" }))).status, 503);
+    assert.equal(w.generations(), 1);
+  });
+
+  test("大きすぎる設定と長すぎる名前は、送った内容を残して断り、輪になった YAML は誤りとして出す", async () => {
+    const { html } = await w.get("/sites/corp/settings");
+    for (const [over, text] of [[{ details: `ignore: [{ selector: "${"あ".repeat(20_000)}" }]` }, /設定が大きすぎます/], [{ name: "あ".repeat(201) }, /名前：200 文字まで/], [{ details: "a: &a [*a]" }, /YAML として読めません/]] as const) {
+      const r = await w.post("/sites/corp/settings", editing(html, over));
+      assert.equal(r.status, 400, String(text));
+      assert.match(r.html, text);
+      for (const [name, value] of Object.entries(over)) assert.equal(valueOf(r.html, name), value);
+    }
   });
 
   test("本番の無いサイトに本番を足すと準備中に戻り、そのことを出す", async () => {
@@ -397,8 +469,9 @@ describe("状態・最初の撮影・外す", () => {
     const confirm = await w.get("/sites/biz/remove");
     assert.match(confirm.html, /戻せません/);
     assert.match(confirm.html, /同じサイト id（biz）では、もう足せません/);
-    const r = await w.post("/sites/biz/remove", { hash: valueOf(confirm.html, "hash") });
-    assert.equal(r.location, "/sites?done=removed");
+    const form = { hash: valueOf(confirm.html, "hash") };
+    assert.equal((await w.post("/sites/biz/remove", form)).location, "/sites?done=removed");
+    assert.equal((await w.post("/sites/biz/remove", form)).location, "/sites?done=gone", "送り直しを失敗に見せない");
     assert.deepEqual((await w.active()).sites.map((s) => s.id), ["corp"]);
     const list = await w.get("/sites");
     assert.match(list.html, /空き枠：2 \/ 4/);
@@ -406,6 +479,14 @@ describe("状態・最初の撮影・外す", () => {
     const again = await w.post("/sites/new", adding({ siteId: "biz" }));
     assert.equal(again.status, 400);
     assert.match(again.html, /外したサイトが使っていました/);
+  });
+
+  test("外す画面は、止められるサイトにだけ、画面にあるボタンの名前で止めることを案内する", async () => {
+    const stg = { environments: { stg: { baseUrl: "https://stg.example.com" } } };
+    for (const [over, text] of [[{}, "見守りを止める"], [stg, "使うのを止める"], [{ state: "onboarding" }, undefined], [{ state: "paused" }, undefined]] as const) {
+      w = world(generation([{ ...siteInput, ...over }]));
+      assert.equal(/しばらく止めたいだけなら.*「(.+?)」/.exec((await w.get("/sites/corp/remove")).html)?.[1], text, JSON.stringify(over));
+    }
   });
 
   test("固定の IP の枠は、一覧から外すまで使わないと出す", async () => {
@@ -439,6 +520,12 @@ describe("断る条件", () => {
     assert.deepEqual([w.generations(), w.records.size], [1, 0]);
   });
 
+  test("足すのを断ったときも、後から変えられない項目を含めて、送った内容を画面の言葉で出す", async () => {
+    w = world(undefined, { deployLock: async () => ({ holder: "d@example.com", acquiredAt: new Date(NOW) }) });
+    const { html } = await w.post("/sites/new", adding({ siteId: "myshop", dataClass: "confidential" }));
+    for (const v of ["myshop", "写る", "PC、スマホ"]) assert.ok(html.includes(`<pre class="code">${v}</pre>`), v);
+  });
+
   test("デプロイ中は 409 で、持ち主と始めた時刻を出す", async () => {
     w = world(undefined, { deployLock: async () => ({ holder: "deployer@example.com", acquiredAt: new Date("2026-12-10T02:30:00Z") }) });
     for (const r of await posts()) {
@@ -463,6 +550,7 @@ describe("断る条件", () => {
     const r = await w.post("/sites/new", form);
     assert.equal(r.status, 502);
     assert.match(r.html, /確かめられませんでした/);
+    assert.doesNotMatch(r.html, /変更できませんでした|保存していません/);
     assert.equal(down.records.get(form.key)?.outcome, "unknown");
   });
 

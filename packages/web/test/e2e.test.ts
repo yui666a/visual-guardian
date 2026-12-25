@@ -1265,5 +1265,27 @@ emulatorTest("画面から足すと、二度押ししても 1 件だけ載り、
     const g = (await readActiveGeneration(config)).generation;
     assert.deepEqual(g.sites.map((s) => [s.id, s.slot, s.state]), [["corp", "s01", "active"], ["newshopexample", "s02", "onboarding"]]);
     assert.deepEqual([launched.length, audit], [1, ["site_config_changed"]]);
+
+    // 書きかけの設定があるときは、ほかのボタンでも、画面を離れるときでも確かめる
+    const asked: string[] = [];
+    let answer = false;
+    page.on("dialog", (d) => {
+      asked.push(d.type());
+      void (answer ? d.accept() : d.dismiss());
+    });
+    const settings = `${base}/sites/newshopexample/settings`;
+    await page.goto(settings);
+    await page.getByLabel("名前").fill("書きかけ");
+    await page.getByRole("button", { name: "見守りを始める" }).click();
+    await page.getByRole("link", { name: "サイトの一覧" }).click();
+    assert.deepEqual([asked, page.url(), await page.getByLabel("名前").inputValue()], [["confirm", "beforeunload"], settings, "書きかけ"]);
+    await page.getByRole("button", { name: "保存する" }).click();
+    await page.getByText("保存しました。").waitFor();
+    assert.equal(asked.length, 2, "保存では確かめない");
+    await page.getByLabel("名前").fill("捨てる");
+    answer = true;
+    await page.getByRole("button", { name: "見守りを始める" }).click();
+    await page.getByText("始めました。", { exact: false }).waitFor();
+    assert.deepEqual([asked.length, (await readActiveGeneration(config)).generation.sites[1]?.name], [3, "書きかけ"]);
   }, { sites, launch });
 });

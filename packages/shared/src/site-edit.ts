@@ -206,9 +206,10 @@ const credentialsPath = (value: unknown, path: string): string | undefined => {
   return undefined;
 };
 
-// YAMLParseError に限らないのは、引用符なしの「- *.html」のような未定義の別名で、parse が ReferenceError を投げるため
+// YAMLParseError に限らないのは、引用符なしの「- *.html」のような未定義の別名で、parse が ReferenceError を投げるため。
+// JSON を通すのは、自分を指す別名で輪になった値を、たどり続ける前に誤りにするため
 const parseDetails = Result.fn({
-  try: (text: string): unknown => parse(text) ?? {},
+  try: (text: string): unknown => JSON.parse(JSON.stringify(parse(text) ?? {})),
   catch: (e): FormError => ({ kind: "broken_yaml", message: e instanceof Error ? e.message : String(e) }),
 });
 
