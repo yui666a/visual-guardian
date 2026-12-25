@@ -274,8 +274,8 @@ export function sourceOf(
 
 const isPrivateHost = (hostname: string): boolean => {
   // URL が、10 進や 16 進で書いた IPv4 を 4 つ組に、IPv6 を角括弧つきに正規化する
-  const host = hostname.replace(/\.$/, "");
-  return host.startsWith("[") || /^\d+\.\d+\.\d+\.\d+$/.test(host) || !host.includes(".") || /\.(localhost|internal|local)$/.test(host);
+  const host = hostname.replace(/\.+$/, "");
+  return host.startsWith("[") || /^\d+\.\d+\.\d+\.\d+$/.test(host) || !host.includes(".") || hostname.includes("..") || /\.(localhost|internal|local|lan|corp|home\.arpa)$/.test(host);
 };
 
 /** 撮影ジョブの通信の守り（docs/spec.md 5.3）は、撮る先が公開のアドレスにあることを前提にしている。公開の名前が内部のアドレスに解決される場合は見分けない */

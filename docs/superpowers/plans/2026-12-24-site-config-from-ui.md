@@ -248,7 +248,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
     - `before`（今の `source`）で省いてある項目は、フォームの値が既定値と同じなら省いたままにする。`viewports` は、集合が同じなら今の並びのままにする。
     - 詳細に書いたら断るのは、`id`・`name`・`dataClass`・`viewports`・`state`・`slot`・`environments.prod.baseUrl`・`environments.prod.basicAuthSecret`。空の詳細は `{}` とみなす。`kind` を省くと `wordpress`。`url` は空でもよい（詳細に `environments.stg` があるとき）。`basicAuth` なら `basicAuthSecret` を `vg-<枠>-prod-basic` にする。YAML の読み書きは、`@vg/shared` に既にある `yaml` を使う。
     - `type FormError = { kind: "broken_yaml"; message } | { kind: "not_a_mapping" } | { kind: "field_in_details"; path: string } | { kind: "credentials_in_url"; path: string }`。最後は、詳細のどの文字列でも、ユーザー名かパスワードを含む URL なら返す（誤りの文に値は入れない）。
-  - `privateHosts(site: SiteConfig): readonly string[]`: `baseUrl` と `apiOrigins` のうち、IP アドレス（v4・v6。`URL` の正規化の後で見る）、`localhost`、`.localhost`・`.internal`・`.local` で終わる名前、ドットの無い名前（末尾のドットは除いて見る）を返す。画面は、1 つでもあれば 400 で断る。手元（`VG_PLATFORM=local`）では見ない。
+  - `privateHosts(site: SiteConfig): readonly string[]`: `baseUrl` と `apiOrigins` のうち、IP アドレス（v4・v6。`URL` の正規化の後で見る）、`localhost`、`.localhost`・`.internal`・`.local`・`.lan`・`.corp`・`.home.arpa` で終わる名前、ドットの無い名前（末尾のドットは除いて見る）を返す。画面は、1 つでもあれば 400 で断る。手元（`VG_PLATFORM=local`）では見ない。
 - Produces（戻す手段）: `pnpm vg config rebuild --active <path> … --sources-from <path>` は `restoreSources` を通した世代を作る。`scripts/deploy.sh --config-only --restore <世代の名前>` は、`sites/<名前>.json` を取って渡すほかは `--config-only` と同じ（差の確認、ロック、generation を条件にした切り替え）。`--migrate` とは一緒に使えない。名前は `^[A-Za-z0-9_-]+$` だけを受ける。
 - [ ] **Step 1: 失敗するテストを書く**
   - 枠: 「固定の IP の枠を自動で割り当てない（サイトが離れて 9 日たっていても）」「外して 9 日たたない枠を割り当てない」「片付けが要って済んでいない枠を割り当てない」「空きが無ければ空の一覧」
