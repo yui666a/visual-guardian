@@ -218,6 +218,11 @@ describe("siteStatus と topPage", () => {
     assert.equal(ok.kind, "summary");
     const out = await render(topPage({ sites: [site], statuses: [{ siteId: "corp", status: ok }], recent: [] }));
     assert.match(out, /会社 HP<\/strong>：<a href="\/runs\/d1">異常なし<\/a>/);
+    for (const [state, badge] of [["paused", "停止中"], ["onboarding", "準備中（毎朝は撮りません）"]] as const) {
+      const stopped = await render(topPage({ sites: [{ ...site, state }], statuses: [{ siteId: "corp", status: ok }], recent: [] }));
+      assert.ok(stopped.includes(`<span class="badge warn">${badge}</span>`), state);
+    }
+    assert.doesNotMatch(out, /停止中|準備中/);
     const ng = await render(topPage({ sites: [site], statuses: [{ siteId: "corp", status: siteStatus([runRow("d1")], counts(2, 1, true)) }], recent: [] }));
     assert.match(ng, /確認待ち 2 件／確認できなかったページ 1 件／撮影できなかった部分があります/);
   });

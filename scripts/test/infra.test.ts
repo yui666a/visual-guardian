@@ -21,7 +21,7 @@ test("監査ログの sink は、vg-web と vg-ops の承認・デプロイ記�
   const audit = tf("audit.tf");
   assert.match(audit, /^\s*filter\s*=\s*"\(\$\{local\.audit_app\}\) OR \(\$\{local\.audit_data_access\}\)"$/m);
   const app =
-    '(jsonPayload.event=\\"approval\\" OR jsonPayload.event=\\"deployment\\") AND ' +
+    '(jsonPayload.event=\\"approval\\" OR jsonPayload.event=\\"deployment\\" OR jsonPayload.event=\\"site_config_changed\\") AND ' +
     '((resource.type=\\"cloud_run_revision\\" AND resource.labels.service_name=\\"${local.web_name}\\") OR ' +
     '(resource.type=\\"cloud_run_job\\" AND resource.labels.job_name=\\"vg-ops\\"))';
   assert.match(audit, new RegExp(`^\\s*audit_app\\s*=\\s*"${escape(app)}"$`, "m"));
@@ -221,6 +221,7 @@ const ALERT_SOURCES: Record<string, "ops" | "web" | "both"> = {
   decision_failed: "web",
   iap_keys_fetch_failed: "web",
   iap_rejected: "web",
+  site_needs_deployer: "web",
 };
 // 名前を変えた event の旧名。イメージが前の版のあいだも届くよう、同じポリシーで受ける
 const OLD_NAMES: Readonly<Record<string, string>> = { notify_post_failed: "mattermost_post_failed" };
@@ -243,7 +244,7 @@ const logAlerts = () => {
   return new Map(entries.map((m) => [m![1], m![2]]));
 };
 
-test("ログ一致のアラートは、計画 4 章「監視」の 17 件の event と Workflows の失敗だけで、event ごとに送り元を括弧でくくって絞る", () => {
+test("ログ一致のアラートは、計画 4 章「監視」の 18 件の event と Workflows の失敗だけで、event ごとに送り元を括弧でくくって絞る", () => {
   const src = tf("monitoring.tf");
   assert.equal(hclString(src, "src_ops"), '(resource.type=\\"cloud_run_job\\" AND resource.labels.job_name=\\"vg-ops\\")');
   assert.equal(hclString(src, "src_web"), '(resource.type=\\"cloud_run_revision\\" AND resource.labels.service_name=\\"${local.web_name}\\")');
@@ -632,9 +633,17 @@ test("枠の Basic 認証のシークレットは入れ物だけを作り、値�
   assert.doesNotMatch(allTf(), /resource "google_secret_manager_secret_version"/);
 });
 
-test("vg-web は、設定の世代を読むだけで、設定とサイトのシークレットを書く権限を持たない", () => {
-  assert.match(tf("iam.tf"), /"web\/config"\s*=\s*\{[^}]*google_storage_bucket\.config\.name[^}]*role = "roles\/storage\.objectViewer" \}/);
-  assert.equal([...allTf().matchAll(/google_storage_bucket\.config\.name/g)].length, 2, "config バケットへの付与は vg-ops と vg-web の読み取りだけ");
+test("vg-web は、config の世代を読んで作れるが、書き換えられるのは sites/active だけで、サイトのシークレットを書く権限を持たない", () => {
+  const grant = block(tf("iam.tf"), 'resource "google_storage_bucket_iam_member" "web_config"');
+  const objects = "projects/_/buckets/${google_storage_bucket.config.name}/objects/sites/";
+  const rows = [...grant.matchAll(/role = "([^"]+)", expression = "(.*)" \}$/gm)].map((m) => [m[1], m[2]?.replaceAll('\\"', '"')]);
+  assert.deepEqual(rows, [
+    ["roles/storage.objectViewer", `resource.name.startsWith("${objects}")`],
+    ["roles/storage.objectCreator", `resource.name.startsWith("${objects}")`],
+    ["roles/storage.objectUser", `resource.name == "${objects}active"`],
+  ]);
+  assert.match(grant, /^\s*expression = each\.value\.expression$/m);
+  assert.doesNotMatch(tf("iam.tf"), /"web\/config"/, "条件の無い付与を残さない");
   assert.doesNotMatch(allTf(), /secret_id\s*=\s*google_secret_manager_secret\.slot_basic/);
   const roles = [...tf("iam.tf").matchAll(/^\s*"web\/[^"]+"\s*=\s*\{ member = [^}]*role = ([^}]+?) \}$/gm)].map((m) => m[1]);
   assert.deepEqual(roles, ['"roles/datastore.user"', '"roles/workflows.invoker"'], "プロジェクト単位の付与");

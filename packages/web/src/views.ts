@@ -281,12 +281,20 @@ function releaseSitesBlock(sites: readonly SiteConfig[] | undefined): Html | str
 <ul class="sites">${apps.map((s) => html`<li><a href="${releasePath(s.id)}">${s.name}</a>${s.environments.stg === undefined ? "" : html`（<a href="/sites/${encodeURIComponent(s.id)}/release-check">リリース前チェック</a>）`}</li>`)}</ul>`;
 }
 
+/** 直近の結果だけだと、毎朝撮っているように見えるため */
+function stoppedBadge(sites: readonly SiteConfig[] | undefined, siteId: string): Html | "" {
+  const state = sites?.find((s) => s.id === siteId)?.state;
+  if (state === undefined || state === "active") return "";
+  return html` <span class="badge warn">${state === "paused" ? "停止中" : "準備中（毎朝は撮りません）"}</span>`;
+}
+
 /** status が undefined のサイトは、毎日の見守りの run を読めなかった */
 export function topPage(input: Readonly<{ sites: readonly SiteConfig[] | undefined; statuses: readonly Readonly<{ siteId: string; status: SiteStatus | undefined }>[]; recent: readonly RunRow[] }>): Html {
   return layout("トップ", html`<h1>サイトごとの最新の状態</h1>
+<p><a href="/sites">サイトを足す・直す</a></p>
 ${input.sites === undefined ? html`<p class="warn">サイト設定を読めませんでした。サイト名の代わりにサイト id を出しています。</p>` : ""}
 <ul class="sites">
-${input.statuses.map((s) => html`<li><strong>${siteName(input.sites, s.siteId)}</strong>：${s.status === undefined ? html`<span class="warn">状態を読めませんでした</span>` : statusLine(s.status)}</li>`)}
+${input.statuses.map((s) => html`<li><strong>${siteName(input.sites, s.siteId)}</strong>${stoppedBadge(input.sites, s.siteId)}：${s.status === undefined ? html`<span class="warn">状態を読めませんでした</span>` : statusLine(s.status)}</li>`)}
 </ul>
 ${input.sites === undefined ? "" : html`<h2>更新前後チェック</h2>
 <ul class="sites">

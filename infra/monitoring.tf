@@ -32,6 +32,7 @@ locals {
     "baseline_orphans_exhausted" = "jsonPayload.event=\"baseline_orphans_exhausted\" AND ${local.src_web}"
     "web_error"                  = "jsonPayload.event=\"web_error\" AND ${local.src_web}"
     "decision_failed"            = "jsonPayload.event=\"decision_failed\" AND ${local.src_web}"
+    "site_needs_deployer"        = "jsonPayload.event=\"site_needs_deployer\" AND ${local.src_web}"
     "iap_keys_fetch_failed"      = "jsonPayload.event=\"iap_keys_fetch_failed\" AND ${local.src_web}"
     "iap_rejected"               = "jsonPayload.event=\"iap_rejected\" AND ${local.src_web}"
     # severity だけで受けないのは、失敗した実行の終わりのログの severity が公式に書かれていないため

@@ -52,6 +52,9 @@ export function secretNames(source: unknown): readonly string[] {
   });
 }
 
+/** 本番の Basic 認証のシークレットか（入れ物は Terraform が枠ごとに作る。ほかはデプロイ担当が作る） */
+export const isProdBasic = (name: string): boolean => /^vg-s[0-9]{2}-prod-basic$/.test(name);
+
 /** サイトが枠を離れるときに、デプロイ担当が片付けるシークレット。本番の Basic 認証も含むのは、画面から値を無効にできないため */
 export const manualSecrets = secretNames;
 
@@ -179,6 +182,9 @@ export function formOf(source: unknown): SiteForm {
 
 // 文字列が scheme で始まるときのほかは角括弧と引用符を除くのは、セレクタ（//a[@href='/x']、a[href="https://…"]）を URL と取り違えないため
 const CREDENTIALS = /^\s*[a-z][a-z0-9+.-]*:\/\/[^/?#\s]*@|\/\/[^/?#\s[\]'"]+@/i;
+/** 画面に戻す前に、URL の認証情報を消す。strict は、含んでいると分かっているとき（セレクタの一部まで消しうる） */
+export const withoutCredentials = (text: string, strict = false): string =>
+  text.replace(strict ? /(\/\/)[^/?#\s]*@/g : /(\/\/)[^/?#\s[\]'"]+@/g, "$1");
 const credentialsPath = (value: unknown, path: string): string | undefined => {
   if (typeof value === "string") return CREDENTIALS.test(value) ? path : undefined;
   if (value === null || typeof value !== "object") return undefined;

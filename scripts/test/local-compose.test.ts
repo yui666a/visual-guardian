@@ -64,7 +64,7 @@ describe("手元の compose の組み立て", () => {
     assert.deepEqual((vg["depends_on"] as Record<string, unknown>)["firestore"], { condition: "service_healthy", restart: true });
     const env = vg["environment"] as Record<string, string>;
     // 待ち受けるポート・公開するポート・通知に書く画面の URL は、同じ値を 3 か所に書く
-    assert.deepEqual(env, { VG_PLATFORM: "local", VG_LOCAL_DIR: "/data", FIRESTORE_EMULATOR_HOST: "firestore:8080", VG_WEB_URL: "http://localhost:${VG_PORT:-8080}", VG_LOCAL_BIND: "0.0.0.0", PORT: "8080" });
+    assert.deepEqual(env, { VG_PLATFORM: "local", VG_LOCAL_DIR: "/data", FIRESTORE_EMULATOR_HOST: "firestore:8080", VG_WEB_URL: "http://localhost:${VG_PORT:-8080}", VG_LOCAL_BIND: "0.0.0.0", PORT: "8080", VG_CAPTURE_SLOTS: "s01,s02,s03,s04,s05,s06,s07,s08,s09,s10" });
   });
 
   test("起動のたびに、設定の世代を置き、前の回のファイルを片付けてから画面を起動する", () => {
@@ -72,7 +72,7 @@ describe("手元の compose の組み立て", () => {
     assert.deepEqual([sh, flags], ["sh", "-ec"]);
     assert.deepEqual((script ?? "").trim().split("\n").map((l) => l.trim()), [
       "mkdir -p /data/config/sites /data/secrets",
-      "node packages/capture/src/poc/cli.ts config migrate --sites /config/sites --users /config/mattermost-users.yaml --slots \"$$(seq -f s%02g -s, 50)\" --out /data/config/sites/local.json",
+      "node packages/capture/src/poc/cli.ts config migrate --sites /config/sites --users /config/mattermost-users.yaml --slots \"$$VG_CAPTURE_SLOTS\" --out /data/config/sites/local.json",
       "echo local > /data/config/sites/active",
       "node packages/web/local/reset-stale.ts",
       "exec node packages/web/local/main.ts",

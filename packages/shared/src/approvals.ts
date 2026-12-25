@@ -5,6 +5,7 @@ import type { BlobStore, CopyOnce } from "./blob.ts";
 import { runKindSchema } from "./capture-input.ts";
 import { envSchema, viewportSchema, type Env } from "./config.ts";
 import { baselineKey, baselineObjectPath, dateOf, pageKey, timestampSchema, type Approval, type Baseline, type Deployment, type ResultDoc, type Run, type RunSummary, type Timestamp, type ApprovalScope, type Decision, type PageRef, type ResultStatus, type RunKind, type RunState } from "./models.ts";
+import { siteChangeAuditLine } from "./site-changes.ts";
 
 // ---- 入力（web との契約） ----
 
@@ -288,7 +289,7 @@ export function effectFromApproval(a: Readonly<{ baselineVersionFrom?: number; b
 // ---- 監査ログの 1 行 ----
 
 export type AuditLog = (event: string, fields: Readonly<Record<string, unknown>>) => void;
-export type AuditLine = Readonly<{ event: "approval" | "deployment"; fields: Readonly<Record<string, unknown>> }>;
+export type AuditLine = Readonly<{ event: "approval" | "deployment" | "site_config_changed"; fields: Readonly<Record<string, unknown>> }>;
 export type UnreadableReason = "schema_mismatch" | "audit_id_mismatch";
 
 const keptSchema = z.enum(["before_mismatch", "advanced", "exists", "missing_after"] as const satisfies readonly BaselineKeptReason[]);
@@ -399,7 +400,7 @@ export function deploymentAuditLine(docId: string, data: unknown, reemitted: boo
 /** 形の崩れた文書の 1 行。中身は出さず、文書 ID と理由のコードだけを出す */
 export const unreadableAuditLine = (event: AuditLine["event"], docId: string, reason: UnreadableReason): AuditLine => ({
   event,
-  fields: { severity: "NOTICE", ...(event === "approval" ? { auditId: docId } : { deploymentId: docId }), reemitted: true, unreadable: true, reason },
+  fields: { severity: "NOTICE", ...(event === "approval" ? { auditId: docId } : event === "deployment" ? { deploymentId: docId } : { siteChangeId: docId }), reemitted: true, unreadable: true, reason },
 });
 
 // ---- 記録（Firestore と GCS） ----
@@ -682,16 +683,18 @@ export async function decideBatch(deps: ApprovalDeps, by: Decider, inputs: reado
 
 // ---- 監査ログの出し直し（check-daily の手順 5） ----
 
+type AuditCollection = "approvals" | "deployments" | "siteChanges";
 export type ResendItem = Readonly<
-  | { collection: "approvals" | "deployments"; docId: string; result: "emitted" }
-  | { collection: "approvals" | "deployments"; docId: string; result: "failed"; reason: UnreadableReason | "write_failed" }
+  | { collection: AuditCollection; docId: string; result: "emitted" }
+  | { collection: AuditCollection; docId: string; result: "failed"; reason: UnreadableReason | "write_failed" }
   /** コレクションの問い合わせそのものの失敗。detail は例外の文（文書の欄の値は入らない） */
-  | { collection: "approvals" | "deployments"; docId: "*"; result: "failed"; reason: "query_failed"; detail: string }
+  | { collection: AuditCollection; docId: "*"; result: "failed"; reason: "query_failed"; detail: string }
 >;
 
 const RESEND_TARGETS = [
   { collection: "approvals", event: "approval", lineOf: approvalAuditLine },
   { collection: "deployments", event: "deployment", lineOf: deploymentAuditLine },
+  { collection: "siteChanges", event: "site_config_changed", lineOf: siteChangeAuditLine },
 ] as const;
 
 /**

@@ -100,6 +100,13 @@ Mattermost ◀──────────────── bot が結果を�
 
 切り替えは、作り直しの元を読んだときの `sites/active` の版を条件にして書く。あいだにほかの変更が入っていれば書かずに止め、先の変更を黙って消さない。古い世代は、使っているものを含めて新しい順に 20 個を残す。
 
+世代を作るのは、画面（サイトを足す・直す・外す・見守りの状態を変える）とデプロイである。画面の変更は、切り替えの前に Firestore の `siteChanges` に記録し、結果を書いてから監査ログ（7 章）に出す。
+
+- 画面を開いた後に同じサイトが変わっていれば断る。別のサイトの変更と重なっただけなら、今の世代からやり直して両方を残す
+- デプロイのロックがある間と、枠への移行の前は断る
+- 画面から足すサイトの URL と `apiOrigins` には、公開のドメインだけを受ける。IP アドレス、`localhost`、内部の名前は断る。設定の変更が PR のレビューを通らないので、5.3 の守りの前提（撮る先が公開のアドレスにある）をこの検査で保つ。公開の名前が内部のアドレスに解決される場合は見分けない
+- パスワードやユーザー名を含む URL は断る。設定は監査ログに残るため
+
 最初の世代だけは、運用する組織の private な複製の `config/sites/<site>.yaml` から作る。このリポジトリ（public）には実際のサイト設定を置かず、書式の見本の `config/sites/example.yaml` だけを置く。顧客の名前と URL を公開の履歴に残さないため。
 
 - 複製は、このリポジトリを `git clone --bare` して運用する組織の private なリポジトリへ `git push --mirror` で作り、このリポジトリを remote `upstream` として足して取り込む（https://docs.github.com/en/repositories/creating-and-managing-repositories/duplicating-a-repository ）。fork にしないのは、public なリポジトリの fork は private にできないため（https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/working-with-forks/about-forks ）

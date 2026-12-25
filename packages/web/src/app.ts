@@ -8,13 +8,14 @@ import {
   type ApprovalDeps, type BatchItem, type BatchReport, type Decider, type DecisionError, type DecisionOutcome,
 } from "@vg/shared/approvals";
 import { readActiveGeneration } from "@vg/shared/config-store";
-import { idSchema, VIEWPORTS } from "@vg/shared/config";
+import { idSchema, slotSchema, VIEWPORTS } from "@vg/shared/config";
 import { normalizeSha } from "@vg/shared/deployments";
 import { deployedSinceBefore } from "@vg/shared/release";
 import { notifierFromEnv } from "@vg/shared/notifier";
-import { baselineObjectPath, deploymentId, type ApprovalScope } from "@vg/shared/models";
+import { baselineObjectPath, dateOf, deploymentId, type ApprovalScope } from "@vg/shared/models";
 import { loadPlatformConfig, openPlatform, type PlatformConfig } from "@vg/shared/platform";
-import { BEFORE_RUN_ID_PATTERN, isEndedState, notifiesChannel } from "@vg/shared/store";
+import { BEFORE_RUN_ID_PATTERN, isEndedState, notifiesChannel, readDeployLock } from "@vg/shared/store";
+import { firestoreSiteChanges } from "@vg/shared/site-changes";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
@@ -22,10 +23,13 @@ import {
   type BeforeDocsView, type Blobs, type ResultView, type RunPage, type RunView, type SummaryView, type WebData, type Warn,
 } from "./data.ts";
 import { releasePort, returnSha, type ReleasePort } from "./deploy.ts";
-import { AUDIENCE_PATTERN, EMAIL_PATTERN, iapVerify, keyStoreFromEnv, type IapUser, type Verify } from "./iap.ts";
-import { KEY_PATTERN, runIdOf, workflowsLauncher, type ExecutionState, type Launcher, type LaunchInput } from "./launch.ts";
+import { page, type WebEnv } from "./http.ts";
+import { AUDIENCE_PATTERN, EMAIL_PATTERN, iapVerify, keyStoreFromEnv, type Verify } from "./iap.ts";
+import { KEY_PATTERN, runIdOf, workflowsLauncher, type CheckInput, type ExecutionState, type Launcher } from "./launch.ts";
 import { RELEASE_AFTERS_READ, releaseCheckable, releaseCheckPage, releaseLaunchInput, type Latest } from "./release-check.ts";
 import { releasePage } from "./release-page.ts";
+import { siteRoutes, type SitesPort } from "./sites.ts";
+import { onboardingGuide } from "./site-views.ts";
 import { APP_CSS, APP_JS } from "./static.ts";
 import { pendingPage, runExtras, updatePage, updatePairing, type BeforeEntry, type Pending } from "./update-views.ts";
 import {
@@ -47,6 +51,8 @@ export type AppDeps = Readonly<{
   release: ReleasePort;
   /** vg-run の実行を作る（更新前後チェック・リリース前チェックの起動） */
   launch: Launcher;
+  /** サイトの設定を足す・直す・外す画面 */
+  sites: SitesPort;
   /** vg-run の実行の状態（起動した直後の画面が、prepare が例外で終わったかを見る） */
   executionState: ExecutionState;
   /** 撮影ジョブのイメージダイジェスト（VG_CAPTURE_IMAGE_DIGEST）。リリース前チェックの「前」が組にできるかに使う。無ければ確かめない（最後に確かめるのは prepare） */
@@ -54,17 +60,6 @@ export type AppDeps = Readonly<{
   /** 状態を変える要求の Origin と比べる自分の origin の scheme。本番は https だけ（環境変数にしないのは、設定の誤りで http を許す道を作らないため） */
   scheme: "https" | "http";
 }>;
-
-/**
- * 画面の応答のヘッダー（spec §5.8）。スクリプトは同じ origin の /static/app.js だけで、通信（一括承認の fetch）も同じ origin だけ。
- * Referrer-Policy を no-referrer にしないのは、Fetch の仕様でフォームの送信の Origin が null になり、Origin の検査で自分の画面のフォームを拒むため
- */
-export const PAGE_HEADERS = {
-  "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-  "x-content-type-options": "nosniff",
-  "referrer-policy": "same-origin",
-  "cache-control": "no-store",
-} as const;
 
 /** 中継で返す型は拡張子だけで決める（GCS のメタデータは使わない。spec §6） */
 const RELAY_TYPES: ReadonlyMap<string, Readonly<{ type: string; download: boolean }>> = new Map([
@@ -83,13 +78,9 @@ const RELAY_COMMON = { "x-content-type-options": "nosniff", "content-security-po
  */
 const ID_PATTERN = /^(?!__.*__$)[A-Za-z0-9_-]{1,200}$/;
 
-type Env = { Variables: { user: IapUser } };
-
 /** 文字だけの応答。中継の経路にも返すので、中継と同じく sandbox を付ける */
 const plain = (c: Context, status: 400 | 401 | 403 | 404 | 502 | 503 | 500, text: string) =>
   c.body(text, status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "content-security-policy": "sandbox" });
-
-const page = async (c: Context, view: unknown, status: 200 | 404 = 200) => c.body(String(await view), status, { "content-type": "text/html; charset=utf-8", ...PAGE_HEADERS });
 
 /** オブジェクト名は生の URL のパスから区切りごとにデコードする（hono のデコード済みのパスに重ねてデコードしないため） */
 function objectName(url: string, prefix: string): string | undefined {
@@ -188,7 +179,7 @@ const BEFORES_LISTED = 10;
 const envOf = (v: unknown): "prod" | "stg" | undefined => (v === "prod" || v === "stg" ? v : undefined);
 
 /** 更新前後チェックの起動の本文。形が違えば undefined（vg-run の入力検証で実行を FAILED にせず、画面で 400 にする） */
-function updateLaunchInput(siteId: string, body: Readonly<Record<string, unknown>>, email: string): LaunchInput | undefined {
+function updateLaunchInput(siteId: string, body: Readonly<Record<string, unknown>>, email: string): CheckInput | undefined {
   const { kind, env, key, beforeRunId } = body;
   const e = envOf(env);
   if (e === undefined || typeof key !== "string" || !KEY_PATTERN.test(key) || !EMAIL_PATTERN.test(email)) return undefined;
@@ -243,9 +234,9 @@ function webStream(stream: Readable): ReadableStream<Uint8Array> {
 }
 
 
-export function createApp(deps: AppDeps): Hono<Env> {
+export function createApp(deps: AppDeps): Hono<WebEnv> {
   const { data, blobs } = deps;
-  const app = new Hono<Env>();
+  const app = new Hono<WebEnv>();
 
   /**
    * exec を付けて開いたときの、この実行の prepare の結果による表示。run と prepareOutcomes は同じトランザクションで作られるので、created・existing なら run を読み直す。
@@ -376,7 +367,9 @@ export function createApp(deps: AppDeps): Hono<Env> {
     const extra = runExtras({
       page: p, results, sites, before, now: deps.now(), ...(latest === undefined ? {} : { latest }), ...(deps.captureDigest === undefined ? {} : { digest: deps.captureDigest }),
     });
-    return page(c, runPage({ page: p, results, approvals, sites, versions: { ...versions, ...(deployed ? { deployedSinceBefore: true } : {}) }, now: deps.now(), done: c.req.query("done"), extra }));
+    const [onlySite, ...others] = p.run.siteIds;
+    const site = p.run.kind === "daily" && others.length === 0 ? sites?.find((s) => s.id === onlySite) : undefined;
+    return page(c, runPage({ page: p, results, approvals, sites, versions: { ...versions, ...(deployed ? { deployedSinceBefore: true } : {}) }, now: deps.now(), done: c.req.query("done"), extra: site?.state === "onboarding" ? onboardingGuide(site) : extra }));
   });
 
   app.get("/runs/:runId/results/:resultId", async (c) => {
@@ -594,6 +587,8 @@ export function createApp(deps: AppDeps): Hono<Env> {
     return c.redirect(`/sites/${encodeURIComponent(siteId)}/release?${sha === undefined ? "" : `sha=${sha}&`}${key === undefined ? "" : `key=${key}&`}done=${done}`, 303);
   });
 
+  app.route("/", siteRoutes({ ...deps.sites, launch: deps.launch, now: deps.now, warn: deps.warn }));
+
   app.notFound((c) => page(c, notFoundPage(), 404));
   app.onError((e, c) => {
     deps.warn("web_error", { severity: "ERROR", path: c.req.path, message: e.message });
@@ -634,6 +629,9 @@ export const fail = (message: string): never => {
   process.exit(1);
 };
 
+/** Terraform が渡す枠の一覧。無ければ空（空き枠が 0 になり、足せない） */
+export const slotsFromEnv = (value: string | undefined): readonly string[] => (value ? value.split(",").map((s) => slotSchema.parse(s)) : []);
+
 export function portFromEnv(env: Readonly<Record<string, string | undefined>>): number {
   // z.coerce を使わないのは、空の PORT が 0（空いているポート）になり、黙って別のポートで待ち受けるため
   const port = z.string().regex(/^\d+$/).transform(Number).pipe(z.number().max(65535)).default(8080).safeParse(env["PORT"]);
@@ -641,14 +639,15 @@ export function portFromEnv(env: Readonly<Record<string, string | undefined>>): 
 }
 
 /** 画面を、利用者の確かめ方と scheme だけを入口に選ばせて組み立てる */
-export async function openApp(config: PlatformConfig, login: Pick<AppDeps, "verify" | "scheme">): Promise<Readonly<{ app: Hono<Env>; db: Firestore }>> {
+export async function openApp(config: PlatformConfig, login: Pick<AppDeps, "verify" | "scheme">): Promise<Readonly<{ app: Hono<WebEnv>; db: Firestore }>> {
   // 待ち受けの前にプロジェクトを決めるのは、決まらないまま要求を受けて全てを 500 にしないため
   const { platform, db } = await openPlatform(config)
     .then((p) => ({ platform: p, db: p.db() }))
     .catch((e: unknown) => fail(`GCP のプロジェクトか、手元のエミュレーターを決められません: ${e instanceof Error ? e.message : String(e)}`));
   const stores = platform.blobs();
   const generation = async () => (await readActiveGeneration(stores.config)).generation;
-  const sites = cachedSites(async () => (await generation()).sites, jsonLog);
+  const loadSites = () => cachedSites(async () => (await generation()).sites, jsonLog);
+  let sites = loadSites();
   const approvals: ApprovalDeps = {
     db,
     now: () => new Date(),
@@ -659,7 +658,7 @@ export async function openApp(config: PlatformConfig, login: Pick<AppDeps, "veri
   };
   const workflow = platform.workflows();
   const app = createApp({
-    data: firestoreData(db, sites, jsonLog),
+    data: firestoreData(db, () => sites(), jsonLog),
     blobs: stores,
     now: Date.now,
     warn: jsonLog,
@@ -674,6 +673,20 @@ export async function openApp(config: PlatformConfig, login: Pick<AppDeps, "veri
       postCommitTimeoutMs: POST_COMMIT_TIMEOUT_MS,
     }),
     launch: workflowsLauncher(workflow.start),
+    sites: {
+      config: stores.config,
+      changes: firestoreSiteChanges({ db, log: jsonLog, newAuditId: randomUUID }),
+      deployLock: async () => {
+        const lock = await readDeployLock(db);
+        return lock === undefined ? undefined : { holder: lock.holder, acquiredAt: dateOf(lock.acquiredAt) };
+      },
+      slots: slotsFromEnv(process.env["VG_CAPTURE_SLOTS"]),
+      staticEgressSlots: slotsFromEnv(process.env["VG_STATIC_EGRESS_SLOTS"]),
+      allowPrivateHosts: config.kind === "local",
+      forgetSites: () => {
+        sites = loadSites();
+      },
+    },
     executionState: workflow.executionState,
     ...(process.env["VG_CAPTURE_IMAGE_DIGEST"] ? { captureDigest: process.env["VG_CAPTURE_IMAGE_DIGEST"] } : {}),
     ...login,

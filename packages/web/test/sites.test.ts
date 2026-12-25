@@ -1,0 +1,439 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { beforeEach, describe, test } from "node:test";
+import { Result } from "@praha/byethrow";
+import { gcsBlobStore } from "@vg/shared/blob-gcs";
+import { readActiveGeneration } from "@vg/shared/config-store";
+import { sourceFor, sourceHash } from "@vg/shared/site-edit";
+import type { SiteChangeContent, SiteChangeOutcome, SiteChanges } from "@vg/shared/site-changes";
+import { buildGeneration, type Generation } from "@vg/shared/site-generation";
+import { Hono } from "hono";
+import { FakeBucket } from "../../shared/test/gcs-fake.ts";
+import type { WebEnv } from "../src/http.ts";
+import type { LaunchInput } from "../src/launch.ts";
+import { siteRoutes, type SitesPort } from "../src/sites.ts";
+import { bizInput, siteInput } from "./fixtures.ts";
+
+const NOW = Date.parse("2026-12-10T03:00:00Z");
+const SLOTS = ["s01", "s02", "s03", "s04"];
+const USERS = { "dev@example.com": "a".repeat(26) };
+const generation = (sources: readonly unknown[], over: Partial<Pick<Generation, "retired" | "activated">> = {}): Generation =>
+  Result.unwrap(buildGeneration({ sources, mattermostUsers: USERS, retired: [], activated: {}, slots: SLOTS, ...over }));
+
+type Change = { action: string; by: string; outcome: SiteChangeOutcome; generation?: string } & SiteChangeContent;
+
+function world(initial: unknown = generation([siteInput, bizInput]), over: Partial<SitesPort> & { launchFails?: boolean } = {}) {
+  const bucket = new FakeBucket();
+  bucket.put("sites/active", "g-0");
+  bucket.put("sites/g-0.json", JSON.stringify(initial));
+  const config = gcsBlobStore(bucket);
+  const records = new Map<string, Change>();
+  const changes: SiteChanges = {
+    find: async (key) => records.get(key),
+    begin: async (key, action, by, content) => {
+      if (records.has(key)) return "exists";
+      records.set(key, { action, by: by.email, outcome: "unknown", ...content });
+      return "created";
+    },
+    revise: async (key, content) => void records.set(key, { ...(records.get(key) ?? assert.fail(key)), ...content }),
+    finish: async (key, outcome, name) => void records.set(key, { ...(records.get(key) ?? assert.fail(key)), outcome, ...(name === undefined ? {} : { generation: name }) }),
+  };
+  const launched: LaunchInput[] = [];
+  const logs: { event: string; fields: Readonly<Record<string, unknown>> }[] = [];
+  let forgotten = 0;
+  const { launchFails, ...port } = over;
+  const app = new Hono<WebEnv>();
+  app.use("*", async (c, next) => {
+    c.set("user", { sub: "s", email: "dev@example.com" });
+    await next();
+  });
+  app.route("/", siteRoutes({
+    config, changes, deployLock: async () => undefined, slots: SLOTS, staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => void forgotten++,
+    now: () => NOW, warn: (event, fields) => void logs.push({ event, fields }),
+    launch: async (input) => {
+      if (launchFails === true) throw new Error("workflows down");
+      launched.push(input);
+      return "exec-1";
+    },
+    ...port,
+  }));
+  const get = async (path: string) => {
+    const res = await app.request(path);
+    return { status: res.status, html: await res.text() };
+  };
+  const post = async (path: string, fields: Readonly<Record<string, string | readonly string[]>>) => {
+    const body = new URLSearchParams(Object.entries(fields).flatMap(([k, v]) => (typeof v === "string" ? [[k, v]] : v.map((x) => [k, x]))));
+    const res = await app.request(path, { method: "POST", body });
+    return { status: res.status, location: res.headers.get("location"), html: await res.text() };
+  };
+  const active = async () => (await readActiveGeneration(config)).generation;
+  const generations = () => [...bucket.objects.keys()].filter((k) => k.endsWith(".json")).length;
+  const hashOf = async (siteId: string) => sourceHash(sourceFor(await active(), siteId));
+  return { get, post, active, generations, hashOf, records, launched, logs, config, bucket, changes, forgotten: () => forgotten };
+}
+
+const newKey = () => `ui-${randomUUID()}`;
+const adding = (over: Readonly<Record<string, string | readonly string[]>> = {}) =>
+  ({ key: newKey(), name: "新しい店", url: "https://www.new-shop.example.com", viewports: ["desktop", "mobile"], dataClass: "public", siteId: "", details: "", ...over });
+/** 画面のフォームの値を、出した HTML から読む */
+const valueOf = (html: string, name: string): string => {
+  const area = new RegExp(`<textarea name="${name}"[^>]*>([\\s\\S]*?)</textarea>`).exec(html)?.[1];
+  const raw = area ?? new RegExp(`name="${name}" value="([^"]*)"`).exec(html)?.[1] ?? assert.fail(name);
+  return raw.replaceAll("&quot;", '"').replaceAll("&#39;", "'").replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
+};
+const editing = (html: string, over: Readonly<Record<string, string | readonly string[]>> = {}) => ({
+  hash: valueOf(html, "hash"), name: valueOf(html, "name"), url: valueOf(html, "url"), details: valueOf(html, "details"),
+  viewports: [...html.matchAll(/name="viewports" value="(\w+)" checked/g)].map((m) => m[1] ?? ""), ...over,
+});
+
+let w = world();
+beforeEach(() => {
+  w = world();
+});
+
+describe("足す", () => {
+  test("足すと準備中で空き枠に載り、続けて最初の撮影を始めて、その run の画面へ移る", async () => {
+    const form = adding();
+    const r = await w.post("/sites/new", form);
+    const uuid = form.key.slice(3);
+    assert.deepEqual([r.status, r.location], [303, `/runs/ops-newshopexample-${uuid}?exec=exec-1`]);
+    const added = (await w.active()).sites.find((s) => s.id === "newshopexample");
+    assert.deepEqual([added?.slot, added?.state, added?.name], ["s03", "onboarding", "新しい店"]);
+    assert.deepEqual(w.launched, [{ kind: "daily", siteId: "newshopexample", env: "prod", idempotencyKey: `ops-${uuid}`, triggeredBy: "ops:dev@example.com" }]);
+    const record = w.records.get(form.key);
+    assert.deepEqual([record?.action, record?.by, record?.outcome, record?.siteId], ["add", "dev@example.com", "applied", "newshopexample"]);
+    assert.ok(record?.generation !== undefined && w.bucket.objects.has(`sites/${record.generation}.json`), "戻すときに指す世代の名前");
+    assert.equal(w.forgotten(), 1);
+  });
+
+  test("同じキーの 2 回目は、1 回目が済んだ後でも、そのサイトの画面へ移り、サイトも撮影も増やさない", async () => {
+    const form = adding();
+    await w.post("/sites/new", form);
+    const r = await w.post("/sites/new", form);
+    assert.deepEqual([r.status, r.location], [303, "/sites/newshopexample/settings"]);
+    assert.deepEqual([(await w.active()).sites.length, w.launched.length, w.generations()], [3, 1, 2]);
+  });
+
+  test("同じキーの 2 つが同時に届いても、1 つだけ足す", async () => {
+    const form = adding();
+    const both = await Promise.all([w.post("/sites/new", form), w.post("/sites/new", form)]);
+    assert.deepEqual(both.map((r) => r.status), [303, 303]);
+    assert.deepEqual([(await w.active()).sites.length, w.launched.length], [3, 1]);
+  });
+
+  test("反映されなかったキーを送り直すと、足せていないかもしれないと出す", async () => {
+    const form = adding();
+    w.records.set(form.key, { action: "add", by: "x", outcome: "unknown", siteId: "newshopexample" });
+    const r = await w.post("/sites/new", form);
+    assert.equal(r.location, "/sites?done=not_added");
+    assert.match((await w.get("/sites?done=not_added")).html, /足せていないか、処理の途中です/);
+    assert.equal(w.launched.length, 0);
+  });
+
+  test("形の違うキーと、読めない本文を断る", async () => {
+    for (const key of ["x", "ui-../../runs/a", ""]) assert.equal((await w.post("/sites/new", adding({ key }))).status, 400, key);
+    assert.equal(w.records.size, 0);
+  });
+
+  test("別の人の追加と重なって枠が変わっても、両方が残り、監査の記録は実際の枠になる", async () => {
+    const other = { ...siteInput, id: "other", slot: "s03", environments: { prod: { baseUrl: "https://other.example.com" } } };
+    let raced = false;
+    const racing: SitesPort["config"] = {
+      ...w.config,
+      createOnce: async (...args) => {
+        if (!raced) {
+          raced = true;
+          w.bucket.put("sites/g-other.json", JSON.stringify(generation([siteInput, bizInput, other])));
+          w.bucket.put("sites/active", "g-other");
+        }
+        return w.config.createOnce(...args);
+      },
+    };
+    const app = siteRoutes({
+      config: racing, changes: w.changes, deployLock: async () => undefined, slots: SLOTS, staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => {},
+      now: () => NOW, warn: () => {}, launch: async () => "e",
+    });
+    const host = new Hono<WebEnv>();
+    host.use("*", async (c, next) => (c.set("user", { sub: "s", email: "dev@example.com" }), next()));
+    host.route("/", app);
+    const form = adding();
+    const body = new URLSearchParams(Object.entries(form).flatMap(([k, v]) => (typeof v === "string" ? [[k, v]] : v.map((x) => [k, x]))));
+    assert.equal((await host.request("/sites/new", { method: "POST", body })).status, 303);
+    assert.deepEqual((await w.active()).sites.map((s) => [s.id, s.slot]), [["corp", "s01"], ["biz", "s02"], ["other", "s03"], ["newshopexample", "s04"]]);
+    const after = w.records.get(form.key)?.after;
+    assert.equal(typeof after === "object" && after !== null && "slot" in after ? after.slot : undefined, "s04");
+  });
+
+  test("id が空で同じ URL のサイトがあれば、足さずにそのサイトへ案内する。id を書けば足せる", async () => {
+    const same = adding({ url: "https://www.example.com" });
+    const r = await w.post("/sites/new", same);
+    assert.equal(r.status, 400);
+    assert.match(r.html, /もうあります（会社 HP）/);
+    assert.match(r.html, /href="\/sites\/corp\/settings"/);
+    assert.notEqual(valueOf(r.html, "key"), same.key, "出し直したフォームは新しいキーを持つ");
+    assert.equal((await w.post("/sites/new", adding({ url: "https://www.example.com", siteId: "corp2" }))).status, 303);
+  });
+
+  test("撮影の起動に失敗しても足せていて、サイトの画面からやり直せる", async () => {
+    w = world(undefined, { launchFails: true });
+    const r = await w.post("/sites/new", adding());
+    assert.equal(r.location, "/sites/newshopexample/settings?done=added.capture_failed");
+    const screen = await w.get(r.location ?? "");
+    assert.match(screen.html, /足しました。/);
+    assert.match(screen.html, /「最初の撮影をする」を押してください/);
+    assert.match(screen.html, /action="\/sites\/newshopexample\/first-capture"/);
+  });
+
+  test("本番の無いサイトは、撮影を始めずにサイトの画面へ移り、使うチェックへ案内する", async () => {
+    const r = await w.post("/sites/new", adding({ url: "", siteId: "stgonly", details: "environments: { stg: { baseUrl: https://stg.example.com } }" }));
+    assert.equal(r.location, "/sites/stgonly/settings?done=added");
+    assert.equal(w.launched.length, 0);
+    const { html } = await w.get("/sites/stgonly/settings");
+    assert.match(html, /href="\/sites\/stgonly\/update\?env=stg"/);
+    assert.match(html, /使い始める/);
+    assert.doesNotMatch(html, /最初の撮影をする|見守りを始める<\/button>/);
+  });
+
+  test("空き枠が無ければ足すボタンを出さず、送っても足さない", async () => {
+    w = world(undefined, { slots: ["s01", "s02"] });
+    const list = await w.get("/sites");
+    assert.match(list.html, /空き枠：0 \/ 2/);
+    assert.match(list.html, /エンジニアに枠の追加を頼んでください/);
+    assert.doesNotMatch(list.html, /href="\/sites\/new"/);
+    assert.doesNotMatch((await w.get("/sites/new")).html, /<form/);
+    assert.equal((await w.post("/sites/new", adding())).status, 409);
+  });
+
+  test("ロールと STG の Basic 認証は断り、枠の名前を見て書くよう案内する", async () => {
+    for (const details of [
+      "roles: [{ id: a, label: a, secret: 'vg-s03-{env}-a', login: { url: /l, username: a, password: b, submit: c, success: d } }]",
+      "environments: { stg: { baseUrl: https://stg.example.com, basicAuthSecret: vg-s03-stg-basic } }",
+    ]) {
+      const r = await w.post("/sites/new", adding({ details }));
+      assert.equal(r.status, 400);
+      assert.match(r.html, /足した後に、サイトの画面に出る枠の名前で/);
+    }
+  });
+
+  test("公開でない宛先を断る。手元では受ける", async () => {
+    const r = await w.post("/sites/new", adding({ url: "http://10.0.0.1", siteId: "inner" }));
+    assert.equal(r.status, 400);
+    assert.match(r.html, /公開されていない宛先は撮れません：10\.0\.0\.1/);
+    w = world(undefined, { allowPrivateHosts: true });
+    assert.equal((await w.post("/sites/new", adding({ url: "http://site", siteId: "inner" }))).status, 303);
+  });
+
+  test("誤りは、項目の名前と一緒に先頭に出し、送った内容を残し、詳細の誤りなら詳細を開く", async () => {
+    const top = await w.post("/sites/new", adding({ name: "", details: "ignore: []" }));
+    assert.equal(top.status, 400);
+    assert.match(top.html, /role="alert"[^>]*data-problems/);
+    assert.match(top.html, /<li class="comment">名前：/);
+    assert.equal(valueOf(top.html, "url"), "https://www.new-shop.example.com");
+    const detail = await w.post("/sites/new", adding({ details: "pages: { maxPages: たくさん }" }));
+    assert.match(detail.html, /詳細の pages\.maxPages：/);
+    assert.match(detail.html, /<details open>/);
+    assert.match(valueOf(detail.html, "details"), /たくさん/);
+  });
+
+  test("URL の中の認証情報は、断ったうえで、画面にも監査の記録にも残さない", async () => {
+    const cases: Readonly<Record<string, string>>[] = [{ url: "https://user:hunter2@new.example.com" }, { details: "pages: { include: ['https://user:hunter2@new.example.com/'] }" }, { details: "a: [\n- https://user:hunter2@new.example.com/" }];
+    for (const over of cases) {
+      const r = await w.post("/sites/new", adding(over));
+      assert.equal(r.status, 400, JSON.stringify(over));
+      assert.doesNotMatch(r.html, /hunter2/, JSON.stringify(over));
+    }
+    w = world(undefined, { deployLock: async () => ({ holder: "d@example.com", acquiredAt: new Date(NOW) }) });
+    const busy = await w.post("/sites/new", adding({ details: "pages: { include: ['https://user:hunter2@new.example.com/'] }" }));
+    assert.deepEqual([busy.status, /hunter2/.test(busy.html), w.records.size], [409, false, 0]);
+  });
+});
+
+describe("直す", () => {
+  test("開いてそのまま保存すると、世代も記録も作らない", async () => {
+    for (const id of ["corp", "biz"]) {
+      const screen = await w.get(`/sites/${id}/settings`);
+      const r = await w.post(`/sites/${id}/settings`, editing(screen.html));
+      assert.equal(r.location, `/sites/${id}/settings?done=unchanged`, id);
+    }
+    assert.deepEqual([w.generations(), w.records.size], [1, 0]);
+  });
+
+  test("保存は状態と枠を変えず、前後の設定を記録に残し、対応表をそのまま写す", async () => {
+    w = world(generation([{ ...siteInput, state: "paused" }]));
+    const r = await w.post("/sites/corp/settings", { ...editing((await w.get("/sites/corp/settings")).html, { name: "別の名前" }), state: "active", slot: "s04", id: "x", dataClass: "confidential" });
+    assert.equal(r.location, "/sites/corp/settings?done=saved");
+    const g = await w.active();
+    assert.deepEqual(g.sources, [{ ...siteInput, state: "paused", name: "別の名前" }]);
+    assert.deepEqual(g.mattermostUsers, USERS);
+    const [record] = [...w.records.values()];
+    assert.deepEqual([record?.action, record?.before, record?.after, record?.outcome], ["edit", { ...siteInput, state: "paused" }, g.sources[0], "applied"]);
+  });
+
+  test("Basic 認証のあるサイトは、名前を直しても認証の設定が残り、URL はまだ変えられない", async () => {
+    const basic = { ...siteInput, environments: { prod: { baseUrl: "https://www.example.com", basicAuthSecret: "vg-s01-prod-basic" } } };
+    w = world(generation([basic]));
+    const { html } = await w.get("/sites/corp/settings");
+    assert.equal((await w.post("/sites/corp/settings", editing(html, { name: "別の名前" }))).status, 303);
+    assert.equal((await w.active()).sites[0]?.environments.prod?.basicAuthSecret, "vg-s01-prod-basic");
+    const moved = await w.post("/sites/corp/settings", editing((await w.get("/sites/corp/settings")).html, { url: "https://other.example.com" }));
+    assert.equal(moved.status, 400);
+    assert.match(moved.html, /まだ画面から変えられません/);
+  });
+
+  test("画面を開いた後に同じサイトが変わっていれば 409 で、送った内容を読めて、設定は変わらない", async () => {
+    const old = editing((await w.get("/sites/corp/settings")).html, { name: "後の人" });
+    await w.post("/sites/corp/settings", editing((await w.get("/sites/corp/settings")).html, { name: "先の人" }));
+    const r = await w.post("/sites/corp/settings", old);
+    assert.equal(r.status, 409);
+    assert.match(r.html, /先に別の変更が入りました/);
+    assert.match(r.html, /後の人/);
+    assert.doesNotMatch(r.html, /<form/);
+    assert.equal((await w.active()).sites[0]?.name, "先の人");
+  });
+
+  test("別のサイトの変更が間に入っても、両方が残る", async () => {
+    const corp = editing((await w.get("/sites/corp/settings")).html, { name: "会社" });
+    await w.post("/sites/biz/settings", editing((await w.get("/sites/biz/settings")).html, { name: "業務" }));
+    assert.equal((await w.post("/sites/corp/settings", corp)).status, 303);
+    assert.deepEqual((await w.active()).sites.map((s) => s.name), ["会社", "業務"]);
+  });
+
+  test("詳細に状態や枠を書くと断る", async () => {
+    const { html } = await w.get("/sites/corp/settings");
+    for (const line of ["state: active", "slot: s03"]) {
+      const r = await w.post("/sites/corp/settings", editing(html, { details: `${valueOf(html, "details")}\n${line}\n` }));
+      assert.equal(r.status, 400, line);
+      assert.match(r.html, /詳細に書けません/);
+    }
+  });
+
+  test("ロールを消すと、片付けが要ることを記録し、担当に知らせるログを出す", async () => {
+    const { html } = await w.get("/sites/biz/settings");
+    const details = valueOf(html, "details").replace(/^roles:[\s\S]*?(?=^\w|(?![\s\S]))/m, "");
+    assert.equal((await w.post("/sites/biz/settings", editing(html, { details }))).status, 303);
+    assert.deepEqual((await w.active()).retired.map((r) => [r.slot, r.reason, r.cleanupRequired]), [["s02", "secrets_dropped", true]]);
+    assert.deepEqual(w.logs.filter((l) => l.event === "site_needs_deployer").map((l) => l.fields), [{ severity: "WARNING", siteId: "biz", reason: "cleanup" }]);
+  });
+
+  test("本番の無いサイトに本番を足すと準備中に戻り、そのことを出す", async () => {
+    w = world(generation([{ ...siteInput, environments: { stg: { baseUrl: "https://stg.example.com" } } }]));
+    const r = await w.post("/sites/corp/settings", editing((await w.get("/sites/corp/settings")).html, { url: "https://www.example.com" }));
+    assert.equal(r.location, "/sites/corp/settings?done=saved.prod_added");
+    assert.match((await w.get(r.location ?? "")).html, /準備中に戻りました/);
+    assert.equal((await w.active()).sites[0]?.state, "onboarding");
+  });
+
+  test("無いサイトは 404", async () => {
+    assert.equal((await w.get("/sites/none/settings")).status, 404);
+    assert.equal((await w.post("/sites/none/state", { hash: "0".repeat(64), state: "active" })).status, 404);
+  });
+});
+
+describe("状態・最初の撮影・外す", () => {
+  test("見守りを始めると日時が残り、止めても残る。もう一度止めても世代を作らない", async () => {
+    w = world(generation([{ ...siteInput, state: "onboarding" }]));
+    assert.equal((await w.post("/sites/corp/state", { hash: await w.hashOf("corp"), state: "active" })).location, "/sites/corp/settings?done=started");
+    assert.deepEqual([(await w.active()).sites[0]?.state, (await w.active()).activated], ["active", { corp: new Date(NOW).toISOString() }]);
+    assert.equal((await w.post("/sites/corp/state", { hash: await w.hashOf("corp"), state: "paused" })).location, "/sites/corp/settings?done=paused");
+    const before = w.generations();
+    assert.equal((await w.post("/sites/corp/state", { hash: await w.hashOf("corp"), state: "paused" })).location, "/sites/corp/settings?done=unchanged");
+    assert.equal(w.generations(), before);
+  });
+
+  test("準備中のサイトは止められない", async () => {
+    w = world(generation([{ ...siteInput, state: "onboarding" }]));
+    const r = await w.post("/sites/corp/state", { hash: await w.hashOf("corp"), state: "paused" });
+    assert.equal(r.status, 409);
+    assert.match(r.html, /準備中のサイトは止められません/);
+    assert.doesNotMatch((await w.get("/sites/corp/settings")).html, /見守りを止める/);
+  });
+
+  test("最初の撮影は準備中のサイトだけで、同じ画面からの押し直しは同じ run になる", async () => {
+    w = world(generation([{ ...siteInput, state: "onboarding" }, bizInput]));
+    const key = valueOf((await w.get("/sites/corp/settings")).html, "key");
+    const [a, b] = [await w.post("/sites/corp/first-capture", { key }), await w.post("/sites/corp/first-capture", { key })];
+    assert.deepEqual([a.status, a.location], [303, `/runs/ops-corp-${key.slice(4)}?exec=exec-1`]);
+    assert.equal(a.location, b.location);
+    assert.equal((await w.post("/sites/biz/first-capture", { key })).status, 409);
+    assert.equal((await w.post("/sites/corp/first-capture", { key: "ops-x/../y" })).status, 400);
+  });
+
+  test("外すのは確認の画面を挟み、外した id では足せず、枠は空きに戻るまで一覧に出る", async () => {
+    const confirm = await w.get("/sites/biz/remove");
+    assert.match(confirm.html, /戻せません/);
+    assert.match(confirm.html, /同じサイト id（biz）では、もう足せません/);
+    const r = await w.post("/sites/biz/remove", { hash: valueOf(confirm.html, "hash") });
+    assert.equal(r.location, "/sites?done=removed");
+    assert.deepEqual((await w.active()).sites.map((s) => s.id), ["corp"]);
+    const list = await w.get("/sites");
+    assert.match(list.html, /空き枠：2 \/ 4/);
+    assert.match(list.html, /<strong>s02<\/strong>（biz：2026\/12\/10）[\s\S]*2026\/12\/19 までは使いません[\s\S]*vg-s02-[\s\S]*デプロイした後に、空きに戻ります/);
+    const again = await w.post("/sites/new", adding({ siteId: "biz" }));
+    assert.equal(again.status, 400);
+    assert.match(again.html, /外したサイトが使っていました/);
+  });
+
+  test("固定の IP の枠は、一覧から外すまで使わないと出す", async () => {
+    w = world(undefined, { staticEgressSlots: ["s03"] });
+    const { html } = await w.get("/sites");
+    assert.match(html, /空き枠：1 \/ 4/);
+    assert.match(html, /<strong>s03<\/strong>[\s\S]*static_egress_slots/);
+  });
+});
+
+describe("断る条件", () => {
+  const posts = async () => [
+    await w.post("/sites/new", adding()),
+    await w.post("/sites/corp/settings", { hash: "0".repeat(64), name: "a", url: "https://www.example.com", viewports: "desktop", details: "" }),
+    await w.post("/sites/corp/state", { hash: "0".repeat(64), state: "paused" }),
+    await w.post("/sites/corp/remove", { hash: "0".repeat(64) }),
+  ];
+
+  test("移行の前の世代では、どの変更も断り、足す・直すフォームを出さない", async () => {
+    const { slot: _s, ...old } = siteInput;
+    w = world({ sites: [old], mattermostUsers: {} });
+    for (const r of await posts()) {
+      assert.equal(r.status, 409);
+      assert.match(r.html, /移行が済むまで変更できません/);
+    }
+    for (const path of ["/sites", "/sites/new", "/sites/corp/settings"]) {
+      const { html } = await w.get(path);
+      assert.match(html, /移行が済むまで変更できません/, path);
+      assert.doesNotMatch(html, /<form/, path);
+    }
+    assert.deepEqual([w.generations(), w.records.size], [1, 0]);
+  });
+
+  test("デプロイ中は 409 で、持ち主と始めた時刻を出す", async () => {
+    w = world(undefined, { deployLock: async () => ({ holder: "deployer@example.com", acquiredAt: new Date("2026-12-10T02:30:00Z") }) });
+    for (const r of await posts()) {
+      assert.equal(r.status, 409);
+      assert.match(r.html, /デプロイ中です。[\s\S]*deployer@example\.com が 2026\/12\/10 11:30/);
+    }
+    assert.equal(w.generations(), 1);
+  });
+
+  test("監査の記録を書けなければ、設定を変えない", async () => {
+    w = world(undefined, { changes: { ...w.changes, begin: async () => { throw new Error("firestore down"); } } });
+    const r = await w.post("/sites/new", adding());
+    assert.equal(r.status, 503);
+    assert.match(r.html, /何も変えていません/);
+    assert.deepEqual([w.generations(), w.launched.length], [1, 0]);
+  });
+
+  test("切り替わったか分からなければ、成功とも失敗とも出さず、記録も不明のまま残す", async () => {
+    const down = world();
+    w = world(undefined, { config: { ...down.config, replaceIf: async () => { throw new Error("timeout"); } }, changes: down.changes });
+    const form = adding();
+    const r = await w.post("/sites/new", form);
+    assert.equal(r.status, 502);
+    assert.match(r.html, /確かめられませんでした/);
+    assert.equal(down.records.get(form.key)?.outcome, "unknown");
+  });
+
+  test("設定を読めなければ 503", async () => {
+    w = world(undefined, { config: { ...w.config, read: async () => ({ kind: "not_found" }) } });
+    for (const path of ["/sites", "/sites/corp/settings"]) assert.equal((await w.get(path)).status, 503, path);
+    assert.match((await w.get("/sites/new")).html, /サイト設定を読めませんでした/);
+  });
+});

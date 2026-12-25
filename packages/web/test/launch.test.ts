@@ -4,7 +4,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BEFORE_RUN_ID_PATTERN } from "@vg/shared/store";
 import { EMAIL_PATTERN } from "../src/iap.ts";
-import { KEY_PATTERN, runIdOf, workflowsLauncher } from "../src/launch.ts";
+import { Result } from "@praha/byethrow";
+import { opsRunId, validateRunInput } from "@vg/shared/run-input";
+import { KEY_PATTERN, runIdOf, workflowsLauncher, type LaunchInput } from "../src/launch.ts";
 
 const KEY = "ui-0123abcd-0000-4000-8000-0123456789ab";
 
@@ -46,6 +48,14 @@ test("起動の入力のキーは、4 つの種類それぞれで vg-run.yaml �
     assert.deepEqual(keys, keysOf("allowedKeys", kind), kind);
     assert.deepEqual(keys, keysOf("requiredKeys", kind), kind);
   }
+});
+
+test("最初の撮影の入力は、vg-run の検証を通り、run の画面の URL と同じ runId になる", () => {
+  const key = "ops-0123abcd-0000-4000-8000-0123456789ab";
+  const input: LaunchInput = { kind: "daily", siteId: "corp", env: "prod", idempotencyKey: key, triggeredBy: "ops:dev@example.com" };
+  const r = validateRunInput(input, new Date());
+  assert.ok(Result.isSuccess(r) && "runId" in r.value);
+  assert.equal(r.value.runId, opsRunId("corp", key));
 });
 
 test("画面が確かめるキー・「前」の runId の形は vg-run.yaml の uiKeyPattern・runIdPattern と同じで、IAP の利用者のメールは uiTriggeredPattern に通る", () => {

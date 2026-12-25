@@ -10,10 +10,15 @@ import { chromium, type Browser, type Page } from "playwright";
 import { emulatorTest } from "../../shared/test/emulator.ts";
 import { FakeBucket } from "../../shared/test/gcs-fake.ts";
 import { createApp } from "../src/app.ts";
+import type { Launcher } from "../src/launch.ts";
+import type { SitesPort } from "../src/sites.ts";
 import { releasePort } from "../src/deploy.ts";
 import { firestoreData, type Blobs } from "../src/data.ts";
+import { readActiveGeneration } from "@vg/shared/config-store";
+import { firestoreSiteChanges } from "@vg/shared/site-changes";
+import { buildGeneration } from "@vg/shared/site-generation";
 import { IAP_ISSUER, IAP_JWT_HEADER, iapVerify, keyStoreFromEnv } from "../src/iap.ts";
-import { approvalDoc, resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1 } from "./fixtures.ts";
+import { approvalDoc, resultDoc, rid, runDoc, shardDoc, site, siteInput, summaryDoc, T0, T1 } from "./fixtures.ts";
 
 const AUDIENCE = "/projects/123456/locations/asia-northeast1/services/vg-web";
 const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
@@ -96,7 +101,12 @@ function approvalDeps(db: Firestore, stored: Readonly<Record<string, StoredObjec
   };
 }
 
-type WebOptions = Readonly<{ seed?: (db: Firestore) => Promise<void>; objects?: Readonly<Record<string, StoredObject>>; log?: AuditLog }>;
+const noSites: SitesPort = {
+  config: { read: async () => ({ kind: "not_found" }), createOnce: async () => ({ kind: "exists", version: "", bytes: Buffer.alloc(0) }), replaceIf: async () => "conflict" },
+  changes: { find: async () => undefined, begin: async () => "exists", revise: async () => {}, finish: async () => {} },
+  deployLock: async () => undefined, slots: [], staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => {},
+};
+type WebOptions = Readonly<{ seed?: (db: Firestore) => Promise<void>; objects?: Readonly<Record<string, StoredObject>>; log?: AuditLog; sites?: (db: Firestore) => SitesPort; launch?: Launcher }>;
 
 /** emulator のデータベースに固定のデータを入れ、web をこのプロセスの中で起動して、Chromium で開く */
 async function withWeb(db: Firestore, fn: (base: string, browser: Browser) => Promise<void>, opts: WebOptions = {}): Promise<void> {
@@ -113,8 +123,9 @@ async function withWeb(db: Firestore, fn: (base: string, browser: Browser) => Pr
     now: () => T1.toMillis(),
     warn: () => {},
     decide: (by, input) => decide(approvals, by, input),
-    launch: async () => { throw new Error("e2e はチェックを起動しない"); },
+    launch: opts.launch ?? (async () => { throw new Error("この e2e はチェックを起動しない"); }),
     executionState: async () => { throw new Error("e2e はチェックを起動しない"); },
+    sites: opts.sites?.(db) ?? noSites,
     decideBatch: (by, inputs) => decideBatch(approvals, by, inputs),
     release: releasePort({ db, now: () => new Date(), newAuditId: randomUUID, notifier: { escape: (s) => s, postChannel: async () => {}, postTo: async () => {} }, log: () => {}, postCommitTimeoutMs: 10_000 }),
     scheme: "http",
@@ -1214,4 +1225,45 @@ emulatorTest("スライダーは、つまみの幅を画像の枠にそろえ、
     assert.equal((await rect(pc, ".f-after img")).width, 390);
     assert.ok(Math.abs(narrowRange.width - 390) < 1, `つまみの幅 ${narrowRange.width}`);
   });
+});
+
+emulatorTest("画面から足すと、二度押ししても 1 件だけ載り、最初の撮影の run の画面へ移る。誤りは送った内容を残して先頭に出す", async (db) => {
+  const bucket = new FakeBucket();
+  bucket.put("sites/active", "g-0");
+  bucket.put("sites/g-0.json", JSON.stringify(Result.unwrap(buildGeneration({ sources: [siteInput], mattermostUsers: {}, retired: [], activated: {}, slots: ["s01", "s02", "s03"] }))));
+  const config = gcsBlobStore(bucket);
+  const audit: string[] = [];
+  const launched: unknown[] = [];
+  const sites = (): SitesPort => ({
+    config, changes: firestoreSiteChanges({ db, log: (event) => void audit.push(event), newAuditId: randomUUID }),
+    deployLock: async () => undefined, slots: ["s01", "s02", "s03"], staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => {},
+  });
+  // 起動した run と prepare の結果を書き、run の画面へ移れるようにする
+  const launch: Launcher = async (input) => {
+    launched.push(input);
+    const runId = `ops-${input.siteId}-${input.idempotencyKey.slice("ops-".length)}`;
+    await db.doc(`runs/${runId}`).set(runDoc({ siteIds: [input.siteId], shards: [`${input.siteId}_prod`], state: "active", triggeredBy: input.triggeredBy }));
+    await db.doc("prepareOutcomes/exec-1").set({ runId, outcome: "created", createdAt: T0 });
+    return "exec-1";
+  };
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    await page.goto(`${base}/sites`);
+    await page.getByRole("link", { name: "サイトを足す" }).click();
+    await page.getByLabel("名前").fill("新しい店");
+    await page.getByLabel("URL", { exact: false }).first().fill("https://www.example.com");
+    await page.getByRole("button", { name: "足して最初の撮影をする" }).click();
+    const problems = page.locator("[data-problems]");
+    assert.match(await problems.innerText(), /もうあります（会社 HP）/);
+    assert.equal(await problems.evaluate((el) => el === document.activeElement), true, "誤りの要約にフォーカスを置く");
+    assert.equal(await page.getByLabel("名前").inputValue(), "新しい店");
+
+    await page.getByLabel("URL", { exact: false }).first().fill("https://new-shop.example.com");
+    await page.getByRole("button", { name: "足して最初の撮影をする" }).dblclick();
+    await page.waitForURL(/\/runs\/ops-newshopexample-/);
+    assert.match(await page.locator("main").innerText(), /撮影中です/);
+    const g = (await readActiveGeneration(config)).generation;
+    assert.deepEqual(g.sites.map((s) => [s.id, s.slot, s.state]), [["corp", "s01", "active"], ["newshopexample", "s02", "onboarding"]]);
+    assert.deepEqual([launched.length, audit], [1, ["site_config_changed"]]);
+  }, { sites, launch });
 });

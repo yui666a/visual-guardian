@@ -31,9 +31,17 @@ a { color: #0969da; }
 .badge { display: inline-block; font-size: 0.8rem; padding: 0 0.5rem; border-radius: 999px; background: #eef1f4; }
 .badge.warn { background: #ffe7d1; }
 .comment { white-space: pre-wrap; overflow-wrap: anywhere; }
-.decide textarea, .decide input[type="text"] { width: 100%; box-sizing: border-box; font-size: 1rem; }
+.decide textarea, .decide input[type="text"], .decide input[type="url"] { width: 100%; box-sizing: border-box; font-size: 1rem; }
 .buttons { display: flex; flex-wrap: wrap; gap: 1rem; }
 .buttons button { min-height: 44px; padding: 0.5rem 1rem; font-size: 1rem; }
+a.button { display: inline-flex; align-items: center; min-height: 44px; box-sizing: border-box; padding: 0.5rem 1rem; border: 1px solid #0969da; border-radius: 6px; text-decoration: none; }
+.decide fieldset { border: 1px solid #d0d7de; border-radius: 6px; margin: 1rem 0; }
+.choice { display: inline-flex; align-items: center; gap: 0.5rem; min-height: 44px; margin-right: 1.5rem; }
+.choice input { width: 24px; height: 24px; margin: 0; }
+.decide summary { min-height: 44px; box-sizing: border-box; padding: 0.6rem 0; cursor: pointer; }
+.decide textarea.code, pre.code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.9rem; }
+pre.code { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+dl.sent dd { margin: 0 0 1rem; }
 input[data-pick], input[data-select-all] { width: 24px; height: 24px; margin: 0 0.5rem 0 0; vertical-align: middle; }
 table { border-collapse: collapse; width: 100%; display: block; overflow-x: auto; }
 th, td { border-bottom: 1px solid #d0d7de; padding: 0.25rem 0.5rem; text-align: left; white-space: nowrap; }
@@ -140,6 +148,9 @@ for (const c of document.querySelectorAll("input[data-pick], input[data-select-a
   c.checked = false;
 }
 for (const el of document.querySelectorAll("[data-js]")) el.hidden = false;
+
+// 誤りの要約に置くのは、フォームを出し直した画面で、保存できなかったことに気づけるようにするため
+document.querySelector("[data-problems]")?.focus();
 
 // 結果の文を出した後に done を外すのは、再読み込みや URL の共有で同じ文を出し続けないため。
 // 記録できたか分からないときに引き継いだ冪等キー（key）も外し、後日その URL から開いた画面に古いキーを持たせない
