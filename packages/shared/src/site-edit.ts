@@ -200,6 +200,17 @@ const CREDENTIALS = /^\s*[a-z][a-z0-9+.-]*:\/\/[^/?#\s]*@|\/\/[^/?#\s[\]'"]+@/i;
 /** 画面に戻す前に、URL の認証情報を消す。strict は、含んでいると分かっているとき（セレクタの一部まで消しうる） */
 export const withoutCredentials = (text: string, strict = false): string =>
   text.replace(strict ? /(\/\/)[^/?#\r\n]*@/g : /(\/\/)[^/?#\s[\]'"]+@/g, "$1");
+/**
+ * URL の欄（origin だけを受ける）から、@ までを消す。URL として読んで見分けないのは、/ や ? を含むパスワードやスラッシュの足りない URL を、
+ * ホストやパスと取り違えるため。パスにだけ @ がある URL も消すが、もともと受けない形なので、断る URL は増えない。
+ * 1 つの正規表現で置き換えないのは、@ の無い長い URL で後戻りを繰り返し、画面のほかの要求まで止めるため
+ */
+export function withoutUserinfo(url: string): string {
+  const at = url.lastIndexOf("@");
+  if (at === -1) return url;
+  const scheme = /^\s*[a-z][a-z0-9+.-]*:[/\\]+/i.exec(url.slice(0, at))?.[0] ?? "";
+  return `${scheme}${url.slice(at + 1)}`;
+}
 // 正規表現だけに任せないのは、空白を含むパスワードの URL を見つけられないため。// で始まる文字列を URL として読まないのは、XPath のセレクタと見分けられないため
 const hasCredentials = (text: string): boolean => {
   if (CREDENTIALS.test(text)) return true;
@@ -231,7 +242,7 @@ export function sourceOf(
   fixed: Readonly<{ id: string; dataClass: string; state: SiteState; slot: string }>,
   before: unknown,
 ): Result.Result<unknown, FormError> {
-  if (hasCredentials(form.url)) return Result.fail({ kind: "credentials_in_url", path: "url" });
+  if (form.url.includes("@")) return Result.fail({ kind: "credentials_in_url", path: "url" });
   // 解析の後だけで見ないのは、項目の多い YAML の解析が、画面のほかの要求まで止めるため。
   // 上限そのものにしないのは、詰めて書いて保存した設定を開くと、字下げの分だけ長くなり、開いたまま保存できなくなるため
   if (Buffer.byteLength(form.details) > SOURCE_MAX_BYTES * 4) return Result.fail({ kind: "too_large" });

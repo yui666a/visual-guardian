@@ -347,6 +347,17 @@ describe("siteStatus と topPage", () => {
     assert.doesNotMatch(await top([{ siteId: "corp", status: siteStatus([runRow("d1")], counts(0)) }]), /class="box ok"/, "見守りが止まっても古い結果が残るので、済んだことを示す枠にしない");
   });
 
+  test("集計済みの結果がまだ無い撮影中のサイトがあれば、確認が要るサイトが無いとは言い切らない", async () => {
+    const shooting = { siteId: "biz", status: siteStatus([runRow("d2", { state: "active" }), runRow("d1", { state: "failed" })], counts(0)) };
+    const top = (statuses: Parameters<typeof topPage>[0]["statuses"]) => render(topPage({ sites: [site, biz], statuses, recent: [] }));
+    const quiet = { siteId: "corp", status: siteStatus([runRow("d1")], counts(0)) };
+    assert.match(await top([quiet, shooting]), /最新の毎日の見守りで、確認が要るサイトはありません（結果がまだ出ていない、撮影中のサイトを除く）/);
+    assert.match(await top([quiet, { siteId: "biz", status: siteStatus([runRow("d2", { state: "active" }), runRow("d1")], counts(0)) }]), /確認が要るサイトはありません<\/p>/, "前の結果がある撮影中のサイトは、その結果で決める");
+    const only = await top([shooting]);
+    assert.match(only, /毎日の見守りの撮影中です。結果はまだ出ていません/);
+    assert.doesNotMatch(only, /結果は、まだありません/, "前の結果が無いとは限らない");
+  });
+
   test("停止中のサイトを数えないという注記は、サイト設定を読めて、そのとおりに分けたときだけ出す", async () => {
     const statuses = [{ siteId: "corp", status: siteStatus([runRow("d1")], counts(1)) }];
     assert.match(await render(topPage({ sites: [site], statuses, recent: [] })), /停止中のサイトと本番の無いサイトは、状態を読めないときを除いて「確認が要る」に数えません/);

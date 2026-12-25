@@ -8,7 +8,7 @@ import { dateOf } from "@vg/shared/models";
 import { opsRunId } from "@vg/shared/run-input";
 import type { SiteChangeAction, SiteChanges } from "@vg/shared/site-changes";
 import {
-  addSite, deployerTasks, formOf, freeSlots, manualSecrets, needsCleanup, privateHosts, removeSite, replaceSite, setSiteState, siteIdFromUrl, SOURCE_MAX_BYTES, sourceFor, sourceHash, sourceOf, withoutCredentials,
+  addSite, deployerTasks, formOf, freeSlots, manualSecrets, needsCleanup, privateHosts, removeSite, replaceSite, setSiteState, siteIdFromUrl, SOURCE_MAX_BYTES, sourceFor, sourceHash, sourceOf, withoutCredentials, withoutUserinfo,
   type DeployerTask, type EditResult, type FormError, type SiteForm,
 } from "@vg/shared/site-edit";
 import { buildGeneration, generationErrorText, type Generation } from "@vg/shared/site-generation";
@@ -103,13 +103,17 @@ function checkSite(source: unknown, allowPrivateHosts: boolean): Result.Result<S
   return Result.succeed(parsed.data);
 }
 
+const URL_AT_TEXT = "URL に @ は書けません。ユーザー名やパスワードかもしれないので、その部分を消しました";
+
 function formErrorTexts(e: FormError): Refusal {
   switch (e.kind) {
     case "broken_yaml": return invalid([`詳細を YAML として読めません：${withoutCredentials(e.message)}`], true);
     case "too_large": return TOO_LARGE;
     case "not_a_mapping": return invalid(["詳細は「項目: 値」の形で書いてください"], true);
     case "field_in_details": return invalid([`${e.path} は詳細に書けません。上の欄で変えるか、画面が決める項目です`], true);
-    case "credentials_in_url": return invalid([`${e.path === "url" ? "URL" : `詳細の ${e.path}`}に、ユーザー名やパスワードを含む URL は書けません。その部分を消しました`], e.path !== "url");
+    case "credentials_in_url": return e.path === "url"
+      ? invalid([URL_AT_TEXT])
+      : invalid([`詳細の ${e.path}に、ユーザー名やパスワードを含む URL は書けません。その部分を消しました`], true);
   }
 }
 
@@ -244,6 +248,8 @@ const credentialsOf = ({ basicUser: username, basicPassword: password }: z.outpu
 
 /** required は、値を入れないと撮れなくなる保存（新しく使う new、送り先が変わる moved） */
 function credentialsProblem(form: SiteForm, sent: SentCredentials, required: "new" | "moved" | undefined): string | undefined {
+  // 先に見るのは、ほかの誤りで断ると、URL を消したことが伝わらないため
+  if (form.url.includes("@")) return URL_AT_TEXT;
   if (sent.kind === "half") return "Basic 認証のユーザー名とパスワードは、両方を入れてください";
   if (!form.basicAuth) return sent.kind === "given" ? "Basic 認証のユーザー名とパスワードを使うなら「要る」を選んでください。要らないなら、2 つの欄を空にしてください" : undefined;
   if (form.url === "") return "Basic 認証（本番）は、本番の URL のあるサイトだけで使えます";
@@ -252,6 +258,9 @@ function credentialsProblem(form: SiteForm, sent: SentCredentials, required: "ne
   if (required === undefined || sent.kind === "given") return undefined;
   return required === "new" ? "Basic 認証のユーザー名とパスワードを入れてください" : "URL のドメインを変えるときは、Basic 認証のユーザー名とパスワードも入れ直してください";
 }
+/** セレクタの一部まで消えることがあるので、詳細を消したことを添えて、詳細を開いて見せる */
+const strippedNote = (p: FormProblems, form: SiteForm, back: SiteForm): FormProblems =>
+  back.details === form.details ? p : { ...p, texts: [...p.texts, "詳細の、認証情報のように見える部分も消しました。保存する前に、詳細を確かめてください"], detailsOpen: true };
 /** 出し直したフォームには値を戻さないので、入れ直しが要ることを添える */
 const retype = (p: FormProblems, sent: SentCredentials): FormProblems => (sent.kind === "none" ? p : { ...p, texts: [...p.texts, "Basic 認証のユーザー名とパスワードは、もう一度入れてください"] });
 
@@ -264,11 +273,11 @@ const CAPTURE_KEY = z.string().regex(/^ops-[0-9a-f-]{36}$/);
 const bodyOf = async <T>(c: Context, schema: z.ZodType<T>): Promise<T | undefined> => schema.safeParse(await c.req.parseBody({ all: true }).catch(() => undefined)).data;
 
 /** 画面に戻す形。パスワードを含む URL は、その部分を消してから戻す（strict は、含んでいたと分かっているとき） */
-const shown = <F extends SiteForm>(form: F, strict = false): F => ({ ...form, url: withoutCredentials(form.url, true), details: withoutCredentials(form.details, strict) });
+const shown = <F extends SiteForm>(form: F, strict = false): F => ({ ...form, url: withoutUserinfo(form.url), details: withoutCredentials(form.details, strict) });
 /** strict は、認証情報を見つける検査の前に止まったとき（含んでいるか分からないため）。セレクタの一部まで消えることがあるので、消したら見出しに書く。前からある断る画面を strict にしないのは、消し方を #646 でまとめて決めるため */
 const sentOf = (form: SiteForm, strict = false): Readonly<Record<string, string>> => {
   const f = shown(form, strict);
-  return { 名前: f.name, URL: f.url, "Basic 認証": f.basicAuth ? "要る（ユーザー名とパスワードは出しません）" : "要らない", 画面の幅: f.viewports.map(viewportText).join("、"), [strict && f.details !== form.details ? "詳細（認証情報のように見える部分を消しました。写す前に確かめてください）" : "詳細"]: f.details };
+  return { 名前: f.name, [f.url === form.url ? "URL" : "URL（@ までを消しました。ユーザー名やパスワードかもしれないため）"]: f.url, "Basic 認証": f.basicAuth ? "要る（ユーザー名とパスワードは出しません）" : "要らない", 画面の幅: f.viewports.map(viewportText).join("、"), [strict && f.details !== form.details ? "詳細（認証情報のように見える部分を消しました。写す前に確かめてください）" : "詳細"]: f.details };
 };
 const sentNewOf = (form: NewSiteForm, strict = false): Readonly<Record<string, string>> => ({ "サイト id": form.siteId === "" ? "（URL から作る）" : form.siteId, ログインした人しか見られない情報: form.dataClass === "confidential" ? "写る" : "写らない", ...sentOf(form, strict) });
 const hadCredentials = (r: Refusal): boolean => r.kind === "invalid" && r.problems.texts.some((t) => t.endsWith("その部分を消しました"));
@@ -441,7 +450,9 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
       if (r.error === "duplicate") return (await already()) ?? c.redirect(`${SITES_PATH}?done=not_added`, 303);
       // 1 回目の切り替えの後に世代を読んだ 2 回目は、記録が重なる前に、id か URL の重なりで断られる
       if ((await deps.changes.find(key).catch(() => undefined))?.outcome === "applied") return (await already()) ?? c.redirect(SITES_PATH, 303);
-      return r.error.kind === "invalid" ? newForm(c, shown(form, hadCredentials(r.error)), retype(r.error.problems, sent)) : respond(c, r.error, toList, sentNewOf(form));
+      if (r.error.kind !== "invalid") return respond(c, r.error, toList, sentNewOf(form));
+      const back = shown(form, hadCredentials(r.error));
+      return newForm(c, back, retype(strippedNote(r.error.problems, form, back), sent));
     }
     const { site } = r.value;
     if (site === undefined) return c.redirect(SITES_PATH, 303);
@@ -467,7 +478,7 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
     const lastRuns = site.state === "onboarding" ? await deps.data.latestDailyRuns(siteId, 1).catch(() => undefined) : [];
     const lastRun = lastRuns?.[0];
     return page(c, sitePage({
-      prepared: slotPrepared(record, site), basic: basicStatus(record, site), ...(lastRun === undefined ? {} : { lastRunId: lastRun.id }), 
+      prepared: slotPrepared(record, site), basic: basicStatus(record, site), ...(lastRun === undefined ? {} : { lastRunId: lastRun.id }),
       // 読めなかったときに勧めないのは、撮影済みでも撮り直させてしまうため
       shootNext: lastRuns !== undefined && (lastRun === undefined || lastRun.run.state === "failed" || lastRun.run.state === "rejected"),
       site, form: over.form ?? formOf(source), hash: over.hash ?? sourceHash(source), captureKey: newCaptureKey(), beforeSlots: active.beforeSlots, notices: noticesOf(c.req.query("done")),
@@ -520,7 +531,9 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
     if (Result.isFailure(r)) {
       if (r.error === "duplicate") return respond(c, UNCERTAIN, toSite(siteId), sentOf(form));
       if (r.error.kind === "befores") return siteScreen(c, siteId, { form: shown(form), hash, problems: retype({ texts: [BEFORES_TEXT], detailsOpen: false }, sent), befores: r.error.befores });
-      return r.error.kind === "invalid" ? siteScreen(c, siteId, { form: shown(form, hadCredentials(r.error)), hash, problems: retype(r.error.problems, sent) }) : respond(c, r.error, toSite(siteId), sentOf(form));
+      if (r.error.kind !== "invalid") return respond(c, r.error, toSite(siteId), sentOf(form));
+      const back = shown(form, hadCredentials(r.error));
+      return siteScreen(c, siteId, { form: back, hash, problems: retype(strippedNote(r.error.problems, form, back), sent) });
     }
     const { applied, tasks } = r.value;
     const site = r.value.site ?? was;

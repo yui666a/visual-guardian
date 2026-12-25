@@ -319,8 +319,14 @@ ${rows.map((s) => html`<li><strong>${siteName(sites, s.siteId)}</strong>${stoppe
   };
   const todo = statuses.filter((s) => needsAction(s.status, noDaily(s.siteId)));
   const rest = statuses.filter((s) => !todo.includes(s));
+  const summarized = statuses.some((s) => s.status?.kind === "summary");
+  // 直近の実行に集計済みの結果が無いので、確認待ちが残っていないとは言えない
+  const shooting = statuses.some((s) => s.status?.kind === "incomplete" && s.status.latest.run.state === "active");
+  const quiet = summarized
+    ? `最新の毎日の見守りで、確認が要るサイトはありません${shooting ? "（結果がまだ出ていない、撮影中のサイトを除く）" : ""}`
+    : shooting ? "毎日の見守りの撮影中です。結果はまだ出ていません" : "毎日の見守りの結果は、まだありません";
   return html`${todo.length === 0
-    ? sites === undefined ? "" : statuses.length === 0 ? html`<p class="box">サイトはまだありません</p>` : html`<p class="box">${statuses.some((s) => s.status?.kind === "summary") ? "最新の毎日の見守りで、確認が要るサイトはありません" : "毎日の見守りの結果は、まだありません"}</p>`
+    ? sites === undefined ? "" : html`<p class="box">${statuses.length === 0 ? "サイトはまだありません" : quiet}</p>`
     : html`<h2>確認が要るサイト（${todo.length}）</h2>
 ${list(todo, "status todo")}`}
 ${statuses.length === 0 ? "" : html`<p class="note">毎日の見守りの結果です${sites === undefined ? "" : "（停止中のサイトと本番の無いサイトは、状態を読めないときを除いて「確認が要る」に数えません）"}。更新前後チェックとリリース前チェックの結果は「最近のチェック」から開いてください</p>`}

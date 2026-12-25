@@ -311,6 +311,39 @@ describe("足す", () => {
     assert.match(valueOf(detail.html, "details"), /たくさん/);
   });
 
+  test("URL の欄は、@ までを消して断る。区切りの文字を含むパスワードもスラッシュの足りない URL も、どのエラーの画面にも残さない", async () => {
+    const urls = ["https://user:SECRET/ss@new.example.com", "https://user:SECRET?ss@new.example.com", "https://user:SECRET#ss@new.example.com", "https:/user:SECRET@new.example.com"];
+    const lock = { holder: "d@example.com", acquiredAt: new Date(NOW) };
+    const worlds: readonly (readonly [number, Partial<SitesPort>])[] = [
+      [400, {}], [409, { deployLock: async () => lock }], [500, { deployLock: async () => { throw new Error("down"); } }],
+    ];
+    for (const [status, over] of worlds) {
+      for (const url of urls) {
+        w = world(undefined, over);
+        const added = await w.post("/sites/new", adding({ url }));
+        const edited = await w.post("/sites/corp/settings", editing((await w.get("/sites/corp/settings")).html, { url }));
+        for (const r of [added, edited]) {
+          assert.equal(r.status, status, url);
+          assert.doesNotMatch(r.html, /SECRET|user:/, `${status} ${url}`);
+          assert.match(r.html, /https:\/\/?new\.example\.com/, "ドメインは残す");
+          if (status !== 400) assert.match(r.html, /<dt>URL（@ までを消しました。ユーザー名やパスワードかもしれないため）<\/dt>/, "消したことを書く");
+        }
+        if (status === 400) assert.match(added.html, /URL に @ は書けません。ユーザー名やパスワードかもしれないので、その部分を消しました/, url);
+      }
+    }
+    w = world();
+    const path = await w.post("/sites/new", adding({ url: "https://www.example.com/@shop" }));
+    assert.equal(path.status, 400);
+    assert.match(path.html, /URL に @ は書けません。ユーザー名やパスワードかもしれないので、その部分を消しました/, "パスの @ も、パスワードと見分けられないので同じに扱う");
+    assert.doesNotMatch(path.html, /詳細の、認証情報のように見える部分/);
+    const NOTE = /詳細の、認証情報のように見える部分も消しました。保存する前に、詳細を確かめてください/;
+    const selector = { url: "https://www.example.com/@shop", details: "ignore:\n  - selector: //button[@type='submit']" };
+    for (const r of [await w.post("/sites/new", adding(selector)), await w.post("/sites/corp/settings", editing((await w.get("/sites/corp/settings")).html, selector))]) {
+      assert.match(r.html, NOTE, "セレクタの一部が消えることがあるので、気づかずに保存させない");
+      assert.match(r.html, /<details open>/);
+    }
+  });
+
   test("URL の中の認証情報は、断ったうえで、画面にも監査の記録にも残さない", async () => {
     const cases: Readonly<Record<string, string>>[] = [{ url: "https://user:hunter2@new.example.com" }, { details: "pages: { include: ['https://user:hunter2@new.example.com/'] }" }, { details: "pages: { include: ['https://user:x hunter2@new.example.com/'] }" }, { details: "a: [\n- https://user:hunter2@new.example.com/" }];
     for (const over of cases) {
