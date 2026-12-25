@@ -274,6 +274,13 @@ const isCutOff = (xml: string): boolean =>
   xml.trim() === "" || /<(?:[\w.-]+:)?(?:urlset|sitemapindex)(?:[\s>]|$)/.test(xml) || (/^\s*</.test(xml) && !/<[A-Za-z_][\w.:-]*[\s/>]/.test(xml));
 
 const isRedirectStatus = (status: number): boolean => status >= 300 && status < 400;
+/** 画面から足した人が直す場所を分かるように、別の origin への転送（www の有無の誤りなど）と 401 だけを見分ける */
+export function sitemapErrorOf(e: SitemapFailure, baseUrl: string): "moved_origin" | "auth_required" | "fetch_failed" {
+  if (e.kind === "http_status" && e.status === 401) return "auth_required";
+  const to = redirectOf(e);
+  return to !== undefined && URL.canParse(to) && new URL(to).origin !== new URL(baseUrl).origin ? "moved_origin" : "fetch_failed";
+}
+
 const redirectOf = (e: SitemapFailure): string | undefined => (e.kind === "http_status" && isRedirectStatus(e.status) ? e.location : undefined);
 const MAX_SITEMAP_REDIRECTS = 3;
 

@@ -69,6 +69,8 @@ export const UNCONFIRMED_TEXT = {
 
 const SHARD_ERROR_TEXT = {
   fetch_failed: "サイトマップを取得できませんでした",
+  moved_origin: "サイトマップが別のドメインへ転送されました。サイトの設定の URL（www の有無など）を確かめてください",
+  auth_required: "サイトがユーザー名とパスワードを求めました。サイトの設定の Basic 認証を確かめてください",
   sitemap_shrunk: "見つからなくなるページが基準の画像の半分を超えました",
   too_many_urls: "ページが 5,000 件を超えました",
   version_mismatch: REJECT_TEXT.version_mismatch.text,
@@ -521,6 +523,8 @@ export function runPage(input: Readonly<{
   done?: string;
   /** 種類ごとの表示（更新前後チェックの「前」の完了、「同じ『前』で撮り直す」） */
   extra?: Html | "";
+  /** extra が次にすることを案内するので、失敗のときの案内を重ねない */
+  extraGuides?: boolean;
 }>): Html {
   const { page, sites } = input;
   const run = page.run;
@@ -572,7 +576,7 @@ ${input.extra ?? ""}`;
       case "rejected":
         return rejectBlock(run, input.versions ?? {});
       case "failed":
-        return html`<section class="box warn"><p><strong>${run.failReason === undefined ? "撮影できませんでした" : FAIL_REASON_TEXT[run.failReason]}</strong></p>${failedNext(run.kind)}</section>
+        return html`<section class="box warn"><p><strong>${run.failReason === undefined ? "撮影できませんでした" : FAIL_REASON_TEXT[run.failReason]}</strong></p>${input.extraGuides === true ? "" : failedNext(run.kind)}</section>
 ${runDecisionBlock}`;
       case "finalized":
       case "notified":

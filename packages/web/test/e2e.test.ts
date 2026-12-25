@@ -106,7 +106,7 @@ const noSecrets: SitesPort["secrets"] = { setOrigin: async () => {}, replaceValu
 const noSites: SitesPort = {
   config: { read: async () => ({ kind: "not_found" }), createOnce: async () => ({ kind: "exists", version: "", bytes: Buffer.alloc(0) }), replaceIf: async () => "conflict" },
   changes: { find: async () => undefined, begin: async () => "exists", revise: async () => {}, finish: async () => {} },
-  deployLock: async () => undefined, slots: [], staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => {}, secrets: noSecrets, preparations: { read: async () => undefined, begin: async () => {}, finish: async () => {} },
+  deployLock: async () => undefined, slots: [], staticEgressSlots: [], allowPrivateHosts: false, secrets: noSecrets, preparations: { read: async () => undefined, begin: async () => {}, finish: async () => {} },
 };
 type WebOptions = Readonly<{ seed?: (db: Firestore) => Promise<void>; objects?: Readonly<Record<string, StoredObject>>; log?: AuditLog; sites?: (db: Firestore) => SitesPort; launch?: Launcher }>;
 
@@ -1238,7 +1238,7 @@ emulatorTest("画面から足すと、二度押ししても 1 件だけ載り、
   const launched: unknown[] = [];
   const sites = (): SitesPort => ({
     config, changes: firestoreSiteChanges({ db, log: (event) => void audit.push(event), newAuditId: randomUUID }),
-    deployLock: async () => undefined, slots: ["s01", "s02", "s03"], staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => {}, secrets: noSecrets, preparations: firestorePreparations(db),
+    deployLock: async () => undefined, slots: ["s01", "s02", "s03"], staticEgressSlots: [], allowPrivateHosts: false, secrets: noSecrets, preparations: firestorePreparations(db),
   });
   // 起動した run と prepare の結果を書き、run の画面へ移れるようにする
   const launch: Launcher = async (input) => {

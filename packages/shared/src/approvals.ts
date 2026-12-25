@@ -714,12 +714,21 @@ export async function resendAuditLogs(deps: Pick<ApprovalDeps, "db" | "log">): P
       continue;
     }
     for (const d of pending.docs) {
+      if (isInProgress(d.data())) continue;
       const item = await resendOne(deps, collection, event, d.id, () => lineOf(d.id, d.data(), true), () => d.ref.update({ auditPending: false }));
       items.push(item);
     }
   }
   return items;
 }
+
+const IN_PROGRESS_MS = 5 * 60 * 1000;
+const inProgressSchema = z.object({ outcome: z.literal("unknown"), at: timestampSchema });
+/** 画面が処理している途中の設定の変更か。先に「不明」の行を出すと、この後に決まる結果の行と食い違う */
+const isInProgress = (data: unknown): boolean => {
+  const parsed = inProgressSchema.safeParse(data);
+  return parsed.success && Date.now() - parsed.data.at.toMillis() < IN_PROGRESS_MS;
+};
 
 async function resendOne(
   deps: Pick<ApprovalDeps, "log">,

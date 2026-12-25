@@ -63,6 +63,8 @@ function failureReason(s: ShardView | undefined, ingested: boolean): string {
     case "sitemap_failed":
       if (s.error === "too_many_urls") return "URL が 5,000 件を超えたため撮りませんでした";
       if (s.error === "sitemap_shrunk") return "サイトマップのページが基準画像の半分未満に減ったため確認できませんでした（正当な減少なら縮小を受け入れて撮り直してください）";
+      if (s.error === "moved_origin") return "サイトマップが別のドメインへ転送され、確認できませんでした（サイトの設定の URL を確かめてください）";
+      if (s.error === "auth_required") return "サイトがユーザー名とパスワードを求め、確認できませんでした（サイトの設定の Basic 認証を確かめてください）";
       return "サイトマップを取得できず確認できませんでした";
     case "version_changed":
       return "撮影中に STG の版が変わりました";

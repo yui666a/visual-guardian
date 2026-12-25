@@ -4,7 +4,7 @@ import { beforeEach, describe, test } from "node:test";
 import { Timestamp } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { gcsBlobStore } from "@vg/shared/blob-gcs";
-import { configHash } from "@vg/shared/config";
+import { configHash, prodBasicSecret } from "@vg/shared/config";
 import { readActiveGeneration } from "@vg/shared/config-store";
 import type { LatestDeployment } from "@vg/shared/release";
 import { sourceFor, sourceHash } from "@vg/shared/site-edit";
@@ -15,7 +15,7 @@ import { FakeBucket } from "../../shared/test/gcs-fake.ts";
 import type { WebEnv } from "../src/http.ts";
 import { runViewSchema, summaryViewSchema, type RunRow, type RunView } from "../src/data.ts";
 import type { LaunchInput } from "../src/launch.ts";
-import { launchable, secretOf, slotPrepared, type Preparation } from "../src/site-secrets.ts";
+import { launchable, slotPrepared, type Preparation } from "../src/site-secrets.ts";
 import { siteRoutes, type SitesPort } from "../src/sites.ts";
 import { bizInput, runDoc, siteInput, summaryDoc } from "./fixtures.ts";
 
@@ -48,7 +48,6 @@ function world(initial: unknown = generation([siteInput, bizInput]), over: Parti
   };
   const launched: LaunchInput[] = [];
   const logs: { event: string; fields: Readonly<Record<string, unknown>> }[] = [];
-  let forgotten = 0;
   const { launchFails, secretFails, befores = [], latest, ...port } = over;
   // 失敗の文に値を入れるのは、画面・ログ・記録に例外の文が漏れないことを確かめるため
   const failing = (step: string, detail: unknown) => {
@@ -101,7 +100,7 @@ function world(initial: unknown = generation([siteInput, bizInput]), over: Parti
     await next();
   });
   app.route("/", siteRoutes({
-    config, changes, secrets, preparations, deployLock: async () => undefined, slots: SLOTS, staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => void forgotten++,
+    config, changes, secrets, preparations, deployLock: async () => undefined, slots: SLOTS, staticEgressSlots: [], allowPrivateHosts: false,
     now: () => NOW, warn: (event, fields) => void logs.push({ event, fields }),
     data: {
       befores: beforeRows,
@@ -118,6 +117,7 @@ function world(initial: unknown = generation([siteInput, bizInput]), over: Parti
         const { after } = beforeAt(id);
         return summaryViewSchema.parse(summaryDoc({ failedShards: after?.failedShards ?? [], needsDecision: { visual: after?.visual ?? [], health: [], unconfirmed: after?.unconfirmed ?? [] } }));
       },
+      latestDailyRuns: async (siteId) => [{ id: `ops-${siteId}-1`, run: runViewSchema.parse(runDoc({ siteIds: [siteId] })) }],
       latestDeployment: async () => {
         if (latest instanceof Error) throw latest;
         return latest;
@@ -143,7 +143,7 @@ function world(initial: unknown = generation([siteInput, bizInput]), over: Parti
   const active = async () => (await readActiveGeneration(config)).generation;
   const generations = () => [...bucket.objects.keys()].filter((k) => k.endsWith(".json")).length;
   const hashOf = async (siteId: string) => sourceHash(sourceFor(await active(), siteId));
-  return { get, post, active, generations, hashOf, records, launched, logs, config, bucket, changes, secrets, preparations, stored, prepared, box, forgotten: () => forgotten };
+  return { get, post, active, generations, hashOf, records, launched, logs, config, bucket, changes, secrets, preparations, stored, prepared, box };
 }
 
 const newKey = () => `ui-${randomUUID()}`;
@@ -178,7 +178,6 @@ describe("足す", () => {
     const record = w.records.get(form.key);
     assert.deepEqual([record?.action, record?.by, record?.outcome, record?.siteId], ["add", "dev@example.com", "applied", "newshopexample"]);
     assert.ok(record?.generation !== undefined && w.bucket.objects.has(`sites/${record.generation}.json`), "戻すときに指す世代の名前");
-    assert.equal(w.forgotten(), 1);
   });
 
   test("同じキーの 2 回目は、1 回目が済んだ後でも、そのサイトの画面へ移り、サイトも撮影も増やさない", async () => {
@@ -225,8 +224,8 @@ describe("足す", () => {
       },
     };
     const app = siteRoutes({
-      config: racing, changes: w.changes, secrets: w.secrets, preparations: w.preparations, deployLock: async () => undefined, slots: SLOTS, staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => {},
-      now: () => NOW, warn: () => {}, launch: async () => Result.succeed("e"), data: { befores: async () => [], beforeDocs: async () => ({ run: undefined, summary: undefined }), afterRunsOf: async () => [], summary: async () => undefined, latestDeployment: async () => undefined },
+      config: racing, changes: w.changes, secrets: w.secrets, preparations: w.preparations, deployLock: async () => undefined, slots: SLOTS, staticEgressSlots: [], allowPrivateHosts: false,
+      now: () => NOW, warn: () => {}, launch: async () => Result.succeed("e"), data: { befores: async () => [], beforeDocs: async () => ({ run: undefined, summary: undefined }), afterRunsOf: async () => [], summary: async () => undefined, latestDeployment: async () => undefined, latestDailyRuns: async () => [] },
     });
     const host = new Hono<WebEnv>();
     host.use("*", async (c, next) => (c.set("user", { sub: "s", email: "dev@example.com" }), next()));
@@ -487,6 +486,20 @@ describe("直す", () => {
     assert.equal((await w.active()).sites[0]?.state, "onboarding");
   });
 
+  test("本番の URL を消すと、毎朝の撮影が無くなったことを出す", async () => {
+    w = world(generation([{ ...siteInput, environments: { prod: { baseUrl: "https://www.example.com" }, stg: { baseUrl: "https://stg.example.com" } } }]));
+    const r = await w.post("/sites/corp/settings", editing((await w.get("/sites/corp/settings")).html, { url: "" }));
+    assert.equal(r.location, "/sites/corp/settings?done=saved.prod_removed");
+    assert.match((await w.get(r.location ?? "")).html, /毎朝の撮影は無くなりました/);
+  });
+
+  test("準備中のサイトの画面から、一番新しい撮影の結果へ移れる", async () => {
+    w = world(generation([{ ...siteInput, state: "onboarding" }, bizInput]));
+    w.prepared.set("s01", { state: "ready", siteId: "corp", preparedAt: new Date(NOW) });
+    assert.match((await w.get("/sites/corp/settings")).html, /<a href="\/runs\/ops-corp-1">一番新しい撮影の結果<\/a>/);
+    assert.doesNotMatch((await w.get("/sites/biz/settings")).html, /一番新しい撮影の結果/);
+  });
+
   test("無いサイトは 404", async () => {
     assert.equal((await w.get("/sites/none/settings")).status, 404);
     assert.equal((await w.post("/sites/none/state", { hash: "0".repeat(64), state: "active" })).status, 404);
@@ -624,7 +637,7 @@ describe("Basic 認証のパスワード", () => {
   const USER = "viewer";
   const PASS = "hunter2-secret";
   const basic = { basicAuth: "on", basicUser: USER, basicPassword: PASS };
-  const S = secretOf("s01");
+  const S = prodBasicSecret("s01");
   const protectedSite = (over: Record<string, unknown> = {}) => ({ ...siteInput, environments: { prod: { baseUrl: "https://www.example.com", basicAuthSecret: S } }, ...over });
   const save = async (over: Readonly<Record<string, string | readonly string[]>>) => w.post("/sites/corp/settings", editing((await w.get("/sites/corp/settings")).html, over));
   const valueIn = (name = S) => JSON.parse(w.stored.get(name)?.value ?? "null") as unknown;
@@ -633,7 +646,7 @@ describe("Basic 認証のパスワード", () => {
   test("足すと、送り先と値を枠のシークレットに書き、準備を済ませてから最初の撮影を始める", async () => {
     const r = await w.post("/sites/new", adding(basic));
     assert.match(r.location ?? "", /^\/runs\//);
-    const name = secretOf("s03");
+    const name = prodBasicSecret("s03");
     assert.equal(w.stored.get(name)?.origin, "https://www.new-shop.example.com");
     assert.deepEqual(valueIn(name), { username: USER, password: PASS, origin: "https://www.new-shop.example.com" });
     assert.deepEqual(audits(), ["add:applied", "basic_auth:applied"]);
@@ -641,9 +654,9 @@ describe("Basic 認証のパスワード", () => {
   });
 
   test("Basic 認証の無いサイトも、足すと枠の古い値を使えなくして準備が済み、そのまま最初の撮影が始まる", async () => {
-    w.stored.set(secretOf("s03"), { origin: "https://old.example.com", value: "{}", disabled: 0 });
+    w.stored.set(prodBasicSecret("s03"), { origin: "https://old.example.com", value: "{}", disabled: 0 });
     await w.post("/sites/new", adding());
-    assert.deepEqual([w.stored.get(secretOf("s03")), w.launched.length, audits()], [{ disabled: 1 }, 1, ["add:applied"]]);
+    assert.deepEqual([w.stored.get(prodBasicSecret("s03")), w.launched.length, audits()], [{ disabled: 1 }, 1, ["add:applied"]]);
   });
 
   test("ユーザー名だけ・パスワードだけ・「要る」のない値・値の無い「要る」・本番の無い「要る」を断り、パスワードを画面に戻さない", async () => {
@@ -709,6 +722,32 @@ describe("Basic 認証のパスワード", () => {
     assert.deepEqual([w.generations(), w.stored.size], [1, 0]);
     assert.equal((await save({ ...moved, ...basic })).location, "/sites/corp/settings?done=saved.secret_saved");
     assert.deepEqual([w.stored.get(S)?.origin, valueIn()], ["https://moved.example.com", { username: USER, password: PASS, origin: "https://moved.example.com" }]);
+  });
+
+  test("暗号化されない URL では、Basic 認証を使わせない。手元では使える", async () => {
+    const http = { ...basic, url: "http://www.new-shop.example.com" };
+    const r = await w.post("/sites/new", adding(http));
+    assert.deepEqual([r.status, w.stored.size], [400, 0]);
+    assert.match(r.html, /https:\/\/ で始めてください/);
+    assert.equal((await w.post("/sites/new", adding({ url: http.url }))).status, 303, "Basic 認証が無ければ足せる");
+    w = world(undefined, { allowPrivateHosts: true });
+    assert.equal((await w.post("/sites/new", adding(http))).status, 303);
+  });
+
+  test("値の操作を監査に残せなければ、入れる方は止め、使えなくする方は続けて、どちらだったかをログに残す", async () => {
+    const refusing = (over: Parameters<typeof world>[1] = {}) => {
+      const base = world(generation([protectedSite()]));
+      return world(generation([protectedSite()]), { ...over, changes: { ...base.changes, begin: async (key, action, by, content) => {
+        if (action === "basic_auth") throw new Error("firestore down");
+        return base.changes.begin(key, action, by, content);
+      } } });
+    };
+    w = refusing();
+    assert.equal((await save(basic)).location, "/sites/corp/settings?done=secret_failed");
+    assert.equal(w.stored.size, 0);
+    await w.post("/sites/corp/remove", { hash: await w.hashOf("corp") });
+    assert.deepEqual(w.stored.get(S), { disabled: 1 });
+    assert.deepEqual(w.logs.filter((l) => l.event === "site_secret_record_failed").map((l) => l.fields["continued"]), [false, true]);
   });
 
   test("Basic 認証を外すと、値を使えなくして送り先を消し、監査に残す", async () => {

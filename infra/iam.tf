@@ -225,6 +225,8 @@ resource "google_storage_bucket_iam_member" "web_config" {
     title      = "vg-web の sites/ の ${each.key}"
     expression = each.value.expression
   }
+  # パスワードの使い道を確かめない版の撮影ジョブが起動できるうちに、設定を書けるようにしない
+  depends_on = [google_cloud_run_v2_job.jobs, google_workflows_workflow.vg_run]
 }
 
 # 撮影ジョブは自分の枠のフォルダだけ。in/ に作成を付けないのは、侵害された撮影ジョブが予測できる runId の config.json を先に置けないようにするため。

@@ -21,7 +21,7 @@ import { firestoreSiteChanges } from "@vg/shared/site-changes";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
-  cachedSites, expiresAtOf, firestoreData, isCountableResult,
+  expiresAtOf, firestoreData, isCountableResult, sitesOrWarn,
   type BeforeDocsView, type Blobs, type ResultView, type RunPage, type RunView, type SummaryView, type WebData, type Warn,
 } from "./data.ts";
 import { releasePort, returnSha, type ReleasePort } from "./deploy.ts";
@@ -32,7 +32,7 @@ import { RELEASE_AFTERS_READ, releaseCheckable, releaseCheckPage, releaseLaunchI
 import { releasePage } from "./release-page.ts";
 import { siteRoutes, type SitesPort } from "./sites.ts";
 import { fileWriter, firestorePreparations, launchable, secretManagerWriter } from "./site-secrets.ts";
-import { notPreparedPage, onboardingGuide } from "./site-views.ts";
+import { notPreparedPage, onboardingGuide, sitePath } from "./site-views.ts";
 import { APP_CSS, APP_JS } from "./static.ts";
 import { pendingPage, runExtras, updatePage, updatePairing, type BeforeEntry, type Pending } from "./update-views.ts";
 import {
@@ -177,6 +177,12 @@ async function updateAfterBefore(data: WebData, warn: Warn, p: RunPage): Promise
     return "unreadable" as const;
   });
 }
+
+/** 画面から始めた最初の撮影（ops-<サイト id>-<uuid>）なら、サイトの画面の URL */
+const opsSiteHref = (runId: string): string | undefined => {
+  const siteId = /^ops-([a-z0-9]{1,20})-[0-9a-f-]{36}$/.exec(runId)?.[1];
+  return siteId === undefined ? undefined : sitePath(siteId);
+};
 
 const BEFORES_LISTED = 10;
 const envOf = (v: unknown): "prod" | "stg" | undefined => (v === "prod" || v === "stg" ? v : undefined);
@@ -358,7 +364,7 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
     if (execId !== undefined) {
       const pending = await pendingOf(runId, execId);
       if (pending === undefined) return page(c, notFoundPage(), 404);
-      if (pending !== "run") return page(c, pendingPage(pending));
+      if (pending !== "run") return page(c, pendingPage(pending, opsSiteHref(runId)));
       if (p === undefined) return c.redirect(`/runs/${runId}`, 303);
     }
     if (p === undefined) return page(c, notFoundPage(), 404);
@@ -372,7 +378,7 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
     });
     const [onlySite, ...others] = p.run.siteIds;
     const site = p.run.kind === "daily" && others.length === 0 ? sites?.find((s) => s.id === onlySite) : undefined;
-    return page(c, runPage({ page: p, results, approvals, sites, versions: { ...versions, ...(deployed ? { deployedSinceBefore: true } : {}) }, now: deps.now(), done: c.req.query("done"), extra: site?.state === "onboarding" ? onboardingGuide(site) : extra }));
+    return page(c, runPage({ page: p, results, approvals, sites, versions: { ...versions, ...(deployed ? { deployedSinceBefore: true } : {}) }, now: deps.now(), done: c.req.query("done"), ...(site?.state === "onboarding" ? { extra: onboardingGuide(site, { ended: p.run.state !== "active", shot: results.some((r) => r.result.status !== "unconfirmed") }), extraGuides: true } : { extra }) }));
   });
 
   app.get("/runs/:runId/results/:resultId", async (c) => {
@@ -651,8 +657,6 @@ export async function openApp(config: PlatformConfig, login: Pick<AppDeps, "veri
     .catch((e: unknown) => fail(`GCP のプロジェクトか、手元のエミュレーターを決められません: ${e instanceof Error ? e.message : String(e)}`));
   const stores = platform.blobs();
   const generation = async () => (await readActiveGeneration(stores.config)).generation;
-  const loadSites = () => cachedSites(async () => (await generation()).sites, jsonLog);
-  let sites = loadSites();
   const approvals: ApprovalDeps = {
     db,
     now: () => new Date(),
@@ -664,7 +668,7 @@ export async function openApp(config: PlatformConfig, login: Pick<AppDeps, "veri
   const workflow = platform.workflows();
   const preparations = firestorePreparations(db);
   const app = createApp({
-    data: firestoreData(db, () => sites(), jsonLog),
+    data: firestoreData(db, sitesOrWarn(async () => (await generation()).sites, jsonLog), jsonLog),
     blobs: stores,
     now: Date.now,
     warn: jsonLog,
@@ -691,9 +695,6 @@ export async function openApp(config: PlatformConfig, login: Pick<AppDeps, "veri
       slots: slotsFromEnv(process.env["VG_CAPTURE_SLOTS"]),
       staticEgressSlots: slotsFromEnv(process.env["VG_STATIC_EGRESS_SLOTS"]),
       allowPrivateHosts: config.kind === "local",
-      forgetSites: () => {
-        sites = loadSites();
-      },
     },
     executionState: workflow.executionState,
     ...(process.env["VG_CAPTURE_IMAGE_DIGEST"] ? { captureDigest: process.env["VG_CAPTURE_IMAGE_DIGEST"] } : {}),

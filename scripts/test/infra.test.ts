@@ -673,6 +673,7 @@ test("vg-web は、config の世代を読んで作れるが、書き換えられ
     ["roles/storage.objectUser", `resource.name == "${objects}active"`],
   ]);
   assert.match(grant, /^\s*expression = each\.value\.expression$/m);
+  assert.match(grant, /^\s*depends_on = \[google_cloud_run_v2_job\.jobs, google_workflows_workflow\.vg_run\]$/m, "使い道を確かめる撮影ジョブに替えてから、書けるようにする");
   assert.doesNotMatch(tf("iam.tf"), /"web\/config"/, "条件の無い付与を残さない");
   assert.equal([...allTf().replace(tf("audit.tf"), "").matchAll(/google_storage_bucket\.config\.name/g)].length, 5, "config バケットへの付与は、vg-ops の読み取りと、上の 3 つだけ");
   assert.equal([...allTf().matchAll(/google_secret_manager_secret\.slot_basic/g)].length, 1, "枠のシークレットへの付与は、次のテストの 1 つだけ");
@@ -692,4 +693,10 @@ test("枠の名前の一覧は vg-ops と vg-web に、固定の IP の枠は vg
   assert.match(web, /for_each = length\(var\.static_egress_slots\) == 0 \? \[\] : \[1\]\s*content \{\s*name\s*=\s*"VG_STATIC_EGRESS_SLOTS"/);
   assert.match(run, /^\s*slots_env\s*=\s*join\(",", sort\(local\.slots\)\)$/m);
   assert.equal([...allTf().matchAll(/"VG_STATIC_EGRESS_SLOTS"/g)].length, 1);
+});
+
+test("完了確認が、始めた日のサイトを外す境の時刻は、毎日の見守りの時刻と同じ", () => {
+  const store = readFileSync(join(import.meta.dirname, "../../packages/shared/src/store.ts"), "utf8");
+  const hour = /^const DAILY_AT_MS = (\d+) \* 60 \* 60 \* 1000;$/m.exec(store)?.[1];
+  assert.match(tf("main.tf"), new RegExp(`^\\s*"vg-daily"\\s*=\\s*\\{ schedule = "0 ${hour} \\* \\* \\*"`, "m"));
 });

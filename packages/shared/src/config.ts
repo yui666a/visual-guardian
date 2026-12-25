@@ -167,7 +167,7 @@ export const siteSchema = z
       if (e.versionUrl !== undefined && differsFrom(e.versionUrl, e.baseUrl)) issue(["environments", env, "versionUrl"], "versionUrl は baseUrl と同じ origin にしてください");
       if (e.basicAuthSecret !== undefined && !isSecretFor(e.basicAuthSecret, s.slot, env)) issue(["environments", env, "basicAuthSecret"], `シークレット名は vg-${s.slot}-${env}- で始めてください`);
       // 撮影ジョブは、この名前のシークレットにだけ、値と一緒に固定した送り先を必ず求める（packages/capture/src/secrets.ts）
-      else if (env === "prod" && e.basicAuthSecret !== undefined && e.basicAuthSecret !== `vg-${s.slot}-prod-basic`) issue(["environments", env, "basicAuthSecret"], `本番の Basic 認証のシークレット名は vg-${s.slot}-prod-basic にしてください`);
+      else if (env === "prod" && e.basicAuthSecret !== undefined && e.basicAuthSecret !== prodBasicSecret(s.slot)) issue(["environments", env, "basicAuthSecret"], `本番の Basic 認証のシークレット名は ${prodBasicSecret(s.slot)} にしてください`);
       const origins = new Set(URL.canParse(e.baseUrl) ? [new URL(e.baseUrl).origin] : []);
       e.apiOrigins.forEach((a, i) => {
         if (typeof a === "string") {
@@ -258,6 +258,7 @@ export function credentialUse(site: SiteConfig, env: Env): Readonly<Record<strin
 /** シークレットの annotation vg-pin に書く値。configHash を使わないのは、枠の違いを読み替えて消すため */
 export const credentialUseHash = (site: SiteConfig, env: Env): string => createHash("sha256").update(canonicalJson(credentialUse(site, env))).digest("hex");
 
+export const prodBasicSecret = (slot: string): string => `vg-${slot}-prod-basic`;
 /** 画面が値を書く、本番の Basic 認証のシークレット。使い道を vg-pin で固定せず、送り先を値と一緒に固定する */
 export const isProdBasicSecret = (name: string): boolean => /^vg-s[0-9]{2}-prod-basic$/.test(name);
 

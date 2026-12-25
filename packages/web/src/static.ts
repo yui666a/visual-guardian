@@ -365,6 +365,12 @@ for (const link of document.querySelectorAll("a[data-nav]")) {
     go(link);
   });
 }
+// サイトを足すフォームは、後から変えられない項目を選ぶ前に Enter で送ると、やり直すのに枠をもう 1 つ使う
+for (const form of document.querySelectorAll("form[data-no-enter]")) {
+  form.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing && e.target instanceof HTMLInputElement) e.preventDefault();
+  });
+}
 // beforeunload だけに任せないのは、出さないブラウザ（iOS の Safari）があるため
 for (const link of guards.length === 0 ? [] : document.querySelectorAll("a[href]")) {
   link.addEventListener("click", (e) => {

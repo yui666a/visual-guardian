@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { describe, test } from "node:test";
+import { test } from "node:test";
 import { Timestamp, type Firestore } from "@google-cloud/firestore";
 import type { BlobStore } from "@vg/shared/blob";
 import { emulatorTest } from "../../shared/test/emulator.ts";
-import { cachedSites, firestoreData, type Warn } from "../src/data.ts";
+import { firestoreData, sitesOrWarn, type Warn } from "../src/data.ts";
 import { approvalDoc, LATER, resultDoc, rid, runDoc, shardDoc, site, siteInput, summaryDoc, T0, T1 } from "./fixtures.ts";
 
 const warnings = () => {
@@ -12,32 +12,16 @@ const warnings = () => {
   return { seen, warn };
 };
 
-describe("cachedSites", () => {
-  test("成功した結果を 60 秒覚え、過ぎたら読み直す", async () => {
-    let t = 0;
-    let loads = 0;
-    const get = cachedSites(async () => (loads++, [site]), warnings().warn, () => t);
-    assert.deepEqual(await get(), [site]);
-    t = 59_999;
-    await get();
-    assert.equal(loads, 1);
-    t = 60_000;
-    await get();
-    assert.equal(loads, 2);
-  });
-
-  test("読めなければ undefined を返して警告を出し、失敗を覚えない", async () => {
-    let fail = true;
-    const w = warnings();
-    const get = cachedSites(async () => {
-      if (fail) throw new Error("down");
-      return [site];
-    }, w.warn, () => 0);
-    assert.equal(await get(), undefined);
-    assert.deepEqual(w.seen, ["web_config_unreadable"]);
-    fail = false;
-    assert.deepEqual(await get(), [site], "同じ時刻でも読み直す");
-  });
+test("サイト設定は毎回読み、読めなければ undefined を返して警告を出す", async () => {
+  const w = warnings();
+  const answers = [[site], new Error("down"), []];
+  const get = sitesOrWarn(async () => {
+    const next = answers.shift();
+    if (next instanceof Error) throw next;
+    return next ?? assert.fail();
+  }, w.warn);
+  assert.deepEqual([await get(), await get(), await get()], [[site], undefined, []]);
+  assert.deepEqual(w.seen, ["web_config_unreadable"]);
 });
 
 const RUN = "daily-20261201-1";

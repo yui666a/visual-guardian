@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { Result } from "@praha/byethrow";
 import { parse, stringify } from "yaml";
 import { z } from "zod";
-import { ALL_SITES, canonicalJson, credentialUseHash, envSchema, idSchema, isProdBasicSecret, parseSite, secretName, siteStateSchema, slotSchema, type Env, type SiteConfig, type SiteState } from "./config.ts";
+import { ALL_SITES, canonicalJson, credentialUseHash, envSchema, idSchema, isProdBasicSecret, parseSite, prodBasicSecret, secretName, siteStateSchema, slotSchema, type Env, type SiteConfig, type SiteState } from "./config.ts";
 import type { Generation, Retired } from "./site-generation.ts";
 
 type Fields = Readonly<Record<string, unknown>>;
@@ -252,7 +252,7 @@ export function sourceOf(
     ...(viewports === undefined ? {} : { viewports }),
     environments: details["environments"] !== undefined && !isFields(details["environments"]) ? details["environments"] : {
       ...otherEnvs,
-      ...(malformedProd ? { prod: rawProd } : withProd ? { prod: { ...prod, ...(form.url === "" ? {} : { baseUrl: form.url }), ...(form.basicAuth ? { basicAuthSecret: `vg-${fixed.slot}-prod-basic` } : {}) } } : {}),
+      ...(malformedProd ? { prod: rawProd } : withProd ? { prod: { ...prod, ...(form.url === "" ? {} : { baseUrl: form.url }), ...(form.basicAuth ? { basicAuthSecret: prodBasicSecret(fixed.slot) } : {}) } } : {}),
     },
   });
 }

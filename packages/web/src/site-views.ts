@@ -133,7 +133,7 @@ export function newSitePage(input: Readonly<{ form: NewSiteForm; key: string; fr
   if (input.free === 0) return layout(title, html`<h1>${title}</h1><p class="box warn">${NO_SLOT_TEXT}</p><p><a href="${SITES_PATH}">サイトの一覧に戻る</a></p>`);
   return layout(title, html`<h1>${title}</h1>
 ${problemsBlock(input.problems)}
-<form method="post" action="/sites/new" class="decide" data-decide data-guard="${input.problems === undefined ? "" : "unsaved"}" autocomplete="off">
+<form method="post" action="/sites/new" class="decide" data-decide data-guard="${input.problems === undefined ? "" : "unsaved"}" data-no-enter autocomplete="off">
 ${hidden("key", input.key)}
 ${commonFields(form, html`<p>ブラウザがページの前にユーザー名とパスワードを聞いてくるサイトです。${JUST_SET_TEXT}</p>`)}
 <fieldset><legend>ログインした人しか見られない情報（個人情報など）が写りますか</legend>
@@ -163,6 +163,8 @@ export type SitePageInput = Readonly<{
   /** 枠の準備が済んでいるか。準備中のサイトだけで使う */
   prepared: boolean;
   basic: BasicStatus;
+  /** 準備中のサイトの、一番新しい撮影 */
+  lastRunId?: string;
 }>;
 
 function basicNote({ site, basic }: SitePageInput): Html {
@@ -203,7 +205,7 @@ ${stateForm(input, "active", start)}`;
     }
   })();
   const guide = site.state !== "onboarding" ? "" : prod
-    ? html`<p>最初の撮影の結果で「新しいページ」を承認してから、「見守りを始める」を押してください。押すまで、毎朝の撮影と通知チャンネルへの投稿はありません。</p>`
+    ? html`<p>最初の撮影の結果で「新しいページ」を承認してから、「見守りを始める」を押してください。押すまで、毎朝の撮影と通知チャンネルへの投稿はありません。</p>${input.lastRunId === undefined ? "" : html`<p><a href="/runs/${encodeURIComponent(input.lastRunId)}">一番新しい撮影の結果</a></p>`}`
     : html`<p>本番の URL が無いので、毎朝の撮影はありません。${site.kind === "app"
       ? html`<a href="${sitePath(site.id, "release-check")}">リリース前チェック</a>`
       : html`<a href="${sitePath(site.id, "update?env=stg")}">更新前後チェック</a>`}で使います。「使い始める」を押すまで、結果は通知チャンネルに出ません。</p>`;
@@ -258,8 +260,14 @@ ${input.befores === undefined ? "" : html`<p role="alert">${BEFORES_TEXT}</p>`}
 <p><a href="${sitePath(site.id)}">外さずに戻る</a></p>`, { script: true });
 }
 
-/** 準備中のサイトの撮影の結果に出す、次にすること */
-export const onboardingGuide = (site: SiteConfig): Html => html`<section class="box"><p>このサイトは準備中です。撮れたページを確かめて「新しいページ」を承認したら、<a href="${sitePath(site.id)}">サイトの画面</a>で「見守りを始める」を押してください。${site.environments.prod?.basicAuthSecret === undefined ? "" : JUST_SET_TEXT}</p></section>`;
+/** 準備中のサイトの撮影の結果に出す、次にすること。shot は、撮れたページが 1 つでもあったか */
+export function onboardingGuide(site: SiteConfig, run: Readonly<{ ended: boolean; shot: boolean }>): Html {
+  const screen = html`<a href="${sitePath(site.id)}">サイトの画面</a>`;
+  if (!run.ended) return html`<section class="box"><p>このサイトは準備中です。設定は${screen}で変えられます。</p></section>`;
+  if (run.shot) return html`<section class="box"><p>このサイトは準備中です。撮れたページを確かめて「新しいページ」を承認したら、${screen}で「見守りを始める」を押してください。</p></section>`;
+  const basic = site.environments.prod?.basicAuthSecret !== undefined;
+  return html`<section class="box warn"><p>次にすること：${screen}で URL${basic ? "と Basic 認証" : "と、Basic 認証が要らないか"}を確かめて直し、「最初の撮影をする」を押してください。${basic ? JUST_SET_TEXT : ""}続くときは運用チームに連絡してください。</p></section>`;
+}
 
 // ---- 断る画面 ----
 

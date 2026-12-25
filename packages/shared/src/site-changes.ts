@@ -82,11 +82,16 @@ export function firestoreSiteChanges(deps: Readonly<{ db: Firestore; log: AuditL
   };
 }
 
+/** Cloud Logging の 1 行の上限は 256 KB。JSON の文字列に入れるので、引用符の分で 2 倍近くになりうる */
+const AUDIT_CONTENT_MAX_BYTES = 110_000;
+
 // 出す欄を列挙するのは、文書に欄が足されたときに、レビューを経ずに消せないログへ流れないようにするため（approvals.ts と同じ）
 export function siteChangeAuditLine(docId: string, data: unknown, reemitted: boolean): Result.Result<AuditLine, UnreadableReason> {
   const parsed = siteChangeDocSchema.safeParse(data);
   if (!parsed.success) return Result.fail("schema_mismatch");
   const c = parsed.data;
+  // 画面からは超えないが、YAML から移した大きい設定では超えうる。上限を超えた行は、監査ログに届かない
+  const tooLarge = Buffer.byteLength(`${c.before ?? ""}${c.after ?? ""}`) > AUDIT_CONTENT_MAX_BYTES;
   return Result.succeed({
     event: "site_config_changed",
     fields: {
@@ -98,8 +103,7 @@ export function siteChangeAuditLine(docId: string, data: unknown, reemitted: boo
       outcome: c.outcome,
       by: { sub: c.by.sub, email: c.by.email },
       at: dateOf(c.at).toISOString(),
-      ...(c.before === undefined ? {} : { before: c.before }),
-      ...(c.after === undefined ? {} : { after: c.after }),
+      ...(tooLarge ? { contentOmitted: true } : { ...(c.before === undefined ? {} : { before: c.before }), ...(c.after === undefined ? {} : { after: c.after }) }),
       ...(c.generation === undefined ? {} : { generation: c.generation }),
       ...(reemitted ? { reemitted: true } : {}),
     },

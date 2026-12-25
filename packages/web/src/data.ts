@@ -177,7 +177,7 @@ const runRows = async (q: Query, warn: Warn): Promise<readonly RunRow[]> =>
     return run === undefined ? [] : [{ id: d.id, run }];
   });
 
-/** sites はサイト設定の読み取り（`cachedSites`）。読めなければ undefined */
+/** sites はサイト設定の読み取り（`sitesOrWarn`）。読めなければ undefined */
 export function firestoreData(db: Firestore, sites: () => Promise<readonly SiteConfig[] | undefined>, warn: Warn): WebData {
   const runs = db.collection("runs");
   return {
@@ -251,22 +251,12 @@ export function firestoreData(db: Firestore, sites: () => Promise<readonly SiteC
 
 // ---- サイト設定 ----
 
-const SITES_TTL_MS = 60_000;
-
-/** 成功した結果だけを 60 秒覚える。失敗を覚えないのは、一時的な失敗で 60 秒のあいだサイト名を出せなくしないため */
-export function cachedSites(load: () => Promise<readonly SiteConfig[]>, warn: Warn, now: () => number = Date.now): () => Promise<readonly SiteConfig[] | undefined> {
-  let cached: Readonly<{ at: number; sites: readonly SiteConfig[] }> | undefined;
-  return async () => {
-    if (cached !== undefined && now() - cached.at < SITES_TTL_MS) return cached.sites;
-    try {
-      cached = { at: now(), sites: await load() };
-      return cached.sites;
-    } catch (e) {
-      warn("web_config_unreadable", { severity: "WARNING", message: e instanceof Error ? e.message : String(e) });
-      return undefined;
-    }
-  };
-}
+/** 読んだ設定を覚えておかないのは、画面で変えた直後に、別のインスタンスが古い設定で答えないようにするため */
+export const sitesOrWarn = (load: () => Promise<readonly SiteConfig[]>, warn: Warn) => (): Promise<readonly SiteConfig[] | undefined> =>
+  load().catch((e: unknown) => {
+    warn("web_config_unreadable", { severity: "WARNING", message: e instanceof Error ? e.message : String(e) });
+    return undefined;
+  });
 
 // ---- 画像の中継の元 ----
 

@@ -15,7 +15,7 @@ import {
 } from "@vg/shared/manifest";
 import { rulePath } from "./allow-post.ts";
 import type { Sink } from "./sink.ts";
-import { collectUrls, fetchVersion, rejectsBasicAuth, V1_COLLECT, withBasicAuth, type Fetcher, type VersionFailure } from "./urls.ts";
+import { sitemapErrorOf, collectUrls, fetchVersion, rejectsBasicAuth, V1_COLLECT, withBasicAuth, type Fetcher, type VersionFailure } from "./urls.ts";
 import type { Credentials, SecretSource } from "./secrets.ts";
 import { logIn, successSelector, type LoginTimeouts, type Role } from "./login.ts";
 
@@ -907,10 +907,10 @@ export async function runCaptureJob(a: CaptureJobArgs): Result.ResultAsync<Manif
   const collected = await collectUrls(site, new Set(input.baselineUrls), fetcher, V1_COLLECT);
   if (Result.isFailure(collected)) {
     const f = collected.error;
-    a.log("sitemap_failed", { kind: f.kind, url: listUrl(f.url), ...(f.kind === "http_status" ? { status: f.status } : {}) });
+    a.log("sitemap_failed", { kind: f.kind, url: listUrl(f.url), ...(f.kind === "http_status" ? { status: f.status, ...(f.location === undefined ? {} : { location: listUrl(f.location) }) } : {}) });
     await writeManifest(f.kind === "too_many_urls"
       ? { ...head, status: "sitemap_failed", error: "too_many_urls", urlCount: f.count }
-      : { ...head, status: "sitemap_failed", error: "fetch_failed" });
+      : { ...head, status: "sitemap_failed", error: sitemapErrorOf(f, site.baseUrl) });
     return Result.succeed("sitemap_failed");
   }
   const urls = collected.value;

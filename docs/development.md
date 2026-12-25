@@ -163,8 +163,10 @@ echo g1 > data/local/config/sites/active
 画面は、エミュレーターのシェルの中で次のように起動し、`http://localhost:8080` を開く。
 
 ```sh
-VG_PLATFORM=local VG_LOCAL_DIR=data/local node packages/web/local/main.ts
+VG_PLATFORM=local VG_LOCAL_DIR=data/local VG_CAPTURE_SLOTS=s01,s02,s03 node packages/web/local/main.ts
 ```
+
+`VG_CAPTURE_SLOTS` は、サイトを割り当てる枠の一覧。渡さないと、画面でサイトを足すことも直すこともできない。
 
 ログインは無く、判断は `dev@example.com`（記録の利用者 ID は `local:dev@example.com`）として記録される。
 待ち受けは、既定では 127.0.0.1 だけで、`localhost` か `127.0.0.1` のほかの名前で開くと 403 になる。

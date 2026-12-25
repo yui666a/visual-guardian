@@ -43,7 +43,7 @@
 | PR | Task | 動く環境への入り方 |
 |---|---|---|
 | 1. 枠への切り替え | 1〜8 | 一度のデプロイで枠に切り替える（Task 8 の移行の手順）。画面はまだ変わらない |
-| 2. サイトの画面 | 9・9b・10 | 足す・直す・状態の変更・外す |
+| 2. サイトの画面 | 9・9b・10・10b | 足す・直す・状態の変更・外す |
 | 3. Basic 認証と片付け | 11〜12 | パスワードの入力、枠の準備、片付けの確認 |
 
 ---
@@ -80,7 +80,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 
 - [ ] **Step 2: 失敗を確かめる** — Run: `node --test packages/shared/test/config.test.ts` / Expected: 上の 5 件が FAIL
 
-- [ ] **Step 3: 実装する** — `isSecretFor(name, slot, env)` は接頭辞を `vg-${slot}-${env}-` にする（`superRefine` の 2 か所の呼び出しと文言も枠に替える）。`"auto"` は origin の比較（`differsFrom`）から外す。撮影ジョブが探す順は `SITEMAP_CANDIDATES`（`/sitemap.xml`、`/wp-sitemap.xml`）に置く（Task 4）。`slot` の無い設定に枠を割り当てる `assignSlot(source, slot)` を置く。シークレット名の `vg-<サイト id>-` を `vg-<枠>-` に替え（本番の Basic 認証は、今の名前によらず `vg-<枠>-prod-basic`）、`kind: wordpress` で省いた sitemap を `/wp-sitemap.xml` と書く。手元の YAML の読み込みもこれを通す。`configHash` は、シークレット名の枠もサイト id に読み替えて計算する。
+- [ ] **Step 3: 実装する** — `isSecretFor(name, slot, env)` は接頭辞を `vg-${slot}-${env}-` にする（`superRefine` の 2 か所の呼び出しと文言も枠に替える）。`"auto"` は origin の比較（`differsFrom`）から外す。撮影ジョブが探す順は `SITEMAP_CANDIDATES`（`/sitemap.xml`、`/sitemap_index.xml`、`/wp-sitemap.xml`）に置く（Task 4）。`slot` の無い設定に枠を割り当てる `assignSlot(source, slot)` を置く。シークレット名の `vg-<サイト id>-` を `vg-<枠>-` に替え（本番の Basic 認証は、今の名前によらず `vg-<枠>-prod-basic`）、`kind: wordpress` で省いた sitemap を `/wp-sitemap.xml` と書く。手元の YAML の読み込みもこれを通す。`configHash` は、シークレット名の枠もサイト id に読み替えて計算する。
 
 - [ ] **Step 4: 通ることを確かめる** — Run: `node --test packages/shared/test/config.test.ts` / Expected: PASS
 
@@ -134,7 +134,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 - Test: `packages/shared/test/store-pure.test.ts`、`store-checkdaily.test.ts`、`packages/capture/test/shoot.test.ts`（無ければ sitemap の既存のテストのファイル）
 
 **Interfaces:**
-- Produces: `resolveTargets` は、`siteId` の無い daily で `state === "active"` のサイトだけを返す。`siteId` のある run は状態を問わない（最初の撮影と、止めている間の手の撮影のため）。完了確認（揃いの確認と 3 日続きの失敗）は `active` のサイトだけを数える。撮影ジョブは `pages.sitemap === "auto"` のとき `/sitemap.xml`、`/wp-sitemap.xml` の順に試し、先に取れたものを使う。両方取れなければ今と同じ `sitemap_failed`。
+- Produces: `resolveTargets` は、`siteId` の無い daily で `state === "active"` のサイトだけを返す。`siteId` のある run は状態を問わない（最初の撮影と、止めている間の手の撮影のため）。完了確認（揃いの確認と 3 日続きの失敗）は `active` のサイトだけを数える。撮影ジョブは `pages.sitemap === "auto"` のとき `/sitemap.xml`、`/sitemap_index.xml`、`/wp-sitemap.xml` の順に試し、先に取れたものを使う。両方取れなければ今と同じ `sitemap_failed`。
 
 - [ ] **Step 1: 失敗するテストを書く** — 「毎日の見守りは active のサイトだけを撮る」（onboarding・paused・active の 3 サイトで `sites` が active の 1 件）、「サイトを指した run は onboarding でも撮る」、「完了確認は onboarding のサイトの失敗を数えない」、「auto は /sitemap.xml が 404 なら /wp-sitemap.xml を使う」。
 - [ ] **Step 2: 失敗を確かめる** — Run: `node --test packages/shared/test/store-pure.test.ts` / Expected: FAIL

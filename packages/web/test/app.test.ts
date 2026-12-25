@@ -255,7 +255,7 @@ const noExecution: ExecutionState = async () => { throw new Error("executionStat
 const noSites: SitesPort = {
   config: { read: async () => ({ kind: "not_found" }), createOnce: async () => { throw new Error("設定は変えない想定"); }, replaceIf: async () => { throw new Error("設定は変えない想定"); } },
   changes: { find: async () => undefined, begin: async () => { throw new Error("設定は変えない想定"); }, revise: async () => {}, finish: async () => {} },
-  deployLock: async () => undefined, slots: [], staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => {},
+  deployLock: async () => undefined, slots: [], staticEgressSlots: [], allowPrivateHosts: false,
   secrets: { setOrigin: async () => {}, replaceValue: async () => {}, disableAll: async () => {} },
   preparations: { read: async () => undefined, begin: async () => {}, finish: async () => {} },
 };
@@ -930,6 +930,35 @@ describe("cachedUsers", () => {
 });
 
 // ---- チェックの起動（計画 2.3、spec §5.8） ----
+
+describe("準備中のサイトの最初の撮影", () => {
+  const onboarding = { sites: [{ ...site, state: "onboarding" as const }] };
+  const one = (over: Partial<Docs["runs"][string]>): Docs => ({ runs: { [RUN]: { ...baseDocs.runs[RUN], run: runDoc(), ...over } } });
+  const open = async (docs: Docs) => (await harness(docs, {}, onboarding).get(`/runs/${RUN}`)).text();
+
+  test("撮れたページがあれば、承認してからサイトの画面で見守りを始めるよう案内する", async () => {
+    assert.match(await open(baseDocs), /承認したら、<a href="\/sites\/corp\/settings">サイトの画面<\/a>で「見守りを始める」/);
+  });
+
+  test("撮れなければ、承認ではなく、設定を直して撮り直すよう案内し、運用チームへの連絡を重ねない", async () => {
+    const failed: [string, Docs][] = [
+      ["撮影ジョブの失敗", one({ run: runDoc({ state: "failed" }), summary: undefined, shards: {}, results: {} })],
+      ["サイトマップの失敗", one({ summary: summaryDoc({ failedShards: ["corp_prod"], perSite: {} }), shards: { corp_prod: shardDoc({ status: "sitemap_failed", error: "moved_origin" }) }, results: {} })],
+      ["全てのページが確認できなかった", one({ results: { [ID]: resultDoc({ status: "unconfirmed", unconfirmedReason: "http_4xx" }) } })],
+    ];
+    for (const [label, docs] of failed) {
+      const out = await open(docs);
+      assert.match(out, /<a href="\/sites\/corp\/settings">サイトの画面<\/a>で URL[^<]*確かめて直し、「最初の撮影をする」/, label);
+      assert.doesNotMatch(out, /「見守りを始める」/, label);
+      assert.equal([...out.matchAll(/運用チームに連絡してください/g)].length, 1, label);
+    }
+    assert.match(await open(failed[1]?.[1] ?? assert.fail()), /別のドメインへ転送されました。サイトの設定の URL/);
+  });
+
+  test("撮影中は、どちらの案内も出さない", async () => {
+    assert.doesNotMatch(await open(one({ run: runDoc({ state: "active", completedAt: undefined }), summary: undefined, results: {} })), /見守りを始める|最初の撮影をする/);
+  });
+});
 
 describe("チェックの起動", () => {
   const KEY = "ui-0123abcd-0000-4000-8000-0123456789ab";

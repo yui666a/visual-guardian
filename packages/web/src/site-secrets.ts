@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { FieldValue, type Firestore } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import type { BlobStore } from "@vg/shared/blob";
-import { type SiteConfig } from "@vg/shared/config";
+import { prodBasicSecret, type SiteConfig } from "@vg/shared/config";
 import { readActiveGeneration } from "@vg/shared/config-store";
 import { dateOf, timestampSchema } from "@vg/shared/models";
 import { z } from "zod";
@@ -141,7 +141,6 @@ export function firestorePreparations(db: Firestore): Preparations {
 
 export type SecretDeps = Readonly<{ secrets: SlotSecrets; preparations: Preparations }>;
 
-export const secretOf = (slot: string): string => `vg-${slot}-prod-basic`;
 const basicOrigin = (site: SiteConfig): string | undefined => {
   const prod = site.environments.prod;
   return prod?.basicAuthSecret === undefined ? undefined : new URL(prod.baseUrl).origin;
@@ -168,8 +167,8 @@ export const wroteNothing = (e: SecretWriteError): boolean => e.step === "begin_
 
 /** 枠の Basic 認証の値を全て使えなくする */
 export async function clearBasicAuth(secrets: SlotSecrets, slot: string): Promise<Result.Result<void, SecretWriteError>> {
-  const disabled = await attempt("disable_versions", () => secrets.disableAll(secretOf(slot)));
-  return Result.isFailure(disabled) ? disabled : attempt("clear_origin", () => secrets.setOrigin(secretOf(slot), null));
+  const disabled = await attempt("disable_versions", () => secrets.disableAll(prodBasicSecret(slot)));
+  return Result.isFailure(disabled) ? disabled : attempt("clear_origin", () => secrets.setOrigin(prodBasicSecret(slot), null));
 }
 
 /**
@@ -184,9 +183,9 @@ export async function prepareSlot(deps: SecretDeps, site: SiteConfig, basic: Bas
   const begun = await attempt("begin_record", () => preparations.begin(slot, site.id));
   if (origin !== undefined && basic !== undefined) {
     if (Result.isFailure(begun)) return begun;
-    const bound = await attempt("set_origin", () => secrets.setOrigin(secretOf(slot), origin));
+    const bound = await attempt("set_origin", () => secrets.setOrigin(prodBasicSecret(slot), origin));
     if (Result.isFailure(bound)) return bound;
-    const added = await attempt("replace_value", () => secrets.replaceValue(secretOf(slot), JSON.stringify({ username: basic.username, password: basic.password, origin })));
+    const added = await attempt("replace_value", () => secrets.replaceValue(prodBasicSecret(slot), JSON.stringify({ username: basic.username, password: basic.password, origin })));
     if (Result.isFailure(added)) return added;
     return attempt("finish_record", () => preparations.finish(slot, { siteId: site.id, origin, by }));
   }
@@ -195,8 +194,13 @@ export async function prepareSlot(deps: SecretDeps, site: SiteConfig, basic: Bas
   return Result.isFailure(emptied) ? emptied : attempt("finish_record", () => preparations.finish(slot, { siteId: site.id }));
 }
 
-/** 撮影を始めてよいか。準備中でないサイトを確かめないのは、枠へ移したサイトが記録を持たないため */
+/** 撮影と見守りを始めてよいか。準備中でないサイトを確かめないのは、枠へ移したサイトが記録を持たないため */
+export const slotReady = async (preparations: Pick<Preparations, "read">, site: SiteConfig): Promise<boolean> =>
+  site.state !== "onboarding" || slotPrepared(await preparations.read(site.slot), site);
+
+
 export const launchable = (config: Pick<BlobStore, "read">, preparations: Pick<Preparations, "read">) => async (siteId: string): Promise<boolean> => {
   const site = (await readActiveGeneration(config)).generation.sites.find((s) => s.id === siteId);
-  return site?.state !== "onboarding" || slotPrepared(await preparations.read(site.slot), site);
+  // 無いサイトの起動は、prepare が拒否して理由を残す
+  return site === undefined || slotReady(preparations, site);
 };

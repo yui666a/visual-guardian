@@ -21,7 +21,7 @@ import {
   CONFIG_UNREADABLE_TEXT, JUST_SET_TEXT, lockText, MIGRATING_TEXT, newSitePage, NOT_PREPARED_TEXT, BEFORES_TEXT, refusedPage, removePage, sitePage, sitePath, SITES_PATH, sitesPage, viewportText, type FormProblems, type NewSiteForm, type PendingBefore,
 } from "./site-views.ts";
 import { releasePairing } from "./release-check.ts";
-import { basicStatus, clearBasicAuth, prepareSlot, slotPrepared, wroteNothing, type BasicCredentials, type Preparations, type SecretWriteError, type SlotSecrets } from "./site-secrets.ts";
+import { basicStatus, clearBasicAuth, prepareSlot, slotPrepared, slotReady, wroteNothing, type BasicCredentials, type Preparations, type SecretWriteError, type SlotSecrets } from "./site-secrets.ts";
 import { updatePairing } from "./update-views.ts";
 import { notFoundPage } from "./views.ts";
 
@@ -35,11 +35,9 @@ export type SitesPort = Readonly<{
   staticEgressSlots: readonly string[];
   /** 手元で動かすときだけ真。撮る対象が compose の中の名前のため */
   allowPrivateHosts: boolean;
-  /** 設定を切り替えた後に呼ぶ。ほかの画面が使う、サイト設定の写しを捨てる */
-  forgetSites: () => void;
 }>;
 
-type Deps = SitesPort & Readonly<{ data: Pick<WebData, "befores" | "beforeDocs" | "afterRunsOf" | "summary" | "latestDeployment">; launch: Launcher; now: () => number; warn: Warn }>;
+type Deps = SitesPort & Readonly<{ data: Pick<WebData, "befores" | "beforeDocs" | "afterRunsOf" | "summary" | "latestDeployment" | "latestDailyRuns">; launch: Launcher; now: () => number; warn: Warn }>;
 
 // ---- 断る理由 ----
 
@@ -85,6 +83,10 @@ function checkSite(source: unknown, allowPrivateHosts: boolean): Result.Result<S
     ));
   }
   if (parsed.data.name.length > NAME_MAX) return Result.fail(invalid([`名前：${NAME_MAX} 文字までにしてください`]));
+  const { prod } = parsed.data.environments;
+  if (!allowPrivateHosts && prod?.basicAuthSecret !== undefined && !prod.baseUrl.startsWith("https:")) {
+    return Result.fail(invalid(["Basic 認証のあるサイトの URL は https:// で始めてください。http:// では、パスワードが暗号化されずに送られます"]));
+  }
   const hosts = allowPrivateHosts ? [] : privateHosts(parsed.data);
   if (hosts.length > 0) return Result.fail(invalid([`公開されていない宛先は撮れません：${hosts.join("、")}。https:// で始まる、公開のドメインの URL を書いてください`], true));
   return Result.succeed(parsed.data);
@@ -189,7 +191,6 @@ async function change(
     if (published === undefined) return Result.fail(UNCERTAIN);
     if (Result.isFailure(published)) continue;
     await deps.changes.finish(key, "applied", published.value.name);
-    deps.forgetSites();
     const tasks = now === undefined ? [] : deployerTasks(was, now, deps.staticEgressSlots);
     // 枠を使っているあいだに知らせないのは、消してよいシークレットを、使用中のものと見分けて消させないため
     const cleanup = now === undefined && edit.retired.some((r) => r.slot === was?.slot && needsCleanup(r));
@@ -270,6 +271,7 @@ const NOTICES = {
   clear_failed: "前に入れた Basic 認証の値を使えなくできませんでした。ほかの設定は保存してあります。もう一度「保存する」を押すと、やり直します。",
   capture_failed: "最初の撮影を始められませんでした。「最初の撮影をする」を押してください。",
   prod_added: "本番の URL を足したので、準備中に戻りました。最初の撮影と承認の後に「見守りを始める」を押すまで、毎朝の撮影と通知チャンネルへの投稿はありません。",
+  prod_removed: "本番の URL を消したので、毎朝の撮影は無くなりました。",
   started: "始めました。次の毎朝の撮影（3:00）から見守ります。",
   used: "使用中にしました。",
   paused: "止めました。枠とシークレットは残っています。",
@@ -306,7 +308,7 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
   const audited = async (siteId: string, by: Decider, work: () => Promise<Result.Result<void, SecretWriteError>>, mustRecord: boolean): Promise<boolean> => {
     const key = `ui-${randomUUID()}`;
     const recorded = await deps.changes.begin(key, "basic_auth", by, { siteId }).then(() => true, (e: unknown) => {
-      deps.warn("site_change_record_failed", { severity: "ERROR", siteId, message: messageOf(e) });
+      deps.warn("site_secret_record_failed", { severity: "ERROR", siteId, continued: !mustRecord, message: messageOf(e) });
       return false;
     });
     if (!recorded && mustRecord) return false;
@@ -326,7 +328,6 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
     if (record) return audited(site.id, by, work, sent.kind === "given");
     return Result.isSuccess(await work());
   };
-  const preparedNow = async (site: SiteConfig): Promise<boolean> => slotPrepared(await deps.preparations.read(site.slot), site);
 
   /** 設定を切り替えた後に使う。記録を読めないだけで 500 にすると、設定が変わったことが伝わらない */
   const statusOf = (site: SiteConfig) => deps.preparations.read(site.slot).then((record) => basicStatus(record, site).kind, () => "unreadable" as const);
@@ -429,8 +430,9 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
     const source = sourceFor(active.generation, siteId);
     if (site === undefined) return page(c, notFoundPage(), 404);
     const record = await deps.preparations.read(site.slot);
+    const [lastRun] = site.state === "onboarding" ? await deps.data.latestDailyRuns(siteId, 1).catch(() => []) : [];
     return page(c, sitePage({
-      prepared: slotPrepared(record, site), basic: basicStatus(record, site),
+      prepared: slotPrepared(record, site), basic: basicStatus(record, site), ...(lastRun === undefined ? {} : { lastRunId: lastRun.id }),
       site, form: over.form ?? formOf(source), hash: over.hash ?? sourceHash(source), captureKey: newCaptureKey(), beforeSlots: active.beforeSlots, notices: noticesOf(c.req.query("done")),
       ...(over.problems === undefined ? {} : { problems: over.problems }), ...(over.befores === undefined ? {} : { befores: over.befores }),
     }), over.befores !== undefined ? 409 : over.problems === undefined ? 200 : 400);
@@ -491,9 +493,9 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
       const written = await prepare(site, sent, c.get("user"), sent.kind === "given" || dropped || leftover);
       if (written && (sent.kind === "given" || dropped || leftover)) secret.push(sent.kind === "given" ? "secret_saved" : "secret_cleared");
       // 前の記録が残っていれば、準備中のサイトの画面にも「準備をやり直す」は出ない
-      if (!written) secret.push(site.state === "onboarding" && !(await preparedNow(site).catch(() => false)) ? "prepare_failed" : sent.kind === "given" ? "secret_failed" : "clear_failed");
+      if (!written) secret.push(!(await slotReady(deps.preparations, site).catch(() => false)) ? "prepare_failed" : sent.kind === "given" ? "secret_failed" : "clear_failed");
     }
-    const done: readonly Notice[] = applied === undefined ? (secret.length > 0 ? secret : ["unchanged"]) : ["saved", ...secret, ...(formOf(applied.before).url === "" && form.url !== "" ? ["prod_added" as const] : []), ...tasks];
+    const done: readonly Notice[] = applied === undefined ? (secret.length > 0 ? secret : ["unchanged"]) : ["saved", ...secret, ...(formOf(applied.before).url === "" && form.url !== "" ? ["prod_added" as const] : []), ...(formOf(applied.before).url !== "" && form.url === "" ? ["prod_removed" as const] : []), ...tasks];
     return c.redirect(`${sitePath(siteId)}?done=${done.join(".")}`, 303);
   });
 
@@ -538,7 +540,7 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
       // 読めないときに確かめずに進めないのは、見守り中になった後は、準備を確かめる所が無いため
       if (active === undefined) return respond(c, UNREADABLE, toSite(siteId));
       const site = active.generation.sites.find((s) => s.id === siteId);
-      if (site?.state === "onboarding" && !(await preparedNow(site))) return respond(c, NOT_PREPARED, toSite(siteId));
+      if (site !== undefined && !(await slotReady(deps.preparations, site))) return respond(c, NOT_PREPARED, toSite(siteId));
     }
     let prod = true;
     const r = await change(deps, c.get("user"), `ui-${randomUUID()}`, "state", (g) => {
