@@ -1227,6 +1227,8 @@ describe("更新前後チェックの画面", () => {
       ["使用済みの「前」の撮り直し", { runs: { b1: before(1), ...used("b1") } }, "&before=b1&retake=1", ["更新後を撮って比べる"]],
       ["指定した「前」が組にできない", { runs: { b1: before(1), old: before(30) } }, "&before=old", []],
       ["撮影中", { runs: { b1: before(1, { state: "active", completedAt: undefined }) } }, "", []],
+      ["新しい「前」を撮影中で、組にできる古い「前」もある", { runs: { b1: before(5), b2: before(1, { state: "active", completedAt: undefined }) } }, "", []],
+      ["その古い「前」を指定した", { runs: { b1: before(5), b2: before(1, { state: "active", completedAt: undefined }) } }, "&before=b1", ["更新後を撮って比べる"]],
       ["期限が切れた直後", { runs: { b1: before(30) } }, "", []],
       ["期限が切れてから 1 日より後", { runs: { b1: before(50) } }, "", ["更新前を撮る"]],
     ];

@@ -269,7 +269,7 @@ export function siteStatus(rows: readonly RunRow[], summaryOf: (run: RunRow) => 
   return { kind: "summary", run: done, ...counts, ...(newer === undefined ? {} : { newer }) };
 }
 
-/** 読めなかった状態を含めるのは見落とさせないため。毎朝の撮影の無いサイトを外すのは、撮影の失敗や期限切れが、次の実行が無いと消えないため */
+/** 読めなかった状態を含めるのは見落とさせないため。停止中と本番の無いサイトを外すのは、撮影の失敗や期限切れが、次の実行が無いと消えないため。準備中を外さないのは、最初の撮影の結果を確かめてもらうため */
 function needsAction(s: SiteStatus | undefined, noDaily: boolean): boolean {
   if (s === undefined) return true;
   if (noDaily || s.kind === "none") return false;
@@ -320,10 +320,10 @@ ${rows.map((s) => html`<li><strong>${siteName(sites, s.siteId)}</strong>${stoppe
   const todo = statuses.filter((s) => needsAction(s.status, noDaily(s.siteId)));
   const rest = statuses.filter((s) => !todo.includes(s));
   return html`${todo.length === 0
-    ? statuses.length === 0 ? "" : html`<p class="box">${statuses.some((s) => s.status?.kind === "summary") ? "最新の毎日の見守りで、確認が要るサイトはありません" : "毎日の見守りの結果は、まだありません"}</p>`
+    ? statuses.length === 0 ? sites === undefined ? "" : html`<p class="box">サイトはまだありません</p>` : html`<p class="box">${statuses.some((s) => s.status?.kind === "summary") ? "最新の毎日の見守りで、確認が要るサイトはありません" : "毎日の見守りの結果は、まだありません"}</p>`
     : html`<h2>確認が要るサイト（${todo.length}）</h2>
 ${list(todo, "status todo")}`}
-${statuses.length === 0 ? "" : html`<p class="note">毎日の見守りの結果です（停止中のサイトと本番の無いサイトは「確認が要る」に数えません）。更新前後チェックとリリース前チェックの結果は「最近のチェック」から開いてください</p>`}
+${statuses.length === 0 ? "" : html`<p class="note">毎日の見守りの結果です${sites === undefined ? "" : "（停止中のサイトと本番の無いサイトは、状態を読めないときを除いて「確認が要る」に数えません）"}。更新前後チェックとリリース前チェックの結果は「最近のチェック」から開いてください</p>`}
 ${rest.length === 0 ? "" : html`<h2>${todo.length === 0 ? "サイト" : "そのほかのサイト"}（${rest.length}）</h2>
 ${list(rest, "status")}`}`;
 }

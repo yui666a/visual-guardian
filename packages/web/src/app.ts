@@ -32,7 +32,7 @@ import { RELEASE_AFTERS_READ, releaseCheckable, releaseCheckPage, releaseLaunchI
 import { releasePage } from "./release-page.ts";
 import { page500, showFailedPage, siteRoutes, type SitesPort } from "./sites.ts";
 import { fileWriter, firestorePreparations, launchable, secretManagerWriter } from "./site-secrets.ts";
-import { notPreparedPage, onboardingGuide, refusedPage, sitePath, START_FAILED_TITLE, TO_TOP, type FirstShot, type NextLink } from "./site-views.ts";
+import { CHECK_STARTED_TEXT, notPreparedPage, onboardingGuide, refusedPage, sitePath, START_FAILED_TITLE, TO_TOP, type FirstShot, type NextLink } from "./site-views.ts";
 import { APP_CSS, APP_JS } from "./static.ts";
 import { pendingPage, runExtras, updatePage, updatePairing, type BeforeEntry, type Pending } from "./update-views.ts";
 import {
@@ -194,7 +194,7 @@ const BEFORES_LISTED = 10;
 const envOf = (v: unknown): "prod" | "stg" | undefined => (v === "prod" || v === "stg" ? v : undefined);
 
 type FormBody = Readonly<Record<string, unknown>> | undefined;
-const START_FAILED_TEXT = "チェックを始められませんでした。しばらくしてから押し直してください。押し直す前に、トップの「最近のチェック」に出ていないか確かめてください";
+const START_FAILED_TEXT = `チェックを始められませんでした。しばらくしてから押し直してください。${CHECK_STARTED_TEXT}`;
 
 const notStarted = (c: Context, status: 400 | 502 | 503, text: string, next: NextLink, sent?: Readonly<Record<string, string>>) =>
   // 起動の失敗にだけトップへのリンクを足すのは、始まっていないかを確かめてから押し直させるため

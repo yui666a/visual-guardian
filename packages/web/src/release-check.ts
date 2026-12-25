@@ -203,7 +203,7 @@ ${pairable.map((r) => {
 </fieldset>
 <p><label>リリース ID（STG に入れた commit SHA）${REQUIRED}<br><input type="text" name="releaseId" value="${input.sha ?? ""}" required pattern="${SHA_INPUT_PATTERN}" title="40 桁の 16 進の commit SHA" size="44" spellcheck="false"></label></p>
 <p class="note">撮影が終わるまで、STG にデプロイしないでください。</p>
-<p class="buttons"><button type="submit"${buttonClass(selected !== undefined && !selectedOthers)}>デプロイ後を撮って比べる</button></p>
+<p class="buttons"><button type="submit"${buttonClass(selected !== undefined && !selectedOthers && (!capturing || input.requested !== undefined))}>デプロイ後を撮って比べる</button></p>
 </form>`;
     const listed = rows.filter((r) => r.listed);
     const list = listed.length === 0

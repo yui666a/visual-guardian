@@ -82,7 +82,8 @@ export function updatePage(input: UpdatePageInput): Html {
 
   const chosen = pairable.find((r) => r.id === selected);
   // 使用済みの「前」で「後」を勧めると、間の更新で起きた変化を見逃す。撮り直しは同じ「前」を使うのが正しい
-  const afterFirst = chosen !== undefined && notice(chosen) !== NOTICE_USED;
+  // 新しい「前」を撮影中なら、指定したときを除いて、終わるのを待てばよい古い「前」を勧めない
+  const afterFirst = chosen !== undefined && notice(chosen) !== NOTICE_USED && (!capturing || input.requested !== undefined);
 
   const list = html`<table>
 <thead><tr><th>開始</th><th>状態</th><th>「後」と組にできるか</th><th>有効期限</th><th>確認できなかったページ</th></tr></thead>

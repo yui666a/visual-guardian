@@ -18,7 +18,7 @@ import type { Warn, WebData } from "./data.ts";
 import { page, PAGE_HEADERS, type WebEnv } from "./http.ts";
 import { KEY_PATTERN, type Launcher } from "./launch.ts";
 import {
-  CONFIG_UNREADABLE_TEXT, JUST_SET_TEXT, lockText, MIGRATING_TEXT, newSitePage, NOT_PREPARED_TEXT, BEFORES_TEXT, refusedPage, removePage, SHOW_FAILED_TITLE, sitePage, sitePath, SITES_PATH, sitesPage, TO_TOP, viewportText, type FormProblems, type NewSiteForm, type Notice, type PendingBefore,
+  CHECK_STARTED_TEXT, CONFIG_UNREADABLE_TEXT, JUST_SET_TEXT, lockText, MIGRATING_TEXT, newSitePage, NOT_PREPARED_TEXT, BEFORES_TEXT, notPreparedPage, refusedPage, removePage, SHOW_FAILED_TITLE, START_FAILED_TITLE, sitePage, sitePath, SITES_PATH, sitesPage, TO_TOP, viewportText, type FormProblems, type NewSiteForm, type Notice, type PendingBefore,
 } from "./site-views.ts";
 import { releasePairing } from "./release-check.ts";
 import { basicStatus, clearBasicAuth, prepareSlot, slotPrepared, slotReady, wroteNothing, type BasicCredentials, type Preparations, type SecretWriteError, type SlotSecrets } from "./site-secrets.ts";
@@ -286,7 +286,7 @@ const NOTICES = {
   secret_failed: { tone: "danger", text: "Basic 認証のユーザー名とパスワードを書けませんでした。ほかの設定は保存してあります。もう一度、両方を入れて保存してください。入れ直すまで、撮影が Basic 認証で失敗することがあります。" },
   secret_cleared: { tone: "ok", text: "枠に残っていた Basic 認証の値を使えなくしました。" },
   clear_failed: { tone: "danger", text: "前に入れた Basic 認証の値を使えなくできませんでした。ほかの設定は保存してあります。もう一度「保存する」を押すと、やり直します。" },
-  capture_failed: { tone: "danger", text: "最初の撮影を始められませんでした。「最初の撮影をする」を押してください。" },
+  capture_failed: { tone: "danger", text: "最初の撮影を始められませんでした。「最初の撮影をする」を押してください。押す前に、トップの「最近のチェック」に出ていないか確かめてください。" },
   prod_added: { tone: "warn", text: "本番の URL を足したので、準備中に戻りました。最初の撮影と承認の後に「見守りを始める」を押すまで、毎朝の撮影はなく、通知チャンネルには失敗の知らせのほかは出ません。" },
   prod_removed: { tone: "warn", text: "本番の URL を消したので、毎朝の撮影は無くなりました。" },
   started: { tone: "ok", text: "始めました。次の毎朝の撮影（3:00）から見守ります。" },
@@ -387,10 +387,13 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
 
   const newForm = async (c: Context, form: NewSiteForm, problems?: FormProblems) => {
     const active = await readActive(deps);
-    if (active === undefined && problems !== undefined) return respond(c, UNREADABLE, toList, sentNewOf(form, true));
-    const blocked = active === undefined ? CONFIG_UNREADABLE_TEXT : active.beforeSlots ? MIGRATING_TEXT : undefined;
+    if (active === undefined) return problems === undefined ? page(c, showFailedPage(c, CONFIG_UNREADABLE_TEXT), 503) : respond(c, UNREADABLE, toList, sentNewOf(form, true));
+    const free = freeOf(active.generation).length;
+    // 直している間に最後の枠を使われると、足すフォームを出せないので、書いた内容だけを残す
+    if (problems !== undefined && free === 0) return respond(c, NO_SLOT, toList, sentNewOf(form, true));
+    const blocked = active.beforeSlots ? MIGRATING_TEXT : undefined;
     return page(c, newSitePage({
-      form, key: `ui-${randomUUID()}`, free: active === undefined ? 0 : freeOf(active.generation).length, ...(problems === undefined ? {} : { problems }), ...(blocked === undefined ? {} : { blocked }),
+      form, key: `ui-${randomUUID()}`, free, ...(problems === undefined ? {} : { problems }), ...(blocked === undefined ? {} : { blocked }),
     }), problems === undefined ? 200 : 400);
   };
 
@@ -549,7 +552,8 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
     if (site.state !== "onboarding" || site.environments.prod === undefined) return respond(c, refused(409, "最初の撮影は、本番の URL のある、準備中のサイトだけで使えます。"), toSite(siteId));
     const run = await capture(siteId, body.key, c.get("user").email);
     if (Result.isSuccess(run)) return c.redirect(run.value, 303);
-    return respond(c, run.error === "not_prepared" ? NOT_PREPARED : refused(502, "撮影を始められませんでした。しばらくしてから押し直してください。"), toSite(siteId));
+    if (run.error === "not_prepared") return page(c, notPreparedPage(siteId), 409);
+    return page(c, refusedPage({ title: START_FAILED_TITLE, text: `撮影を始められませんでした。しばらくしてから押し直してください。${CHECK_STARTED_TEXT}`, next: toSite(siteId), also: TO_TOP }), 502);
   });
 
   app.post("/sites/:siteId/prepare", async (c) => {

@@ -292,7 +292,7 @@ describe("siteStatus と topPage", () => {
 
   const NEEDS = "確認が要るサイト";
   /** 1 サイトだけのトップで、そのサイトが「確認が要るサイト」に入るか */
-  const needs = async (status: Parameters<typeof topPage>[0]["statuses"][number]["status"], state: "active" | "paused" = "active") => {
+  const needs = async (status: Parameters<typeof topPage>[0]["statuses"][number]["status"], state: "active" | "paused" | "onboarding" = "active") => {
     const out = await render(topPage({ sites: [{ ...site, state }], statuses: [{ siteId: "corp", status }], recent: [] }));
     return out.includes(`<h2>${NEEDS}（1）</h2>`);
   };
@@ -320,6 +320,7 @@ describe("siteStatus と topPage", () => {
     ];
     for (const [name, status, expected] of cases) assert.equal(await needs(status), expected, name);
     assert.equal(await needs(done({ pending: 1, failedShards: true }), "paused"), false, "停止中は数えない");
+    assert.equal(await needs(done({ pending: 1 }), "onboarding"), true, "準備中は、最初の撮影の結果を確かめてもらうので数える");
     assert.equal(await needs(undefined, "paused"), true, "停止中でも読めない状態は数える");
     const stgOnly = Result.unwrap(parseSite({ ...siteInput, environments: { stg: { baseUrl: "https://stg.example.com" } } }));
     const old = await render(topPage({ sites: [stgOnly], statuses: [{ siteId: "corp", status: done({ failedShards: true }) }], recent: [] }));
@@ -340,8 +341,18 @@ describe("siteStatus と topPage", () => {
     const first = await top([{ siteId: "corp", status: { kind: "none" } }]);
     assert.doesNotMatch(first, NONE);
     assert.match(first, /毎日の見守りの結果は、まだありません/);
-    assert.doesNotMatch(await top([]), /見守りの結果/);
+    const empty = await top([]);
+    assert.match(empty, /サイトはまだありません/);
+    assert.doesNotMatch(empty, /見守りの結果/);
     assert.doesNotMatch(await top([{ siteId: "corp", status: siteStatus([runRow("d1")], counts(0)) }]), /class="box ok"/, "見守りが止まっても古い結果が残るので、済んだことを示す枠にしない");
+  });
+
+  test("停止中のサイトを数えないという注記は、サイト設定を読めて、そのとおりに分けたときだけ出す", async () => {
+    const statuses = [{ siteId: "corp", status: siteStatus([runRow("d1")], counts(1)) }];
+    assert.match(await render(topPage({ sites: [site], statuses, recent: [] })), /停止中のサイトと本番の無いサイトは、状態を読めないときを除いて「確認が要る」に数えません/);
+    const unreadable = await render(topPage({ sites: undefined, statuses, recent: [] }));
+    assert.doesNotMatch(unreadable, /停止中のサイト/);
+    assert.doesNotMatch(await render(topPage({ sites: undefined, statuses: [], recent: [] })), /サイトはまだありません/, "読めないだけで、無いとは言わない");
   });
 
   test("件数は、判断の済んだ結果と別のサイトの結果を数えず、注意ありと確認不要の内数を出す", async () => {

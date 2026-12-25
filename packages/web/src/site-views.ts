@@ -121,7 +121,7 @@ export const JUST_SET_TEXT = "入れた直後の撮影が Basic 認証で失敗�
 const commonFields = (form: SiteForm, basicNote: Html): Html => html`<p><label>名前${REQUIRED}<br><input type="text" name="name" value="${form.name}" required></label></p>
 <p><label>URL<br><input type="url" name="url" value="${form.url}" placeholder="https://www.example.com" aria-describedby="url-note"></label><br><span class="note" id="url-note">本番のサイトの、https:// からドメインまで</span></p>
 ${basicAuthFields(form, basicNote)}
-<fieldset><legend>画面の幅</legend>
+<fieldset><legend>画面の幅（1 つ以上）${REQUIRED}</legend>
 ${(["desktop", "mobile", "tablet"] as const).map((v) => html`<label class="choice"><input type="checkbox" name="viewports" value="${v}"${form.viewports.includes(v) ? html` checked` : ""}> ${VIEWPORT_TEXT[v]}</label>`)}
 </fieldset>`;
 
@@ -285,10 +285,12 @@ export type NextLink = Readonly<{ href: string; text: string }>;
 export const TO_TOP: NextLink = { href: "/", text: "トップに戻る" };
 export const SHOW_FAILED_TITLE = "画面を表示できませんでした";
 export const START_FAILED_TITLE = "チェックを始められませんでした";
+/** 起動は届いて、応答だけが失われたことがある */
+export const CHECK_STARTED_TEXT = "押し直す前に、トップの「最近のチェック」に出ていないか確かめてください";
 
 /**
  * 送った内容を読むだけの形で出す。送り直せるフォームにしないのは、押し直すだけでほかの人の変更を上書きできてしまうため。
- * ブラウザの「戻る」を案内しないのは、autocomplete="off" のフォームでは、戻ると書いた内容が消えるため。
+ * ブラウザの「戻る」を案内しないのは、autocomplete="off" のフォームでは、戻っても書いた内容が残るとは限らないため。
  * title は、設定の変更でない操作のとき
  */
 export const refusedPage = (input: Readonly<{ title?: string; text: string; next: NextLink; also?: NextLink; sent?: Readonly<Record<string, string>>; uncertain?: boolean }>): Html => {

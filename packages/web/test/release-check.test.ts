@@ -213,6 +213,8 @@ describe("リリース前チェックの画面", () => {
       ["本人の「前」を指定", { befores: [others, entry("own", beforeDoc())], requested: "own" }, [AFTER]],
       ["指定した「前」が組にできない", { befores: [entry("own", beforeDoc()), old(25)], requested: "old" }, []],
       ["撮影中", { befores: [entry("own", beforeDoc({ state: "active", completedAt: undefined }))] }, []],
+      ["新しい「前」を撮影中で、組にできる古い「前」もある", { befores: [entry("new", beforeDoc({ state: "active", completedAt: undefined })), entry("own", beforeDoc())] }, []],
+      ["その古い「前」を指定した", { befores: [entry("new", beforeDoc({ state: "active", completedAt: undefined })), entry("own", beforeDoc())], requested: "own" }, [AFTER]],
       ["期限が切れた直後", { befores: [old(25)] }, []],
       ["48 時間ちょうど", { befores: [old(48)] }, []],
       ["48 時間より後", { befores: [old(49)] }, [BEFORE]],

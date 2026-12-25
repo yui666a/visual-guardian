@@ -669,7 +669,7 @@ describe("断る条件", () => {
 
   test("設定を読めない画面は、変更に失敗したとは言わず、同じ URL を開き直すリンクを出す", async () => {
     w = world(undefined, { config: { ...w.config, read: async () => ({ kind: "not_found" }) } });
-    for (const path of ["/sites?done=saved", "/sites/corp/settings", "/sites/corp/remove"]) {
+    for (const path of ["/sites?done=saved", "/sites/new", "/sites/corp/settings", "/sites/corp/remove"]) {
       const { status, html } = await w.get(path);
       assert.equal(status, 503, path);
       assert.match(html, /<h1>画面を表示できませんでした<\/h1>\n<p class="box danger" role="alert">サイト設定を読めませんでした。しばらくしてから開き直してください。</, path);
@@ -680,6 +680,37 @@ describe("断る条件", () => {
     const moving = await w.get("/sites/corp/remove");
     assert.equal(moving.status, 409);
     assert.match(moving.html, /<h1>画面を表示できませんでした<\/h1>[\s\S]*<a class="button" href="\/sites">サイトの一覧を開く<\/a>/);
+  });
+
+  test("最初の撮影を始められなければ、変更に失敗したとは言わず、起動の失敗では始まっていないかを確かめさせる", async () => {
+    const onboarding = generation([{ ...siteInput, state: "onboarding" }]);
+    const TITLE = /<h1>チェックを始められませんでした<\/h1>/;
+    w = world(onboarding);
+    const unprepared = await w.post("/sites/corp/first-capture", { key: `ops-${randomUUID()}` });
+    assert.equal(unprepared.status, 409);
+    assert.match(unprepared.html, TITLE);
+    assert.match(unprepared.html, /枠の準備が済んでいません/);
+    w = world(onboarding, { launchFails: true });
+    w.prepared.set("s01", { state: "ready", siteId: "corp", preparedAt: new Date(NOW) });
+    const failed = await w.post("/sites/corp/first-capture", { key: `ops-${randomUUID()}` });
+    assert.equal(failed.status, 502);
+    assert.match(failed.html, TITLE);
+    assert.match(failed.html, /押し直す前に、トップの「最近のチェック」に出ていないか確かめてください/);
+    assert.match(failed.html, /<a class="button" href="\/">トップに戻る<\/a>/);
+    assert.match((await w.get("/sites/corp/settings?done=capture_failed")).html, /押す前に、トップの「最近のチェック」に出ていないか確かめてください/);
+  });
+
+  test("誤りを直させるあいだに空き枠が無くなったら、送った内容を残して、枠が無いことを出す", async () => {
+    w = world(undefined, { slots: ["s01", "s02"] });
+    const r = await w.post("/sites/new", adding({ basicAuth: "on", basicUser: "viewer-name", name: "書いた名前" }));
+    assert.equal(r.status, 409);
+    assert.match(r.html, /空いている枠がありません/);
+    assert.match(r.html, /<h2>送った内容（保存していません）<\/h2>[\s\S]*書いた名前/);
+    assert.doesNotMatch(r.html, /viewer-name/);
+  });
+
+  test("画面の幅は 1 つ以上要ることを、欄の見出しに書く", async () => {
+    for (const path of ["/sites/new", "/sites/corp/settings"]) assert.match((await w.get(path)).html, /<legend>画面の幅（1 つ以上） <span class="req">必須<\/span><\/legend>/, path);
   });
 
   test("消した部分が無ければ、詳細の見出しに消したことを書かない", async () => {
