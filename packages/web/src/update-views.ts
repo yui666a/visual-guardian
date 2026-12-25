@@ -5,7 +5,7 @@ import { beforeCondition, FAILED_CONDITION_TEXT, retakeOffer, UPDATE_BEFORE_PAIR
 import { html } from "hono/html";
 import type { BeforeDocsView, ResultRow, RunPage, RunView } from "./data.ts";
 import { releaseAfterBlock, releaseBeforeBlock, type Latest } from "./release-check.ts";
-import { configNow, ENV_TEXT, expiryOf, hidden, layout, REJECT_TEXT, retakeBefore, runPath, STATE_TEXT, unconfirmedOf, updateAfterExpiredNext, updateRedoNext, when } from "./views.ts";
+import { buttonClass, configNow, ENV_TEXT, expiryOf, hidden, layout, REJECT_TEXT, REQUIRED, retakeBefore, runPath, startsNewCycle, stateBadge, unconfirmedOf, updateAfterExpiredNext, updateRedoNext, when } from "./views.ts";
 
 type Html = ReturnType<typeof html>;
 
@@ -15,16 +15,16 @@ export type Pending = Readonly<{ kind: "preparing" } | { kind: "not_started" } |
 
 /** siteHref は、サイトを足した直後の撮影のとき（足したことと、撮り直す場所が分かるように） */
 export function pendingPage(p: Pending, siteHref?: string): Html {
-  const toSite = siteHref === undefined ? "" : html`<p><a href="${siteHref}">サイトの画面を開く</a></p>`;
+  const toSite = siteHref === undefined ? "" : html`<p><a class="button" href="${siteHref}">サイトの画面を開く</a></p>`;
   switch (p.kind) {
     case "preparing":
       return layout("準備しています", html`<h1>受け付けました</h1><p class="box">準備しています。しばらくしてから開き直してください。</p>${toSite}`);
     case "not_started":
-      return layout("始められませんでした", html`<h1>始められませんでした</h1><p class="box warn">押し直してください。続くときは運用チームに連絡してください。</p>${toSite}`);
+      return layout("始められませんでした", html`<h1>始められませんでした</h1><p class="box danger">押し直してください。続くときは運用チームに連絡してください。</p>${toSite}`);
     case "rejected": {
       const t = p.reason === undefined ? undefined : REJECT_TEXT[p.reason];
       return layout("受け付けられませんでした", html`<h1>受け付けられませんでした</h1>
-<section class="box warn">${t === undefined ? html`<p>受け付けられませんでした。</p>` : html`<p><strong>${t.text}</strong></p><p>次にすること：${t.next}</p>`}</section>${toSite}`);
+<section class="box danger">${t === undefined ? html`<p>受け付けられませんでした。</p>` : html`<p><strong>${t.text}</strong></p><p>次にすること：${t.next}</p>`}</section>${toSite}`);
     }
   }
 }
@@ -66,7 +66,6 @@ export function updatePairing(site: SiteConfig, env: Env, docs: BeforeDocsView, 
   return Result.isFailure(r) ? r.error : undefined;
 }
 
-
 export function updatePage(input: UpdatePageInput): Html {
   const { site, env, now } = input;
   const action = `/sites/${encodeURIComponent(site.id)}/update`;
@@ -81,13 +80,17 @@ export function updatePage(input: UpdatePageInput): Html {
   const capturing = rows.some((r) => r.failed === "not_finished");
   const notice = (r: (typeof rows)[number]): string | undefined => (input.retake && r.id === input.requested ? NOTICE_RETAKE : r.usedByOtherAfter ? NOTICE_USED : undefined);
 
+  const chosen = pairable.find((r) => r.id === selected);
+  // 使用済みの「前」で「後」を勧めると、間の更新で起きた変化を見逃す。撮り直しは同じ「前」を使うのが正しい
+  const afterFirst = chosen !== undefined && notice(chosen) !== NOTICE_USED;
+
   const list = html`<table>
 <thead><tr><th>開始</th><th>状態</th><th>「後」と組にできるか</th><th>有効期限</th><th>確認できなかったページ</th></tr></thead>
 <tbody>
 ${listed.map((r) => {
   const run = r.docs.run;
-  if (run === undefined || run === "malformed") return html`<tr><td>${r.id}</td><td colspan="4">読めませんでした</td></tr>`;
-  return html`<tr><td><a href="${runPath(r.id)}">${when(run.startedAt)}</a></td><td>${STATE_TEXT[run.state]}</td><td>${r.failed === undefined ? "組にできます" : `組にできません（${FAILED_CONDITION_TEXT[r.failed]}）`}</td><td>${r.failed === undefined ? expiryOf(run) : "—"}</td><td>${unconfirmedOf(r.docs, site.id) ?? "—"}</td></tr>`;
+  if (run === undefined || run === "malformed") return html`<tr><td data-label="開始">${r.id}</td><td colspan="4">読めませんでした</td></tr>`;
+  return html`<tr><td data-label="開始"><a href="${runPath(r.id)}">${when(run.startedAt)}</a></td><td data-label="状態">${stateBadge(run.state)}</td><td data-label="「後」と組にできるか">${r.failed === undefined ? "組にできます" : `組にできません（${FAILED_CONDITION_TEXT[r.failed]}）`}</td><td data-label="有効期限">${r.failed === undefined ? expiryOf(run) : "—"}</td><td data-label="確認できなかったページ">${unconfirmedOf(r.docs, site.id) ?? "—"}</td></tr>`;
 })}
 </tbody>
 </table>`;
@@ -96,22 +99,22 @@ ${listed.map((r) => {
     ? html`<p class="warn">組にできる「前」がありません。${capturing ? (requestedFailed === "not_finished" ? "" : "撮影中の「前」は、終わるのを待ってから開き直してください。") : rows.length === 0 ? "更新の前なら「更新前を撮る」から撮ってください。" : updateRedoNext(env)}</p>`
     : html`<form method="post" action="${action}">
 ${hidden("kind", "update-after")}${hidden("env", env)}${hidden("key", input.keys.after)}
-<fieldset><legend>組にする「前」</legend>
+<fieldset><legend>組にする「前」${REQUIRED}</legend>
 ${pairable.map((r) => {
   const run = r.docs.run === "malformed" || r.docs.run === undefined ? undefined : r.docs.run;
   const n = notice(r);
   // 警告をラベルの外に置いて aria-describedby で結ぶのは、ラジオを移ったときにスクリーンリーダーが読むため
-  return html`<p><label><input type="radio" name="beforeRunId" value="${r.id}" required${r.id === selected ? html` checked` : ""}${n === undefined ? "" : html` aria-describedby="notice-${r.id}"`}> ${run === undefined ? r.id : when(run.startedAt)}（${run?.triggeredBy ?? "—"}）</label>${n === undefined ? "" : html`<br><span class="warn" id="notice-${r.id}">${n}</span>`}</p>`;
+  return html`<p><label class="choice"><input type="radio" name="beforeRunId" value="${r.id}" required${r.id === selected ? html` checked` : ""}${n === undefined ? "" : html` aria-describedby="notice-${r.id}"`}><span>${run === undefined ? r.id : when(run.startedAt)}（${run?.triggeredBy ?? "—"}）</span></label>${n === undefined ? "" : html`<br><span class="warn" id="notice-${r.id}">${n}</span>`}</p>`;
 })}
 </fieldset>
-<p class="buttons"><button type="submit">更新後を撮って比べる</button></p>
+<p class="buttons"><button type="submit"${buttonClass(afterFirst)}>更新後を撮って比べる</button></p>
 </form>`;
 
   return layout("更新前後チェック", html`<h1>更新前後チェック（${site.name}・${ENV_TEXT[env]}）</h1>
 <section class="box"><h2>更新前を撮る</h2>
 <p>撮影が終わるまで（数十分）、更新しないでください。終わったら知らせます（サイトや通知先の設定によっては届かないので、押した後に開く画面を開き直して確かめてください）。</p>
 <form method="post" action="${action}">${hidden("kind", "update-before")}${hidden("env", env)}${hidden("key", input.keys.before)}
-<p class="buttons"><button type="submit">更新前を撮る</button></p></form></section>
+<p class="buttons"><button type="submit"${buttonClass(startsNewCycle(listed.map((r) => r.docs), now))}>更新前を撮る</button></p></form></section>
 <section class="box"><h2>更新後を撮って比べる</h2>
 ${requestedFailed === undefined ? "" : html`<p class="warn">指定した「前」は組にできません（満たさなかった条件：${FAILED_CONDITION_TEXT[requestedFailed]}）${requestedFailed === "not_finished" ? "。撮影が終わるのを待ってから開き直してください" : CHOOSE_AGAIN.has(requestedFailed) ? "" : `。${updateRedoNext(env)}`}</p>`}
 ${afterForm}</section>
@@ -155,7 +158,7 @@ function updateBeforeBlock(input: RunExtrasInput, siteId: string): Html | "" {
     const lead = failed === "failed_shards" || failed === "before_failed" ? `${UPDATE_BEFORE_UNUSABLE_TEXT}。` : updateRedoNext(run.env);
     return html`<section class="box warn"><p><strong>${lead}</strong></p><p>満たさなかった条件：${FAILED_CONDITION_TEXT[failed]}</p>${unconfirmedLine}</section>`;
   }
-  return html`<section class="box"><p><strong>${UPDATE_BEFORE_PAIRABLE_TEXT}。</strong></p>${facts}<p><a href="${updatePath(siteId, run.env, `&before=${encodeURIComponent(input.page.id)}`)}">更新後を撮って比べる</a></p></section>`;
+  return html`<section class="box"><p><strong>${UPDATE_BEFORE_PAIRABLE_TEXT}。</strong></p>${facts}<p><a class="button" href="${updatePath(siteId, run.env, `&before=${encodeURIComponent(input.page.id)}`)}">更新後を撮って比べる</a></p></section>`;
 }
 
 /** 更新前後チェックの「後」の「同じ『前』で撮り直す」 */
@@ -171,7 +174,7 @@ function retakeBlock(input: RunExtrasInput, siteId: string): Html | "" {
       return "";
     case "offer":
       return html`<section class="box"><p>撮影できなかった部分か、確認できなかったページがあります。</p>
-<p><a href="${updatePath(siteId, run.env, `&before=${encodeURIComponent(run.beforeRunId ?? "")}&retake=1`)}">同じ「前」で撮り直す</a></p></section>`;
+<p><a class="button" href="${updatePath(siteId, run.env, `&before=${encodeURIComponent(run.beforeRunId ?? "")}&retake=1`)}">同じ「前」で撮り直す</a></p></section>`;
     case "unreadable":
       return html`<p class="box warn">${config.kind === "unreadable" ? "サイト設定を読めないため、撮り直せるかを確かめられませんでした" : "「前」の状態を確かめられませんでした"}。開き直してください。</p>`;
     case "blocked":

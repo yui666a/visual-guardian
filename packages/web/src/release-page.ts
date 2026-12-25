@@ -3,7 +3,7 @@ import type { RunState, Timestamp } from "@vg/shared/models";
 import type { Blocker } from "@vg/shared/release";
 import { html } from "hono/html";
 import type { FormError, ProgressRow, RecordOutcome, ReleaseView } from "./deploy.ts";
-import { layout, releasePath, runPath, when, type Html } from "./views.ts";
+import { buttonClass, layout, releasePath, REQUIRED, runPath, when, type Html } from "./views.ts";
 
 /** 計画 3.1「判定の未完了の理由と画面の文言」 */
 export const BLOCKER_TEXT = {
@@ -50,7 +50,7 @@ const deploymentsPath = (siteId: string): string => `/sites/${encodeURIComponent
 
 function noticeBlock(done: string | undefined): Html | string {
   const text = done === undefined ? undefined : DEPLOY_NOTICES.get(done);
-  return text === undefined ? "" : html`<p class="${done !== undefined && SUCCESS.has(done) ? "box" : "box warn"}" role="status" data-notice="${done}">${text}</p>`;
+  return text === undefined ? "" : html`<p class="box ${done !== undefined && SUCCESS.has(done) ? "ok" : done === "unknown" ? "warn" : "danger"}" role="status" data-notice="${done}">${text}</p>`;
 }
 
 const TITLE = "リリース前チェック：本番デプロイの判定";
@@ -77,8 +77,8 @@ ${retry ? html`<p class="note">${RETRY_NOTE}</p>` : ""}
 <form method="post" action="${deploymentsPath(siteId)}" class="decide" data-decide autocomplete="off">
 <input type="hidden" name="key" value="${key}">
 <input type="hidden" name="expectedDeploymentId" value="">
-<label>今の本番の commit SHA<br><input type="text" name="sha" required size="44"></label>
-<p class="buttons"><button type="submit">本番に出した（導入時の記録）</button></p>
+<label>今の本番の commit SHA${REQUIRED}<br><input type="text" name="sha" required size="44"></label>
+<p class="buttons"><button type="submit" class="primary">本番に出した（導入時の記録）</button></p>
 </form>
 </section>`;
 
@@ -97,8 +97,8 @@ ${retry
 ${done
   ? ""
   : html`<p class="warn">判定が未完了です。迂回する理由を書いてください（通知チャンネルに投稿されます）</p>
-<label>迂回の理由（必須）<br><textarea name="bypassReason" maxlength="${COMMENT_MAX_CODE_POINTS}" rows="3" required></textarea></label>`}
-<p class="buttons"><button type="submit">本番に出した</button></p>
+<label>迂回の理由${REQUIRED}<br><textarea name="bypassReason" maxlength="${COMMENT_MAX_CODE_POINTS}" rows="3" required></textarea></label>`}
+<p class="buttons"><button type="submit"${!done ? html` class="danger"` : buttonClass(sha !== latest.sha || retry)}>本番に出した</button></p>
 </form>
 </section>`;
 }
@@ -125,11 +125,11 @@ ${latest.bypassReason === undefined ? "" : html`<dt>迂回の理由</dt><dd clas
 <p class="buttons"><button type="submit">判定する</button></p>
 </form>`;
   const body = (() => {
-    if (view.invalidSha) return html`<p class="box warn">${DEPLOY_NOTICE_TEXT.invalid_sha}</p>`;
+    if (view.invalidSha) return html`<p class="box danger">${DEPLOY_NOTICE_TEXT.invalid_sha}</p>`;
     if (view.sha === undefined || view.status === undefined) return html`<p>判定する commit SHA を入れてください</p>`;
     const blockers = view.status.blockers;
     const judgment = blockers.length === 0
-      ? html`<p class="box" data-judgment="ok"><strong>リリースして大丈夫です</strong></p>`
+      ? html`<p class="box ok" data-judgment="ok"><strong>リリースして大丈夫です</strong></p>`
       : html`<section class="box warn" data-judgment="incomplete"><h2>未完了のもの</h2><ul>${blockers.map((b) => blockerLine(b, view.startedAt))}</ul></section>`;
     const progress = html`<section><h2>この版のチェックの進み具合</h2>${view.progress.length === 0 ? html`<p>この版のリリース前チェックはまだありません</p>` : html`<ul>${view.progress.map(progressLine)}</ul>`}</section>`;
     return html`${judgment}${progress}${deployForm(siteId, key, view.sha, { id: view.latest?.id ?? "", sha: view.latest?.doc.sha ?? "" }, blockers.length === 0, input.retry === true)}`;

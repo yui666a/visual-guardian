@@ -9,6 +9,7 @@ import { Timestamp } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { decisionInputSchema, type BatchReport, type DecisionError } from "@vg/shared/approvals";
 import { cachedUsers, createApp, jsonLog, type AppDeps, type Decide, type DecideBatch } from "../src/app.ts";
+import { pendingPage } from "../src/update-views.ts";
 import type { ReleasePort, ReleaseView } from "../src/deploy.ts";
 import {
   approvalViewSchema, resultViewSchema, runViewSchema, shardViewSchema, summaryViewSchema,
@@ -20,7 +21,7 @@ import type { SitesPort } from "../src/sites.ts";
 import { configHash, parseSite } from "@vg/shared/config";
 import type { LatestDeployment } from "@vg/shared/release";
 import { prepareOutcomeDocSchema } from "@vg/shared/store";
-import { approvalDoc, biz, counts, PAGE_KEY, resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1 } from "./fixtures.ts";
+import { approvalDoc, biz, counts, PAGE_KEY, primaryButtons, resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1, unlabeledCells, unmarkedRequired } from "./fixtures.ts";
 
 const app = fileURLToPath(new URL("../src/app.ts", import.meta.url));
 const AUDIENCE = "/projects/123/locations/asia-northeast1/services/vg-web";
@@ -1083,7 +1084,7 @@ describe("exec を付けて開いた run の画面", () => {
     const docs: Docs = { runs: { [PENDING]: baseDocs.runs[RUN] ?? assert.fail() }, outcomes: { "exec-1": outcome({ outcome: "rejected", rejectReason: "key_conflict" }), "exec-2": outcome({ outcome: "rejected" }), "exec-3": outcome({ outcome: "existing" }) } };
     const h = harness(docs);
     assert.match(await (await h.get(`/runs/${PENDING}?exec=exec-1`)).text(), /同じ操作が別の内容で既に受け付けられています/);
-    assert.match(await (await h.get(`/runs/${PENDING}?exec=exec-2`)).text(), /<p>受け付けられませんでした。<\/p>/);
+    assert.match(await (await h.get(`/runs/${PENDING}?exec=exec-2`)).text(), /<section class="box danger"><p>受け付けられませんでした。<\/p>/);
     assert.match(await (await h.get(`/runs/${PENDING}?exec=exec-3`)).text(), /<h1>毎日の見守り<\/h1>/);
   });
 
@@ -1112,11 +1113,17 @@ describe("exec を付けて開いた run の画面", () => {
     assert.equal(moved.headers.get("location"), `/runs/${PENDING}`);
   });
 
+  test("サイトを足した直後の撮影の画面は、サイトの画面へ戻るボタンの形のリンクを出す", async () => {
+    for (const p of [{ kind: "preparing" }, { kind: "not_started" }, { kind: "rejected", reason: "running" }] as const) {
+      assert.match(String(await pendingPage(p, "/sites/corp/settings")), /<a class="button" href="\/sites\/corp\/settings">サイトの画面を開く<\/a>/, p.kind);
+    }
+  });
+
   test("prepare の結果が無いまま実行が終わって（成功・失敗・取り消し）いれば「始められませんでした」、動いているか状態を読めなければ「準備しています」", async () => {
     const ended = [{ kind: "state", state: "SUCCEEDED" }, { kind: "state", state: "FAILED" }, { kind: "state", state: "CANCELLED" }] as const;
     for (const s of ended) {
       const out = await (await harness(withOutcome(), { executionState: stateOf(s) }).get(`/runs/${PENDING}?exec=exec-1`)).text();
-      assert.match(out, /始められませんでした/, JSON.stringify(s));
+      assert.match(out, /<h1>始められませんでした<\/h1><p class="box danger">/, JSON.stringify(s));
     }
     for (const s of [{ kind: "state", state: "ACTIVE" }, { kind: "state", state: "QUEUED" }] as const) {
       assert.match(await (await harness(withOutcome(), { executionState: stateOf(s) }).get(`/runs/${PENDING}?exec=exec-1`)).text(), /準備しています/);
@@ -1201,6 +1208,27 @@ describe("更新前後チェックの画面", () => {
     assert.match(out, /組にできません（「前」が撮影できなかった・受け付けられなかった）/);
   });
 
+  test("表の値には全て見出しの名前が付き、必須の欄にはそう書く", async () => {
+    const { out } = await open({ runs: { b1: before(3), b2: before(1, { state: "failed" }) } });
+    assert.deepEqual(unlabeledCells(out), []);
+    assert.deepEqual(unmarkedRequired(out), []);
+  });
+
+  test("主なボタンは、組にする「前」が選ばれて使用済みでなければ「後」、更新の始まりなら「前」。どちらとも言えなければ両方とも補助にする", async () => {
+    const used = (id: string) => ({ [`after-${id}`]: after(id) });
+    const cases: readonly (readonly [string, Docs, string, readonly string[]])[] = [
+      ["「前」が無い", { runs: {} }, "", ["更新前を撮る"]],
+      ["組にできる「前」", { runs: { b1: before(1) } }, "", ["更新後を撮って比べる"]],
+      ["使用済みの「前」", { runs: { b1: before(1), ...used("b1") } }, "", []],
+      ["使用済みの「前」の撮り直し", { runs: { b1: before(1), ...used("b1") } }, "&before=b1&retake=1", ["更新後を撮って比べる"]],
+      ["指定した「前」が組にできない", { runs: { b1: before(1), old: before(30) } }, "&before=old", []],
+      ["撮影中", { runs: { b1: before(1, { state: "active", completedAt: undefined }) } }, "", []],
+      ["期限が切れた直後", { runs: { b1: before(30) } }, "", []],
+      ["期限が切れてから 1 日より後", { runs: { b1: before(50) } }, "", ["更新前を撮る"]],
+    ];
+    for (const [name, docs, query, expected] of cases) assert.deepEqual(primaryButtons((await open(docs, query)).out), expected, name);
+  });
+
   test("組にできる「前」が無ければフォームを出さず、更新の前と更新済みのそれぞれの次にすることを案内する", async () => {
     const { out } = await open({ runs: { b1: before(30), b2: before(1, {}, { failedShards: ["corp_prod"] }), b3: before(1, { configHashes: { corp: "old" } }) } });
     assert.deepEqual(radios(out), []);
@@ -1219,7 +1247,7 @@ describe("更新前後チェックの画面", () => {
       },
     };
     const { out } = await open(docs);
-    const notices = [...out.matchAll(/value="(b\d)" required(?: checked)?(?: aria-describedby="notice-\1")?>[^<]*<\/label>(<br><span class="warn" id="notice-\1">([^<]+)<\/span>)?/g)].map((m) => [m[1], m[3]]);
+    const notices = [...out.matchAll(/value="(b\d)" required(?: checked)?(?: aria-describedby="notice-\1")?><span>[^<]*<\/span><\/label>(<br><span class="warn" id="notice-\1">([^<]+)<\/span>)?/g)].map((m) => [m[1], m[3]]);
     assert.deepEqual(notices, [["b3", undefined], ["b2", undefined], ["b1", "この「前」は既に別の更新の比較に使われています。間の更新で起きた変化を見逃すおそれがあります"]]);
   });
 
@@ -1227,8 +1255,8 @@ describe("更新前後チェックの画面", () => {
     const docs: Docs = { runs: { b1: before(3), b2: before(2), a1: after("b1"), a2: after("b2") } };
     const { out } = await open(docs, "&before=b1&retake=1");
     assert.deepEqual(checked(out), ["b1"]);
-    assert.match(out, /value="b1" required checked aria-describedby="notice-b1">[^<]*<\/label><br><span class="warn" id="notice-b1">撮り直しなら問題ありません。別の更新の後なら「更新前を撮る」から<\/span>/);
-    assert.match(out, /value="b2" required aria-describedby="notice-b2">[^<]*<\/label><br><span class="warn" id="notice-b2">この「前」は既に別の更新の比較に使われています/);
+    assert.match(out, /value="b1" required checked aria-describedby="notice-b1"><span>[^<]*<\/span><\/label><br><span class="warn" id="notice-b1">撮り直しなら問題ありません。別の更新の後なら「更新前を撮る」から<\/span>/);
+    assert.match(out, /value="b2" required aria-describedby="notice-b2"><span>[^<]*<\/span><\/label><br><span class="warn" id="notice-b2">この「前」は既に別の更新の比較に使われています/);
   });
 
   test("?before の「前」が組にできれば既定にし、組にできない・形が違えば既定を空にして満たさなかった条件を出す", async () => {
@@ -1242,7 +1270,7 @@ describe("更新前後チェックの画面", () => {
       const out = (await open(docs, q)).out;
       assert.match(out, /指定した「前」は組にできません（満たさなかった条件：指定した「前」が無い）/, q);
       assert.deepEqual(checked(out), [], q);
-      assert.doesNotMatch(out, /<td>gone<\/td>/, q);
+      assert.doesNotMatch(out, />gone<\/td>/, q);
     }
   });
 
@@ -1299,7 +1327,7 @@ describe("更新前後チェックの画面", () => {
 
   test("組にできない「前」の行には有効期限を出さない", async () => {
     const { out } = await open({ runs: { b1: before(1, {}, { failedShards: ["corp_prod"] }) } });
-    assert.match(out, /組にできません（撮影できなかった部分がある）<\/td><td>—<\/td>/);
+    assert.match(out, /組にできません（撮影できなかった部分がある）<\/td><td data-label="有効期限">—<\/td>/);
   });
 
   test("サイト・環境が設定に無ければ 404、設定を読めなければ 503", async () => {
@@ -1341,7 +1369,7 @@ describe("チェック結果の画面の更新前後チェックの表示", () =
     const out = await view({ runs: { [BEFORE]: beforeRun() } }, BEFORE);
     assert.match(out, /「後」と組にできます。/);
     assert.match(out, /確認できなかったページ：2 件／有効期限：2026\/12\/02 02:40/);
-    assert.match(out, new RegExp(`<a href="/sites/corp/update\\?env=prod&amp;before=${BEFORE}">更新後を撮って比べる</a>`));
+    assert.match(out, new RegExp(`<a class="button" href="/sites/corp/update\\?env=prod&amp;before=${BEFORE}">更新後を撮って比べる</a>`));
   });
 
   test("組にできない「前」には、使えないことと条件を出し、設定を読めなければ確かめられなかったと出す", async () => {
@@ -1365,7 +1393,7 @@ describe("チェック結果の画面の更新前後チェックの表示", () =
 
   test("確認できなかったページのある「後」には「同じ『前』で撮り直す」を出し、理由が全て「前」で撮れなかったなら出さない", async () => {
     const docs = (reason: string): Docs => ({ runs: { [BEFORE]: beforeRun(), [AFTER]: afterRun({ needsDecision: { visual: [], health: [], unconfirmed: [U] } }, reason) } });
-    assert.match(await view(docs("timeout"), AFTER), new RegExp(`<a href="/sites/corp/update\\?env=prod&amp;before=${BEFORE}&amp;retake=1">同じ「前」で撮り直す</a>`));
+    assert.match(await view(docs("timeout"), AFTER), new RegExp(`<a class="button" href="/sites/corp/update\\?env=prod&amp;before=${BEFORE}&amp;retake=1">同じ「前」で撮り直す</a>`));
     assert.doesNotMatch(await view(docs("no_before"), AFTER), /同じ「前」で撮り直す/);
   });
 
@@ -1568,6 +1596,6 @@ describe("リリース前チェックの画面と起動", () => {
     const out = await (await h.get("/runs/ra1")).text();
     assert.ok(h.data.reads.includes("beforeDocs rb1"));
     assert.match(out, new RegExp(`STG が今返している版：<code>${"d".repeat(40)}</code>`));
-    assert.match(out, new RegExp(`<a href="/sites/biz/release-check\\?before=rb1&amp;sha=${"c".repeat(40)}">同じ「前」で撮り直す</a>`));
+    assert.match(out, new RegExp(`<a class="button" href="/sites/biz/release-check\\?before=rb1&amp;sha=${"c".repeat(40)}">同じ「前」で撮り直す</a>`));
   });
 });

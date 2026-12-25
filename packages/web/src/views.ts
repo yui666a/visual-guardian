@@ -229,7 +229,8 @@ export type SiteStatus = Readonly<
 export type TopSite = Readonly<{ id: string; rows: readonly RunRow[]; summary?: SiteCounts }>;
 
 /** 集計済み（結果を一覧に出せる）run か */
-export const isDone = (r: RunRow): boolean => r.run.state === "finalized" || r.run.state === "notified";
+const isDoneState = (state: RunState): boolean => state === "finalized" || state === "notified";
+export const isDone = (r: RunRow): boolean => isDoneState(r.run.state);
 
 export type LatestDecisions = ReadonlyMap<string, ApprovalRow>;
 const latestFor = (latest: LatestDecisions, scope: ApprovalScope, resultId: string): ApprovalRow | undefined => latest.get(decisionTargetKey({ scope, resultId }));
@@ -510,6 +511,14 @@ export const unconfirmedOf = (docs: BeforeDocsView, siteId: string): number | un
   const perSite = docs.summary === undefined || docs.summary === "malformed" ? undefined : docs.summary.perSite;
   return perSite === undefined || !Object.hasOwn(perSite, siteId) ? undefined : perSite[siteId]?.unconfirmed;
 };
+/**
+ * 「前を撮る」を主なボタンにするか。期限（24 時間）を過ぎた後もさらに 24 時間は主にしないのは、更新・デプロイを済ませて「後」を撮りに来た人に
+ * 今から「前」を撮らせると、変化を見逃すため。渡すのは一覧に出す「前」だけ
+ */
+export const startsNewCycle = (befores: readonly BeforeDocsView[], now: number): boolean =>
+  befores.every(({ run }) => run !== undefined && run !== "malformed" && run.state !== "active" && !(isDoneState(run.state) && run.completedAt !== undefined && now - run.completedAt.toMillis() <= 2 * BEFORE_VALID_MS));
+export const buttonClass = (primary: boolean): Html | "" => (primary ? html` class="primary"` : "");
+export const REQUIRED = html` <span class="req">必須</span>`;
 export const hidden = (name: string, value: string) => html`<input type="hidden" name="${name}" value="${value}">`;
 
 export const configNow = (sites: readonly SiteConfig[] | undefined, siteId: string | undefined): SiteConfigNow => {

@@ -13,7 +13,7 @@ import {
   isBroadSelector, NOTICE_TEXT, pendingFor, REJECT_TEXT, resultPage, runPage, sections, shardReasonText, siteCounts, siteStatus, topPage, UNCONFIRMED_TEXT,
 } from "../src/views.ts";
 import { APP_CSS, APP_JS } from "../src/static.ts";
-import { approvalDoc, biz, counts as resultCounts, LATER, resultDoc, rid, runDoc, shardDoc, site, siteInput, summaryDoc, T0, T1 } from "./fixtures.ts";
+import { approvalDoc, biz, counts as resultCounts, LATER, resultDoc, rid, runDoc, shardDoc, site, siteInput, summaryDoc, T0, T1, unlabeledCells } from "./fixtures.ts";
 
 const render = async (v: unknown): Promise<string> => String(await v);
 const RUN = "daily-20261201-1";
@@ -212,9 +212,6 @@ describe("shardReasonText", () => {
     assert.equal(Object.keys(REJECT_TEXT).length, 9);
   });
 });
-
-/** HTML の表の値のうち、スマホでカードにしたときに見出しの出ないもの（行をまとめた「読めませんでした」は除く） */
-const unlabeledCells = (out: string): readonly string[] => [...out.matchAll(/<td(?![^>]*data-label="[^"]+")[^>]*>/g)].map((m) => m[0]).filter((td) => !td.includes("colspan"));
 
 describe("色と余白", () => {
   const root = APP_CSS.slice(APP_CSS.indexOf(":root {"), APP_CSS.indexOf("}", APP_CSS.indexOf(":root {")));

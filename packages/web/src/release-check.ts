@@ -12,7 +12,7 @@ import type { BeforeDocsView, ResultRow, RunPage, RunRow } from "./data.ts";
 import { EMAIL_PATTERN } from "./iap.ts";
 import { KEY_PATTERN, type CheckInput } from "./launch.ts";
 import {
-  conditionNext, configNow, expiryOf, hidden, layout, releasePath, retakeBefore, runPath, shaOrUnreadable, STATE_TEXT, unconfirmedOf, when, type Html,
+  buttonClass, conditionNext, configNow, expiryOf, hidden, layout, releasePath, REQUIRED, retakeBefore, runPath, shaOrUnreadable, startsNewCycle, STATE_TEXT, stateBadge, unconfirmedOf, when, type Html,
 } from "./views.ts";
 
 // ---- リリース前チェック（spec §5.1・§5.8、計画 2.3） ----
@@ -151,10 +151,12 @@ const SHA_INPUT_PATTERN = "\\s*[0-9a-fA-F]{40}\\s*";
 export function releaseCheckPage(input: ReleaseCheckInput): Html {
   const { site, now } = input;
   const action = releaseCheckPath(site.id);
+  // 一覧を出せないときは、撮ってある「前」が分からないので主にしない
+  const beforeFirst = input.befores !== "unreadable" && input.latest !== "unreadable" && startsNewCycle(input.befores.filter((b) => b.listed).map((b) => b.docs), now);
   const beforeForm = html`<section class="box"><h2>デプロイ前を撮る</h2>
 <p>撮影が終わるまで（数十分）、STG にデプロイしないでください。終わったら知らせます（サイトや通知先の設定によっては届かないので、押した後に開く画面を開き直して確かめてください）。</p>
 <form method="post" action="${action}" autocomplete="off">${hidden("kind", "release-before")}${hidden("key", input.keys.before)}
-<p class="buttons"><button type="submit">デプロイ前を撮る</button></p></form></section>`;
+<p class="buttons"><button type="submit"${buttonClass(beforeFirst)}>デプロイ前を撮る</button></p></form></section>`;
   const unreadable = html`<p class="warn">読めませんでした。開き直してください。</p>`;
   const afterHeading = html`<h2>デプロイ後を撮って比べる</h2>`;
   const listHeading = html`<h2>撮った「前」</h2>`;
@@ -192,16 +194,16 @@ export function releaseCheckPage(input: ReleaseCheckInput): Html {
       ? html`<p class="warn">組にできる「前」がありません。${noCandidate}</p>`
       : html`<form method="post" action="${action}" class="decide" autocomplete="off">
 ${hidden("kind", "release-after")}${hidden("key", input.keys.after)}
-<fieldset><legend>組にする「前」</legend>
+<fieldset><legend>組にする「前」${REQUIRED}</legend>
 ${pairable.map((r) => {
   const run = runOf(r);
   const others = !sameEmail(run?.triggeredBy, input.viewer);
-  return html`<p><label><input type="radio" name="beforeRunId" value="${r.id}" required${r.id === selected ? html` checked` : ""}> ${run === undefined ? r.id : when(run.startedAt)}（${run?.triggeredBy ?? "—"}${others ? "。他の人の「前」" : ""}・STG の版 <code>${shaText(run?.stgVersionBefore)}</code>）</label></p>`;
+  return html`<p><label class="choice"><input type="radio" name="beforeRunId" value="${r.id}" required${r.id === selected ? html` checked` : ""}><span>${run === undefined ? r.id : when(run.startedAt)}（${run?.triggeredBy ?? "—"}${others ? "。他の人の「前」" : ""}・STG の版 <code>${shaText(run?.stgVersionBefore)}</code>）</span></label></p>`;
 })}
 </fieldset>
-<p><label>リリース ID（STG に入れた commit SHA）<br><input type="text" name="releaseId" value="${input.sha ?? ""}" required pattern="${SHA_INPUT_PATTERN}" title="40 桁の 16 進の commit SHA" size="44" spellcheck="false"></label></p>
+<p><label>リリース ID（STG に入れた commit SHA）${REQUIRED}<br><input type="text" name="releaseId" value="${input.sha ?? ""}" required pattern="${SHA_INPUT_PATTERN}" title="40 桁の 16 進の commit SHA" size="44" spellcheck="false"></label></p>
 <p class="note">撮影が終わるまで、STG にデプロイしないでください。</p>
-<p class="buttons"><button type="submit">デプロイ後を撮って比べる</button></p>
+<p class="buttons"><button type="submit"${buttonClass(selected !== undefined && !selectedOthers)}>デプロイ後を撮って比べる</button></p>
 </form>`;
     const listed = rows.filter((r) => r.listed);
     const list = listed.length === 0
@@ -211,8 +213,8 @@ ${pairable.map((r) => {
 <tbody>
 ${listed.map((r) => {
   const run = runOf(r);
-  if (run === undefined) return html`<tr><td>${r.id}</td><td colspan="6">読めませんでした</td></tr>`;
-  return html`<tr><td><a href="${runPath(r.id)}">${when(run.startedAt)}</a></td><td>${run.triggeredBy}</td><td>${STATE_TEXT[run.state]}</td><td>${r.failed === undefined ? "組にできます" : `組にできません（${FAILED_CONDITION_TEXT[r.failed]}）`}</td><td>${r.failed === undefined ? expiryOf(run) : "—"}</td><td>${unconfirmedOf(r.docs, site.id) ?? "—"}</td><td><code>${shaText(run.stgVersionBefore)}</code></td></tr>`;
+  if (run === undefined) return html`<tr><td data-label="開始">${r.id}</td><td colspan="6">読めませんでした</td></tr>`;
+  return html`<tr><td data-label="開始"><a href="${runPath(r.id)}">${when(run.startedAt)}</a></td><td data-label="撮った人">${run.triggeredBy}</td><td data-label="状態">${stateBadge(run.state)}</td><td data-label="「後」と組にできるか">${r.failed === undefined ? "組にできます" : `組にできません（${FAILED_CONDITION_TEXT[r.failed]}）`}</td><td data-label="有効期限">${r.failed === undefined ? expiryOf(run) : "—"}</td><td data-label="確認できなかったページ">${unconfirmedOf(r.docs, site.id) ?? "—"}</td><td data-label="STG の版"><code>${shaText(run.stgVersionBefore)}</code></td></tr>`;
 })}
 </tbody>
 </table>`;
@@ -255,7 +257,7 @@ export function releaseBeforeBlock(input: ReleaseExtrasInput, siteId: string): H
   const { run, summary } = input.page;
   const again = html`<p><a href="${releaseCheckPath(siteId)}">リリース前チェックの画面を開く</a></p>`;
   if (run.state === "active") return html`<p class="box warn">撮影中です。終わるまで STG にデプロイしないでください。</p>`;
-  if (run.state === "failed") return html`<section class="box warn"><p><strong>${RELEASE_BEFORE_STOPPED_TEXT}</strong></p>${again}</section>`;
+  if (run.state === "failed") return html`<section class="box danger"><p><strong>${RELEASE_BEFORE_STOPPED_TEXT}</strong></p>${again}</section>`;
   // 拒否は結果の画面の拒否の欄が次にすることを出すので、押し直す場所への道だけを足す
   if (run.state === "rejected") return html`<div class="box">${again}</div>`;
   if (run.state !== "finalized" && run.state !== "notified") return "";
@@ -267,7 +269,7 @@ export function releaseBeforeBlock(input: ReleaseExtrasInput, siteId: string): H
   const failed: FailedCondition | undefined = site === undefined ? "config_mismatch" : releasePairing(site, { run, summary }, latest, input.digest, input.now);
   if (failed === undefined) {
     return html`<section class="box"><p><strong>${RELEASE_BEFORE_PAIRABLE_TEXT}。</strong></p><p>有効期限：${expiryOf(run)}</p>${facts}
-<p><a href="${releaseCheckPath(siteId, `?before=${encodeURIComponent(input.page.id)}`)}">デプロイ後を撮って比べる</a></p></section>`;
+<p><a class="button" href="${releaseCheckPath(siteId, `?before=${encodeURIComponent(input.page.id)}`)}">デプロイ後を撮って比べる</a></p></section>`;
   }
   return html`<section class="box warn"><p><strong>${unusableNext(failed, deployedAfter({ run, summary }, latest))}</strong></p><p>満たさなかった条件：${FAILED_CONDITION_TEXT[failed]}</p>${facts}${again}</section>`;
 }
@@ -286,7 +288,7 @@ ${run.state === "active" ? html`<p class="warn">撮影が終わるまで、STG �
     const retry = retryOf(run);
     return html`${facts}<p class="box">${retry === "open"
       ? html`<a href="${releaseCheckPath(siteId)}">リリース前チェックの画面を開く</a>`
-      : html`<a href="${releaseCheckPath(siteId, retryQuery(retry === "same_sha"))}">同じ「前」で押し直す</a>`}</p>`;
+      : html`<a class="button" href="${releaseCheckPath(siteId, retryQuery(retry === "same_sha"))}">同じ「前」で押し直す</a>`}</p>`;
   }
   if (run.state !== "finalized" && run.state !== "notified") return facts;
 
@@ -306,7 +308,7 @@ ${run.state === "active" ? html`<p class="warn">撮影が終わるまで、STG �
       return html`${facts}${atClose === "" ? "" : html`<section class="box warn">${atClose}</section>`}`;
     case "offer":
       return html`${facts}<section class="box">${changed.length === 0 ? html`<p>撮影できなかった部分か、確認できなかったページがあります。</p>` : html`${atClose}<p>${REDEPLOY_TEXT}。</p>`}
-<p><a href="${releaseCheckPath(siteId, retryQuery(true))}">同じ「前」で撮り直す</a></p></section>`;
+<p><a class="button" href="${releaseCheckPath(siteId, retryQuery(true))}">同じ「前」で撮り直す</a></p></section>`;
     case "unreadable":
       return html`${facts}<section class="box warn">${atClose}<p>${config.kind === "unreadable" ? "サイト設定を読めないため、撮り直せるかを確かめられませんでした" : "「前」の状態を確かめられませんでした"}。開き直してください。</p></section>`;
     case "blocked":

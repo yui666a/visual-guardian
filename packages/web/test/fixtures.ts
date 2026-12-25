@@ -52,3 +52,22 @@ export const approvalDoc = (over: Record<string, unknown> = {}) => ({
   scope: "visual", decision: "approve", comment: "", userSub: "accounts.google.com:1", userEmail: "dev@example.com", at: T1,
   ...over,
 });
+
+// ---- HTML の確かめ方（どの画面でも同じ決まり） ----
+
+/** 表の値のうち、スマホでカードにしたときに見出しの出ないもの（行をまとめた「読めませんでした」は除く） */
+export const unlabeledCells = (out: string): readonly string[] => [...out.matchAll(/<td(?![^>]*(?:data-label="[^"]+"|colspan))[^>]*>/g)].map((m) => m[0]);
+
+/** 必須の欄のうち、ラベルにも、囲む fieldset の見出しにも「必須」と書いていないもの */
+export const unmarkedRequired = (out: string): readonly string[] =>
+  [...out.matchAll(/<(?:input|textarea)[^>]* required[^>]*>/g)].filter((m) => {
+    const before = out.slice(0, m.index);
+    const label = before.slice(before.lastIndexOf("<label"));
+    const fieldset = before.lastIndexOf("<fieldset") > before.lastIndexOf("</fieldset") ? before.slice(before.lastIndexOf("<fieldset")) : "";
+    const legend = /<legend>[\s\S]*?<\/legend>/.exec(fieldset)?.[0] ?? "";
+    return !label.includes("必須") && !legend.includes("必須");
+  }).map((m) => m[0]);
+
+const buttonsWith = (cls: string) => (out: string): readonly string[] => [...out.matchAll(new RegExp(`<button[^>]* class="${cls}"[^>]*>([^<]+)</button>`, "g"))].map((m) => m[1]!);
+export const primaryButtons = buttonsWith("primary");
+export const dangerButtons = buttonsWith("danger");
