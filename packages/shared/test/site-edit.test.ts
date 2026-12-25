@@ -224,10 +224,12 @@ test("ハッシュは、キーの順に左右されず、中身が違えば変�
 
 test("IP アドレス・localhost・内部の名前を見つけ、公開の名前は見つけない", () => {
   const at = (baseUrl: string) => privateHosts(Result.unwrap(parseSite(source("corp", "s01", { environments: { prod: { baseUrl } } }))));
-  for (const url of ["http://169.254.169.254", "http://0x7f.1", "http://2130706433", "http://[::1]", "http://localhost:8080", "http://a.localhost", "http://metadata.google.internal", "http://metadata.google.internal.", "http://nas.local", "http://intranet"]) {
+  for (const url of ["http://169.254.169.254", "http://0x7f.1", "http://2130706433", "http://[::1]", "http://localhost:8080", "http://a.localhost", "http://metadata.google.internal", "http://metadata.google.internal.", "http://nas.local", "http://intranet",
+    "http://localhost..", "http://localhost...", "http://a.localhost..", "http://metadata.google.internal..", "http://metadata.google.internal...", "http://127.0.0.1..", "https://example.com..", "https://a..example.com",
+    "http://nas.lan", "http://nas.home.arpa", "http://wiki.corp", "http://wiki.corp."]) {
     assert.equal(at(url).length, 1, url);
   }
-  for (const url of ["https://example.com", "https://1.example.com", "https://internal.example.com", "https://xn--eckwd4c7c.example.jp"]) assert.deepEqual(at(url), [], url);
+  for (const url of ["https://example.com", "https://1.example.com", "https://internal.example.com", "https://example.com.", "https://corp.example.com", "https://examplecorp.com", "https://xn--eckwd4c7c.example.jp"]) assert.deepEqual(at(url), [], url);
   const api = source("corp", "s01", { environments: { prod: { baseUrl: "https://example.com", apiOrigins: ["https://10.0.0.1", { origin: "https://api.internal" }, "https://api.example.com"] } } });
   assert.deepEqual(privateHosts(Result.unwrap(parseSite(api))), ["10.0.0.1", "api.internal"]);
 });
