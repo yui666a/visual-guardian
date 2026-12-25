@@ -359,7 +359,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
   - 失敗は `type SecretWriteError = Readonly<{ kind: "secret_write_failed"; step: string; code?: number }>`。例外の文を持たせず、ログにも出さない。
   - 値を入れるときは、`vg-origin` を書いてから、`{username, password, origin}` で `replaceValue` する。annotation だけを書き直す関数は作らない。
   - `clearBasicAuth(secrets, slot)`: 全ての版を無効にし、`vg-origin` を消す。
-  - `prepareSlot(deps, site, basic, by)`: `slotPreparations/<枠>` を `{ state: "pending", siteId }` にし（書けなければ、シークレットに触らずに失敗とする）、値があれば送り先と値を書き、無ければ `clearBasicAuth` を行い、最後に `{ state: "ready", siteId, preparedAt, origin?, by? }` の記録に替える。`origin` と `by` は、値を入れたときの送り先と人。`publishGeneration` が成功した後にだけ呼ぶ。
+  - `prepareSlot(deps, site, basic, by)`: `slotPreparations/<枠>` を `{ state: "pending", siteId }` にし（値を入れるときは、書けなければシークレットに触らずに失敗とする。使えなくする方は、残る値を減らす操作なので、書けなくても行う）、値があれば送り先と値を書き、無ければ `clearBasicAuth` を行い、最後に `{ state: "ready", siteId, preparedAt, origin?, by? }` の記録に替える。`origin` と `by` は、値を入れたときの送り先と人。`publishGeneration` が成功した後にだけ呼ぶ。
   - `slotPrepared(record, site): boolean`: `ready` で、`siteId` が一致し、`origin` が今の本番の Basic 認証の送り先（使わないサイトでは無し）と一致するか。
   - `deps.launch` は、`onboarding` のサイトで `slotPrepared` が false なら起動せずに `not_prepared` を返す。サイトの状態は、60 秒の写しではなく今の世代を直接読む。最初の撮影・更新前後チェック・リリース前チェックの 3 つとも、409「枠の準備が済んでいません。サイトの画面の「準備をやり直す」を押してください」とサイトの画面へのリンクを出す。`active`・`paused` のサイトでは確かめない（移行したサイトは記録を持たないため）。「見守りを始める」も同じ確認で断る。
   - `POST /sites/:siteId/prepare`: `onboarding` のサイトだけ。世代を変えずに `prepareSlot` をやり直す。Basic 認証を使うサイトでは、ユーザー名とパスワードが要る。`sourceHash` を確かめる（開いた後に URL が変わっていれば、別の送り先に値を結び付けないよう断る）。
