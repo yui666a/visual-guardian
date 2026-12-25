@@ -326,7 +326,7 @@ describe("画面", () => {
 
   test("トップ・チェック結果・比較の画面を出す", async () => {
     const h = harness();
-    assert.match(await (await h.get("/")).text(), /会社 HP<\/strong>：<a href="\/runs\/daily-20261201-1">確認待ち 1 件/);
+    assert.match(await (await h.get("/")).text(), /会社 HP<\/strong> <a href="\/runs\/daily-20261201-1">確認待ち 1 件/);
     assert.match(await (await h.get(`/runs/${RUN}`)).text(), /<h3>変化あり（1 件）/);
     const compare = await (await h.get(`/runs/${RUN}/results/${ID}`)).text();
     assert.match(compare, /src="\/files\/artifacts\/public\/runs\/r\/e\/base\.png"/);
@@ -348,8 +348,8 @@ describe("画面", () => {
     };
     const h = harness(docs, {}, { sites: [site, biz] });
     const out = await (await h.get("/")).text();
-    assert.match(out, /会社 HP<\/strong>：<a href="\/runs\/daily-20261201-1">確認できなかったページ 2 件<\/a>/);
-    assert.match(out, /業務システム<\/strong>：<a href="\/runs\/daily-20261201-1">確認待ち 1 件／撮影できなかった部分があります<\/a>/);
+    assert.match(out, /会社 HP<\/strong> <a href="\/runs\/daily-20261201-1">確認できなかったページ 2 件<\/a>/);
+    assert.match(out, /業務システム<\/strong> <a href="\/runs\/daily-20261201-1">確認待ち 1 件／撮影できなかった部分があります<\/a>/);
     assert.equal(h.data.reads.filter((r) => r === `summary ${RUN}`).length, 1);
   });
 
@@ -391,8 +391,8 @@ describe("画面", () => {
     const approvals = data.approvals;
     Object.assign(data, { approvals: async (runId: string) => [...(await approvals(runId)), approved] });
     const out = await (await h.get("/")).text();
-    assert.match(out, /会社 HP<\/strong>：<a href="\/runs\/daily-20261201-1">異常なし/, "承認した結果は確認待ちに数えない");
-    assert.match(out, /業務システム<\/strong>：<a href="\/runs\/daily-20261201-1">確認待ち 1 件/);
+    assert.match(out, /会社 HP<\/strong> <a href="\/runs\/daily-20261201-1">異常なし/, "承認した結果は確認待ちに数えない");
+    assert.match(out, /業務システム<\/strong> <a href="\/runs\/daily-20261201-1">確認待ち 1 件/);
     assert.deepEqual(h.data.reads.filter((r) => r.startsWith("summary") || r.startsWith("approvals")), [`summary ${RUN}`, `approvals ${RUN}`]);
   });
 

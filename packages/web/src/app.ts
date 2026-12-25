@@ -36,7 +36,7 @@ import { notPreparedPage, onboardingGuide, sitePath, type FirstShot } from "./si
 import { APP_CSS, APP_JS } from "./static.ts";
 import { pendingPage, runExtras, updatePage, updatePairing, type BeforeEntry, type Pending } from "./update-views.ts";
 import {
-  isDone, keptText, NOTICE_TEXT, notFoundPage, pendingFor, resultPage, runPage, siteStatus, topPage,
+  isDone, keptText, NOTICE_TEXT, notFoundPage, siteCounts, resultPage, runPage, siteStatus, topPage,
   type ImageRef, type LatestDecisions, type NoticeCode, type RejectVersions, type SiteStatus,
 } from "./views.ts";
 
@@ -97,12 +97,6 @@ function objectName(url: string, prefix: string): string | undefined {
     return undefined;
   }
 }
-
-const siteCounts = (siteId: string, s: SummaryView, latest: LatestDecisions) => ({
-  pending: pendingFor(siteId, s.needsDecision, latest),
-  unconfirmed: s.perSite[siteId]?.unconfirmed ?? 0,
-  failedShards: s.failedShards.some((id) => id.startsWith(`${siteId}_`)),
-});
 
 type PerRun = Readonly<{ summaryOf: (runId: string) => Promise<SummaryView | undefined>; latestOf: (runId: string) => Promise<LatestDecisions> }>;
 

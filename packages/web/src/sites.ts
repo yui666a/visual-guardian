@@ -18,7 +18,7 @@ import type { Warn, WebData } from "./data.ts";
 import { page, type WebEnv } from "./http.ts";
 import { KEY_PATTERN, type Launcher } from "./launch.ts";
 import {
-  CONFIG_UNREADABLE_TEXT, JUST_SET_TEXT, lockText, MIGRATING_TEXT, newSitePage, NOT_PREPARED_TEXT, BEFORES_TEXT, refusedPage, removePage, sitePage, sitePath, SITES_PATH, sitesPage, viewportText, type FormProblems, type NewSiteForm, type PendingBefore,
+  CONFIG_UNREADABLE_TEXT, JUST_SET_TEXT, lockText, MIGRATING_TEXT, newSitePage, NOT_PREPARED_TEXT, BEFORES_TEXT, refusedPage, removePage, sitePage, sitePath, SITES_PATH, sitesPage, viewportText, type FormProblems, type NewSiteForm, type Notice, type PendingBefore,
 } from "./site-views.ts";
 import { releasePairing } from "./release-check.ts";
 import { basicStatus, clearBasicAuth, prepareSlot, slotPrepared, slotReady, wroteNothing, type BasicCredentials, type Preparations, type SecretWriteError, type SlotSecrets } from "./site-secrets.ts";
@@ -265,33 +265,33 @@ const hadCredentials = (r: Refusal): boolean => r.kind === "invalid" && r.proble
 // ---- 保存の後の案内 ----
 
 const NOTICES = {
-  saved: "保存しました。",
-  unchanged: "変わった項目はありません。",
-  added: "足しました。",
-  already_added: "前の送信で、このサイトを足してあります。今送った内容は使っていません。",
-  prepare_failed: "枠の準備に失敗しました。設定は保存してあります。「準備をやり直す」を押してください。",
-  prepared: "枠の準備が済みました。",
-  secret_saved: `Basic 認証の設定を書きました。${JUST_SET_TEXT}`,
-  secret_failed: "Basic 認証のユーザー名とパスワードを書けませんでした。ほかの設定は保存してあります。もう一度、両方を入れて保存してください。入れ直すまで、撮影が Basic 認証で失敗することがあります。",
-  secret_cleared: "枠に残っていた Basic 認証の値を使えなくしました。",
-  clear_failed: "前に入れた Basic 認証の値を使えなくできませんでした。ほかの設定は保存してあります。もう一度「保存する」を押すと、やり直します。",
-  capture_failed: "最初の撮影を始められませんでした。「最初の撮影をする」を押してください。",
-  prod_added: "本番の URL を足したので、準備中に戻りました。最初の撮影と承認の後に「見守りを始める」を押すまで、毎朝の撮影はなく、通知チャンネルには失敗の知らせのほかは出ません。",
-  prod_removed: "本番の URL を消したので、毎朝の撮影は無くなりました。",
-  started: "始めました。次の毎朝の撮影（3:00）から見守ります。",
-  used: "使用中にしました。",
-  paused: "止めました。枠とシークレットは残っています。",
-  pin: "ログインか STG の Basic 認証に関わる設定が変わりました。デプロイ担当が確かめるまで、そのロール（STG の Basic 認証では、STG の全てのページ）は撮れません。",
-  egress: "固定の IP から撮るサイトの URL が変わりました。デプロイ担当が新しい URL を許すまで、その URL は撮れません。",
-} as const;
-type Notice = keyof typeof NOTICES;
-const isNotice = (v: string): v is Notice => Object.hasOwn(NOTICES, v);
-const noticesOf = (done: string | undefined): readonly string[] => (done ?? "").split(".").filter(isNotice).map((n) => NOTICES[n]);
-const LIST_NOTICES: ReadonlyMap<string, string> = new Map([
-  ["removed", "サイトを外しました。"],
-  ["removed_secret_left", "サイトを外しました。Basic 認証のパスワードを無効にできませんでした。この枠を次に使うサイトの準備で、もう一度無効にします。"],
-  ["gone", "そのサイトは、もう一覧にありません。"],
-  ["not_added", "前の送信では足せていないか、処理の途中です。下の一覧に出なければ、「サイトを足す」を開き直してください。"],
+  saved: { tone: "ok", text: "保存しました。" },
+  unchanged: { tone: "info", text: "変わった項目はありません。" },
+  added: { tone: "ok", text: "足しました。" },
+  already_added: { tone: "warn", text: "前の送信で、このサイトを足してあります。今送った内容は使っていません。" },
+  prepare_failed: { tone: "danger", text: "枠の準備に失敗しました。設定は保存してあります。「準備をやり直す」を押してください。" },
+  prepared: { tone: "ok", text: "枠の準備が済みました。" },
+  secret_saved: { tone: "ok", text: `Basic 認証の設定を書きました。${JUST_SET_TEXT}` },
+  secret_failed: { tone: "danger", text: "Basic 認証のユーザー名とパスワードを書けませんでした。ほかの設定は保存してあります。もう一度、両方を入れて保存してください。入れ直すまで、撮影が Basic 認証で失敗することがあります。" },
+  secret_cleared: { tone: "ok", text: "枠に残っていた Basic 認証の値を使えなくしました。" },
+  clear_failed: { tone: "danger", text: "前に入れた Basic 認証の値を使えなくできませんでした。ほかの設定は保存してあります。もう一度「保存する」を押すと、やり直します。" },
+  capture_failed: { tone: "danger", text: "最初の撮影を始められませんでした。「最初の撮影をする」を押してください。" },
+  prod_added: { tone: "warn", text: "本番の URL を足したので、準備中に戻りました。最初の撮影と承認の後に「見守りを始める」を押すまで、毎朝の撮影はなく、通知チャンネルには失敗の知らせのほかは出ません。" },
+  prod_removed: { tone: "warn", text: "本番の URL を消したので、毎朝の撮影は無くなりました。" },
+  started: { tone: "ok", text: "始めました。次の毎朝の撮影（3:00）から見守ります。" },
+  used: { tone: "ok", text: "使用中にしました。" },
+  paused: { tone: "ok", text: "止めました。枠とシークレットは残っています。" },
+  pin: { tone: "warn", text: "ログインか STG の Basic 認証に関わる設定が変わりました。デプロイ担当が確かめるまで、そのロール（STG の Basic 認証では、STG の全てのページ）は撮れません。" },
+  egress: { tone: "warn", text: "固定の IP から撮るサイトの URL が変わりました。デプロイ担当が新しい URL を許すまで、その URL は撮れません。" },
+} as const satisfies Record<string, Notice>;
+type NoticeKey = keyof typeof NOTICES;
+const isNotice = (v: string): v is NoticeKey => Object.hasOwn(NOTICES, v);
+const noticesOf = (done: string | undefined): readonly Notice[] => (done ?? "").split(".").filter(isNotice).map((n) => NOTICES[n]);
+const LIST_NOTICES: ReadonlyMap<string, Notice> = new Map([
+  ["removed", { tone: "ok", text: "サイトを外しました。" }],
+  ["removed_secret_left", { tone: "warn", text: "サイトを外しました。Basic 認証のパスワードを無効にできませんでした。この枠を次に使うサイトの準備で、もう一度無効にします。" }],
+  ["gone", { tone: "info", text: "そのサイトは、もう一覧にありません。" }],
+  ["not_added", { tone: "warn", text: "前の送信では足せていないか、処理の途中です。下の一覧に出なければ、「サイトを足す」を開き直してください。" }],
 ]);
 
 const newCaptureKey = (): string => `ops-${randomUUID()}`;
@@ -420,7 +420,7 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
     }
     const { site } = r.value;
     if (site === undefined) return c.redirect(SITES_PATH, 303);
-    const to = (...done: readonly Notice[]) => c.redirect(`${sitePath(site.id)}?done=${done.join(".")}`, 303);
+    const to = (...done: readonly NoticeKey[]) => c.redirect(`${sitePath(site.id)}?done=${done.join(".")}`, 303);
     if (!(await prepare(site, sent, c.get("user"), sent.kind === "given"))) return to("added", "prepare_failed");
     if (form.url === "") return to("added");
     const run = await capture(site.id, `ops-${key.slice("ui-".length)}`, c.get("user").email);
@@ -497,14 +497,14 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
     const prodAdded = was?.environments.prod === undefined && site?.environments.prod !== undefined;
     // 使えなくする操作が前に途中で失敗していれば、保存のたびにやり直す
     const leftover = site !== undefined && !usesBasic(site) && (await statusOf(site)) === "unfinished";
-    const secret: Notice[] = [];
+    const secret: NoticeKey[] = [];
     if (site !== undefined && (sent.kind === "given" || dropped || prodAdded || leftover)) {
       const written = await prepare(site, sent, c.get("user"), sent.kind === "given" || dropped || leftover);
       if (written && (sent.kind === "given" || dropped || leftover)) secret.push(sent.kind === "given" ? "secret_saved" : "secret_cleared");
       // 前の記録が残っていれば、準備中のサイトの画面にも「準備をやり直す」は出ない
       if (!written) secret.push(!(await slotReady(deps.preparations, site).catch(() => false)) ? "prepare_failed" : sent.kind === "given" ? "secret_failed" : "clear_failed");
     }
-    const done: readonly Notice[] = applied === undefined ? (secret.length > 0 ? secret : ["unchanged"]) : ["saved", ...secret, ...(formOf(applied.before).url === "" && form.url !== "" ? ["prod_added" as const] : []), ...(formOf(applied.before).url !== "" && form.url === "" ? ["prod_removed" as const] : []), ...tasks];
+    const done: readonly NoticeKey[] = applied === undefined ? (secret.length > 0 ? secret : ["unchanged"]) : ["saved", ...secret, ...(formOf(applied.before).url === "" && form.url !== "" ? ["prod_added" as const] : []), ...(formOf(applied.before).url !== "" && form.url === "" ? ["prod_removed" as const] : []), ...tasks];
     return c.redirect(`${sitePath(siteId)}?done=${done.join(".")}`, 303);
   });
 
@@ -563,7 +563,7 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
       return Result.succeed({ siteId, edit: edit.value, before, after: sourceFor(edit.value, siteId) });
     });
     if (Result.isFailure(r)) return respond(c, r.error === "duplicate" ? UNCERTAIN : r.error, toSite(siteId));
-    const done: Notice = !r.value.changed ? "unchanged" : body.state === "paused" ? "paused" : prod ? "started" : "used";
+    const done: NoticeKey = !r.value.changed ? "unchanged" : body.state === "paused" ? "paused" : prod ? "started" : "used";
     return c.redirect(`${sitePath(siteId)}?done=${done}`, 303);
   });
 

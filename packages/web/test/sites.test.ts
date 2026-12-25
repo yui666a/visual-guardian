@@ -900,3 +900,36 @@ describe("Basic 認証のパスワード", () => {
     for (const [record, ok] of cases) assert.equal(slotPrepared(record, site), ok, JSON.stringify(record));
   });
 });
+
+describe("操作の後の文と状態の見た目", () => {
+  test("操作の後の文は、済んだこと・注意・失敗を枠の種類で分ける", async () => {
+    const tones = {
+      "/sites": { ok: ["removed"], warn: ["removed_secret_left", "not_added"], info: ["gone"], danger: [] },
+      "/sites/corp/settings": {
+        ok: ["saved", "added", "prepared", "secret_saved", "secret_cleared", "started", "used", "paused"],
+        warn: ["already_added", "prod_added", "prod_removed", "pin", "egress"],
+        info: ["unchanged"],
+        danger: ["prepare_failed", "secret_failed", "clear_failed", "capture_failed"],
+      },
+    } as const;
+    for (const [path, byTone] of Object.entries(tones)) {
+      for (const [tone, codes] of Object.entries(byTone)) {
+        for (const code of codes) assert.match((await w.get(`${path}?done=${code}`)).html, new RegExp(`<p class="${tone === "info" ? "box" : `box ${tone}`}" role="status">`), code);
+      }
+    }
+  });
+
+  test("サイトの一覧は、状態を言葉と印で出し、値に見出しの名前を付ける。サイトが無ければそう書く", async () => {
+    const stg = { environments: { stg: { baseUrl: "https://stg.example.com" } } };
+    w = world(generation([
+      siteInput, { ...siteInput, id: "stgonly", slot: "s02", ...stg }, { ...siteInput, id: "ready", slot: "s03", state: "onboarding" }, { ...siteInput, id: "off", slot: "s04", state: "paused" },
+    ]), { slots: ["s01", "s02", "s03", "s04"] });
+    const { html } = await w.get("/sites");
+    assert.deepEqual([...html.matchAll(/data-label="状態"><span class="([^"]+)">([^<]+)</g)].map((m) => [m[1], m[2]]), [
+      ["badge ok", "見守り中"], ["badge", "使用中（毎朝の撮影はありません）"], ["badge warn", "準備中（毎朝は撮りません）"], ["badge warn", "停止中（毎朝は撮りません）"],
+    ]);
+    assert.doesNotMatch(html, /<td(?![^>]*data-label)/);
+    w = world(generation([]));
+    assert.match((await w.get("/sites")).html, /サイトはまだありません/);
+  });
+});

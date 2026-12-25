@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import { describe, test } from "node:test";
+import { Result } from "@praha/byethrow";
+import { latestDecisions } from "@vg/shared/approvals";
+import { parseSite } from "@vg/shared/config";
 import { RUN_KIND_NAMES, SHARD_ERRORS, UNCONFIRMED_REASONS } from "@vg/shared/models";
 import {
   approvalViewSchema, resultViewSchema, runViewSchema, shardViewSchema, summaryViewSchema,
   type ApprovalRow, type ResultView, type RunPage, type RunRow,
 } from "../src/data.ts";
 import {
-  isBroadSelector, pendingFor, REJECT_TEXT, resultPage, runPage, sections, shardReasonText, siteStatus, topPage, UNCONFIRMED_TEXT,
+  isBroadSelector, NOTICE_TEXT, pendingFor, REJECT_TEXT, resultPage, runPage, sections, shardReasonText, siteCounts, siteStatus, topPage, UNCONFIRMED_TEXT,
 } from "../src/views.ts";
 import { APP_CSS, APP_JS } from "../src/static.ts";
-import { approvalDoc, biz, counts, LATER, resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1 } from "./fixtures.ts";
+import { approvalDoc, biz, counts as resultCounts, LATER, resultDoc, rid, runDoc, shardDoc, site, siteInput, summaryDoc, T0, T1 } from "./fixtures.ts";
 
 const render = async (v: unknown): Promise<string> => String(await v);
 const RUN = "daily-20261201-1";
@@ -210,19 +213,58 @@ describe("shardReasonText", () => {
   });
 });
 
+/** HTML の表の値のうち、スマホでカードにしたときに見出しの出ないもの（行をまとめた「読めませんでした」は除く） */
+const unlabeledCells = (out: string): readonly string[] => [...out.matchAll(/<td(?![^>]*data-label="[^"]+")[^>]*>/g)].map((m) => m[0]).filter((td) => !td.includes("colspan"));
+
+describe("色と余白", () => {
+  const root = APP_CSS.slice(APP_CSS.indexOf(":root {"), APP_CSS.indexOf("}", APP_CSS.indexOf(":root {")));
+  const colors = new Map([...root.matchAll(/--([a-z-]+): (#[0-9a-f]{6})/g)].map((m) => [m[1]!, m[2]!]));
+  const luminance = (name: string): number => {
+    const hex = colors.get(name) ?? assert.fail(name);
+    const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+  };
+  const ratio = (a: string, b: string): number => {
+    const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+    return (hi! + 0.05) / (lo! + 0.05);
+  };
+
+  test("文字と地の組は 4.5:1 以上（WCAG 2.2 の 1.4.3）", () => {
+    const pairs: readonly (readonly [string, readonly string[]])[] = [
+      ["ink", ["page", "surface", "ok-soft", "warn-soft", "danger-soft", "quiet-soft"]],
+      ["muted", ["page", "surface", "quiet-soft", "ok-soft", "warn-soft", "danger-soft"]],
+      ["accent", ["page", "surface", "ok-soft", "warn-soft", "danger-soft"]],
+      ["accent-strong", ["page", "surface", "accent-soft"]],
+      ["ok", ["ok-soft", "surface"]],
+      ["warn", ["warn-soft", "surface", "page"]],
+      ["danger", ["danger-soft", "surface"]],
+      ["surface", ["accent", "accent-strong", "danger", "danger-strong"]],
+    ];
+    for (const [text, grounds] of pairs) for (const ground of grounds) assert.ok(ratio(text, ground) >= 4.5, `${text} と ${ground}: ${ratio(text, ground).toFixed(2)}`);
+  });
+
+  test("部品の枠・塗り・フォーカスの輪と地の組は 3:1 以上（1.4.11）", () => {
+    for (const part of ["control", "accent", "danger", "ink"]) for (const ground of ["page", "surface"]) assert.ok(ratio(part, ground) >= 3, `${part} と ${ground}: ${ratio(part, ground).toFixed(2)}`);
+  });
+
+  test("色の値は :root の外に書かない", () => {
+    assert.doesNotMatch(APP_CSS.replace(root, ""), /#[0-9a-f]{3,8}\b|\b(?:rgb|hsl|oklch)a?\(/i);
+  });
+});
+
 describe("siteStatus と topPage", () => {
-  const counts = (pending: number, unconfirmed = 0, failedShards = false) => () => ({ pending, unconfirmed, failedShards });
+  const counts = (pending: number, unconfirmed = 0, failedShards = false) => () => ({ pending, attention: 0, unconfirmed, waived: 0, failedShards });
 
   test("最新の集計済みの run の項目がすべて 0 のときだけ「異常なし」", async () => {
     const ok = siteStatus([runRow("d1")], counts(0));
     assert.equal(ok.kind, "summary");
     const out = await render(topPage({ sites: [site], statuses: [{ siteId: "corp", status: ok }], recent: [] }));
-    assert.match(out, /会社 HP<\/strong>：<a href="\/runs\/d1">異常なし<\/a>/);
+    assert.match(out, /会社 HP<\/strong> <a href="\/runs\/d1">異常なし<\/a>/);
     for (const [state, badge] of [["paused", "停止中"], ["onboarding", "準備中（毎朝は撮りません）"]] as const) {
       const stopped = await render(topPage({ sites: [{ ...site, state }], statuses: [{ siteId: "corp", status: ok }], recent: [] }));
       assert.ok(stopped.includes(`<span class="badge warn">${badge}</span>`), state);
     }
-    assert.doesNotMatch(out, /停止中|準備中/);
+    assert.doesNotMatch(out, /class="badge/);
     const ng = await render(topPage({ sites: [site], statuses: [{ siteId: "corp", status: siteStatus([runRow("d1")], counts(2, 1, true)) }], recent: [] }));
     assert.match(ng, /確認待ち 2 件／確認できなかったページ 1 件／撮影できなかった部分があります/);
   });
@@ -232,7 +274,7 @@ describe("siteStatus と topPage", () => {
     assert.deepEqual(active.kind === "summary" ? active.newer?.kind : undefined, "active");
     const failed = siteStatus([runRow("d2", { state: "failed" }), runRow("d1")], counts(0));
     const out = await render(topPage({ sites: [site], statuses: [{ siteId: "corp", status: failed }], recent: [] }));
-    assert.match(out, /href="\/runs\/d2" class="badge warn">直近のチェックが完了していません/);
+    assert.match(out, /href="\/runs\/d2">直近のチェックが完了していません/);
   });
 
   test("集計済みの run が無く最新が撮影中なら「撮影中」、毎日の見守りを読めなければ「状態を読めませんでした」", async () => {
@@ -240,8 +282,8 @@ describe("siteStatus と topPage", () => {
       { siteId: "corp", status: siteStatus([runRow("d1", { state: "active" })], counts(0)) },
       { siteId: "biz", status: undefined },
     ], recent: [] }));
-    assert.match(out, /会社 HP<\/strong>：<a href="\/runs\/d1">撮影中<\/a>/);
-    assert.match(out, /業務システム<\/strong>：<span class="warn">状態を読めませんでした/);
+    assert.match(out, /会社 HP<\/strong> <a href="\/runs\/d1">撮影中<\/a>/);
+    assert.match(out, /業務システム<\/strong> <span class="warn">状態を読めませんでした/);
   });
 
   test("集計済みの run が無ければ最新の run が完了していないことを、run が無ければ「まだチェックがありません」を出す", async () => {
@@ -249,6 +291,86 @@ describe("siteStatus と topPage", () => {
     assert.deepEqual(incomplete, { kind: "incomplete", latest: runRow("d2", { state: "failed" }) });
     assert.deepEqual(siteStatus([], counts(0)), { kind: "none" });
     assert.match(await render(topPage({ sites: [site], statuses: [{ siteId: "corp", status: { kind: "none" } }], recent: [] })), /まだチェックがありません/);
+  });
+
+  const NEEDS = "確認が要るサイト";
+  /** 1 サイトだけのトップで、そのサイトが「確認が要るサイト」に入るか */
+  const needs = async (status: Parameters<typeof topPage>[0]["statuses"][number]["status"], state: "active" | "paused" = "active") => {
+    const out = await render(topPage({ sites: [{ ...site, state }], statuses: [{ siteId: "corp", status }], recent: [] }));
+    return out.includes(`<h2>${NEEDS}（1）</h2>`);
+  };
+
+  test("確認待ち・確認不要にしていないページ・撮影の失敗・終わらなかったチェック・読めない状態のサイトを「確認が要るサイト」に出す", async () => {
+    const none = { pending: 0, attention: 0, unconfirmed: 0, waived: 0, failedShards: false };
+    const done = (over: Partial<typeof none>) => siteStatus([runRow("d1")], () => ({ ...none, ...over }));
+    const cases: readonly (readonly [string, Parameters<typeof needs>[0], boolean])[] = [
+      ["異常なし", done({}), false],
+      ["確認待ち", done({ pending: 1 }), true],
+      ["確認できなかった", done({ unconfirmed: 1 }), true],
+      ["一部だけ確認不要", done({ unconfirmed: 2, waived: 1 }), true],
+      ["全て確認不要", done({ unconfirmed: 2, waived: 2 }), false],
+      ["撮影できなかった部分", done({ failedShards: true }), true],
+      ["直近が失敗", siteStatus([runRow("d2", { state: "failed" }), runRow("d1")], () => none), true],
+      ["直近が拒否", siteStatus([runRow("d2", { state: "rejected" }), runRow("d1")], () => none), true],
+      ["集計が無く失敗", siteStatus([runRow("d1", { state: "failed" })], () => none), true],
+      ["撮影中で前は異常なし", siteStatus([runRow("d2", { state: "active" }), runRow("d1")], () => none), false],
+      ["撮影中で前に確認待ち", siteStatus([runRow("d2", { state: "active" }), runRow("d1")], () => ({ ...none, pending: 1 })), true],
+      ["失敗の後の撮影中", siteStatus([runRow("d3", { state: "active" }), runRow("d2", { state: "failed" }), runRow("d1")], () => none), false],
+      ["失敗の後の撮影中で、その前に確認待ち", siteStatus([runRow("d3", { state: "active" }), runRow("d2", { state: "failed" }), runRow("d1")], () => ({ ...none, pending: 1 })), true],
+      ["集計が無く撮影中", siteStatus([runRow("d1", { state: "active" })], () => none), false],
+      ["チェックなし", { kind: "none" }, false],
+      ["読めない", undefined, true],
+    ];
+    for (const [name, status, expected] of cases) assert.equal(await needs(status), expected, name);
+    assert.equal(await needs(done({ pending: 1, failedShards: true }), "paused"), false, "停止中は数えない");
+    assert.equal(await needs(undefined, "paused"), true, "停止中でも読めない状態は数える");
+    const stgOnly = Result.unwrap(parseSite({ ...siteInput, environments: { stg: { baseUrl: "https://stg.example.com" } } }));
+    const old = await render(topPage({ sites: [stgOnly], statuses: [{ siteId: "corp", status: done({ failedShards: true }) }], recent: [] }));
+    assert.doesNotMatch(old, /確認が要るサイト（1）/, "本番を外したサイトの古い結果は数えない");
+    assert.match(old, /会社 HP<\/strong> <span class="badge">本番なし<\/span>/);
+  });
+
+  test("確認が要るサイトを先に、ほかのサイトを後に、それぞれ設定の順で出す", async () => {
+    const status = (n: number) => siteStatus([runRow("d1")], counts(n));
+    const out = await render(topPage({ sites: [site, biz], statuses: [{ siteId: "corp", status: status(0) }, { siteId: "biz", status: status(1) }], recent: [] }));
+    assert.match(out, /確認が要るサイト（1）[\s\S]*業務システム<\/strong>[\s\S]*そのほかのサイト（1）[\s\S]*会社 HP<\/strong>/);
+  });
+
+  test("確認が要るサイトが無ければ、見守りの結果があるときだけそう出す。サイトが無ければ何も出さない", async () => {
+    const NONE = /最新の毎日の見守りで、確認が要るサイトはありません/;
+    const top = (statuses: Parameters<typeof topPage>[0]["statuses"]) => render(topPage({ sites: [site], statuses, recent: [] }));
+    assert.match(await top([{ siteId: "corp", status: siteStatus([runRow("d1")], counts(0)) }]), NONE);
+    const first = await top([{ siteId: "corp", status: { kind: "none" } }]);
+    assert.doesNotMatch(first, NONE);
+    assert.match(first, /毎日の見守りの結果は、まだありません/);
+    assert.doesNotMatch(await top([]), /見守りの結果/);
+    assert.doesNotMatch(await top([{ siteId: "corp", status: siteStatus([runRow("d1")], counts(0)) }]), /class="box ok"/, "見守りが止まっても古い結果が残るので、済んだことを示す枠にしない");
+  });
+
+  test("件数は、判断の済んだ結果と別のサイトの結果を数えず、注意ありと確認不要の内数を出す", async () => {
+    const other = rid("corp", "c000000000000008");
+    const summary = summaryViewSchema.parse(summaryDoc({
+      perSite: { corp: resultCounts({ unconfirmed: 2 }), biz: resultCounts({ unconfirmed: 1 }) },
+      needsDecision: { visual: [ID.changed, ID.news], health: [ID.changed, ID.quiet, other, rid("biz")], unconfirmed: [ID.unconfirmed, ID.missing, rid("biz")] },
+    }));
+    const latest = latestDecisions([
+      approval({ auditId: "a1", resultId: ID.news }),
+      approval({ auditId: "a2", resultId: other, scope: "health", decision: "waive" }),
+      approval({ auditId: "a3", resultId: ID.unconfirmed, scope: "unconfirmed", decision: "waive" }),
+      approval({ auditId: "a4", resultId: rid("biz"), scope: "unconfirmed", decision: "waive" }),
+    ]);
+    const got = siteCounts("corp", summary, latest);
+    assert.deepEqual(got, { pending: 2, attention: 2, unconfirmed: 2, waived: 1, failedShards: false });
+    const out = await render(topPage({ sites: [site], statuses: [{ siteId: "corp", status: siteStatus([runRow("d1")], () => got) }], recent: [] }));
+    assert.match(out, />確認待ち 2 件（うち注意あり 2 件）／確認できなかったページ 2 件（うち確認不要 1 件）<\/a>/);
+  });
+
+  test("最近のチェックの状態は、失敗と拒否だけを失敗の印にし、集計済みを異常なしに見せない。表の値には全て見出しの名前が付く", async () => {
+    const out = await render(topPage({ sites: [site], statuses: [], recent: (["active", "finalized", "notified", "failed", "rejected"] as const).map((state) => runRow(state, { state })) }));
+    const badges = [...out.matchAll(/data-label="状態"><span class="([^"]+)">([^<]+)</g)].map((m) => [m[1], m[2]]);
+    assert.deepEqual(badges, [["badge", "撮影中"], ["badge", "集計済み"], ["badge", "集計済み"], ["badge danger", "撮影できませんでした"], ["badge danger", "受け付けられませんでした"]]);
+    assert.deepEqual(unlabeledCells(out), []);
+    assert.match(await render(topPage({ sites: [site], statuses: [], recent: [] })), /<h2>最近のチェック<\/h2>\n<p>まだありません。<\/p>/);
   });
 
   test("サイト設定を読めなければ、サイト名の代わりにサイト id を出す", async () => {
@@ -555,9 +677,34 @@ describe("判断のフォームと一括承認", () => {
   test("done のコードの文をページの先頭に出し、知らないコードと Object.prototype の名前では何も出さない", async () => {
     const r = row(ID.changed, { status: "changed" });
     const done = (code: string) => render(resultPage({ results: [], page: page({ summary: needsAll }), id: r.id, result: r.result, images: {}, approvals: [], sites: [site], now: T1.toMillis(), done: code }));
-    assert.match(await done("stale_baseline"), /<p class="box warn" role="status" data-notice="stale_baseline">この結果は古くなりました。より新しい結果で基準が更新されています/);
+    assert.match(await done("stale_baseline"), /<p class="box danger" role="status" data-notice="stale_baseline">この結果は古くなりました。より新しい結果で基準が更新されています/);
     for (const code of ["nope", "constructor", "__proto__", "toString"]) assert.doesNotMatch(await done(code), /data-notice/, code);
-    assert.match(await render(runPage({ now: T1.toMillis(), page: page(), results: [], approvals: [], sites: [site], done: "recorded" })), /<p class="box" role="status" data-notice="recorded">記録しました/);
+    assert.match(await render(runPage({ now: T1.toMillis(), page: page(), results: [], approvals: [], sites: [site], done: "recorded" })), /<p class="box ok" role="status" data-notice="recorded">記録しました/);
+  });
+
+  test("判断の後の文は、記録できたら成功、記録できたか分からなければ注意、記録されなかったら失敗の枠で出す", async () => {
+    for (const code of Object.keys(NOTICE_TEXT)) {
+      const out = await render(runPage({ now: T1.toMillis(), page: page(), results: [], approvals: [], sites: [site], done: code }));
+      const tone = code === "recorded" ? "ok" : code === "unknown" ? "warn" : "danger";
+      assert.ok(out.includes(`<p class="box ${tone}" role="status" data-notice="${code}">`), code);
+    }
+  });
+
+  test("主なボタンは「承認する」と一括承認だけで、「差し戻す」「確認不要にする」は補助のボタンにする", async () => {
+    const r = row(ID.changed, { status: "changed" });
+    const summary = { needsDecision: { visual: [r.id], health: [r.id], unconfirmed: [] } };
+    const outs = [
+      await render(resultPage({ results: [], page: page({ summary }), id: r.id, result: r.result, images: {}, approvals: [], sites: [site], now: T1.toMillis() })),
+      await render(runPage({ now: T1.toMillis(), page: page({ summary }), results: [r], approvals: [], sites: [site] })),
+    ];
+    const buttons = outs.flatMap((o) => [...o.matchAll(/<button([^>]*)>([^<]+)<\/button>/g)]).map((m) => [m[2]!, m[1]!.includes('class="primary"')] as const);
+    assert.deepEqual([...new Set(buttons.map(([text, primary]) => `${text}:${primary}`))].sort(), ["差し戻す:false", "承認する:true", "確認不要にする:false", "選んだ結果を承認する:true"].sort());
+  });
+
+  test("サイトごとの節の先頭に、トップと同じ言い方の件数を出し、判断が無ければ「確認待ち 0 件」と出す", async () => {
+    const lead = async (summary: Record<string, unknown>) => /<p class="lead">([^<]*)<\/p>/.exec(await render(runPage({ now: T1.toMillis(), page: page({ summary }), results: [], approvals: [], sites: [site] })))?.[1];
+    assert.equal(await lead({}), "確認待ち 0 件");
+    assert.equal(await lead({ perSite: { corp: resultCounts({ unconfirmed: 1 }) }, needsDecision: { visual: [ID.changed], health: [ID.quiet], unconfirmed: [ID.unconfirmed] } }), "確認待ち 2 件（うち注意あり 1 件）／確認できなかったページ 1 件");
   });
 
   test("チェック結果の画面は、見た目の判断が要り、最新が承認でなく、期限の内の結果にだけチェックボックスを付け、最新の判断を人と時刻付きの印で出す", async () => {
@@ -684,7 +831,7 @@ describe("比較の画面の帯・横の欄と前後の移動", () => {
   ];
   // 変化あり かつ 注意あり（変化ありの節に入る）と、異常なし かつ 注意あり（注意ありの節に入る）を 2 件ずつ
   const health = [rid("corp", "c000000000000003"), rid("corp", "c000000000000001"), rid("corp", "c000000000000004"), rid("biz", "b000000000000002")];
-  const summary = { perSite: { corp: counts(), biz: counts() }, imagesExpireAt: { corp: LATER, biz: LATER }, needsDecision: { visual: [], health, unconfirmed: [] } };
+  const summary = { perSite: { corp: resultCounts(), biz: resultCounts() }, imagesExpireAt: { corp: LATER, biz: LATER }, needsDecision: { visual: [], health, unconfirmed: [] } };
   const compare = (id: string, results: Parameters<typeof resultPage>[0]["results"] = rows, over: Readonly<{ approvals?: readonly ApprovalRow[]; summary?: Record<string, unknown> }> = {}) => {
     const r = rows.find((x) => x.id === id) ?? row(id);
     return render(resultPage({ page: page({ run: { siteIds: ["corp", "biz"], shards: ["corp_prod", "biz_prod"] }, summary: over.summary ?? summary, shards: { corp_prod: shardDoc(), biz_prod: shardDoc() } }), id, result: r.result, images: {}, approvals: over.approvals ?? [], sites: [site, biz], results, now: T1.toMillis() }));
@@ -772,9 +919,9 @@ describe("比較の画面の帯・横の欄と前後の移動", () => {
   test("見た目の「承認する」「差し戻す」は帯に置いて横の欄のフォームに結び付け、コメント欄の下にも同じボタンを置く。どちらも「承認する」だけが承認の効果の文を説明にする", async () => {
     const id = rid("corp", "c000000000000003");
     const out = await compare(id, rows, { summary: { ...summary, needsDecision: { visual: [id], health, unconfirmed: [] } } });
-    assert.match(out, /<div class="bar-decide" role="group" aria-label="見た目の判断"><p class="buttons"><button type="submit" form="f-visual" name="decision" value="approve" aria-describedby="effect-bar">承認する<\/button><button type="submit" form="f-visual" name="decision" value="reject">差し戻す<\/button><\/p><p class="note" id="effect-bar">承認すると、この画像を基準の画像にします（戻せません）<\/p><\/div>/);
+    assert.match(out, /<div class="bar-decide" role="group" aria-label="見た目の判断"><p class="buttons"><button type="submit" class="primary" form="f-visual" name="decision" value="approve" aria-describedby="effect-bar">承認する<\/button><button type="submit" form="f-visual" name="decision" value="reject">差し戻す<\/button><\/p><p class="note" id="effect-bar">承認すると、この画像を基準の画像にします（戻せません）<\/p><\/div>/);
     assert.match(out, /<form method="post" action="[^"]+" class="decide" data-decide aria-labelledby="h-visual" autocomplete="off" id="f-visual">/);
-    assert.match(out, /<div class="side-decide"><p class="note" id="effect-side">承認すると、この画像を基準の画像にします（戻せません）<\/p><p class="buttons"><button type="submit" name="decision" value="approve" aria-describedby="effect-side">承認する<\/button><button type="submit" name="decision" value="reject">差し戻す<\/button><\/p><\/div>/);
+    assert.match(out, /<div class="side-decide"><p class="note" id="effect-side">承認すると、この画像を基準の画像にします（戻せません）<\/p><p class="buttons"><button type="submit" class="primary" name="decision" value="approve" aria-describedby="effect-side">承認する<\/button><button type="submit" name="decision" value="reject">差し戻す<\/button><\/p><\/div>/);
     assert.equal(out.match(/id="f-visual"/g)?.length, 1);
     // 注意ありのボタンは横の欄のフォームの中だけ
     assert.equal(out.match(/value="waive"/g)?.length, 1);
@@ -875,7 +1022,7 @@ describe("失敗・撮影中の run の次にすること", () => {
 
   test("撮影中の「前」は、種類ごとの表示があれば「撮影中です。」を重ねない", async () => {
     const active = (kind: string, extra: string) => render(runPage({ now: T1.toMillis(), page: page({ run: { kind, state: "active", completedAt: undefined } }), results: [], approvals: [], sites: [site], extra: extra as never }));
-    assert.doesNotMatch(await active("release-before", "<p>x</p>"), /<p>撮影中です。<\/p>/);
-    assert.match(await active("release-after", "<p>x</p>"), /<p>撮影中です。<\/p>/);
+    assert.doesNotMatch(await active("release-before", "<p>x</p>"), /<p class="box">撮影中です。<\/p>/);
+    assert.match(await active("release-after", "<p>x</p>"), /<p class="box">撮影中です。<\/p>/);
   });
 });

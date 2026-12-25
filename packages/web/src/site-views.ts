@@ -28,6 +28,10 @@ export function stateText(site: Pick<SiteConfig, "state" | "environments">): str
   return site.environments.prod === undefined ? "使用中（毎朝の撮影はありません）" : "見守り中";
 }
 
+/** tone は枠の種類。ok は済んだこと、danger は失敗、warn は注意か成否の分からないこと、info はどれでもない案内 */
+export type Notice = Readonly<{ tone: "ok" | "info" | "warn" | "danger"; text: string }>;
+const noticeLine = (n: Notice): Html => html`<p class="${n.tone === "info" ? "box" : `box ${n.tone}`}" role="status">${n.text}</p>`;
+
 // ---- 使えなくなる「前」 ----
 
 export type PendingBefore = Readonly<{ runId: string; kind: RunKind; startedAt: Date; by: string }>;
@@ -55,7 +59,7 @@ export type SitesPageInput = Readonly<{
   free: readonly string[];
   staticEgressSlots: readonly string[];
   retired: readonly Retired[];
-  notice?: string;
+  notice?: Notice;
   now: Date;
 }>;
 
@@ -73,17 +77,17 @@ function waitingSlots(input: SitesPageInput): readonly Readonly<{ slot: string; 
 export function sitesPage(input: SitesPageInput): Html {
   const waiting = waitingSlots(input);
   return layout("サイト", html`<h1>サイト</h1>
-${input.notice === undefined ? "" : html`<p class="box" role="status">${input.notice}</p>`}
+${input.notice === undefined ? "" : html`${noticeLine(input.notice)}`}
 ${input.beforeSlots
   ? html`<p class="box warn">${MIGRATING_TEXT}</p>`
   : html`<p>空き枠：${input.free.length} / ${input.slots.length}</p>
-${input.free.length === 0 ? html`<p class="box warn">${NO_SLOT_TEXT}</p>` : html`<p class="buttons"><a class="button" href="/sites/new">サイトを足す</a></p>`}`}
-<table>
+${input.free.length === 0 ? html`<p class="box warn">${NO_SLOT_TEXT}</p>` : html`<p class="buttons"><a class="button primary" href="/sites/new">サイトを足す</a></p>`}`}
+${input.sites.length === 0 ? html`<p>サイトはまだありません</p>` : html`<table>
 <thead><tr><th>名前</th><th>状態</th><th>URL</th><th>枠</th></tr></thead>
 <tbody>
-${input.sites.map((s) => html`<tr><td><a href="${sitePath(s.id)}">${s.name}</a></td><td>${stateText(s)}</td><td><span class="url">${hostOf(s)}</span></td><td>${s.slot}</td></tr>`)}
+${input.sites.map((s) => html`<tr><td data-label="名前"><a href="${sitePath(s.id)}">${s.name}</a></td><td data-label="状態"><span class="${s.state !== "active" ? "badge warn" : s.environments.prod === undefined ? "badge" : "badge ok"}">${stateText(s)}</span></td><td data-label="URL"><span class="url">${hostOf(s)}</span></td><td data-label="枠">${s.slot}</td></tr>`)}
 </tbody>
-</table>
+</table>`}
 ${waiting.length === 0 ? "" : html`<h2>空きに戻るのを待っている枠</h2>
 <ul>
 ${waiting.map((w) => html`<li><strong>${w.slot}</strong>${w.records.length === 0 ? "" : html`（${w.records.map((r) => `${r.siteId}：${day.format(new Date(r.removedAt))}`).join("、")}）`}
@@ -158,7 +162,7 @@ export type SitePageInput = Readonly<{
   hash: string;
   captureKey: string;
   beforeSlots: boolean;
-  notices: readonly string[];
+  notices: readonly Notice[];
   problems?: FormProblems;
   befores?: readonly PendingBefore[];
   /** 枠の準備が済んでいるか。準備中のサイトだけで使う */
@@ -221,7 +225,7 @@ export function sitePage(input: SitePageInput): Html {
   const title = `サイトの設定（${site.name}）`;
   return layout(title, html`<h1>${title}</h1>
 <p><a href="${SITES_PATH}">サイトの一覧</a></p>
-${input.notices.map((n) => html`<p class="box" role="status">${n}</p>`)}
+${input.notices.map((n) => noticeLine(n))}
 ${problemsBlock(input.problems)}
 ${stateBlock(input)}
 <h2>設定</h2>
