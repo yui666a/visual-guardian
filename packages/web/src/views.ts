@@ -57,6 +57,7 @@ export const UNCONFIRMED_TEXT = {
   http_5xx: "サーバーがエラーを返しました（5xx）",
   page_error: "ページを開けませんでした",
   login_failed: "ログインできませんでした",
+  pin_mismatch: "ログインに関わる設定の変更を、デプロイ担当がまだ確かめていません",
   logged_out: "ログイン状態を確かめられませんでした",
   unstable: "表示が安定しませんでした",
   no_before: "比べる「前」の画像がありません",

@@ -203,16 +203,18 @@ const okManifest = (pages: ManifestPage[], shootSeconds = 60): Extract<Manifest,
   status: "ok", runId: "r", shardId: "s1_prod", imageDigest: "d", urls: [], urlCount: 0, offOriginUrlCount: 0, skippedUrlCount: 0, shootSeconds, pages,
 });
 
-test("shardCounts は、止めた通信の総件数を足し、全ページが login_failed のロールを挙げ、画像のあるページの数で撮影の秒数を割る", () => {
+test("shardCounts は、止めた通信の総件数を足し、全ページがログインの失敗か設定の確認待ちのロールを挙げ、画像のあるページの数で撮影の秒数を割る", () => {
   const counts = shardCounts(okManifest([
     page("/a", { role: "admin", unconfirmedReason: "login_failed", blockedRequests: { items: [], total: 4 } }),
     page("/b", { role: "admin", unconfirmedReason: "login_failed" }),
     page("/a", { role: "staff", unconfirmedReason: "login_failed" }),
     page("/b", { role: "staff" }),
     page("/c", { role: "staff", unconfirmedReason: "unstable", blockedRequests: { items: [], total: 1 } }),
-  ], 30), ["admin", "staff", "viewer"]);
+    page("/a", { role: "guest", unconfirmedReason: "pin_mismatch" }),
+    page("/b", { role: "guest", unconfirmedReason: "login_failed" }),
+  ], 30), ["admin", "staff", "viewer", "guest"]);
   assert.equal(counts.blockedCount, 5);
-  assert.deepEqual(counts.loginFailedRoles, ["admin"]);
+  assert.deepEqual(counts.loginFailedRoles, ["admin", "guest"]);
   assert.equal(counts.pageSeconds, 15);
 });
 

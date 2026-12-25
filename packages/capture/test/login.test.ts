@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import { Result } from "@praha/byethrow";
-import type { SiteInput } from "@vg/shared/config";
+import { credentialUseHash, parseSite, type SiteInput } from "@vg/shared/config";
 import { FIXED_TIME } from "@vg/shared/capture-input";
 import { parseManifest, type Manifest, type ManifestPage } from "@vg/shared/manifest";
 import { runCaptureJob, type CaptureJobArgs } from "../src/shoot.ts";
@@ -171,10 +171,10 @@ const role = (id: string, login: Partial<Role["login"]> = {}): Role => ({
 
 /** 偽のシークレットの口。名前ごとに結果を決め、読んだ名前と送り先を記録する */
 function fakeSecrets(failures: Record<string, SecretFailure["kind"]> = {}) {
-  const calls: { name: string; origins: readonly string[] }[] = [];
+  const calls: { name: string; origins: readonly string[]; pin: string | undefined }[] = [];
   const secrets: SecretSource = {
-    read: async (name, origins) => {
-      calls.push({ name, origins });
+    read: async (name, origins, pin) => {
+      calls.push({ name, origins, pin });
       const kind = failures[name];
       return kind ? Result.fail({ kind, name }) : Result.succeed({ username: USER, password: PASS });
     },
@@ -250,9 +250,26 @@ test("vg-origin が合わないロールは、ログインを送らずに login_
   const { manifest, events } = await run({ include: ["/dashboard"], roles: [role("admin"), role("viewer")], secrets });
   assert.deepEqual(outcome(manifest), [["/dashboard", "admin", "desktop", "login_failed"], ["/dashboard", "viewer", "desktop", "ok"]]);
   const origin = new URL(fx.baseUrl).origin;
-  assert.deepEqual(calls, [{ name: "vg-s01-prod-admin", origins: [origin, origin, origin] }, { name: "vg-s01-prod-viewer", origins: [origin, origin, origin] }]);
+  assert.deepEqual(calls.map(({ name, origins }) => ({ name, origins })), [{ name: "vg-s01-prod-admin", origins: [origin, origin, origin] }, { name: "vg-s01-prod-viewer", origins: [origin, origin, origin] }]);
   assert.equal(sessionPosts(), 1, "viewer の 1 回だけ");
   assert.ok(events.some((e) => e.event === "login_failed" && e.fields?.role === "admin" && e.fields?.kind === "origin_mismatch"));
+});
+
+test("使い道の設定が確かめられていないロールは、どの画面幅でもページを開かずに pin_mismatch にし、他のロールは撮る。シークレットには設定から作ったハッシュを渡す", async () => {
+  const { secrets, calls } = fakeSecrets({ "vg-s01-prod-admin": "pin_mismatch" });
+  const roles = [role("admin"), role("viewer")];
+  const { manifest, events } = await run({ include: ["/dashboard"], roles, viewports: ["desktop", "mobile"], secrets });
+  assert.deepEqual(outcome(manifest), [
+    ["/dashboard", "admin", "desktop", "pin_mismatch"], ["/dashboard", "admin", "mobile", "pin_mismatch"],
+    ["/dashboard", "viewer", "desktop", "ok"], ["/dashboard", "viewer", "mobile", "ok"],
+  ]);
+  const site = Result.unwrap(parseSite({ id: "t", slot: "s01", name: "t", kind: "app", dataClass: "confidential", environments: { prod: { baseUrl: fx.baseUrl } }, pages: { include: ["/dashboard"] }, viewports: ["desktop", "mobile"], roles }));
+  assert.deepEqual(calls.map((c) => c.pin), [credentialUseHash(site, "prod"), credentialUseHash(site, "prod")]);
+  assert.equal(sessionPosts(), 2, "viewer の画面幅ごとの 2 回だけ");
+  assert.ok(events.some((e) => e.event === "login_failed" && e.fields?.role === "admin" && e.fields?.kind === "pin_mismatch"));
+  const alone = await run({ include: ["/dashboard"], roles: [role("admin")], secrets });
+  assert.deepEqual(outcome(alone.manifest).map(([, , , r]) => r), ["pin_mismatch"]);
+  assert.equal(alone.requestsText, "", "確かめられていないロールだけなら、ブラウザは何も要求しない");
 });
 
 test("撮影の途中で /login?return_to=… へ戻されたら、1 回だけログインし直してそのページを撮り直す", async () => {
