@@ -666,6 +666,76 @@ describe("断る条件", () => {
     for (const path of ["/sites", "/sites/corp/settings"]) assert.equal((await w.get(path)).status, 503, path);
     assert.match((await w.get("/sites/new")).html, /サイト設定を読めませんでした/);
   });
+
+  test("設定を読めない画面は、変更に失敗したとは言わず、同じ URL を開き直すリンクを出す", async () => {
+    w = world(undefined, { config: { ...w.config, read: async () => ({ kind: "not_found" }) } });
+    for (const path of ["/sites?done=saved", "/sites/corp/settings", "/sites/corp/remove"]) {
+      const { status, html } = await w.get(path);
+      assert.equal(status, 503, path);
+      assert.match(html, /<h1>画面を表示できませんでした<\/h1>\n<p class="box danger" role="alert">サイト設定を読めませんでした。しばらくしてから開き直してください。</, path);
+      assert.ok(html.includes(`<a class="button" href="${path}">もう一度開く</a><a class="button" href="/">トップに戻る</a>`), path);
+    }
+    const { slot: _s, ...old } = siteInput;
+    w = world({ sites: [old], mattermostUsers: {} });
+    const moving = await w.get("/sites/corp/remove");
+    assert.equal(moving.status, 409);
+    assert.match(moving.html, /<h1>画面を表示できませんでした<\/h1>[\s\S]*<a class="button" href="\/sites">サイトの一覧を開く<\/a>/);
+  });
+
+  test("消した部分が無ければ、詳細の見出しに消したことを書かない", async () => {
+    w = world(undefined, { deployLock: async (): Promise<never> => { throw new Error("down"); } });
+    assert.match((await w.post("/sites/new", adding({ details: "pages:\n  exclude: [/a]" }))).html, /<dt>詳細<\/dt>/);
+  });
+
+  test("誤りを直させる画面を出す途中で設定を読めなくなったら、送った内容を、認証情報を消して、消したことと一緒に出す", async () => {
+    const details = "ignore:\n  - selector: //button[@type='submit']\n# https://user:pa ss@api.example.com/";
+    /** 送った後、変更の検査までは読めて、出し直すときに読めなくなる */
+    const failing = async (path: string, fieldsOf: (html: string) => Record<string, string | readonly string[]>) => {
+      const ok = world();
+      const { html } = await ok.get(path);
+      let failed = false;
+      let reads = 0;
+      const readsForPlan = await (async () => {
+        const counted = world(undefined, { config: { ...ok.config, read: async (...a: Parameters<typeof ok.config.read>) => (reads++, ok.config.read(...a)) } });
+        await counted.post(path, fieldsOf(html));
+        return reads / 2;
+      })();
+      reads = 0;
+      w = world(undefined, { config: { ...ok.config, read: async (...a: Parameters<typeof ok.config.read>) => {
+        failed ||= ++reads > readsForPlan;
+        return failed ? { kind: "not_found" } : ok.config.read(...a);
+      } } });
+      return w.post(path, fieldsOf(html));
+    };
+    const half = { basicAuth: "on", basicUser: "viewer-name", details };
+    for (const r of [await failing("/sites/new", () => adding(half)), await failing("/sites/corp/settings", (html) => editing(html, half))]) {
+      assert.equal(r.status, 503);
+      assert.match(r.html, /<h2>送った内容（保存していません）<\/h2>/);
+      assert.doesNotMatch(r.html, /pa ss|viewer-name/);
+      assert.match(r.html, /<dt>詳細（認証情報のように見える部分を消しました。写す前に確かめてください）<\/dt>/);
+    }
+  });
+
+  test("足す・直す途中で予期しない例外が起きたら、できたか分からないことと、送った内容を認証情報を消して出す", async () => {
+    const lock = { deployLock: async (): Promise<never> => { throw new Error("secret detail"); } };
+    const secrets = { basicAuth: "on", basicUser: "viewer-name", basicPassword: "p4ss-word" };
+    const details = "pages:\n  exclude: [/a]\n# https://user:pa ss@api.example.com/";
+    w = world(undefined, lock);
+    const added = await w.post("/sites/new", adding({ ...secrets, name: "書いた名前", url: "https://user:url-pass@www.new-shop.example.com", details }));
+    w = world(undefined, lock);
+    const edited = await w.post("/sites/corp/settings", editing((await w.get("/sites/corp/settings")).html, { ...secrets, name: "書いた名前", details }));
+    for (const r of [added, edited]) {
+      assert.equal(r.status, 500);
+      assert.match(r.html, /<h1>変更できたか分かりません<\/h1>\n<p class="box warn"/);
+      assert.match(r.html, /<h2>送った内容<\/h2>/);
+      assert.match(r.html, /書いた名前/);
+      assert.match(r.html, /exclude: \[\/a\]/);
+      assert.match(r.html, /<a class="button" href="\/sites">サイトの一覧を開く<\/a>/);
+      assert.doesNotMatch(r.html, /viewer-name|p4ss-word|url-pass|pa ss|secret detail/);
+      assert.match(r.html, /<dt>詳細（認証情報のように見える部分を消しました。写す前に確かめてください）<\/dt>/);
+      assert.ok(w.logs.some((l) => l.event === "web_error"));
+    }
+  });
 });
 
 describe("Basic 認証のパスワード", () => {
@@ -998,7 +1068,7 @@ describe("サイトの画面のボタン・枠・必須の印", () => {
     assert.match(await screen({ problems, befores }), /<section class="box danger" role="alert"[^>]*data-problems>\n<h2>保存できませんでした/);
     assert.deepEqual(unmarkedRequired(await screen({ problems, befores })), [], "「使えなくなってよい」にも必須と書く");
     const next = { href: "/sites", text: "サイトの一覧を開く" };
-    assert.match(String(await refusedPage({ text: "断りました", next })), /<p class="box danger" role="alert">断りました<\/p>\n<p><a class="button" href="\/sites">/);
+    assert.match(String(await refusedPage({ text: "断りました", next })), /<p class="box danger" role="alert">断りました<\/p>\n<p class="buttons"><a class="button" href="\/sites">/);
     assert.match(String(await refusedPage({ text: "分かりません", next, uncertain: true })), /<p class="box warn" role="alert">分かりません<\/p>/);
     assert.match(String(await notFoundPage()), /<a class="button" href="\/">トップに戻る<\/a>/);
   });

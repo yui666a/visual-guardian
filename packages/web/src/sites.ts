@@ -15,10 +15,10 @@ import { buildGeneration, generationErrorText, type Generation } from "@vg/share
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import type { Warn, WebData } from "./data.ts";
-import { page, type WebEnv } from "./http.ts";
+import { page, PAGE_HEADERS, type WebEnv } from "./http.ts";
 import { KEY_PATTERN, type Launcher } from "./launch.ts";
 import {
-  CONFIG_UNREADABLE_TEXT, JUST_SET_TEXT, lockText, MIGRATING_TEXT, newSitePage, NOT_PREPARED_TEXT, BEFORES_TEXT, refusedPage, removePage, sitePage, sitePath, SITES_PATH, sitesPage, viewportText, type FormProblems, type NewSiteForm, type Notice, type PendingBefore,
+  CONFIG_UNREADABLE_TEXT, JUST_SET_TEXT, lockText, MIGRATING_TEXT, newSitePage, NOT_PREPARED_TEXT, BEFORES_TEXT, refusedPage, removePage, SHOW_FAILED_TITLE, sitePage, sitePath, SITES_PATH, sitesPage, TO_TOP, viewportText, type FormProblems, type NewSiteForm, type Notice, type PendingBefore,
 } from "./site-views.ts";
 import { releasePairing } from "./release-check.ts";
 import { basicStatus, clearBasicAuth, prepareSlot, slotPrepared, slotReady, wroteNothing, type BasicCredentials, type Preparations, type SecretWriteError, type SlotSecrets } from "./site-secrets.ts";
@@ -57,7 +57,17 @@ const NO_SLOT = refused(409, "空いている枠がありません。エンジ�
 const NOT_RECORDED = refused(503, "変更の記録を書けなかったので、何も変えていません。しばらくしてからやり直してください。");
 const BEFORES_UNREADABLE = refused(503, "更新前・デプロイ前の撮影が残っているかを確かめられなかったので、何も変えていません。しばらくしてからやり直してください。");
 const NOT_PREPARED = refused(409, NOT_PREPARED_TEXT);
-const UNCERTAIN = refused(502, "変更できたか確かめられませんでした。サイトの一覧を開き直して確かめてください。");
+const UNCERTAIN_TEXT = "変更できたか確かめられませんでした。サイトの一覧を開き直して確かめてください。";
+const UNCERTAIN = refused(502, UNCERTAIN_TEXT);
+
+/** page が 500 を受けないので、画面のヘッダーを付けて直接返す */
+export const page500 = async (c: Context, view: unknown) => c.body(String(await view), 500, { "content-type": "text/html; charset=utf-8", ...PAGE_HEADERS });
+
+/** GET の画面を出せなかったとき。c.req.path を使わないのは、%5C や %09 をデコードするので、別のサイトへのリンクになりうるため */
+export const showFailedPage = (c: Context, text: string) => {
+  const { pathname, search } = new URL(c.req.url);
+  return refusedPage({ title: SHOW_FAILED_TITLE, text, ...(pathname.startsWith("//") ? { next: TO_TOP } : { next: { href: `${pathname}${search}`, text: "もう一度開く" }, also: TO_TOP }) });
+};
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
@@ -255,11 +265,12 @@ const bodyOf = async <T>(c: Context, schema: z.ZodType<T>): Promise<T | undefine
 
 /** 画面に戻す形。パスワードを含む URL は、その部分を消してから戻す（strict は、含んでいたと分かっているとき） */
 const shown = <F extends SiteForm>(form: F, strict = false): F => ({ ...form, url: withoutCredentials(form.url, true), details: withoutCredentials(form.details, strict) });
-const sentOf = (form: SiteForm): Readonly<Record<string, string>> => {
-  const f = shown(form);
-  return { 名前: f.name, URL: f.url, "Basic 認証": f.basicAuth ? "要る（ユーザー名とパスワードは出しません）" : "要らない", 画面の幅: f.viewports.map(viewportText).join("、"), 詳細: f.details };
+/** strict は、認証情報を見つける検査の前に止まったとき（含んでいるか分からないため）。セレクタの一部まで消えることがあるので、消したら見出しに書く */
+const sentOf = (form: SiteForm, strict = false): Readonly<Record<string, string>> => {
+  const f = shown(form, strict);
+  return { 名前: f.name, URL: f.url, "Basic 認証": f.basicAuth ? "要る（ユーザー名とパスワードは出しません）" : "要らない", 画面の幅: f.viewports.map(viewportText).join("、"), [strict && f.details !== form.details ? "詳細（認証情報のように見える部分を消しました。写す前に確かめてください）" : "詳細"]: f.details };
 };
-const sentNewOf = (form: NewSiteForm): Readonly<Record<string, string>> => ({ "サイト id": form.siteId === "" ? "（URL から作る）" : form.siteId, ログインした人しか見られない情報: form.dataClass === "confidential" ? "写る" : "写らない", ...sentOf(form) });
+const sentNewOf = (form: NewSiteForm, strict = false): Readonly<Record<string, string>> => ({ "サイト id": form.siteId === "" ? "（URL から作る）" : form.siteId, ログインした人しか見られない情報: form.dataClass === "confidential" ? "写る" : "写らない", ...sentOf(form, strict) });
 const hadCredentials = (r: Refusal): boolean => r.kind === "invalid" && r.problems.texts.some((t) => t.endsWith("その部分を消しました"));
 
 // ---- 保存の後の案内 ----
@@ -306,6 +317,16 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
     : page(c, refusedPage({ text: r.text, next, uncertain: r === UNCERTAIN, ...(sent === undefined ? {} : { sent }) }), r.status);
   const toList = { href: SITES_PATH, text: "サイトの一覧を開く" };
   const toSite = (siteId: string) => ({ href: sitePath(siteId), text: "今の設定を開く" });
+  /** 書いた内容の多いフォームで、予期しない例外が起きても送った内容を出す。共通の onError に任せると、書いた内容が消える */
+  const keepingSent = (handle: (c: Context<WebEnv>) => Promise<Response>, sentFrom: (c: Context) => Promise<Readonly<Record<string, string>> | undefined>) => async (c: Context<WebEnv>): Promise<Response> => {
+    try {
+      return await handle(c);
+    } catch (e) {
+      deps.warn("web_error", { severity: "ERROR", path: c.req.path, message: messageOf(e) });
+      const sent = await sentFrom(c);
+      return page500(c, refusedPage({ text: UNCERTAIN_TEXT, next: toList, uncertain: true, ...(sent === undefined ? {} : { sent }) }));
+    }
+  };
   const malformed = (c: Context) => respond(c, invalid(["送った内容を読めませんでした。画面を開き直してください"]), toList);
 
   const secretFailed = (siteId: string, e: SecretWriteError): void => deps.warn("site_secret_failed", { severity: "ERROR", siteId, step: e.step, ...(e.code === undefined ? {} : { code: e.code }) });
@@ -353,7 +374,7 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
 
   app.get(SITES_PATH, async (c) => {
     const active = await readActive(deps);
-    if (active === undefined) return respond(c, UNREADABLE, toList);
+    if (active === undefined) return page(c, showFailedPage(c, CONFIG_UNREADABLE_TEXT), 503);
     const { generation, beforeSlots } = active;
     const notice = LIST_NOTICES.get(c.req.query("done") ?? "");
     return page(c, sitesPage({
@@ -366,6 +387,7 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
 
   const newForm = async (c: Context, form: NewSiteForm, problems?: FormProblems) => {
     const active = await readActive(deps);
+    if (active === undefined && problems !== undefined) return respond(c, UNREADABLE, toList, sentNewOf(form, true));
     const blocked = active === undefined ? CONFIG_UNREADABLE_TEXT : active.beforeSlots ? MIGRATING_TEXT : undefined;
     return page(c, newSitePage({
       form, key: `ui-${randomUUID()}`, free: active === undefined ? 0 : freeOf(active.generation).length, ...(problems === undefined ? {} : { problems }), ...(blocked === undefined ? {} : { blocked }),
@@ -399,7 +421,7 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
     return Result.succeed({ siteId, edit: addSite(g, source.value), after: source.value });
   };
 
-  app.post("/sites/new", async (c) => {
+  app.post("/sites/new", keepingSent(async (c) => {
     const body = await bodyOf(c, newFormSchema);
     if (body === undefined) return malformed(c);
     const { key, basicUser, basicPassword, ...form } = body;
@@ -425,13 +447,16 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
     if (form.url === "") return to("added");
     const run = await capture(site.id, `ops-${key.slice("ui-".length)}`, c.get("user").email);
     return Result.isFailure(run) ? to("added", "capture_failed") : c.redirect(run.value, 303);
-  });
+  }, async (c) => {
+    const body = await bodyOf(c, newFormSchema);
+    return body === undefined ? undefined : sentNewOf(body, true);
+  }));
 
   // ---- サイトの画面 ----
 
   const siteScreen = async (c: Context, siteId: string, over: Readonly<{ form?: SiteForm; hash?: string; problems?: FormProblems; befores?: readonly PendingBefore[] }> = {}) => {
     const active = await readActive(deps);
-    if (active === undefined) return respond(c, UNREADABLE, toList);
+    if (active === undefined) return over.form === undefined ? page(c, showFailedPage(c, CONFIG_UNREADABLE_TEXT), 503) : respond(c, UNREADABLE, toList, sentOf(over.form, true));
     const site = active.generation.sites.find((s) => s.id === siteId);
     const source = sourceFor(active.generation, siteId);
     if (site === undefined) return page(c, notFoundPage(), 404);
@@ -474,9 +499,10 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
     return Result.succeed({ siteId, edit, before, after: sourceFor(edit, siteId) });
   };
 
-  app.post("/sites/:siteId/settings", async (c) => {
-    const siteId = c.req.param("siteId");
-    const body = await bodyOf(c, siteFormSchema.extend({ ...credentialsSchema.shape, ...beforesSchema.shape, hash: HASH }));
+  const editSchema = siteFormSchema.extend({ ...credentialsSchema.shape, ...beforesSchema.shape, hash: HASH });
+  app.post("/sites/:siteId/settings", keepingSent(async (c) => {
+    const siteId = c.req.param("siteId") ?? "";
+    const body = await bodyOf(c, editSchema);
     if (body === undefined) return malformed(c);
     const { hash, dropBefores, shownBefores, basicUser, basicPassword, ...form } = body;
     const sent = credentialsOf({ basicUser, basicPassword });
@@ -507,7 +533,10 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
     }
     const done: readonly NoticeKey[] = applied === undefined ? (secret.length > 0 ? secret : ["unchanged"]) : ["saved", ...secret, ...(formOf(applied.before).url === "" && form.url !== "" ? ["prod_added" as const] : []), ...(formOf(applied.before).url !== "" && form.url === "" ? ["prod_removed" as const] : []), ...tasks];
     return c.redirect(`${sitePath(siteId)}?done=${done.join(".")}`, 303);
-  });
+  }, async (c) => {
+    const body = await bodyOf(c, editSchema);
+    return body === undefined ? undefined : sentOf(body, true);
+  }));
 
   app.post("/sites/:siteId/first-capture", async (c) => {
     const siteId = c.req.param("siteId");
@@ -573,8 +602,8 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
   app.get("/sites/:siteId/remove", async (c) => {
     const siteId = c.req.param("siteId");
     const active = await readActive(deps);
-    if (active === undefined) return respond(c, UNREADABLE, toList);
-    if (active.beforeSlots) return respond(c, refused(409, MIGRATING_TEXT), toList);
+    if (active === undefined) return page(c, showFailedPage(c, CONFIG_UNREADABLE_TEXT), 503);
+    if (active.beforeSlots) return page(c, refusedPage({ title: SHOW_FAILED_TITLE, text: MIGRATING_TEXT, next: toList }), 409);
     const site = active.generation.sites.find((s) => s.id === siteId);
     return site === undefined ? page(c, notFoundPage(), 404) : page(c, removePage({ site, hash: sourceHash(sourceFor(active.generation, siteId)) }));
   });

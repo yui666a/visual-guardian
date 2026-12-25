@@ -178,7 +178,7 @@ function basicNote({ site, basic }: SitePageInput): Html {
   const used = site.environments.prod?.basicAuthSecret !== undefined;
   const change = html`入れ直すときだけ、両方を書いてください。空なら変えません。URL のドメインを変えるときは、入れ直しが要ります。「要る」を外して保存すると、入れた値は使えなくなります。${JUST_SET_TEXT}`;
   switch (basic.kind) {
-    case "unused": return html`<p>ブラウザがページの前にユーザー名とパスワードを聞いてくるサイトです。</p>`;
+    case "unused": return html`<p>ブラウザがページの前にユーザー名とパスワードを聞いてくるサイトです。「要る」にしたら、両方を書いてください。</p>`;
     case "by_hand": return html`<p>設定済み。${change}</p>`;
     case "set": return html`<p>設定済み（${minute.format(basic.at)}、${basic.by}）。${change}</p>`;
     case "unfinished": return used
@@ -281,18 +281,28 @@ export function onboardingGuide(site: SiteConfig, result: FirstShot, fixedIp: bo
 
 // ---- 断る画面 ----
 
-/** 送った内容を読むだけの形で出す。送り直せるフォームにしないのは、押し直すだけでほかの人の変更を上書きできてしまうため */
-export const refusedPage = (input: Readonly<{ text: string; next: Readonly<{ href: string; text: string }>; sent?: Readonly<Record<string, string>>; uncertain?: boolean }>): Html => {
-  const title = input.uncertain === true ? "変更できたか分かりません" : "変更できませんでした";
+export type NextLink = Readonly<{ href: string; text: string }>;
+export const TO_TOP: NextLink = { href: "/", text: "トップに戻る" };
+export const SHOW_FAILED_TITLE = "画面を表示できませんでした";
+export const START_FAILED_TITLE = "チェックを始められませんでした";
+
+/**
+ * 送った内容を読むだけの形で出す。送り直せるフォームにしないのは、押し直すだけでほかの人の変更を上書きできてしまうため。
+ * ブラウザの「戻る」を案内しないのは、autocomplete="off" のフォームでは、戻ると書いた内容が消えるため。
+ * title は、設定の変更でない操作のとき
+ */
+export const refusedPage = (input: Readonly<{ title?: string; text: string; next: NextLink; also?: NextLink; sent?: Readonly<Record<string, string>>; uncertain?: boolean }>): Html => {
+  const title = input.title ?? (input.uncertain === true ? "変更できたか分かりません" : "変更できませんでした");
   return layout(title, html`<h1>${title}</h1>
 <p class="box ${input.uncertain === true ? "warn" : "danger"}" role="alert">${input.text}</p>
-<p><a class="button" href="${input.next.href}">${input.next.text}</a></p>
-${input.sent === undefined ? "" : html`<h2>送った内容${input.uncertain === true ? "" : "（保存していません）"}</h2>
+<p class="buttons"><a class="button" href="${input.next.href}">${input.next.text}</a>${input.also === undefined ? "" : html`<a class="button" href="${input.also.href}">${input.also.text}</a>`}</p>
+${input.sent === undefined ? "" : html`<h2>送った内容${input.uncertain === true || input.title !== undefined ? "" : "（保存していません）"}</h2>
 <dl class="sent">${Object.entries(input.sent).map(([k, v]) => html`<dt>${k}</dt><dd><pre class="code">${v === "" ? "（空）" : v}</pre></dd>`)}</dl>`}`);
 };
 
 export const NOT_PREPARED_TEXT = "枠の準備が済んでいません。サイトの画面の「準備をやり直す」を押してください。";
-export const notPreparedPage = (siteId: string): Html => refusedPage({ text: NOT_PREPARED_TEXT, next: { href: sitePath(siteId), text: "サイトの画面を開く" } });
+export const notPreparedPage = (siteId: string, sent?: Readonly<Record<string, string>>): Html =>
+  refusedPage({ title: START_FAILED_TITLE, text: NOT_PREPARED_TEXT, next: { href: sitePath(siteId), text: "サイトの画面を開く" }, ...(sent === undefined ? {} : { sent }) });
 
 export const lockText = (lock: Readonly<{ holder: string; acquiredAt: Date }>): string =>
   `デプロイ中です。終わってからやり直してください（${lock.holder} が ${minute.format(lock.acquiredAt)} に始めました）。長く続くときは、この人かデプロイ担当に連絡してください。`;
