@@ -670,12 +670,15 @@ test("vg-web は、config の世代を読んで作れるが、書き換えられ
   assert.deepEqual(rows, [
     ["roles/storage.objectViewer", `resource.name.startsWith("${objects}")`],
     ["roles/storage.objectCreator", `resource.name.startsWith("${objects}")`],
-    ["roles/storage.objectUser", `resource.name == "${objects}active"`],
   ]);
   assert.match(grant, /^\s*expression = each\.value\.expression$/m);
-  assert.match(grant, /^\s*depends_on = \[google_cloud_run_v2_job\.jobs, google_workflows_workflow\.vg_run\]$/m, "使い道を確かめる撮影ジョブに替えてから、書けるようにする");
+  assert.doesNotMatch(grant, /depends_on/, "読み取りを待たせると、apply のあいだ画面が設定を読めない");
+  const change = block(tf("iam.tf"), 'resource "google_storage_bucket_iam_member" "web_config_switch"');
+  assert.match(change, /^\s*role\s*=\s*"roles\/storage\.objectUser"$/m);
+  assert.equal(/^\s*expression = "(.*)"$/m.exec(change)?.[1]?.replaceAll('\\"', '"'), `resource.name == "${objects}active"`);
+  assert.match(change, /^\s*depends_on = \[google_cloud_run_v2_job\.jobs, google_workflows_workflow\.vg_run\]$/m, "使い道を確かめる撮影ジョブに替えてから、切り替えられるようにする");
   assert.doesNotMatch(tf("iam.tf"), /"web\/config"/, "条件の無い付与を残さない");
-  assert.equal([...allTf().replace(tf("audit.tf"), "").matchAll(/google_storage_bucket\.config\.name/g)].length, 5, "config バケットへの付与は、vg-ops の読み取りと、上の 3 つだけ");
+  assert.equal([...allTf().replace(tf("audit.tf"), "").matchAll(/google_storage_bucket\.config\.name/g)].length, 6, "config バケットへの付与は、vg-ops の読み取りと、上の 3 つだけ");
   assert.equal([...allTf().matchAll(/google_secret_manager_secret\.slot_basic/g)].length, 1, "枠のシークレットへの付与は、次のテストの 1 つだけ");
   const roles = [...tf("iam.tf").matchAll(/^\s*"web\/[^"]+"\s*=\s*\{ member = [^}]*role = ([^}]+?) \}$/gm)].map((m) => m[1]);
   assert.deepEqual(roles, ['"roles/datastore.user"', '"roles/workflows.invoker"'], "プロジェクト単位の付与");

@@ -22,7 +22,7 @@ import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
   expiresAtOf, firestoreData, isCountableResult, sitesOrWarn,
-  type BeforeDocsView, type Blobs, type ResultView, type RunPage, type RunView, type SummaryView, type WebData, type Warn,
+  type BeforeDocsView, type Blobs, type ResultRow, type ResultView, type RunPage, type RunView, type SummaryView, type WebData, type Warn,
 } from "./data.ts";
 import { releasePort, returnSha, type ReleasePort } from "./deploy.ts";
 import { page, type WebEnv } from "./http.ts";
@@ -32,7 +32,7 @@ import { RELEASE_AFTERS_READ, releaseCheckable, releaseCheckPage, releaseLaunchI
 import { releasePage } from "./release-page.ts";
 import { siteRoutes, type SitesPort } from "./sites.ts";
 import { fileWriter, firestorePreparations, launchable, secretManagerWriter } from "./site-secrets.ts";
-import { notPreparedPage, onboardingGuide, sitePath } from "./site-views.ts";
+import { notPreparedPage, onboardingGuide, sitePath, type FirstShot } from "./site-views.ts";
 import { APP_CSS, APP_JS } from "./static.ts";
 import { pendingPage, runExtras, updatePage, updatePairing, type BeforeEntry, type Pending } from "./update-views.ts";
 import {
@@ -183,6 +183,14 @@ const opsSiteHref = (runId: string): string | undefined => {
   const siteId = /^ops-([a-z0-9]{1,20})-[0-9a-f-]{36}$/.exec(runId)?.[1];
   return siteId === undefined ? undefined : sitePath(siteId);
 };
+
+function firstShotOf(p: RunPage, results: readonly ResultRow[]): FirstShot {
+  if (results.some((r) => r.result.status !== "unconfirmed")) return "shot";
+  const waiting = p.run.state === "active" || p.run.state === "rejected"
+    || Object.values(p.shards).some((s) => s?.status === "busy" || s?.status === "lock_check_failed")
+    || results.some((r) => r.result.unconfirmedReason === "pin_mismatch");
+  return waiting ? "other" : "not_shot";
+}
 
 const BEFORES_LISTED = 10;
 const envOf = (v: unknown): "prod" | "stg" | undefined => (v === "prod" || v === "stg" ? v : undefined);
@@ -378,7 +386,7 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
     });
     const [onlySite, ...others] = p.run.siteIds;
     const site = p.run.kind === "daily" && others.length === 0 ? sites?.find((s) => s.id === onlySite) : undefined;
-    return page(c, runPage({ page: p, results, approvals, sites, versions: { ...versions, ...(deployed ? { deployedSinceBefore: true } : {}) }, now: deps.now(), done: c.req.query("done"), ...(site?.state === "onboarding" ? { extra: onboardingGuide(site, { ended: p.run.state !== "active", shot: results.some((r) => r.result.status !== "unconfirmed") }), extraGuides: true } : { extra }) }));
+    return page(c, runPage({ page: p, results, approvals, sites, versions: { ...versions, ...(deployed ? { deployedSinceBefore: true } : {}) }, now: deps.now(), done: c.req.query("done"), ...(site?.state === "onboarding" ? { extra: onboardingGuide(site, firstShotOf(p, results)), extraGuides: true } : { extra }) }));
   });
 
   app.get("/runs/:runId/results/:resultId", async (c) => {

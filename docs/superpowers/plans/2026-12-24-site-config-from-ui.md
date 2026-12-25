@@ -134,7 +134,7 @@ test("wordpress で sitemap を省くと auto", () => assert.equal(unwrap(parseS
 - Test: `packages/shared/test/store-pure.test.ts`、`store-checkdaily.test.ts`、`packages/capture/test/shoot.test.ts`（無ければ sitemap の既存のテストのファイル）
 
 **Interfaces:**
-- Produces: `resolveTargets` は、`siteId` の無い daily で `state === "active"` のサイトだけを返す。`siteId` のある run は状態を問わない（最初の撮影と、止めている間の手の撮影のため）。完了確認（揃いの確認と 3 日続きの失敗）は `active` のサイトだけを数える。撮影ジョブは `pages.sitemap === "auto"` のとき `/sitemap.xml`、`/sitemap_index.xml`、`/wp-sitemap.xml` の順に試し、先に取れたものを使う。両方取れなければ今と同じ `sitemap_failed`。
+- Produces: `resolveTargets` は、`siteId` の無い daily で `state === "active"` のサイトだけを返す。`siteId` のある run は状態を問わない（最初の撮影と、止めている間の手の撮影のため）。完了確認（揃いの確認と 3 日続きの失敗）は `active` のサイトだけを数える。撮影ジョブは `pages.sitemap === "auto"` のとき `/sitemap.xml`、`/sitemap_index.xml`、`/wp-sitemap.xml` の順に試し、先に取れたものを使う。どれも取れなければ今と同じ `sitemap_failed`。
 
 - [ ] **Step 1: 失敗するテストを書く** — 「毎日の見守りは active のサイトだけを撮る」（onboarding・paused・active の 3 サイトで `sites` が active の 1 件）、「サイトを指した run は onboarding でも撮る」、「完了確認は onboarding のサイトの失敗を数えない」、「auto は /sitemap.xml が 404 なら /wp-sitemap.xml を使う」。
 - [ ] **Step 2: 失敗を確かめる** — Run: `node --test packages/shared/test/store-pure.test.ts` / Expected: FAIL

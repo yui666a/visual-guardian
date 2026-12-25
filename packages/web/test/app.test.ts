@@ -952,7 +952,16 @@ describe("準備中のサイトの最初の撮影", () => {
       assert.doesNotMatch(out, /「見守りを始める」/, label);
       assert.equal([...out.matchAll(/運用チームに連絡してください/g)].length, 1, label);
     }
-    assert.match(await open(failed[1]?.[1] ?? assert.fail()), /別のドメインへ転送されました。サイトの設定の URL/);
+    assert.match(await open(failed[1]?.[1] ?? assert.fail()), /別の URL へ転送されました。サイトの設定の URL/);
+  });
+
+  test("ほかの撮影と重なった・受け付けられなかった・担当の確認待ちのときは、設定の直しを案内しない", async () => {
+    const cases: [string, Docs][] = [
+      ["重なり", one({ summary: summaryDoc({ failedShards: ["corp_prod"], perSite: {} }), shards: { corp_prod: shardDoc({ status: "busy" }) }, results: {} })],
+      ["拒否", one({ run: runDoc({ state: "rejected", rejectReason: "deploying" }), summary: undefined, shards: {}, results: {} })],
+      ["確認待ち", one({ results: { [ID]: resultDoc({ status: "unconfirmed", unconfirmedReason: "pin_mismatch" }) } })],
+    ];
+    for (const [label, docs] of cases) assert.doesNotMatch(await open(docs), /確かめて直し|「見守りを始める」/, label);
   });
 
   test("撮影中は、どちらの案内も出さない", async () => {

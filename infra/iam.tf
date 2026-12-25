@@ -216,7 +216,6 @@ resource "google_storage_bucket_iam_member" "web_config" {
   for_each = {
     "read"   = { role = "roles/storage.objectViewer", expression = "resource.name.startsWith(\"projects/_/buckets/${google_storage_bucket.config.name}/objects/sites/\")" }
     "create" = { role = "roles/storage.objectCreator", expression = "resource.name.startsWith(\"projects/_/buckets/${google_storage_bucket.config.name}/objects/sites/\")" }
-    "switch" = { role = "roles/storage.objectUser", expression = "resource.name == \"projects/_/buckets/${google_storage_bucket.config.name}/objects/sites/active\"" }
   }
   bucket = google_storage_bucket.config.name
   member = google_service_account.web.member
@@ -225,7 +224,18 @@ resource "google_storage_bucket_iam_member" "web_config" {
     title      = "vg-web の sites/ の ${each.key}"
     expression = each.value.expression
   }
-  # パスワードの使い道を確かめない版の撮影ジョブが起動できるうちに、設定を書けるようにしない
+}
+
+# 上と分けるのは、読み取りまで待たせると、apply のあいだ画面が設定を読めなくなるため
+resource "google_storage_bucket_iam_member" "web_config_switch" {
+  bucket = google_storage_bucket.config.name
+  member = google_service_account.web.member
+  role   = "roles/storage.objectUser"
+  condition {
+    title      = "vg-web の sites/ の switch"
+    expression = "resource.name == \"projects/_/buckets/${google_storage_bucket.config.name}/objects/sites/active\""
+  }
+  # パスワードの使い道を確かめない版の撮影ジョブが起動できるうちに、設定を切り替えられるようにしない
   depends_on = [google_cloud_run_v2_job.jobs, google_workflows_workflow.vg_run]
 }
 

@@ -69,7 +69,7 @@ export const UNCONFIRMED_TEXT = {
 
 const SHARD_ERROR_TEXT = {
   fetch_failed: "サイトマップを取得できませんでした",
-  moved_origin: "サイトマップが別のドメインへ転送されました。サイトの設定の URL（www の有無など）を確かめてください",
+  moved_origin: "サイトマップが別の URL へ転送されました。サイトの設定の URL（http と https、www の有無など）を確かめてください",
   auth_required: "サイトがユーザー名とパスワードを求めました。サイトの設定の Basic 認証を確かめてください",
   sitemap_shrunk: "見つからなくなるページが基準の画像の半分を超えました",
   too_many_urls: "ページが 5,000 件を超えました",

@@ -260,11 +260,13 @@ ${input.befores === undefined ? "" : html`<p role="alert">${BEFORES_TEXT}</p>`}
 <p><a href="${sitePath(site.id)}">外さずに戻る</a></p>`, { script: true });
 }
 
-/** 準備中のサイトの撮影の結果に出す、次にすること。shot は、撮れたページが 1 つでもあったか */
-export function onboardingGuide(site: SiteConfig, run: Readonly<{ ended: boolean; shot: boolean }>): Html {
+/** 準備中のサイトの撮影の結果。other は、撮影中か、設定の誤りではない理由（ほかの撮影と重なった、担当の確認待ちなど）で撮れなかった */
+export type FirstShot = "shot" | "not_shot" | "other";
+/** 準備中のサイトの撮影の結果に出す、次にすること */
+export function onboardingGuide(site: SiteConfig, result: FirstShot): Html {
   const screen = html`<a href="${sitePath(site.id)}">サイトの画面</a>`;
-  if (!run.ended) return html`<section class="box"><p>このサイトは準備中です。設定は${screen}で変えられます。</p></section>`;
-  if (run.shot) return html`<section class="box"><p>このサイトは準備中です。撮れたページを確かめて「新しいページ」を承認したら、${screen}で「見守りを始める」を押してください。</p></section>`;
+  if (result === "other") return html`<section class="box"><p>このサイトは準備中です。設定は${screen}で変えられます。</p></section>`;
+  if (result === "shot") return html`<section class="box"><p>このサイトは準備中です。撮れたページを確かめて「新しいページ」を承認したら、${screen}で「見守りを始める」を押してください。</p></section>`;
   const basic = site.environments.prod?.basicAuthSecret !== undefined;
   return html`<section class="box warn"><p>次にすること：${screen}で URL${basic ? "と Basic 認証" : "と、Basic 認証が要らないか"}を確かめて直し、「最初の撮影をする」を押してください。${basic ? JUST_SET_TEXT : ""}続くときは運用チームに連絡してください。</p></section>`;
 }
