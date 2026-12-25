@@ -117,7 +117,7 @@ resource "google_cloud_run_v2_job" "jobs" {
           }
         }
 
-        # 独自ドメインが無いときに run.app の URL を手で組み立てないのは、run.app の URL は 2 系統あり、IAP はどちらでも効くので、API が返す主の URL に任せるため
+        # 独自ドメインが無いときに run.app の URL を手で組み立てないのは、run.app の URL は 2 系統あり、IAP はどちらでも効くので、API が返す主の URL に任せるため。Mattermost のログインでは片方だけが正規だが、もう一方を開いても画面が正規の URL へ送る
         dynamic "env" {
           for_each = each.key == "vg-ops" ? [1] : []
           content {
