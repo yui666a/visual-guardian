@@ -5,6 +5,7 @@
   "type": "module",
   "dependencies": {
     "@google-cloud/firestore": "9.4.1",
+    "@google-cloud/secret-manager": "8.0.0",
     "@hono/node-server": "2.1.11",
     "@praha/byethrow": "0.13.0",
     "@vg/shared": "workspace:*",

@@ -33,7 +33,7 @@ a { color: #0969da; }
 .badge { display: inline-block; font-size: 0.8rem; padding: 0 0.5rem; border-radius: 999px; background: #eef1f4; }
 .badge.warn { background: #ffe7d1; }
 .comment { white-space: pre-wrap; overflow-wrap: anywhere; }
-.decide textarea, .decide input[type="text"], .decide input[type="url"] { width: 100%; box-sizing: border-box; font-size: 1rem; }
+.decide textarea, .decide input[type="text"], .decide input[type="url"], .decide input[type="password"] { width: 100%; box-sizing: border-box; font-size: 1rem; }
 .buttons { display: flex; flex-wrap: wrap; gap: 1rem; }
 .buttons button { min-height: 44px; padding: 0.5rem 1rem; font-size: 1rem; }
 a.button { display: inline-flex; align-items: center; min-height: 44px; box-sizing: border-box; padding: 0.5rem 1rem; border: 1px solid #0969da; border-radius: 6px; text-decoration: none; }

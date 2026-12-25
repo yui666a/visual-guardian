@@ -18,9 +18,9 @@ test("runId は vg-run.yaml の runIdUi と同じ式で組み立てる", () => {
 
 test("起動は、入力のキーだけを持つ JSON の文字列を渡し、作った実行の ID を返す", async () => {
   const sent: string[] = [];
-  const launch = workflowsLauncher(async (argument) => (sent.push(argument), "exec-123"));
+  const launch = workflowsLauncher(async (argument) => (sent.push(argument), "exec-123"), async () => true);
   const input = { kind: "update-after", siteId: "corp", env: "prod", idempotencyKey: KEY, triggeredBy: "dev@example.com", beforeRunId: "b1" } as const;
-  assert.equal(await launch(input), "exec-123");
+  assert.deepEqual(await launch(input), Result.succeed("exec-123"));
   assert.deepEqual(sent, [JSON.stringify(input)]);
 });
 
@@ -36,7 +36,7 @@ test("起動の入力のキーは、4 つの種類それぞれで vg-run.yaml �
   const launch = workflowsLauncher(async (argument) => {
     sent.push(JSON.parse(argument) as Record<string, unknown>);
     return "e";
-  });
+  }, async () => true);
   const base = { siteId: "corp", env: "stg", idempotencyKey: KEY, triggeredBy: "dev@example.com" } as const;
   await launch({ ...base, kind: "release-before" });
   await launch({ ...base, kind: "release-after", beforeRunId: "b1", releaseId: "a".repeat(40) });
@@ -68,4 +68,12 @@ test("画面が確かめるキー・「前」の runId の形は vg-run.yaml の
     assert.ok(EMAIL_PATTERN.test(email), email);
     assert.ok(triggered.test(email), email);
   }
+});
+
+test("枠の準備が済んでいなければ、vg-run を起動しない", async () => {
+  let started = 0;
+  const launch = workflowsLauncher(async () => (started++, "e"), async (siteId) => siteId !== "corp");
+  const input = { env: "prod", idempotencyKey: KEY, triggeredBy: "dev@example.com", kind: "update-before" } as const;
+  assert.deepEqual([await launch({ ...input, siteId: "corp" }), started], [Result.fail("not_prepared"), 0]);
+  assert.deepEqual([await launch({ ...input, siteId: "biz" }), started], [Result.succeed("e"), 1]);
 });

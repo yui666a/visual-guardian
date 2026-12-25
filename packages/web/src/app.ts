@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import type { Readable } from "node:stream";
 import type { Firestore } from "@google-cloud/firestore";
+import { SecretManagerServiceClient } from "@google-cloud/secret-manager";
 import { serve } from "@hono/node-server";
 import { Result } from "@praha/byethrow";
 import {
@@ -29,7 +31,8 @@ import { KEY_PATTERN, runIdOf, workflowsLauncher, type CheckInput, type Executio
 import { RELEASE_AFTERS_READ, releaseCheckable, releaseCheckPage, releaseLaunchInput, type Latest } from "./release-check.ts";
 import { releasePage } from "./release-page.ts";
 import { siteRoutes, type SitesPort } from "./sites.ts";
-import { onboardingGuide } from "./site-views.ts";
+import { fileWriter, firestorePreparations, launchable, secretManagerWriter } from "./site-secrets.ts";
+import { notPreparedPage, onboardingGuide } from "./site-views.ts";
 import { APP_CSS, APP_JS } from "./static.ts";
 import { pendingPage, runExtras, updatePage, updatePairing, type BeforeEntry, type Pending } from "./update-views.ts";
 import {
@@ -429,8 +432,9 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
     if (sites === undefined) return plain(c, 503, "サイト設定を読めませんでした。しばらくしてから押し直してください");
     if (sites.find((s) => s.id === siteId)?.environments[input.env] === undefined) return plain(c, 400, "このサイト・環境ではこのチェックを使えません");
     try {
-      const execId = await deps.launch(input);
-      return c.redirect(`/runs/${runIdOf(siteId, input.kind, input.idempotencyKey)}?exec=${encodeURIComponent(execId)}`, 303);
+      const started = await deps.launch(input);
+      if (Result.isFailure(started)) return page(c, notPreparedPage(siteId), 409);
+      return c.redirect(`/runs/${runIdOf(siteId, input.kind, input.idempotencyKey)}?exec=${encodeURIComponent(started.value)}`, 303);
     } catch (e) {
       deps.warn("launch_failed", { severity: "ERROR", siteId, kind: input.kind, message: messageOf(e) });
       return plain(c, 502, "チェックを始められませんでした。しばらくしてから押し直してください");
@@ -531,8 +535,9 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
     if (sites === undefined) return plain(c, 503, "サイト設定を読めませんでした。しばらくしてから押し直してください");
     if (!releaseCheckable(sites.find((s) => s.id === siteId))) return plain(c, 400, "このサイトではリリース前チェックを使えません");
     try {
-      const execId = await deps.launch(input);
-      return c.redirect(`/runs/${runIdOf(siteId, input.kind, input.idempotencyKey)}?exec=${encodeURIComponent(execId)}`, 303);
+      const started = await deps.launch(input);
+      if (Result.isFailure(started)) return page(c, notPreparedPage(siteId), 409);
+      return c.redirect(`/runs/${runIdOf(siteId, input.kind, input.idempotencyKey)}?exec=${encodeURIComponent(started.value)}`, 303);
     } catch (e) {
       deps.warn("launch_failed", { severity: "ERROR", siteId, kind: input.kind, message: messageOf(e) });
       return plain(c, 502, "チェックを始められませんでした。しばらくしてから押し直してください");
@@ -657,6 +662,7 @@ export async function openApp(config: PlatformConfig, login: Pick<AppDeps, "veri
     log: jsonLog,
   };
   const workflow = platform.workflows();
+  const preparations = firestorePreparations(db);
   const app = createApp({
     data: firestoreData(db, () => sites(), jsonLog),
     blobs: stores,
@@ -672,9 +678,11 @@ export async function openApp(config: PlatformConfig, login: Pick<AppDeps, "veri
       log: jsonLog,
       postCommitTimeoutMs: POST_COMMIT_TIMEOUT_MS,
     }),
-    launch: workflowsLauncher(workflow.start),
+    launch: workflowsLauncher(workflow.start, launchable(stores.config, preparations)),
     sites: {
       config: stores.config,
+      preparations,
+      secrets: config.kind === "local" ? fileWriter(join(config.dir, "secrets")) : secretManagerWriter(new SecretManagerServiceClient(), platform.project),
       changes: firestoreSiteChanges({ db, log: jsonLog, newAuditId: randomUUID }),
       deployLock: async () => {
         const lock = await readDeployLock(db);

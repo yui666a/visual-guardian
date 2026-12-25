@@ -187,6 +187,28 @@ resource "google_storage_bucket_iam_member" "buckets" {
   role     = each.value.role
 }
 
+# 値を読む versions.access と、シークレットを作る・消す・付与を変える権限は含めない
+resource "google_project_iam_custom_role" "web_site_secret_writer" {
+  role_id = "vgWebSiteSecretWriter"
+  title   = "vg: 枠の本番の Basic 認証の値と送り先の書き込み"
+  permissions = [
+    "secretmanager.secrets.get",
+    "secretmanager.secrets.update",
+    "secretmanager.versions.add",
+    "secretmanager.versions.list",
+    "secretmanager.versions.disable",
+  ]
+  depends_on = [google_project_service.apis]
+}
+
+# プロジェクトの単位や名前の条件で付けないのは、ロールと本番以外の Basic 認証のシークレットに書かせないため
+resource "google_secret_manager_secret_iam_member" "web_slot_basic" {
+  for_each  = google_secret_manager_secret.slot_basic
+  secret_id = each.value.id
+  role      = google_project_iam_custom_role.web_site_secret_writer.id
+  member    = google_service_account.web.member
+}
+
 # 画面は、設定の世代を置いて切り替える。sites/ の全体に objectUser を付けないのは、置いた世代を書き換えも消しもさせず、
 # 変更の跡と戻す先を残すため（上書きには objects.delete が要る）
 resource "google_storage_bucket_iam_member" "web_config" {

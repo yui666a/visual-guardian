@@ -81,6 +81,10 @@ test("ロールのあったサイトを外すと、片付けが要る", () => {
   assert.equal(removeSite(g, "corp", NOW).retired[0]?.cleanupRequired, true);
 });
 
+test("本番の Basic 認証だけのサイトを外しても、片付けは要らない", () => {
+  const g = generation([{ ...source("a", "s01"), environments: { prod: { baseUrl: "https://a.example.com", basicAuthSecret: "vg-s01-prod-basic" } } }]);
+  assert.equal(removeSite(g, "a", NOW).retired[0]?.cleanupRequired, false);
+});
 test("先にロールと STG の Basic 認証を消して保存し、後で外しても、片付けるまで枠は空きにならない", () => {
   const g = generation([app("corp", "s01")]);
   const dropped = apply(g, replaceSite(g, "corp", source("corp", "s01"), NOW));

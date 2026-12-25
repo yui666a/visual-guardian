@@ -1,3 +1,4 @@
+import { Result } from "@praha/byethrow";
 import type { WorkflowExecutionState } from "@vg/shared/store";
 import type { Env } from "@vg/shared/config";
 import { RUN_INPUT_PATTERNS, uiRunId } from "@vg/shared/run-input";
@@ -18,8 +19,8 @@ export type LaunchInput = Readonly<
 /** 更新前後チェックとリリース前チェックの入力（ui- のキー） */
 export type CheckInput = Extract<LaunchInput, { kind: LaunchKind }>;
 
-/** 作った実行の ID（prepareOutcomes の文書 ID）を返す */
-export type Launcher = (input: LaunchInput) => Promise<string>;
+/** 作った実行の ID（prepareOutcomes の文書 ID）を返す。not_prepared は、枠の準備が済んでいない準備中のサイト */
+export type Launcher = (input: LaunchInput) => Result.ResultAsync<string, "not_prepared">;
 export type ExecutionState = (execId: string) => Promise<WorkflowExecutionState>;
 
 /** 画面が作る冪等キーの形（チェックの起動と「本番に出した」の記録で使う） */
@@ -29,4 +30,5 @@ export const KEY_PATTERN = RUN_INPUT_PATTERNS.uiKeyPattern;
 export const runIdOf: (siteId: string, kind: LaunchKind, idempotencyKey: string) => string = uiRunId;
 
 /** start は、JSON の文字列で受けた入力で vg-run の実行を作り、その ID を返す */
-export const workflowsLauncher = (start: (argument: string) => Promise<string>): Launcher => (input) => start(JSON.stringify(input));
+export const workflowsLauncher = (start: (argument: string) => Promise<string>, isReady: (siteId: string) => Promise<boolean>): Launcher => async (input) =>
+  (await isReady(input.siteId)) ? Result.succeed(await start(JSON.stringify(input))) : Result.fail("not_prepared");

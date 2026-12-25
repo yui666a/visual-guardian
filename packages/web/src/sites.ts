@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Result } from "@praha/byethrow";
 import type { Decider } from "@vg/shared/approvals";
 import type { BlobStore } from "@vg/shared/blob";
-import { configHash, isProdBasicSecret, siteSchema, type SiteConfig } from "@vg/shared/config";
+import { configHash, siteSchema, type SiteConfig } from "@vg/shared/config";
 import { publishGeneration, readActiveGeneration, type ActiveGeneration } from "@vg/shared/config-store";
 import { dateOf } from "@vg/shared/models";
 import { opsRunId } from "@vg/shared/run-input";
@@ -18,15 +18,18 @@ import type { Warn, WebData } from "./data.ts";
 import { page, type WebEnv } from "./http.ts";
 import { KEY_PATTERN, type Launcher } from "./launch.ts";
 import {
-  CONFIG_UNREADABLE_TEXT, lockText, MIGRATING_TEXT, newSitePage, BEFORES_TEXT, refusedPage, removePage, sitePage, sitePath, SITES_PATH, sitesPage, viewportText, type FormProblems, type NewSiteForm, type PendingBefore,
+  CONFIG_UNREADABLE_TEXT, JUST_SET_TEXT, lockText, MIGRATING_TEXT, newSitePage, NOT_PREPARED_TEXT, BEFORES_TEXT, refusedPage, removePage, sitePage, sitePath, SITES_PATH, sitesPage, viewportText, type FormProblems, type NewSiteForm, type PendingBefore,
 } from "./site-views.ts";
 import { releasePairing } from "./release-check.ts";
+import { clearBasicAuth, prepareSlot, slotPrepared, type BasicCredentials, type Preparations, type SecretWriteError, type SlotSecrets } from "./site-secrets.ts";
 import { updatePairing } from "./update-views.ts";
 import { notFoundPage } from "./views.ts";
 
 export type SitesPort = Readonly<{
   config: Pick<BlobStore, "read" | "createOnce" | "replaceIf">;
   changes: SiteChanges;
+  secrets: SlotSecrets;
+  preparations: Preparations;
   deployLock: () => Promise<Readonly<{ holder: string; acquiredAt: Date }> | undefined>;
   slots: readonly string[];
   staticEgressSlots: readonly string[];
@@ -55,6 +58,7 @@ const UNREADABLE = refused(503, CONFIG_UNREADABLE_TEXT);
 const NO_SLOT = refused(409, "空いている枠がありません。エンジニアに枠の追加を頼んでください。");
 const NOT_RECORDED = refused(503, "変更の記録を書けなかったので、何も変えていません。しばらくしてからやり直してください。");
 const BEFORES_UNREADABLE = refused(503, "更新前・デプロイ前の撮影が残っているかを確かめられなかったので、何も変えていません。しばらくしてからやり直してください。");
+const NOT_PREPARED = refused(409, NOT_PREPARED_TEXT);
 const UNCERTAIN = refused(502, "変更できたか確かめられませんでした。サイトの一覧を開き直して確かめてください。");
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
@@ -96,7 +100,7 @@ function formErrorTexts(e: FormError): Refusal {
 }
 
 /** デプロイ担当が作るシークレット（ログインのロールと、本番以外の Basic 認証）を使うか */
-const usesDeployerSecrets = (source: unknown): boolean => manualSecrets(source).some((name) => !isProdBasicSecret(name));
+const usesDeployerSecrets = (source: unknown): boolean => manualSecrets(source).length > 0;
 const originOf = (url: string | undefined): string | undefined => (url === undefined ? undefined : URL.parse(url)?.origin);
 
 // ---- 変更の共通の手順 ----
@@ -140,7 +144,7 @@ async function isCompared(data: Deps["data"], beforeRunId: string): Promise<bool
  */
 async function change(
   deps: Deps, by: Decider, key: string, action: SiteChangeAction, plan: (g: Generation) => Result.Result<Planned, Refusal>, dropBefores = true,
-): Promise<Result.Result<Readonly<{ changed: boolean; applied?: Applied; tasks: readonly DeployerTask[] }>, Refusal | "duplicate">> {
+): Promise<Result.Result<Readonly<{ changed: boolean; applied?: Applied; site?: SiteConfig; tasks: readonly DeployerTask[] }>, Refusal | "duplicate">> {
   let recorded = false;
   const stop = async <T>(reason: T): Promise<Result.Result<never, T>> => {
     if (recorded) await deps.changes.finish(key, "not_applied");
@@ -190,7 +194,7 @@ async function change(
     // 枠を使っているあいだに知らせないのは、消してよいシークレットを、使用中のものと見分けて消させないため
     const cleanup = now === undefined && edit.retired.some((r) => r.slot === was?.slot && needsCleanup(r));
     for (const reason of [...tasks, ...(cleanup ? ["cleanup"] : [])]) deps.warn("site_needs_deployer", { severity: "WARNING", siteId, reason });
-    return Result.succeed({ changed: true, applied: content, tasks });
+    return Result.succeed({ changed: true, applied: content, tasks, ...(now === undefined ? {} : { site: now }) });
   }
   return stop(refused(409, "ほかの変更と重なって保存できませんでした。もう一度やり直してください。"));
 }
@@ -212,10 +216,27 @@ const siteFormSchema = z.object({
   name: text.pipe(z.string().trim()),
   url: text.pipe(z.string().trim()),
   viewports: many,
+  basicAuth: z.literal("on").optional().transform((v) => v === "on"),
   // フォームの送信は改行を CRLF にする
   details: text.transform((v) => v.replaceAll("\r\n", "\n")),
 });
-const newFormSchema = siteFormSchema.extend({ key: z.string().regex(KEY_PATTERN), siteId: text.pipe(z.string().trim()), dataClass: z.enum(["public", "confidential"]) });
+const credentialsSchema = z.object({ basicUser: z.string().max(1_000).default(""), basicPassword: z.string().max(1_000).default("") });
+/** 入力のうちの、パスワードを含む部分。画面・記録・ログに渡すフォームとは、受けた所で分ける */
+type SentCredentials = Readonly<{ kind: "none" } | { kind: "half" } | { kind: "given"; value: BasicCredentials }>;
+const credentialsOf = ({ basicUser: username, basicPassword: password }: z.output<typeof credentialsSchema>): SentCredentials =>
+  username === "" && password === "" ? { kind: "none" } : username === "" || password === "" ? { kind: "half" } : { kind: "given", value: { username, password } };
+
+/** required は、値を入れないと撮れなくなる保存（新しく使う、送り先が変わる） */
+function credentialsProblem(form: SiteForm, sent: SentCredentials, required: boolean): string | undefined {
+  if (sent.kind === "half") return "Basic 認証のユーザー名とパスワードは、両方を入れてください";
+  if (!form.basicAuth) return sent.kind === "given" ? "Basic 認証のユーザー名とパスワードを使うなら「要る」を選んでください。要らないなら、2 つの欄を空にしてください" : undefined;
+  if (form.url === "") return "Basic 認証（本番）は、本番の URL のあるサイトだけで使えます";
+  return required && sent.kind === "none" ? "Basic 認証のユーザー名とパスワードを入れてください（URL のドメインを変えるときも、入れ直しが要ります）" : undefined;
+}
+/** 出し直したフォームには値を戻さないので、入れ直しが要ることを添える */
+const retype = (p: FormProblems, sent: SentCredentials): FormProblems => (sent.kind === "none" ? p : { ...p, texts: [...p.texts, "Basic 認証のユーザー名とパスワードは、もう一度入れてください"] });
+
+const newFormSchema = siteFormSchema.extend({ ...credentialsSchema.shape, key: z.string().regex(KEY_PATTERN), siteId: text.pipe(z.string().trim()), dataClass: z.enum(["public", "confidential"]) });
 const HASH = z.string().regex(/^[0-9a-f]{64}$/);
 const DROP_BEFORES = z.literal("yes").optional().catch(undefined);
 const CAPTURE_KEY = z.string().regex(/^ops-[0-9a-f-]{36}$/);
@@ -226,7 +247,7 @@ const bodyOf = async <T>(c: Context, schema: z.ZodType<T>): Promise<T | undefine
 const shown = <F extends SiteForm>(form: F, strict = false): F => ({ ...form, url: withoutCredentials(form.url, true), details: withoutCredentials(form.details, strict) });
 const sentOf = (form: SiteForm): Readonly<Record<string, string>> => {
   const f = shown(form);
-  return { 名前: f.name, URL: f.url, 画面の幅: f.viewports.map(viewportText).join("、"), 詳細: f.details };
+  return { 名前: f.name, URL: f.url, "Basic 認証": f.basicAuth ? "要る（ユーザー名とパスワードは出しません）" : "要らない", 画面の幅: f.viewports.map(viewportText).join("、"), 詳細: f.details };
 };
 const sentNewOf = (form: NewSiteForm): Readonly<Record<string, string>> => ({ "サイト id": form.siteId === "" ? "（URL から作る）" : form.siteId, ログインした人しか見られない情報: form.dataClass === "confidential" ? "写る" : "写らない", ...sentOf(form) });
 const hadCredentials = (r: Refusal): boolean => r.kind === "invalid" && r.problems.texts.some((t) => t.endsWith("その部分を消しました"));
@@ -238,6 +259,10 @@ const NOTICES = {
   unchanged: "変わった項目はありません。",
   added: "足しました。",
   already_added: "前の送信で、このサイトを足してあります。今送った内容は使っていません。",
+  prepare_failed: "枠の準備に失敗しました。設定は保存してあります。「準備をやり直す」を押してください。",
+  prepared: "枠の準備が済みました。「最初の撮影をする」を押してください。",
+  secret_saved: `Basic 認証の設定を書きました。${JUST_SET_TEXT}`,
+  secret_failed: "Basic 認証の設定を書けませんでした。ほかの設定は保存してあります。もう一度「保存する」で入れ直すまで、撮影が Basic 認証で失敗することがあります。",
   capture_failed: "最初の撮影を始められませんでした。「最初の撮影をする」を押してください。",
   prod_added: "本番の URL を足したので、準備中に戻りました。最初の撮影と承認の後に「見守りを始める」を押すまで、毎朝の撮影と通知チャンネルへの投稿はありません。",
   started: "始めました。次の毎朝の撮影（3:00）から見守ります。",
@@ -251,6 +276,7 @@ const isNotice = (v: string): v is Notice => Object.hasOwn(NOTICES, v);
 const noticesOf = (done: string | undefined): readonly string[] => (done ?? "").split(".").filter(isNotice).map((n) => NOTICES[n]);
 const LIST_NOTICES: ReadonlyMap<string, string> = new Map([
   ["removed", "サイトを外しました。"],
+  ["removed_secret_left", "サイトを外しました。Basic 認証のパスワードを無効にできませんでした。この枠を次に使うサイトの準備で、もう一度無効にします。"],
   ["gone", "そのサイトは、もう一覧にありません。"],
   ["not_added", "前の送信では足せていないか、処理の途中です。下の一覧に出なければ、「サイトを足す」を開き直してください。"],
 ]);
@@ -269,16 +295,36 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
   const toSite = (siteId: string) => ({ href: sitePath(siteId), text: "今の設定を開く" });
   const malformed = (c: Context) => respond(c, invalid(["送った内容を読めませんでした。画面を開き直してください"]), toList);
 
+  const secretFailed = (siteId: string, e: SecretWriteError): void => deps.warn("site_secret_failed", { severity: "ERROR", siteId, step: e.step, ...(e.code === undefined ? {} : { code: e.code }) });
+
+  /** 枠を準備する。値を書く・使わなくする操作は、設定の変更とは別に監査に残す */
+  const prepare = async (site: SiteConfig, sent: SentCredentials, by: Decider, audited: boolean): Promise<boolean> => {
+    const key = `ui-${randomUUID()}`;
+    if (audited) {
+      try {
+        await deps.changes.begin(key, "basic_auth", by, { siteId: site.id });
+      } catch (e) {
+        deps.warn("site_change_record_failed", { severity: "ERROR", siteId: site.id, message: messageOf(e) });
+        return false;
+      }
+    }
+    const r = await prepareSlot(deps, site, sent.kind === "given" ? sent.value : undefined, by.email);
+    if (audited) await deps.changes.finish(key, Result.isSuccess(r) ? "applied" : "not_applied");
+    if (Result.isFailure(r)) secretFailed(site.id, r.error);
+    return Result.isSuccess(r);
+  };
+  const preparedNow = async (site: SiteConfig): Promise<boolean> => slotPrepared(await deps.preparations.read(site.slot), site);
+
   const freeOf = (g: Generation): readonly string[] => freeSlots({ slots: deps.slots, staticEgressSlots: deps.staticEgressSlots, generation: g, now: new Date(deps.now()) });
 
   /** 最初の撮影を始めて、その run の画面の URL を返す */
-  const capture = async (siteId: string, key: string, email: string): Promise<string | undefined> => {
+  const capture = async (siteId: string, key: string, email: string): Promise<Result.Result<string, "not_prepared" | "failed">> => {
     try {
-      const execId = await deps.launch({ kind: "daily", siteId, env: "prod", idempotencyKey: key, triggeredBy: `ops:${email}` });
-      return `/runs/${opsRunId(siteId, key)}?exec=${encodeURIComponent(execId)}`;
+      const started = await deps.launch({ kind: "daily", siteId, env: "prod", idempotencyKey: key, triggeredBy: `ops:${email}` });
+      return Result.isFailure(started) ? started : Result.succeed(`/runs/${opsRunId(siteId, key)}?exec=${encodeURIComponent(started.value)}`);
     } catch (e) {
       deps.warn("launch_failed", { severity: "ERROR", siteId, kind: "daily", message: messageOf(e) });
-      return undefined;
+      return Result.fail("failed");
     }
   };
 
@@ -305,7 +351,9 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
 
   app.get("/sites/new", (c) => newForm(c, { name: "", url: "", basicAuth: false, viewports: ["desktop", "mobile"], details: "", siteId: "", dataClass: "public" }));
 
-  const planAdd = (form: NewSiteForm) => (g: Generation): Result.Result<Planned, Refusal> => {
+  const planAdd = (form: NewSiteForm, sent: SentCredentials) => (g: Generation): Result.Result<Planned, Refusal> => {
+    const problem = credentialsProblem(form, sent, true);
+    if (problem !== undefined) return Result.fail(invalid([problem]));
     const [slot] = freeOf(g);
     if (slot === undefined) return Result.fail(NO_SLOT);
     const taken = new Set([...g.sites.map((s) => s.id), ...g.retired.filter((r) => r.reason === "removed").map((r) => r.siteId)]);
@@ -331,8 +379,8 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
   app.post("/sites/new", async (c) => {
     const body = await bodyOf(c, newFormSchema);
     if (body === undefined) return malformed(c);
-    const { key, ...fields } = body;
-    const form: NewSiteForm = { ...fields, basicAuth: false };
+    const { key, basicUser, basicPassword, ...form } = body;
+    const sent = credentialsOf({ basicUser, basicPassword });
     // 検査より先に見るのは、1 回目が済んだ後に届いた 2 回目を、id や URL の重なりで断らないため
     const already = async () => {
       const found = await deps.changes.find(key);
@@ -340,18 +388,20 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
     };
     const seen = await already();
     if (seen !== undefined) return seen;
-    const r = await change(deps, c.get("user"), key, "add", planAdd(form));
+    const r = await change(deps, c.get("user"), key, "add", planAdd(form, sent));
     if (Result.isFailure(r)) {
       if (r.error === "duplicate") return (await already()) ?? c.redirect(`${SITES_PATH}?done=not_added`, 303);
       // 1 回目の切り替えの後に世代を読んだ 2 回目は、記録が重なる前に、id か URL の重なりで断られる
       if ((await deps.changes.find(key))?.outcome === "applied") return (await already()) ?? c.redirect(SITES_PATH, 303);
-      return r.error.kind === "invalid" ? newForm(c, shown(form, hadCredentials(r.error)), r.error.problems) : respond(c, r.error, toList, sentNewOf(form));
+      return r.error.kind === "invalid" ? newForm(c, shown(form, hadCredentials(r.error)), retype(r.error.problems, sent)) : respond(c, r.error, toList, sentNewOf(form));
     }
-    const added = r.value.applied;
-    if (added === undefined) return c.redirect(SITES_PATH, 303);
-    if (form.url === "") return c.redirect(`${sitePath(added.siteId)}?done=added`, 303);
-    const run = await capture(added.siteId, `ops-${key.slice("ui-".length)}`, c.get("user").email);
-    return c.redirect(run ?? `${sitePath(added.siteId)}?done=added.capture_failed`, 303);
+    const { site } = r.value;
+    if (site === undefined) return c.redirect(SITES_PATH, 303);
+    const to = (...done: readonly Notice[]) => c.redirect(`${sitePath(site.id)}?done=${done.join(".")}`, 303);
+    if (!(await prepare(site, sent, c.get("user"), sent.kind === "given"))) return to("added", "prepare_failed");
+    if (form.url === "") return to("added");
+    const run = await capture(site.id, `ops-${key.slice("ui-".length)}`, c.get("user").email);
+    return Result.isFailure(run) ? to("added", "capture_failed") : c.redirect(run.value, 303);
   });
 
   // ---- サイトの画面 ----
@@ -362,7 +412,11 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
     const site = active.generation.sites.find((s) => s.id === siteId);
     const source = sourceFor(active.generation, siteId);
     if (site === undefined) return page(c, notFoundPage(), 404);
+    const basic = site.environments.prod?.basicAuthSecret !== undefined;
+    const record = basic || site.state === "onboarding" ? await deps.preparations.read(site.slot) : undefined;
+    const prepared = slotPrepared(record, site);
     return page(c, sitePage({
+      prepared, ...(basic && prepared && record?.by !== undefined ? { basicSet: { at: record.preparedAt, by: record.by } } : {}),
       site, form: over.form ?? formOf(source), hash: over.hash ?? sourceHash(source), captureKey: newCaptureKey(), beforeSlots: active.beforeSlots, notices: noticesOf(c.req.query("done")),
       ...(over.problems === undefined ? {} : { problems: over.problems }), ...(over.befores === undefined ? {} : { befores: over.befores }),
     }), over.befores !== undefined ? 409 : over.problems === undefined ? 200 : 400);
@@ -378,18 +432,17 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
     return sourceHash(source) === hash ? Result.succeed({ site, source }) : Result.fail(STALE);
   };
 
-  const planEdit = (siteId: string, hash: string, form: Omit<SiteForm, "basicAuth">) => (g: Generation): Result.Result<Planned, Refusal> => {
+  const planEdit = (siteId: string, hash: string, form: SiteForm, sent: SentCredentials) => (g: Generation): Result.Result<Planned, Refusal> => {
     const now = current(g, siteId, hash);
     if (Result.isFailure(now)) return now;
     const { site, source: before } = now.value;
-    const basicAuth = site.environments.prod?.basicAuthSecret !== undefined;
-    const source = sourceOf({ ...form, basicAuth }, { id: site.id, dataClass: site.dataClass, state: site.state, slot: site.slot }, before);
+    const { prod } = site.environments;
+    const problem = credentialsProblem(form, sent, prod?.basicAuthSecret === undefined || originOf(form.url) !== originOf(prod.baseUrl));
+    if (problem !== undefined) return Result.fail(invalid([problem]));
+    const source = sourceOf(form, { id: site.id, dataClass: site.dataClass, state: site.state, slot: site.slot }, before);
     if (Result.isFailure(source)) return Result.fail(formErrorTexts(source.error));
     const checked = checkSite(source.value, deps.allowPrivateHosts);
     if (Result.isFailure(checked)) return checked;
-    if (basicAuth && originOf(form.url) !== originOf(site.environments.prod?.baseUrl)) {
-      return Result.fail(invalid(["Basic 認証のあるサイトの URL は、まだ画面から変えられません。エンジニアに頼んでください"]));
-    }
     if (sourceHash(source.value) === hash) return Result.succeed(undefined);
     const edit = replaceSite(g, siteId, source.value, new Date(deps.now()));
     return Result.succeed({ siteId, edit, before, after: sourceFor(edit, siteId) });
@@ -397,18 +450,29 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
 
   app.post("/sites/:siteId/settings", async (c) => {
     const siteId = c.req.param("siteId");
-    const body = await bodyOf(c, siteFormSchema.extend({ hash: HASH, dropBefores: DROP_BEFORES }));
+    const body = await bodyOf(c, siteFormSchema.extend({ ...credentialsSchema.shape, hash: HASH, dropBefores: DROP_BEFORES }));
     if (body === undefined) return malformed(c);
-    const { hash, dropBefores, ...form } = body;
-    const r = await change(deps, c.get("user"), `ui-${randomUUID()}`, "edit", planEdit(siteId, hash, form), dropBefores === "yes");
+    const { hash, dropBefores, basicUser, basicPassword, ...form } = body;
+    const sent = credentialsOf({ basicUser, basicPassword });
+    let was: SiteConfig | undefined;
+    const plan = planEdit(siteId, hash, form, sent);
+    const r = await change(deps, c.get("user"), `ui-${randomUUID()}`, "edit", (g) => {
+      was = g.sites.find((s) => s.id === siteId);
+      return plan(g);
+    }, dropBefores === "yes");
     if (Result.isFailure(r)) {
-      const sent = { ...form, basicAuth: false };
-      if (r.error === "duplicate") return respond(c, UNCERTAIN, toSite(siteId), sentOf(sent));
-      if (r.error.kind === "befores") return siteScreen(c, siteId, { form: shown(sent), hash, problems: { texts: [BEFORES_TEXT], detailsOpen: false }, befores: r.error.befores });
-      return r.error.kind === "invalid" ? siteScreen(c, siteId, { form: shown(sent, hadCredentials(r.error)), hash, problems: r.error.problems }) : respond(c, r.error, toSite(siteId), sentOf(sent));
+      if (r.error === "duplicate") return respond(c, UNCERTAIN, toSite(siteId), sentOf(form));
+      if (r.error.kind === "befores") return siteScreen(c, siteId, { form: shown(form), hash, problems: retype({ texts: [BEFORES_TEXT], detailsOpen: false }, sent), befores: r.error.befores });
+      return r.error.kind === "invalid" ? siteScreen(c, siteId, { form: shown(form, hadCredentials(r.error)), hash, problems: retype(r.error.problems, sent) }) : respond(c, r.error, toSite(siteId), sentOf(form));
     }
     const { applied, tasks } = r.value;
-    const done: readonly Notice[] = applied === undefined ? ["unchanged"] : ["saved", ...(formOf(applied.before).url === "" && form.url !== "" ? ["prod_added" as const] : []), ...tasks];
+    const site = r.value.site ?? was;
+    const usesBasic = (s: SiteConfig | undefined) => s?.environments.prod?.basicAuthSecret !== undefined;
+    const dropped = usesBasic(was) && !usesBasic(site);
+    const prodAdded = was?.environments.prod === undefined && site?.environments.prod !== undefined;
+    const written = site !== undefined && (sent.kind === "given" || dropped || prodAdded) ? await prepare(site, sent, c.get("user"), sent.kind === "given" || dropped) : undefined;
+    const secret: readonly Notice[] = written === undefined || (written && sent.kind !== "given") ? [] : [written ? "secret_saved" : site?.state === "onboarding" ? "prepare_failed" : "secret_failed"];
+    const done: readonly Notice[] = applied === undefined ? (secret.length > 0 ? secret : ["unchanged"]) : ["saved", ...secret, ...(formOf(applied.before).url === "" && form.url !== "" ? ["prod_added" as const] : []), ...tasks];
     return c.redirect(`${sitePath(siteId)}?done=${done.join(".")}`, 303);
   });
 
@@ -422,13 +486,36 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
     if (site === undefined) return page(c, notFoundPage(), 404);
     if (site.state !== "onboarding" || site.environments.prod === undefined) return respond(c, refused(409, "最初の撮影は、本番の URL のある、準備中のサイトだけで使えます。"), toSite(siteId));
     const run = await capture(siteId, body.key, c.get("user").email);
-    return run === undefined ? respond(c, refused(502, "撮影を始められませんでした。しばらくしてから押し直してください。"), toSite(siteId)) : c.redirect(run, 303);
+    if (Result.isSuccess(run)) return c.redirect(run.value, 303);
+    return respond(c, run.error === "not_prepared" ? NOT_PREPARED : refused(502, "撮影を始められませんでした。しばらくしてから押し直してください。"), toSite(siteId));
+  });
+
+  app.post("/sites/:siteId/prepare", async (c) => {
+    const siteId = c.req.param("siteId");
+    const body = await bodyOf(c, credentialsSchema.extend({ hash: HASH }));
+    if (body === undefined) return malformed(c);
+    const active = await readActive(deps);
+    if (active === undefined) return respond(c, UNREADABLE, toSite(siteId));
+    if (active.beforeSlots) return respond(c, refused(409, MIGRATING_TEXT), toSite(siteId));
+    // 開いた後に URL が変わっていれば、入れた値を別の送り先に結び付けることになる
+    const now = current(active.generation, siteId, body.hash);
+    if (Result.isFailure(now)) return respond(c, now.error, toSite(siteId));
+    const { site, source } = now.value;
+    if (site.state !== "onboarding") return respond(c, refused(409, "準備のやり直しは、準備中のサイトだけで使えます。"), toSite(siteId));
+    const sent = credentialsOf(body);
+    const problem = credentialsProblem(formOf(source), sent, true);
+    if (problem !== undefined) return respond(c, invalid([problem]), toSite(siteId));
+    return c.redirect(`${sitePath(siteId)}?done=${(await prepare(site, sent, c.get("user"), sent.kind === "given")) ? "prepared" : "prepare_failed"}`, 303);
   });
 
   app.post("/sites/:siteId/state", async (c) => {
     const siteId = c.req.param("siteId");
     const body = await bodyOf(c, z.object({ hash: HASH, state: z.enum(["active", "paused"]) }));
     if (body === undefined) return malformed(c);
+    if (body.state === "active") {
+      const site = (await readActive(deps))?.generation.sites.find((s) => s.id === siteId);
+      if (site?.state === "onboarding" && !(await preparedNow(site))) return respond(c, NOT_PREPARED, toSite(siteId));
+    }
     let prod = true;
     const r = await change(deps, c.get("user"), `ui-${randomUUID()}`, "state", (g) => {
       const now = current(g, siteId, body.hash);
@@ -472,7 +559,10 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
       if (r.error.kind === "befores" && site !== undefined) return page(c, removePage({ site, hash: body.hash, befores: r.error.befores }), 409);
     }
     if (Result.isFailure(r)) return respond(c, r.error === "duplicate" ? UNCERTAIN : r.error, toList);
-    return c.redirect(`${SITES_PATH}?done=removed`, 303);
+    // 失敗しても外したことにするのは、この枠を次に使うサイトの準備で、もう一度無効にするため
+    const cleared = site === undefined ? Result.succeed() : await clearBasicAuth(deps.secrets, site.slot);
+    if (Result.isFailure(cleared)) secretFailed(siteId, cleared.error);
+    return c.redirect(`${SITES_PATH}?done=${Result.isFailure(cleared) ? "removed_secret_left" : "removed"}`, 303);
   });
 
   return app;

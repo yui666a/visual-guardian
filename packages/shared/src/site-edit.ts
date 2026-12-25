@@ -52,13 +52,13 @@ export function secretNames(source: unknown): readonly string[] {
   });
 }
 
-/** サイトが枠を離れるときに、デプロイ担当が片付けるシークレット。本番の Basic 認証も含むのは、画面から値を無効にできないため */
-export const manualSecrets = secretNames;
+/** デプロイ担当が作り、サイトが枠を離れたら片付けるシークレット。本番の Basic 認証は、画面が値を入れて無効にする */
+export const manualSecrets = (source: unknown): readonly string[] => secretNames(source).filter((name) => !isProdBasicSecret(name));
 
 /** 変更の後に要る、デプロイ担当の作業。pin は使い道の確認（vg-pin）の書き直し、egress は固定の出口から撮ってよい origin の書き直し */
 export type DeployerTask = "pin" | "egress";
 
-const usesPinned = (site: SiteConfig, env: Env): boolean => secretNames({ environments: { [env]: site.environments[env] }, roles: site.roles }).some((name) => !isProdBasicSecret(name));
+const usesPinned = (site: SiteConfig, env: Env): boolean => manualSecrets({ environments: { [env]: site.environments[env] }, roles: site.roles }).length > 0;
 
 export function deployerTasks(before: SiteConfig | undefined, after: SiteConfig, staticEgressSlots: readonly string[]): readonly DeployerTask[] {
   const envs = envSchema.options.filter((env) => after.environments[env] !== undefined);

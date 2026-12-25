@@ -649,7 +649,21 @@ test("枠の Basic 認証のシークレットは入れ物だけを作り、値�
   assert.doesNotMatch(allTf(), /resource "google_secret_manager_secret_version"/);
 });
 
-test("vg-web は、config の世代を読んで作れるが、書き換えられるのは sites/active だけで、サイトのシークレットを書く権限を持たない", () => {
+test("vg-web は、枠の本番の Basic 認証のシークレットだけに、値を読めない形で書ける。secrets.update を持つ付与はこれだけ", () => {
+  const iam = tf("iam.tf");
+  const role = block(iam, 'resource "google_project_iam_custom_role" "web_site_secret_writer"');
+  assert.deepEqual([...role.matchAll(/"(secretmanager\.[\w.]+)"/g)].map((m) => m[1]).sort(), [
+    "secretmanager.secrets.get", "secretmanager.secrets.update", "secretmanager.versions.add", "secretmanager.versions.disable", "secretmanager.versions.list",
+  ]);
+  const grant = block(iam, 'resource "google_secret_manager_secret_iam_member" "web_slot_basic"');
+  assert.match(grant, /^\s*for_each\s*=\s*google_secret_manager_secret\.slot_basic$/m);
+  assert.match(grant, /^\s*secret_id\s*=\s*each\.value\.id$/m);
+  assert.match(grant, /^\s*member\s*=\s*google_service_account\.web\.member$/m);
+  assert.equal([...allTf().matchAll(/custom_role\.web_site_secret_writer/g)].length, 1, "このロールの付与は 1 か所だけ");
+  assert.equal([...allTf().matchAll(/"secretmanager\.secrets\.update"/g)].length, 1);
+});
+
+test("vg-web は、config の世代を読んで作れるが、書き換えられるのは sites/active だけ", () => {
   const grant = block(tf("iam.tf"), 'resource "google_storage_bucket_iam_member" "web_config"');
   const objects = "projects/_/buckets/${google_storage_bucket.config.name}/objects/sites/";
   const rows = [...grant.matchAll(/role = "([^"]+)", expression = "(.*)" \}$/gm)].map((m) => [m[1], m[2]?.replaceAll('\\"', '"')]);
@@ -661,7 +675,7 @@ test("vg-web は、config の世代を読んで作れるが、書き換えられ
   assert.match(grant, /^\s*expression = each\.value\.expression$/m);
   assert.doesNotMatch(tf("iam.tf"), /"web\/config"/, "条件の無い付与を残さない");
   assert.equal([...allTf().replace(tf("audit.tf"), "").matchAll(/google_storage_bucket\.config\.name/g)].length, 5, "config バケットへの付与は、vg-ops の読み取りと、上の 3 つだけ");
-  assert.doesNotMatch(allTf(), /secret_id\s*=\s*google_secret_manager_secret\.slot_basic/);
+  assert.equal([...allTf().matchAll(/google_secret_manager_secret\.slot_basic/g)].length, 1, "枠のシークレットへの付与は、次のテストの 1 つだけ");
   const roles = [...tf("iam.tf").matchAll(/^\s*"web\/[^"]+"\s*=\s*\{ member = [^}]*role = ([^}]+?) \}$/gm)].map((m) => m[1]);
   assert.deepEqual(roles, ['"roles/datastore.user"', '"roles/workflows.invoker"'], "プロジェクト単位の付与");
 });

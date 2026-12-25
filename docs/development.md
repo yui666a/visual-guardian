@@ -44,6 +44,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `shared/src/config.ts` | サイト設定と Mattermost の対応表のスキーマ、YAML の読み込み、`slot` の無い設定への枠の割り当て | ファイルを読む |
 | `shared/src/site-generation.ts` | 設定の世代のスキーマと組み立て（id・枠の重複、無い枠、外した id を拒む）、移行の前の世代の読み替え | 無し |
 | `shared/src/site-edit.ts` | 空き枠の選び方、サイトの足す・直す・外す・前の世代に戻すの計算、画面のフォームと設定の変換、公開でない宛先の見分け、サイト id の作り方 | 無し |
+| `web/src/site-secrets.ts` | 枠の本番の Basic 認証の値と送り先の書き込み、枠の準備の記録（`slotPreparations`） | Secret Manager、Firestore、手元のファイル |
 | `shared/src/site-changes.ts` | 画面からのサイトの変更の記録（`siteChanges`）と、監査ログの 1 行 | Firestore、標準出力 |
 | `shared/src/config-store.ts` | 今の設定の世代の読み取りと、版を条件にした切り替え | `blob.ts` の口 |
 | `shared/src/models.ts` | Firestore の文書の型、時刻の形の検査と `Date` への変換、URL の正規化と `pageKey`、文書 ID と GCS のパスの組み立て（v1。計画 3 章） | 無し |
@@ -154,7 +155,7 @@ echo g1 > data/local/config/sites/active
 
 `config migrate` は、サイト id の順に `s01` から枠を割り当て、`枠   <サイト id> → <枠>` を出す。YAML を直したら、もう一度流す。
 ログイン情報のファイルの名前は、枠で始まるシークレットの名前にする（YAML に `vg-<サイト id>-stg-admin` と書いていても、`secrets/vg-<枠>-stg-admin.json`。対応は `作る <前> → <後>` に出る）。
-本番の Basic 認証（`vg-<枠>-prod-basic.json`）だけは、`value` に送り先の `origin` も書く（`{"vg-origin": "http://site", "value": {"username": "…", "password": "…", "origin": "http://site"}}`）。
+本番の Basic 認証（`vg-<枠>-prod-basic.json`）は、画面でユーザー名とパスワードを入れると書かれる。手で書くなら、`value` に送り先の `origin` も書く（`{"vg-origin": "http://site", "value": {"username": "…", "password": "…", "origin": "http://site"}}`）。
 
 モードを順に呼ぶのは、次の節の実行役が行う。
 準備から承認と画像の表示までを通す例は `packages/web/test/local.test.ts` にある。

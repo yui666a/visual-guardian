@@ -11,6 +11,7 @@ import { emulatorTest } from "../../shared/test/emulator.ts";
 import { FakeBucket } from "../../shared/test/gcs-fake.ts";
 import { createApp } from "../src/app.ts";
 import type { Launcher } from "../src/launch.ts";
+import { firestorePreparations } from "../src/site-secrets.ts";
 import type { SitesPort } from "../src/sites.ts";
 import { releasePort } from "../src/deploy.ts";
 import { firestoreData, type Blobs } from "../src/data.ts";
@@ -101,10 +102,11 @@ function approvalDeps(db: Firestore, stored: Readonly<Record<string, StoredObjec
   };
 }
 
+const noSecrets: SitesPort["secrets"] = { setOrigin: async () => {}, replaceValue: async () => {}, disableAll: async () => {} };
 const noSites: SitesPort = {
   config: { read: async () => ({ kind: "not_found" }), createOnce: async () => ({ kind: "exists", version: "", bytes: Buffer.alloc(0) }), replaceIf: async () => "conflict" },
   changes: { find: async () => undefined, begin: async () => "exists", revise: async () => {}, finish: async () => {} },
-  deployLock: async () => undefined, slots: [], staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => {},
+  deployLock: async () => undefined, slots: [], staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => {}, secrets: noSecrets, preparations: { read: async () => undefined, clear: async () => {}, write: async () => {} },
 };
 type WebOptions = Readonly<{ seed?: (db: Firestore) => Promise<void>; objects?: Readonly<Record<string, StoredObject>>; log?: AuditLog; sites?: (db: Firestore) => SitesPort; launch?: Launcher }>;
 
@@ -1236,7 +1238,7 @@ emulatorTest("画面から足すと、二度押ししても 1 件だけ載り、
   const launched: unknown[] = [];
   const sites = (): SitesPort => ({
     config, changes: firestoreSiteChanges({ db, log: (event) => void audit.push(event), newAuditId: randomUUID }),
-    deployLock: async () => undefined, slots: ["s01", "s02", "s03"], staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => {},
+    deployLock: async () => undefined, slots: ["s01", "s02", "s03"], staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => {}, secrets: noSecrets, preparations: firestorePreparations(db),
   });
   // 起動した run と prepare の結果を書き、run の画面へ移れるようにする
   const launch: Launcher = async (input) => {
@@ -1244,7 +1246,7 @@ emulatorTest("画面から足すと、二度押ししても 1 件だけ載り、
     const runId = `ops-${input.siteId}-${input.idempotencyKey.slice("ops-".length)}`;
     await db.doc(`runs/${runId}`).set(runDoc({ siteIds: [input.siteId], shards: [`${input.siteId}_prod`], state: "active", triggeredBy: input.triggeredBy }));
     await db.doc("prepareOutcomes/exec-1").set({ runId, outcome: "created", createdAt: T0 });
-    return "exec-1";
+    return Result.succeed("exec-1");
   };
   await withWeb(db, async (base, browser) => {
     const page = await (await signedIn(browser)).newPage();

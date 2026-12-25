@@ -15,6 +15,7 @@ import { FakeBucket } from "../../shared/test/gcs-fake.ts";
 import type { WebEnv } from "../src/http.ts";
 import { runViewSchema, summaryViewSchema, type RunRow, type RunView } from "../src/data.ts";
 import type { LaunchInput } from "../src/launch.ts";
+import { launchable, secretOf, slotPrepared, type Preparation } from "../src/site-secrets.ts";
 import { siteRoutes, type SitesPort } from "../src/sites.ts";
 import { bizInput, runDoc, siteInput, summaryDoc } from "./fixtures.ts";
 
@@ -29,7 +30,7 @@ type Change = { action: string; by: string; outcome: SiteChangeOutcome; generati
 /** 「前」の run と、その「前」と比べた「後」 */
 type Before = Readonly<{ kind: "release-before" | "update-before"; env: "stg" | "prod"; run?: Partial<RunView>; failedShards?: readonly string[]; after?: Readonly<{ state: string; failedShards?: readonly string[]; unconfirmed?: readonly string[]; visual?: readonly string[] }> }>;
 
-function world(initial: unknown = generation([siteInput, bizInput]), over: Partial<SitesPort> & { launchFails?: boolean; befores?: readonly Before[] | "unreadable"; latest?: LatestDeployment | Error } = {}) {
+function world(initial: unknown = generation([siteInput, bizInput]), over: Partial<SitesPort> & { launchFails?: boolean; secretFails?: string; befores?: readonly Before[] | "unreadable"; latest?: LatestDeployment | Error } = {}) {
   const bucket = new FakeBucket();
   bucket.put("sites/active", "g-0");
   bucket.put("sites/g-0.json", JSON.stringify(initial));
@@ -48,7 +49,40 @@ function world(initial: unknown = generation([siteInput, bizInput]), over: Parti
   const launched: LaunchInput[] = [];
   const logs: { event: string; fields: Readonly<Record<string, unknown>> }[] = [];
   let forgotten = 0;
-  const { launchFails, befores = [], latest, ...port } = over;
+  const { launchFails, secretFails, befores = [], latest, ...port } = over;
+  // 失敗の文に値を入れるのは、画面・ログ・記録に例外の文が漏れないことを確かめるため
+  const failing = (step: string, detail: unknown) => {
+    if (box.secretFails === step) throw Object.assign(new Error(`${step} ${String(detail)}`), { code: 7 });
+  };
+  const box = { secretFails };
+  /** 枠のシークレットの中身。disabled は、無効にした回数 */
+  const stored = new Map<string, { origin?: string; value?: string; disabled: number }>();
+  const secret = (name: string) => stored.get(name) ?? (stored.set(name, { disabled: 0 }), stored.get(name) ?? assert.fail());
+  const secrets: SitesPort["secrets"] = {
+    setOrigin: async (name, origin) => {
+      failing("setOrigin", origin);
+      const { origin: _old, ...rest } = secret(name);
+      stored.set(name, { ...rest, ...(origin === null ? {} : { origin }) });
+    },
+    replaceValue: async (name, value) => {
+      failing("replaceValue", value);
+      secret(name).value = value;
+    },
+    disableAll: async (name) => {
+      failing("disableAll", "");
+      const { value: _value, ...rest } = secret(name);
+      stored.set(name, { ...rest, disabled: rest.disabled + 1 });
+    },
+  };
+  const prepared = new Map<string, Preparation>();
+  const preparations: SitesPort["preparations"] = {
+    read: async (slot) => prepared.get(slot),
+    clear: async (slot) => {
+      failing("clear", slot);
+      prepared.delete(slot);
+    },
+    write: async (slot, record) => void prepared.set(slot, { ...record, preparedAt: new Date(NOW) }),
+  };
   const beforeAt = (id: string): Before => (befores === "unreadable" ? assert.fail(id) : befores[Number(id.replace(/^\w+-/, ""))] ?? assert.fail(id));
   const beforeRows = async (kind: string, siteId: string, env: string): Promise<readonly RunRow[]> => {
     if (befores === "unreadable") throw new Error("firestore down");
@@ -64,7 +98,7 @@ function world(initial: unknown = generation([siteInput, bizInput]), over: Parti
     await next();
   });
   app.route("/", siteRoutes({
-    config, changes, deployLock: async () => undefined, slots: SLOTS, staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => void forgotten++,
+    config, changes, secrets, preparations, deployLock: async () => undefined, slots: SLOTS, staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => void forgotten++,
     now: () => NOW, warn: (event, fields) => void logs.push({ event, fields }),
     data: {
       befores: beforeRows,
@@ -88,8 +122,9 @@ function world(initial: unknown = generation([siteInput, bizInput]), over: Parti
     },
     launch: async (input) => {
       if (launchFails === true) throw new Error("workflows down");
+      if (!(await launchable(config, preparations)(input.siteId))) return Result.fail("not_prepared");
       launched.push(input);
-      return "exec-1";
+      return Result.succeed("exec-1");
     },
     ...port,
   }));
@@ -105,7 +140,7 @@ function world(initial: unknown = generation([siteInput, bizInput]), over: Parti
   const active = async () => (await readActiveGeneration(config)).generation;
   const generations = () => [...bucket.objects.keys()].filter((k) => k.endsWith(".json")).length;
   const hashOf = async (siteId: string) => sourceHash(sourceFor(await active(), siteId));
-  return { get, post, active, generations, hashOf, records, launched, logs, config, bucket, changes, forgotten: () => forgotten };
+  return { get, post, active, generations, hashOf, records, launched, logs, config, bucket, changes, secrets, preparations, stored, prepared, box, forgotten: () => forgotten };
 }
 
 const newKey = () => `ui-${randomUUID()}`;
@@ -119,6 +154,7 @@ const valueOf = (html: string, name: string): string => {
 };
 const editing = (html: string, over: Readonly<Record<string, string | readonly string[]>> = {}) => ({
   hash: valueOf(html, "hash"), name: valueOf(html, "name"), url: valueOf(html, "url"), details: valueOf(html, "details"),
+  ...(/name="basicAuth" value="on" checked/.test(html) ? { basicAuth: "on" } : {}),
   viewports: [...html.matchAll(/name="viewports" value="(\w+)" checked/g)].map((m) => m[1] ?? ""), ...over,
 });
 
@@ -186,8 +222,8 @@ describe("足す", () => {
       },
     };
     const app = siteRoutes({
-      config: racing, changes: w.changes, deployLock: async () => undefined, slots: SLOTS, staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => {},
-      now: () => NOW, warn: () => {}, launch: async () => "e", data: { befores: async () => [], beforeDocs: async () => ({ run: undefined, summary: undefined }), afterRunsOf: async () => [], summary: async () => undefined, latestDeployment: async () => undefined },
+      config: racing, changes: w.changes, secrets: w.secrets, preparations: w.preparations, deployLock: async () => undefined, slots: SLOTS, staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => {},
+      now: () => NOW, warn: () => {}, launch: async () => Result.succeed("e"), data: { befores: async () => [], beforeDocs: async () => ({ run: undefined, summary: undefined }), afterRunsOf: async () => [], summary: async () => undefined, latestDeployment: async () => undefined },
     });
     const host = new Hono<WebEnv>();
     host.use("*", async (c, next) => (c.set("user", { sub: "s", email: "dev@example.com" }), next()));
@@ -305,15 +341,12 @@ describe("直す", () => {
     assert.deepEqual([record?.action, record?.before, record?.after, record?.outcome], ["edit", { ...siteInput, state: "paused" }, g.sources[0], "applied"]);
   });
 
-  test("Basic 認証のあるサイトは、名前を直しても認証の設定が残り、URL はまだ変えられない", async () => {
+  test("Basic 認証のあるサイトは、名前を直しても認証の設定が残る", async () => {
     const basic = { ...siteInput, environments: { prod: { baseUrl: "https://www.example.com", basicAuthSecret: "vg-s01-prod-basic" } } };
     w = world(generation([basic]));
     const { html } = await w.get("/sites/corp/settings");
     assert.equal((await w.post("/sites/corp/settings", editing(html, { name: "別の名前" }))).status, 303);
     assert.equal((await w.active()).sites[0]?.environments.prod?.basicAuthSecret, "vg-s01-prod-basic");
-    const moved = await w.post("/sites/corp/settings", editing((await w.get("/sites/corp/settings")).html, { url: "https://other.example.com" }));
-    assert.equal(moved.status, 400);
-    assert.match(moved.html, /まだ画面から変えられません/);
   });
 
   test("画面を開いた後に同じサイトが変わっていれば 409 で、送った内容を読めて、設定は変わらない", async () => {
@@ -460,6 +493,7 @@ describe("直す", () => {
 describe("状態・最初の撮影・外す", () => {
   test("見守りを始めると日時が残り、止めても残る。もう一度止めても世代を作らない", async () => {
     w = world(generation([{ ...siteInput, state: "onboarding" }]));
+    w.prepared.set("s01", { siteId: "corp", preparedAt: new Date(NOW) });
     assert.equal((await w.post("/sites/corp/state", { hash: await w.hashOf("corp"), state: "active" })).location, "/sites/corp/settings?done=started");
     assert.deepEqual([(await w.active()).sites[0]?.state, (await w.active()).activated], ["active", { corp: new Date(NOW).toISOString() }]);
     assert.equal((await w.post("/sites/corp/state", { hash: await w.hashOf("corp"), state: "paused" })).location, "/sites/corp/settings?done=paused");
@@ -478,6 +512,7 @@ describe("状態・最初の撮影・外す", () => {
 
   test("最初の撮影は準備中のサイトだけで、同じ画面からの押し直しは同じ run になる", async () => {
     w = world(generation([{ ...siteInput, state: "onboarding" }, bizInput]));
+    w.prepared.set("s01", { siteId: "corp", preparedAt: new Date(NOW) });
     const key = valueOf((await w.get("/sites/corp/settings")).html, "key");
     const [a, b] = [await w.post("/sites/corp/first-capture", { key }), await w.post("/sites/corp/first-capture", { key })];
     assert.deepEqual([a.status, a.location], [303, `/runs/ops-corp-${key.slice(4)}?exec=exec-1`]);
@@ -579,5 +614,156 @@ describe("断る条件", () => {
     w = world(undefined, { config: { ...w.config, read: async () => ({ kind: "not_found" }) } });
     for (const path of ["/sites", "/sites/corp/settings"]) assert.equal((await w.get(path)).status, 503, path);
     assert.match((await w.get("/sites/new")).html, /サイト設定を読めませんでした/);
+  });
+});
+
+describe("Basic 認証のパスワード", () => {
+  const USER = "viewer";
+  const PASS = "hunter2-secret";
+  const basic = { basicAuth: "on", basicUser: USER, basicPassword: PASS };
+  const S = secretOf("s01");
+  const protectedSite = (over: Record<string, unknown> = {}) => ({ ...siteInput, environments: { prod: { baseUrl: "https://www.example.com", basicAuthSecret: S } }, ...over });
+  const save = async (over: Readonly<Record<string, string | readonly string[]>>) => w.post("/sites/corp/settings", editing((await w.get("/sites/corp/settings")).html, over));
+  const valueIn = (name = S) => JSON.parse(w.stored.get(name)?.value ?? "null") as unknown;
+  const audits = () => [...w.records.values()].map((r) => `${r.action}:${r.outcome}`);
+
+  test("足すと、送り先と値を枠のシークレットに書き、準備を済ませてから最初の撮影を始める", async () => {
+    const r = await w.post("/sites/new", adding(basic));
+    assert.match(r.location ?? "", /^\/runs\//);
+    const name = secretOf("s03");
+    assert.equal(w.stored.get(name)?.origin, "https://www.new-shop.example.com");
+    assert.deepEqual(valueIn(name), { username: USER, password: PASS, origin: "https://www.new-shop.example.com" });
+    assert.deepEqual(audits(), ["add:applied", "basic_auth:applied"]);
+    assert.equal((await w.active()).sites[2]?.environments.prod?.basicAuthSecret, name);
+  });
+
+  test("Basic 認証の無いサイトも、足すと枠の古い値を使えなくして準備が済み、そのまま最初の撮影が始まる", async () => {
+    w.stored.set(secretOf("s03"), { origin: "https://old.example.com", value: "{}", disabled: 0 });
+    await w.post("/sites/new", adding());
+    assert.deepEqual([w.stored.get(secretOf("s03")), w.launched.length, audits()], [{ disabled: 1 }, 1, ["add:applied"]]);
+  });
+
+  test("ユーザー名だけ・パスワードだけ・「要る」のない値・値の無い「要る」・本番の無い「要る」を断り、パスワードを画面に戻さない", async () => {
+    const wrong: Readonly<Record<string, string>>[] = [{ ...basic, basicUser: "" }, { ...basic, basicPassword: "" }, { basicUser: USER, basicPassword: PASS }, { basicAuth: "on" }, { ...basic, url: "", siteId: "x", details: "environments: { stg: { baseUrl: https://stg.example.com } }" }];
+    for (const over of wrong) {
+      const r = await w.post("/sites/new", adding(over));
+      assert.equal(r.status, 400, JSON.stringify(over));
+      assert.match(r.html, /Basic 認証/);
+      assert.ok(!r.html.includes(PASS));
+    }
+    assert.equal(w.stored.size, 0);
+  });
+
+  test("準備に失敗したサイトは、撮影も見守りも始められず、やり直すと始められる", async () => {
+    for (const step of ["setOrigin", "replaceValue", "clear"]) {
+      w = world(undefined, { secretFails: step });
+      const r = await w.post("/sites/new", adding({ ...basic, siteId: "shop" }));
+      assert.equal(r.location, "/sites/shop/settings?done=added.prepare_failed", step);
+      const screen = (await w.get("/sites/shop/settings")).html;
+      assert.match(screen, /準備をやり直す/);
+      assert.doesNotMatch(screen, /見守りを始める<\/button>|最初の撮影をする<\/button>/);
+      const hash = await w.hashOf("shop");
+      assert.equal((await w.post("/sites/shop/state", { hash, state: "active" })).status, 409);
+      const refusedCapture = await w.post("/sites/shop/first-capture", { key: `ops-${randomUUID()}` });
+      assert.deepEqual([refusedCapture.status, /準備をやり直す/.test(refusedCapture.html), w.launched.length], [409, true, 0]);
+      w.box.secretFails = undefined;
+      assert.equal((await w.post("/sites/shop/prepare", { hash })).status, 400, "値が要る");
+      assert.equal((await w.post("/sites/shop/prepare", { hash, basicUser: USER, basicPassword: PASS })).location, "/sites/shop/settings?done=prepared");
+      assert.equal((await w.post("/sites/shop/first-capture", { key: `ops-${randomUUID()}` })).status, 303);
+      assert.equal((await w.post("/sites/shop/state", { hash, state: "active" })).status, 303);
+    }
+  });
+
+  test("準備のやり直しは、画面を開いた後に設定が変わっていれば断り、準備中のサイトだけで使える", async () => {
+    w = world(generation([protectedSite({ state: "onboarding" }), bizInput]));
+    const old = await w.hashOf("corp");
+    await save({ ...basic, url: "https://moved.example.com" });
+    const values = { basicUser: USER, basicPassword: PASS };
+    assert.equal((await w.post("/sites/corp/prepare", { hash: old, ...values })).status, 409);
+    assert.equal((await w.post("/sites/biz/prepare", { hash: await w.hashOf("biz"), ...values })).status, 409);
+  });
+
+  test("設定を変えずにパスワードだけを入れ直せて、世代は増えず、入れた日時と人が出る", async () => {
+    w = world(generation([protectedSite()]));
+    const r = await save(basic);
+    assert.equal(r.location, "/sites/corp/settings?done=secret_saved");
+    assert.deepEqual([w.generations(), valueIn(), audits()], [1, { username: USER, password: PASS, origin: "https://www.example.com" }, ["basic_auth:applied"]]);
+    assert.match((await w.get(r.location ?? "")).html, /数分おいて撮り直してください[\s\S]*設定済み（2026\/12\/10 12:00、dev@example\.com）/);
+  });
+
+  test("値を手で入れたサイトは「設定済み」だけを出し、パスワードの無い保存ではシークレットに触らない", async () => {
+    w = world(generation([protectedSite()]));
+    assert.match((await w.get("/sites/corp/settings")).html, /設定済み。/);
+    assert.equal((await save({ name: "改名" })).location, "/sites/corp/settings?done=saved");
+    assert.equal(w.stored.size, 0);
+  });
+
+  test("URL のドメインを変える保存は、パスワードが無ければ断り、あれば新しい送り先と一緒に書く", async () => {
+    w = world(generation([protectedSite()]));
+    const moved = { url: "https://moved.example.com" };
+    assert.equal((await save(moved)).status, 400);
+    assert.deepEqual([w.generations(), w.stored.size], [1, 0]);
+    assert.equal((await save({ ...moved, ...basic })).location, "/sites/corp/settings?done=saved.secret_saved");
+    assert.deepEqual([w.stored.get(S)?.origin, valueIn()], ["https://moved.example.com", { username: USER, password: PASS, origin: "https://moved.example.com" }]);
+  });
+
+  test("Basic 認証を外すと、値を使えなくして送り先を消し、監査に残す", async () => {
+    w = world(generation([protectedSite()]));
+    await save(basic);
+    const { basicAuth: _on, ...form } = editing((await w.get("/sites/corp/settings")).html) as Record<string, string | string[]>;
+    assert.equal((await w.post("/sites/corp/settings", form)).location, "/sites/corp/settings?done=saved");
+    assert.deepEqual([w.stored.get(S), (await w.active()).sites[0]?.environments.prod?.basicAuthSecret], [{ disabled: 1 }, undefined]);
+    assert.deepEqual(audits(), ["basic_auth:applied", "edit:applied", "basic_auth:applied"]);
+  });
+
+  test("見守り中のサイトで書き込みに失敗すると、設定は変わったことと入れ直しが要ることを出し、監査で分かる", async () => {
+    w = world(generation([protectedSite()]), { secretFails: "replaceValue" });
+    const r = await save({ ...basic, name: "改名" });
+    assert.equal(r.location, "/sites/corp/settings?done=saved.secret_failed");
+    assert.match((await w.get(r.location ?? "")).html, /入れ直すまで、撮影が Basic 認証で失敗することがあります/);
+    assert.deepEqual(audits(), ["edit:applied", "basic_auth:not_applied"]);
+    assert.deepEqual(w.logs.filter((l) => l.event === "site_secret_failed").map((l) => l.fields), [{ severity: "ERROR", siteId: "corp", step: "replace_value", code: 7 }]);
+  });
+
+  test("一度準備の済んだ準備中のサイトでも、入れ直しが途中で失敗すると、また撮影を止める", async () => {
+    w = world(generation([protectedSite({ state: "onboarding" })]));
+    await save(basic);
+    w.box.secretFails = "replaceValue";
+    assert.equal((await save(basic)).location, "/sites/corp/settings?done=prepare_failed");
+    assert.equal((await w.post("/sites/corp/first-capture", { key: `ops-${randomUUID()}` })).status, 409);
+  });
+
+  test("設定を切り替えられなかった保存は、シークレットに触らない", async () => {
+    w = world(generation([protectedSite()]), { deployLock: async () => ({ holder: "d@example.com", acquiredAt: new Date(NOW) }) });
+    const r = await save({ ...basic, name: "改名" });
+    assert.deepEqual([r.status, w.stored.size, r.html.includes(PASS)], [409, 0, false]);
+  });
+
+  test("サイトを外すと値を使えなくし、本番の Basic 認証だけなら担当の片付けを求めない。失敗しても外れて、そのことを出す", async () => {
+    for (const [secretFails, done] of [[undefined, "removed"], ["disableAll", "removed_secret_left"]] as const) {
+      w = world(generation([protectedSite()]), secretFails === undefined ? {} : { secretFails });
+      assert.equal((await w.post("/sites/corp/remove", { hash: await w.hashOf("corp") })).location, `/sites?done=${done}`);
+      assert.deepEqual((await w.active()).retired.map((r) => r.cleanupRequired), [false]);
+    }
+    assert.match((await w.get("/sites?done=removed_secret_left")).html, /無効にできませんでした/);
+  });
+
+  test("画面・記録・ログ・世代のどこにも、パスワードを残さない", async () => {
+    const seen: string[] = [];
+    for (const secretFails of [undefined, "replaceValue"]) {
+      w = world(undefined, secretFails === undefined ? {} : { secretFails });
+      const forms: Readonly<Record<string, string>>[] = [{}, { name: "" }, { details: "a: [" }];
+      for (const over of forms) seen.push((await w.post("/sites/new", adding({ ...basic, siteId: "shop", ...over }))).html);
+      seen.push((await w.get("/sites/shop/settings")).html, JSON.stringify([...w.records]), JSON.stringify(w.logs), JSON.stringify([...w.prepared]), JSON.stringify([...w.bucket.objects.values()].map((o) => Buffer.from(o.bytes).toString())));
+    }
+    assert.ok(seen.every((text) => !text.includes(PASS)));
+  });
+
+  test("前のサイトの準備の記録と、別の送り先に入れた値の記録では、準備済みにしない", async () => {
+    const [site] = (await world(generation([protectedSite()])).active()).sites;
+    assert.ok(site);
+    const at = { preparedAt: new Date(NOW) };
+    const cases: [Preparation | undefined, boolean][] = [[undefined, false], [{ siteId: "other", origin: "https://www.example.com", ...at }, false], [{ siteId: "corp", origin: "https://old.example.com", ...at }, false], [{ siteId: "corp", ...at }, false], [{ siteId: "corp", origin: "https://www.example.com", ...at }, true]];
+    for (const [record, ok] of cases) assert.equal(slotPrepared(record, site), ok, JSON.stringify(record));
   });
 });

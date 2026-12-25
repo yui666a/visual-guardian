@@ -256,6 +256,8 @@ const noSites: SitesPort = {
   config: { read: async () => ({ kind: "not_found" }), createOnce: async () => { throw new Error("設定は変えない想定"); }, replaceIf: async () => { throw new Error("設定は変えない想定"); } },
   changes: { find: async () => undefined, begin: async () => { throw new Error("設定は変えない想定"); }, revise: async () => {}, finish: async () => {} },
   deployLock: async () => undefined, slots: [], staticEgressSlots: [], allowPrivateHosts: false, forgetSites: () => {},
+  secrets: { setOrigin: async () => {}, replaceValue: async () => {}, disableAll: async () => {} },
+  preparations: { read: async () => undefined, clear: async () => {}, write: async () => {} },
 };
 /** 判断もチェックの起動もしないテストの createApp に渡す口 */
 const noDecisions = {
@@ -936,7 +938,7 @@ describe("チェックの起動", () => {
     const launch: Launcher = async (input) => {
       calls.push(input);
       if (out instanceof Error) throw out;
-      return out;
+      return Result.succeed(out);
     };
     return { calls, launch };
   };
@@ -1371,6 +1373,18 @@ describe("リリース前チェックの画面と起動", () => {
     environments: { stg: { baseUrl: "https://stg.biz.example.com", versionUrl: "/version.txt" } }, pages: { include: ["/dashboard"] },
   }));
   const withStg = [site, bizStg];
+
+  test("枠の準備が済んでいないサイトでは、どのチェックも始めず、サイトの画面へ案内する", async () => {
+    const h = harness(baseDocs, { launch: async () => Result.fail("not_prepared") }, { sites: withStg });
+    const cases = [["corp", "update", { kind: "update-before", env: "prod", key: KEY }], ["biz", "release-check", { kind: "release-before", key: KEY }]] as const;
+    for (const [siteId, path, body] of cases) {
+      const res = await h.post(`/sites/${siteId}/${path}`, form(body));
+      const html = await res.text();
+      assert.equal(res.status, 409, path);
+      assert.match(html, /準備をやり直す/);
+      assert.ok(html.includes(`href="/sites/${siteId}/settings"`), path);
+    }
+  });
   const before = (over: Record<string, unknown> = {}) => ({
     run: runDoc({
       kind: "release-before", env: "stg", siteIds: ["biz"], shards: ["biz_stg"], configHashes: { biz: configHash(bizStg) }, stgVersionBefore: P, triggeredBy: "dev@example.com",
@@ -1382,7 +1396,7 @@ describe("リリース前チェックの画面と起動", () => {
   });
   const launches = () => {
     const calls: unknown[] = [];
-    const launch: Launcher = async (input) => (calls.push(input), "exec-1");
+    const launch: Launcher = async (input) => (calls.push(input), Result.succeed("exec-1"));
     return { calls, launch };
   };
 
