@@ -13,7 +13,7 @@ mattermost_token_version = "1"
 # notify_webhook_url_version = "1"
 
 ops_group = "group:vg-ops@example.com"
-# 画面（IAP）を使う利用者。組織のアカウントだけを、招待でしか入れないグループに入れる。デプロイ担当 2 名とも手元の terraform.tfvars に書く
+# 画面（IAP）を使う利用者。Mattermost でログインする環境でも要る（Google に戻したときに使う）。組織のアカウントだけを、招待でしか入れないグループに入れる。デプロイ担当 2 名とも手元の terraform.tfvars に書く
 users_group = "group:vg-users@example.com"
 deployers   = ["user:deployer-a@example.com", "user:deployer-b@example.com"]
 

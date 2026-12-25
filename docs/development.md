@@ -64,6 +64,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `shared/src/release.ts` | 本番デプロイの判定と「前」「後」の組の条件（純粋関数） | 無し |
 | `shared/src/deployments.ts` | 本番デプロイの記録の部品（SHA の正規化、迂回の投稿の本文、迂回の投稿の送り直し） | Firestore |
 | `shared/src/notifier.ts` | 通知の口。宛先の方針（人でなければ通知チャンネル、本人に届かなければ宛先を付けて通知チャンネル）と、環境変数（`VG_NOTIFY_KIND` で通知先の種類を選ぶ。無ければ Mattermost。`VG_PLATFORM=local` では投稿せずにログに出す）からの組み立て。vg-ops（集計・拒否の通知）と vg-web（迂回の投稿と記録の後の DM。計画 2.5）が使う | 通信する、標準出力 |
+| `shared/src/login-records.ts` | Mattermost でログインした人の利用者 ID の記録（DM の宛先に使う） | Firestore |
 | `shared/src/mattermost.ts` | Mattermost の配送（通知チャンネルへの投稿、本人あての DM、本文のエスケープ） | 通信する |
 | `shared/src/webhook.ts` | `{ text }` を受ける webhook の配送（Slack と Mattermost の Incoming Webhook など。画像と本人あては無い）。PoC の投稿も、送る部分はこれを使う | 通信する |
 | `capture/src/main.ts` | v1 の Job の入口。モードの振り分け（prepare・capture・ingest・finalize・check-daily・unlock・cleanup）、引数の検証、依存の組み立て（Secret Manager のほかの GCP のクライアントは `shared/src/platform.ts`）、`--self-check` | Firestore、GCS、Workflows・Cloud Run の API、通知先、ブラウザ、標準出力 |
@@ -89,7 +90,12 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `web/local/reset-stale.ts` | docker compose の `vg` が画面より先に流す片付け。エミュレーターに run が無ければ、手元のフォルダの run のファイルを消す | Firestore を読む、ファイルを消す、標準出力・標準エラー |
 | `web/local/bind.ts` | 手元用の画面が待ち受けるアドレスの決め方（`VG_LOCAL_BIND`）と、コンテナの中かの見分け | ファイルの有無を見る |
 | `web/local/main.ts` | 手元用の画面の入口。ログインが無く、固定の利用者と http で動く。本番のイメージに入れないよう `src/` の外に置き、`src/` からは import しない | `web/src/app.ts` と同じ（通知先を除く）、子プロセス（実行役の起動） |
-| `web/src/iap.ts` | 利用者を確かめる口の型と、IAP の JWT の検証、公開鍵の取得・キャッシュ | 通信する |
+| `web/src/auth.ts` | 確かめた利用者の型と、メールの形 | しない |
+| `web/src/iap.ts` | ヘッダーで利用者を確かめる口の型と、IAP の JWT の検証、公開鍵の取得・キャッシュ | 通信する |
+| `web/src/login.ts` | Mattermost のログインの入口（ログインの前に答える経路、セッションと `Origin` の検査）。これより後に足した経路には、確かめた利用者のある要求だけが届く | しない |
+| `web/src/login-token.ts`・`login-env.ts` | セッションと `state` の署名、起動のときのログインの方法の決定 | しない |
+| `web/src/login-views.ts` | ログインの前に出す画面 | しない |
+| `web/src/mattermost-login.ts` | Mattermost の code から、チームのメンバーかを確かめる | 通信する |
 | `web/src/data.ts` | 画面が読む Firestore・GCS・サイト設定の口と、読む欄のスキーマ | Firestore、ストレージ（`blob.ts` の口） |
 | `web/src/views.ts` | 画面の HTML と文言（`hono/html`。エスケープを外す書き方は使わない） | 無し |
 | `web/src/deploy.ts` | 本番デプロイの判定に使う文書の読み取り（読み取り専用のトランザクション）、「本番に出した」の入力の検証と記録、記録の後の監査ログ・迂回の投稿・DM | Firestore、通知先、標準出力 |
@@ -124,6 +130,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `VG_LOCAL_BIND` | 手元用の画面だけ。待ち受けるアドレス。`127.0.0.1`（既定）か `0.0.0.0`。`0.0.0.0` は、コンテナの中（`/.dockerenv` か `/run/.containerenv` がある）でだけ受け付け、ホストの側で 127.0.0.1 にだけ公開して使う（`compose.yaml`）。コンテナの外では起動しない |
 | `VG_LOCAL_EXEC_SUFFIX` | 画面が、起動した実行役に渡す値（実行 ID の後ろの部分）。手で設定しない |
 | `VG_IAP_AUDIENCE`・`VG_IAP_PUBLIC_KEYS` | 本番の画面の入口（`web/src/app.ts`）を手元で試すときだけ。JWT の宛先（`/projects/<番号>/locations/<region>/services/<名前>` の形）と、確かめる公開鍵の JSON（`{"<kid>": "<PEM>"}`） |
+| `VG_LOGIN_MATTERMOST_URL`・`VG_LOGIN_CLIENT_ID`・`VG_LOGIN_CLIENT_SECRET`・`VG_LOGIN_TEAM_ID`・`VG_LOGIN_ORIGIN`・`VG_LOGIN_SESSION_KEY` | 本番の画面の入口を、Mattermost のログインで起動するとき。6 つ全てが要り、`VG_IAP_AUDIENCE` とは一緒に渡せない。URL と origin は https だけなので、手元ではテスト（`web/test/login*.test.ts`。偽の Mattermost を使う）で確かめる |
 
 `firestore-emulator.sh` はコマンドが終わるとエミュレーターを止め、中身も消えるが、`VG_LOCAL_DIR` のファイルは残る。
 一連のモードは、1 回の起動の中で流す（例: `packages/shared/scripts/firestore-emulator.sh "$SHELL"` で開いたシェルの中）。
