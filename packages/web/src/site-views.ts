@@ -4,7 +4,7 @@ import { coolsAt, needsCleanup, type SiteForm } from "@vg/shared/site-edit";
 import type { Retired } from "@vg/shared/site-generation";
 import { html } from "hono/html";
 import type { BasicStatus } from "./site-secrets.ts";
-import { layout, VIEWPORT_TEXT, type Html } from "./views.ts";
+import { buttonClass, layout, REQUIRED, VIEWPORT_TEXT, type Html } from "./views.ts";
 
 export const SITES_PATH = "/sites";
 export const sitePath = (siteId: string, tail = "settings"): string => `/sites/${encodeURIComponent(siteId)}/${tail}`;
@@ -41,7 +41,7 @@ export const BEFORES_TEXT = "この変更をすると、更新前・デプロイ
 const beforesField = (befores: readonly PendingBefore[]): Html => html`<fieldset><legend>使えなくなる「前」</legend>
 ${befores.map((b) => hidden("shownBefores", b.runId))}
 <ul>${befores.map((b) => html`<li><a href="/runs/${encodeURIComponent(b.runId)}">${RUN_KIND_NAMES[b.kind]}</a>（${minute.format(b.startedAt)}、${b.by}）</li>`)}</ul>
-<label class="choice"><input type="checkbox" name="dropBefores" value="yes" required> 使えなくなってよい（撮った人に確かめました）</label>
+<label class="choice"><input type="checkbox" name="dropBefores" value="yes" required><span>使えなくなってよい（撮った人に確かめました）${REQUIRED}</span></label>
 </fieldset>`;
 
 const hidden = (name: string, value: string): Html => html`<input type="hidden" name="${name}" value="${value}">`;
@@ -102,15 +102,15 @@ ${w.fixedIp ? html`<br>固定の IP の枠です。デプロイ担当が <code>s
 /** 送った内容の誤り。detailsOpen は、詳細の欄の誤りのとき（閉じたままだと、誤りの場所が見えない） */
 export type FormProblems = Readonly<{ texts: readonly string[]; detailsOpen: boolean; link?: Readonly<{ href: string; text: string }> }>;
 
-const problemsBlock = (p: FormProblems | undefined): Html | "" => p === undefined ? "" : html`<section class="box warn" role="alert" tabindex="-1" data-problems>
+const problemsBlock = (p: FormProblems | undefined): Html | "" => p === undefined ? "" : html`<section class="box danger" role="alert" tabindex="-1" data-problems>
 <h2>保存できませんでした</h2>
 <ul>${p.texts.map((t) => html`<li class="comment">${t}</li>`)}</ul>
 ${p.link === undefined ? "" : html`<p><a href="${p.link.href}">${p.link.text}</a></p>`}
 </section>`;
 
 /** 値は、送った内容を出し直すときも入れない */
-const credentialFields = (attrs: Html): Html => html`<p><label>ユーザー名<br><input type="text" name="basicUser" autocomplete="off" autocapitalize="none" autocorrect="off" maxlength="1000" ${attrs}></label></p>
-<p><label>パスワード<br><input type="password" name="basicPassword" autocomplete="new-password" maxlength="1000" ${attrs}></label></p>`;
+const credentialFields = (attrs: Html, required = false): Html => html`<p><label>ユーザー名${required ? REQUIRED : ""}<br><input type="text" name="basicUser" autocomplete="off" autocapitalize="none" autocorrect="off" maxlength="1000" ${attrs}></label></p>
+<p><label>パスワード${required ? REQUIRED : ""}<br><input type="password" name="basicPassword" autocomplete="new-password" maxlength="1000" ${attrs}></label></p>`;
 const basicAuthFields = (form: SiteForm, note: Html): Html => html`<fieldset><legend>Basic 認証（本番）</legend>
 <label class="choice"><input type="checkbox" name="basicAuth" value="on"${form.basicAuth ? html` checked` : ""} aria-describedby="basic-note"> 要る</label>
 ${credentialFields(html`aria-describedby="basic-note"`)}
@@ -118,7 +118,7 @@ ${credentialFields(html`aria-describedby="basic-note"`)}
 </fieldset>`;
 export const JUST_SET_TEXT = "入れた直後の撮影が Basic 認証で失敗したら、数分おいて撮り直してください。";
 
-const commonFields = (form: SiteForm, basicNote: Html): Html => html`<p><label>名前<br><input type="text" name="name" value="${form.name}" required></label></p>
+const commonFields = (form: SiteForm, basicNote: Html): Html => html`<p><label>名前${REQUIRED}<br><input type="text" name="name" value="${form.name}" required></label></p>
 <p><label>URL<br><input type="url" name="url" value="${form.url}" placeholder="https://www.example.com" aria-describedby="url-note"></label><br><span class="note" id="url-note">本番のサイトの、https:// からドメインまで</span></p>
 ${basicAuthFields(form, basicNote)}
 <fieldset><legend>画面の幅</legend>
@@ -134,13 +134,13 @@ export type NewSiteForm = SiteForm & Readonly<{ siteId: string; dataClass: strin
 export function newSitePage(input: Readonly<{ form: NewSiteForm; key: string; free: number; problems?: FormProblems; blocked?: string }>): Html {
   const { form } = input;
   const title = "サイトを足す";
-  if (input.blocked !== undefined) return layout(title, html`<h1>${title}</h1><p class="box warn">${input.blocked}</p><p><a href="${SITES_PATH}">サイトの一覧に戻る</a></p>`);
-  if (input.free === 0) return layout(title, html`<h1>${title}</h1><p class="box warn">${NO_SLOT_TEXT}</p><p><a href="${SITES_PATH}">サイトの一覧に戻る</a></p>`);
+  if (input.blocked !== undefined) return layout(title, html`<h1>${title}</h1><p class="box warn">${input.blocked}</p><p><a class="button" href="${SITES_PATH}">サイトの一覧に戻る</a></p>`);
+  if (input.free === 0) return layout(title, html`<h1>${title}</h1><p class="box warn">${NO_SLOT_TEXT}</p><p><a class="button" href="${SITES_PATH}">サイトの一覧に戻る</a></p>`);
   return layout(title, html`<h1>${title}</h1>
 ${problemsBlock(input.problems)}
 <form method="post" action="/sites/new" class="decide" data-decide data-guard="${input.problems === undefined ? "" : "unsaved"}" data-no-enter autocomplete="off">
 ${hidden("key", input.key)}
-${commonFields(form, html`<p>ブラウザがページの前にユーザー名とパスワードを聞いてくるサイトです。${JUST_SET_TEXT}</p>`)}
+${commonFields(form, html`<p>ブラウザがページの前にユーザー名とパスワードを聞いてくるサイトです。「要る」にしたら、両方を書いてください。${JUST_SET_TEXT}</p>`)}
 <fieldset><legend>ログインした人しか見られない情報（個人情報など）が写りますか</legend>
 <label class="choice"><input type="radio" name="dataClass" value="public"${form.dataClass === "confidential" ? "" : html` checked`}> 写らない（画像を 90 日残します）</label>
 <label class="choice"><input type="radio" name="dataClass" value="confidential"${form.dataClass === "confidential" ? html` checked` : ""}> 写る（画像を 30 日で消します）</label>
@@ -150,7 +150,7 @@ ${commonFields(form, html`<p>ブラウザがページの前にユーザー名と
 <p><label>サイト id<br><input type="text" name="siteId" value="${form.siteId}" pattern="[a-z0-9]{1,20}" autocapitalize="none" autocorrect="off" aria-describedby="id-note"></label><br><span class="note" id="id-note">英小文字と数字で 20 文字まで。空なら URL から作ります。足した後は変えられません</span></p>
 ${detailsField(form, html`<p>ログインのロールと、STG の Basic 認証は、足した後にサイトの画面で書いてください（名前に、足したときに決まる枠の名前が要ります）。</p>`)}
 </details>
-<p class="buttons"><button type="submit">足して最初の撮影をする</button></p>
+<p class="buttons"><button type="submit" class="primary">足して最初の撮影をする</button></p>
 </form>`, { script: true });
 }
 
@@ -170,6 +170,8 @@ export type SitePageInput = Readonly<{
   basic: BasicStatus;
   /** 準備中のサイトの、一番新しい撮影 */
   lastRunId?: string;
+  /** 一番新しい撮影を読めなかった。撮影の前と区別するのは、撮り直しを勧めないため */
+  lastRunUnread?: boolean;
 }>;
 
 function basicNote({ site, basic }: SitePageInput): Html {
@@ -187,8 +189,8 @@ function basicNote({ site, basic }: SitePageInput): Html {
 
 const prepareBlock = (input: SitePageInput): Html => html`<p><strong>枠の準備が済んでいません。</strong>済むまで、撮影と見守りを始められません。</p>
 <form method="post" action="${sitePath(input.site.id, "prepare")}" class="decide" data-decide data-guard autocomplete="off">${hidden("hash", input.hash)}
-${input.site.environments.prod?.basicAuthSecret === undefined ? "" : html`<fieldset><legend>準備に使う Basic 認証</legend>${credentialFields(html`required`)}</fieldset>`}
-<p class="buttons"><button type="submit">準備をやり直す</button></p></form>`;
+${input.site.environments.prod?.basicAuthSecret === undefined ? "" : html`<fieldset><legend>準備に使う Basic 認証</legend>${credentialFields(html`required`, true)}</fieldset>`}
+<p class="buttons"><button type="submit" class="primary">準備をやり直す</button></p></form>`;
 
 const stopText = (site: SiteConfig): string => (site.environments.prod === undefined ? "使うのを止める" : "見守りを止める");
 const stateForm = (input: SitePageInput, state: "active" | "paused", text: string): Html => html`<form method="post" action="${sitePath(input.site.id, "state")}" data-decide>
@@ -201,7 +203,7 @@ function stateBlock(input: SitePageInput): Html {
   const buttons = ((): Html => {
     switch (site.state) {
       case "onboarding":
-        return html`${prod ? html`<form method="post" action="${sitePath(site.id, "first-capture")}" data-decide>${hidden("key", input.captureKey)}<button type="submit">最初の撮影をする</button></form>` : ""}
+        return html`${prod ? html`<form method="post" action="${sitePath(site.id, "first-capture")}" data-decide>${hidden("key", input.captureKey)}<button type="submit"${buttonClass(input.lastRunId === undefined && input.lastRunUnread !== true)}>最初の撮影をする</button></form>` : ""}
 ${stateForm(input, "active", start)}`;
       case "active":
         return stateForm(input, "paused", stopText(site));
@@ -241,7 +243,7 @@ ${commonFields(form, basicNote(input))}
 ${detailsField(form, html`<p>ロールと STG の Basic 認証のシークレットの名前は、<code>vg-${site.slot}-</code> で始めます。</p>`)}
 </details>
 ${input.befores === undefined ? "" : beforesField(input.befores)}
-<p class="buttons"><button type="submit">保存する</button></p>
+<p class="buttons"><button type="submit" class="primary">保存する</button></p>
 </form>
 <h2>サイトを外す</h2>
 <p><a href="${sitePath(site.id, "remove")}">このサイトを外す</a></p>`}`, { script: true });
@@ -260,9 +262,9 @@ ${site.environments.prod?.basicAuthSecret === undefined ? "" : html`<li>入れ�
 ${site.state === "active" ? html`<li>しばらく止めたいだけなら、<a href="${sitePath(site.id)}">サイトの画面</a>の「${stopText(site)}」を使ってください</li>` : ""}
 </ul>
 ${input.befores === undefined ? "" : html`<p role="alert">${BEFORES_TEXT}</p>`}
-<form method="post" action="${sitePath(site.id, "remove")}" class="decide" data-decide>${hidden("hash", input.hash)}${input.befores === undefined ? "" : beforesField(input.befores)}<p class="buttons"><button type="submit">外す</button></p></form>
+<form method="post" action="${sitePath(site.id, "remove")}" class="decide" data-decide>${hidden("hash", input.hash)}${input.befores === undefined ? "" : beforesField(input.befores)}<p class="buttons"><button type="submit" class="danger">外す</button></p></form>
 </section>
-<p><a href="${sitePath(site.id)}">外さずに戻る</a></p>`, { script: true });
+<p><a class="button" href="${sitePath(site.id)}">外さずに戻る</a></p>`, { script: true });
 }
 
 /** 準備中のサイトの撮影の結果。retry は、撮り直せば済む失敗。other は、撮影中か、画面に出ている理由のとおりに待つもの（ほかの撮影との重なり、担当の確認待ちなど） */
@@ -283,8 +285,8 @@ export function onboardingGuide(site: SiteConfig, result: FirstShot, fixedIp: bo
 export const refusedPage = (input: Readonly<{ text: string; next: Readonly<{ href: string; text: string }>; sent?: Readonly<Record<string, string>>; uncertain?: boolean }>): Html => {
   const title = input.uncertain === true ? "変更できたか分かりません" : "変更できませんでした";
   return layout(title, html`<h1>${title}</h1>
-<p class="box warn" role="alert">${input.text}</p>
-<p><a href="${input.next.href}">${input.next.text}</a></p>
+<p class="box ${input.uncertain === true ? "warn" : "danger"}" role="alert">${input.text}</p>
+<p><a class="button" href="${input.next.href}">${input.next.text}</a></p>
 ${input.sent === undefined ? "" : html`<h2>送った内容${input.uncertain === true ? "" : "（保存していません）"}</h2>
 <dl class="sent">${Object.entries(input.sent).map(([k, v]) => html`<dt>${k}</dt><dd><pre class="code">${v === "" ? "（空）" : v}</pre></dd>`)}</dl>`}`);
 };

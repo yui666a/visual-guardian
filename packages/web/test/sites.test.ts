@@ -4,7 +4,7 @@ import { beforeEach, describe, test } from "node:test";
 import { Timestamp } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { gcsBlobStore } from "@vg/shared/blob-gcs";
-import { configHash, prodBasicSecret } from "@vg/shared/config";
+import { configHash, parseSite, prodBasicSecret } from "@vg/shared/config";
 import { readActiveGeneration } from "@vg/shared/config-store";
 import type { LatestDeployment } from "@vg/shared/release";
 import { sourceFor, sourceHash } from "@vg/shared/site-edit";
@@ -17,7 +17,9 @@ import { runViewSchema, summaryViewSchema, type RunRow, type RunView } from "../
 import type { LaunchInput } from "../src/launch.ts";
 import { launchable, slotPrepared, type Preparation } from "../src/site-secrets.ts";
 import { siteRoutes, type SitesPort } from "../src/sites.ts";
-import { bizInput, runDoc, siteInput, summaryDoc } from "./fixtures.ts";
+import { newSitePage, refusedPage, removePage, sitePage, type SitePageInput } from "../src/site-views.ts";
+import { notFoundPage } from "../src/views.ts";
+import { bizInput, dangerButtons, primaryButtons, runDoc, siteInput, summaryDoc, unmarkedRequired } from "./fixtures.ts";
 
 const NOW = Date.parse("2026-12-10T03:00:00Z");
 const SLOTS = ["s01", "s02", "s03", "s04"];
@@ -30,7 +32,7 @@ type Change = { action: string; by: string; outcome: SiteChangeOutcome; generati
 /** 「前」の run と、その「前」と比べた「後」 */
 type Before = Readonly<{ kind: "release-before" | "update-before"; env: "stg" | "prod"; run?: Partial<RunView>; failedShards?: readonly string[]; after?: Readonly<{ state: string; failedShards?: readonly string[]; unconfirmed?: readonly string[]; visual?: readonly string[] }> }>;
 
-function world(initial: unknown = generation([siteInput, bizInput]), over: Partial<SitesPort> & { launchFails?: boolean; secretFails?: string; befores?: readonly Before[] | "unreadable"; latest?: LatestDeployment | Error } = {}) {
+function world(initial: unknown = generation([siteInput, bizInput]), over: Partial<SitesPort> & { lastRunFails?: boolean; launchFails?: boolean; secretFails?: string; befores?: readonly Before[] | "unreadable"; latest?: LatestDeployment | Error } = {}) {
   const bucket = new FakeBucket();
   bucket.put("sites/active", "g-0");
   bucket.put("sites/g-0.json", JSON.stringify(initial));
@@ -48,7 +50,7 @@ function world(initial: unknown = generation([siteInput, bizInput]), over: Parti
   };
   const launched: LaunchInput[] = [];
   const logs: { event: string; fields: Readonly<Record<string, unknown>> }[] = [];
-  const { launchFails, secretFails, befores = [], latest, ...port } = over;
+  const { lastRunFails, launchFails, secretFails, befores = [], latest, ...port } = over;
   // 失敗の文に値を入れるのは、画面・ログ・記録に例外の文が漏れないことを確かめるため
   const failing = (step: string, detail: unknown) => {
     if (box.secretFails === step) throw Object.assign(new Error(`${step} ${String(detail)}`), { code: 7 });
@@ -117,7 +119,7 @@ function world(initial: unknown = generation([siteInput, bizInput]), over: Parti
         const { after } = beforeAt(id);
         return summaryViewSchema.parse(summaryDoc({ failedShards: after?.failedShards ?? [], needsDecision: { visual: after?.visual ?? [], health: [], unconfirmed: after?.unconfirmed ?? [] } }));
       },
-      latestDailyRuns: async (siteId) => [{ id: `ops-${siteId}-1`, run: runViewSchema.parse(runDoc({ siteIds: [siteId] })) }],
+      latestDailyRuns: async (siteId) => lastRunFails === true ? Promise.reject(new Error("firestore down")) : [{ id: `ops-${siteId}-1`, run: runViewSchema.parse(runDoc({ siteIds: [siteId] })) }],
       latestDeployment: async () => {
         if (latest instanceof Error) throw latest;
         return latest;
@@ -523,6 +525,14 @@ describe("直す", () => {
     w.prepared.set("s01", { state: "ready", siteId: "corp", preparedAt: new Date(NOW) });
     assert.match((await w.get("/sites/corp/settings")).html, /<a href="\/runs\/ops-corp-1">一番新しい撮影の結果<\/a>/);
     assert.doesNotMatch((await w.get("/sites/biz/settings")).html, /一番新しい撮影の結果/);
+  });
+
+  test("準備中のサイトの一番新しい撮影を読めなくても画面を出し、撮り直しを勧めない", async () => {
+    w = world(generation([{ ...siteInput, state: "onboarding" }]), { lastRunFails: true });
+    w.prepared.set("s01", { state: "ready", siteId: "corp", preparedAt: new Date(NOW) });
+    const { status, html } = await w.get("/sites/corp/settings");
+    assert.equal(status, 200);
+    assert.deepEqual(primaryButtons(html), ["保存する"]);
   });
 
   test("無いサイトは 404", async () => {
@@ -931,5 +941,65 @@ describe("操作の後の文と状態の見た目", () => {
     assert.doesNotMatch(html, /<td(?![^>]*data-label)/);
     w = world(generation([]));
     assert.match((await w.get("/sites")).html, /サイトはまだありません/);
+  });
+});
+
+describe("サイトの画面のボタン・枠・必須の印", () => {
+  const site = Result.unwrap(parseSite(siteInput));
+  const withPassword = Result.unwrap(parseSite({ ...siteInput, environments: { prod: { baseUrl: "https://www.example.com", basicAuthSecret: "vg-s01-prod-basic" } } }));
+  const form = { name: "会社 HP", url: "https://www.example.com", basicAuth: false, viewports: ["desktop"], details: "" };
+  const problems = { texts: ["URL：https:// から書いてください"], detailsOpen: false };
+  const befores = [{ runId: "b1", kind: "update-before", startedAt: new Date(NOW), by: "dev@example.com" }] as const;
+  const screen = async (over: Partial<SitePageInput> = {}) => String(await sitePage({
+    site, form, hash: "h", captureKey: "k", beforeSlots: false, notices: [], prepared: true, basic: { kind: "unused" }, ...over,
+  }));
+
+  test("主なボタンは「保存する」と、準備中に次に押すものだけ。撮った後の「見守りを始める」は、結果を承認する前に押させないよう主にしない", async () => {
+    const onboarding = { ...site, state: "onboarding" } as const;
+    const cases: readonly (readonly [string, Partial<SitePageInput>, readonly string[]])[] = [
+      ["見守り中", {}, ["保存する"]],
+      ["停止中", { site: { ...site, state: "paused" } }, ["保存する"]],
+      ["準備中で撮影の前", { site: onboarding }, ["最初の撮影をする", "保存する"]],
+      ["準備中で撮影したかを読めない", { site: onboarding, lastRunUnread: true }, ["保存する"]],
+      ["準備中で撮影の後", { site: onboarding, lastRunId: "r1" }, ["保存する"]],
+      ["枠の準備の前", { site: { ...withPassword, state: "onboarding" }, prepared: false }, ["準備をやり直す", "保存する"]],
+    ];
+    for (const [name, over, expected] of cases) {
+      const out = await screen(over);
+      assert.deepEqual(primaryButtons(out), expected, name);
+      assert.deepEqual(dangerButtons(out), [], name);
+      assert.deepEqual(unmarkedRequired(out), [], name);
+    }
+  });
+
+  test("足す画面の主なボタンは 1 つで、足せないときは一覧へ戻るボタンの形のリンクだけを出す", async () => {
+    const blank = { ...form, siteId: "", dataClass: "public" };
+    const out = String(await newSitePage({ form: blank, key: "k", free: 1 }));
+    assert.deepEqual(primaryButtons(out), ["足して最初の撮影をする"]);
+    assert.match(out, /「要る」にしたら、両方を書いてください/);
+    assert.deepEqual(unmarkedRequired(out), []);
+    for (const over of [{ free: 0 }, { free: 1, blocked: "移行中です" }]) {
+      const blocked = String(await newSitePage({ form: blank, key: "k", ...over }));
+      assert.doesNotMatch(blocked, /<form|<button/);
+      assert.match(blocked, /<a class="button" href="\/sites">サイトの一覧に戻る<\/a>/);
+    }
+  });
+
+  test("「外す」だけを戻せない操作のボタンにし、戻るリンクを別に置く", async () => {
+    for (const over of [{}, { befores }]) {
+      const out = String(await removePage({ site, hash: "h", ...over }));
+      assert.deepEqual([dangerButtons(out), primaryButtons(out)], [["外す"], []]);
+      assert.match(out, /<\/section>\n<p><a class="button" href="\/sites\/corp\/settings">外さずに戻る<\/a><\/p>/);
+      assert.deepEqual(unmarkedRequired(out), []);
+    }
+  });
+
+  test("保存できなかったこと・断ったことは失敗の枠、変更できたか分からないことは注意の枠で出す", async () => {
+    assert.match(await screen({ problems, befores }), /<section class="box danger" role="alert"[^>]*data-problems>\n<h2>保存できませんでした/);
+    assert.deepEqual(unmarkedRequired(await screen({ problems, befores })), [], "「使えなくなってよい」にも必須と書く");
+    const next = { href: "/sites", text: "サイトの一覧を開く" };
+    assert.match(String(await refusedPage({ text: "断りました", next })), /<p class="box danger" role="alert">断りました<\/p>\n<p><a class="button" href="\/sites">/);
+    assert.match(String(await refusedPage({ text: "分かりません", next, uncertain: true })), /<p class="box warn" role="alert">分かりません<\/p>/);
+    assert.match(String(await notFoundPage()), /<a class="button" href="\/">トップに戻る<\/a>/);
   });
 });

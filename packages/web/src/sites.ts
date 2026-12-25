@@ -436,9 +436,10 @@ export function siteRoutes(deps: Deps): Hono<WebEnv> {
     const source = sourceFor(active.generation, siteId);
     if (site === undefined) return page(c, notFoundPage(), 404);
     const record = await deps.preparations.read(site.slot);
-    const [lastRun] = site.state === "onboarding" ? await deps.data.latestDailyRuns(siteId, 1).catch(() => []) : [];
+    const lastRuns = site.state === "onboarding" ? await deps.data.latestDailyRuns(siteId, 1).catch(() => undefined) : [];
+    const lastRun = lastRuns?.[0];
     return page(c, sitePage({
-      prepared: slotPrepared(record, site), basic: basicStatus(record, site), ...(lastRun === undefined ? {} : { lastRunId: lastRun.id }),
+      prepared: slotPrepared(record, site), basic: basicStatus(record, site), ...(lastRun === undefined ? {} : { lastRunId: lastRun.id }), lastRunUnread: lastRuns === undefined,
       site, form: over.form ?? formOf(source), hash: over.hash ?? sourceHash(source), captureKey: newCaptureKey(), beforeSlots: active.beforeSlots, notices: noticesOf(c.req.query("done")),
       ...(over.problems === undefined ? {} : { problems: over.problems }), ...(over.befores === undefined ? {} : { befores: over.befores }),
     }), over.befores !== undefined ? 409 : over.problems === undefined ? 200 : 400);

@@ -869,4 +869,4 @@ ${sideFirst ? "" : side}
 </div>`, { script: true });
 }
 
-export const notFoundPage = (): Html => layout("見つかりません", html`<h1>見つかりません</h1><p><a href="/">トップに戻る</a></p>`);
+export const notFoundPage = (): Html => layout("見つかりません", html`<h1>見つかりません</h1><p><a class="button" href="/">トップに戻る</a></p>`);

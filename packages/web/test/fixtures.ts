@@ -62,7 +62,7 @@ export const unlabeledCells = (out: string): readonly string[] => [...out.matchA
 export const unmarkedRequired = (out: string): readonly string[] =>
   [...out.matchAll(/<(?:input|textarea)[^>]* required[^>]*>/g)].filter((m) => {
     const before = out.slice(0, m.index);
-    const label = before.slice(before.lastIndexOf("<label"));
+    const label = before.lastIndexOf("<label") > before.lastIndexOf("</label") ? out.slice(before.lastIndexOf("<label"), out.indexOf("</label>", m.index)) : "";
     const fieldset = before.lastIndexOf("<fieldset") > before.lastIndexOf("</fieldset") ? before.slice(before.lastIndexOf("<fieldset")) : "";
     const legend = /<legend>[\s\S]*?<\/legend>/.exec(fieldset)?.[0] ?? "";
     return !label.includes("必須") && !legend.includes("必須");
