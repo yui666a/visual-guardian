@@ -383,6 +383,22 @@ for (const link of guards.length === 0 ? [] : document.querySelectorAll("a[href]
     syncDraftGuard();
   });
 }
+for (const form of document.querySelectorAll("form[data-logout]")) {
+  form.addEventListener("submit", (e) => {
+    if (sending) {
+      e.preventDefault();
+      alert("送信中です。結果が出てからログアウトしてください。結果が出なければ、画面を開き直してください");
+      return;
+    }
+    // dirty が数えない迂回の理由も見るのは、画面を離れるリンクと違い、書き直しに戻るのにログインが要るため
+    if ((dirty() || forms.some((f) => (textOf(f)?.value ?? "") !== "")) && !confirm("書きかけの内容は送られていません。ログアウトしますか")) {
+      e.preventDefault();
+      return;
+    }
+    leaving = true;
+    syncDraftGuard();
+  });
+}
 const KEY_NAV = new Map([["ArrowLeft", "prev"], ["ArrowRight", "next"]]);
 addEventListener("keydown", (e) => {
   const nav = KEY_NAV.get(e.key);
@@ -447,14 +463,19 @@ if (batch instanceof HTMLElement && start instanceof HTMLButtonElement && status
         status.textContent = "送っています（" + sentCount + " / " + picked.length + " 件済み）";
         const body = JSON.stringify({ items: chunk.map((c) => ({ resultId: c.value, expectedLatest: c.dataset.expected ? c.dataset.expected : null })) });
         let report = null;
+        let loggedOut = false;
         try {
           const res = await fetch(batch.dataset.batch, { method: "POST", headers: { "content-type": "application/json" }, body });
+          loggedOut = res.status === 401;
           if (res.ok) report = await res.json();
         } catch {
           report = null;
         }
         if (!isReport(report)) {
-          status.textContent = "途中で止まりました（" + sentCount + " / " + picked.length + " 件まで送りました）。開き直して判断の記録を確かめてください";
+          // 401 の回は 1 件も記録されていないので、記録できたか分からないときの文と分ける
+          status.textContent = loggedOut
+            ? "ログインが切れたため止まりました（" + sentCount + " / " + picked.length + " 件まで送りました）。この画面を開き直してログインし、残りを承認してください"
+            : "途中で止まりました（" + sentCount + " / " + picked.length + " 件まで送りました）。開き直して判断の記録を確かめてください";
           return;
         }
         for (const item of report.items) {

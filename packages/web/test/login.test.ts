@@ -211,9 +211,10 @@ describe("callback", () => {
       [{ code: CODE }, "state_mismatch", "/"],
     ];
     for (const [query, reason, path] of cases) {
+      w.logs.length = 0;
       const res = await b.send(callback(query));
       assert.equal(await retryHref(res), `${ORIGIN}${path}`, reason);
-      assert.equal(w.events("web_login_callback_invalid").at(-1)?.["reason"], reason);
+      assert.deepEqual(w.logs.map((l) => [l["event"], l["reason"]]), [["web_login_callback_invalid", reason]]);
     }
     w.mm.state.member = undefined;
     assert.equal(await retryHref(await b.login("/?from=dm")), `${ORIGIN}/?from=dm`);
