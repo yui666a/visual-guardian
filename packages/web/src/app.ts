@@ -186,10 +186,14 @@ const opsSiteHref = (runId: string): string | undefined => {
 
 function firstShotOf(p: RunPage, results: readonly ResultRow[]): FirstShot {
   if (results.some((r) => r.result.status !== "unconfirmed")) return "shot";
-  const waiting = p.run.state === "active" || p.run.state === "rejected" || p.run.failReason === "cancelled" || p.run.failReason === "timeout"
-    || Object.values(p.shards).some((s) => s?.status === "busy" || s?.status === "lock_check_failed" || s?.error === "ingest_failed")
+  const waiting = p.run.state === "active" || p.run.state === "rejected"
+    || Object.values(p.shards).some((s) => s?.status === "busy" || s?.status === "lock_check_failed")
     || results.some((r) => r.result.unconfirmedReason === "pin_mismatch");
-  return waiting ? "other" : "not_shot";
+  if (waiting) return "other";
+  // ingest の無いシャードは、取り込みが何も書かずに落ちたもの
+  const again = p.run.failReason === "cancelled" || p.run.failReason === "timeout"
+    || Object.values(p.shards).some((s) => s?.error === "ingest_failed") || (p.run.ingestShards ?? []).some((id) => p.shards[id]?.ingest === undefined);
+  return again ? "retry" : "not_shot";
 }
 
 const BEFORES_LISTED = 10;

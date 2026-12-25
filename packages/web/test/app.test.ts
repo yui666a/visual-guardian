@@ -950,7 +950,7 @@ describe("準備中のサイトの最初の撮影", () => {
 
   test("撮れなければ、承認ではなく、設定を直して撮り直すよう案内し、運用チームへの連絡を重ねない", async () => {
     const failed: [string, Docs][] = [
-      ["撮影ジョブの失敗", one({ run: runDoc({ state: "failed" }), summary: undefined, shards: {}, results: {} })],
+      ["撮影ジョブの失敗", one({ summary: summaryDoc({ failedShards: ["corp_prod"], perSite: {} }), shards: { corp_prod: shardDoc({ status: "failed", ingest: "failed", error: "no_manifest" }) }, results: {} })],
       ["サイトマップの失敗", one({ summary: summaryDoc({ failedShards: ["corp_prod"], perSite: {} }), shards: { corp_prod: shardDoc({ status: "sitemap_failed", error: "moved_origin" }) }, results: {} })],
       ["全てのページが確認できなかった", one({ results: { [ID]: resultDoc({ status: "unconfirmed", unconfirmedReason: "http_4xx" }) } })],
     ];
@@ -963,11 +963,24 @@ describe("準備中のサイトの最初の撮影", () => {
     assert.match(await open(failed[1]?.[1] ?? assert.fail()), /別の URL へ転送されました。サイトの設定の URL/);
   });
 
+  test("取り消し・時間切れ・取り込みの失敗では、設定の直しではなく、撮り直しを案内する", async () => {
+    const failedShard = { summary: summaryDoc({ failedShards: ["corp_prod"], perSite: {} }), results: {} };
+    const cases: [string, Docs][] = [
+      ["取り消し", one({ run: runDoc({ state: "failed", failReason: "cancelled", ingestShards: undefined }), summary: undefined, shards: {}, results: {} })],
+      ["時間切れ", one({ run: runDoc({ state: "failed", failReason: "timeout", ingestShards: undefined }), summary: undefined, shards: {}, results: {} })],
+      ["取り込みの失敗", one({ ...failedShard, shards: { corp_prod: shardDoc({ status: "failed", ingest: "failed", error: "ingest_failed" }) } })],
+      ["取り込みが何も書かずに落ちた", one({ ...failedShard, shards: {} })],
+    ];
+    for (const [label, docs] of cases) {
+      const out = await open(docs);
+      assert.match(out, /「最初の撮影をする」を押し直してください。続くときは運用チームに連絡してください/, label);
+      assert.doesNotMatch(out, /確かめて直し|「見守りを始める」/, label);
+    }
+  });
+
   test("ほかの撮影と重なった・受け付けられなかった・担当の確認待ちのときは、設定の直しを案内しない", async () => {
     const cases: [string, Docs][] = [
       ["重なり", one({ summary: summaryDoc({ failedShards: ["corp_prod"], perSite: {} }), shards: { corp_prod: shardDoc({ status: "busy" }) }, results: {} })],
-      ["取り消し", one({ run: runDoc({ state: "failed", failReason: "cancelled" }), summary: undefined, shards: {}, results: {} })],
-      ["取り込みの失敗", one({ summary: summaryDoc({ failedShards: ["corp_prod"], perSite: {} }), shards: { corp_prod: shardDoc({ status: "failed", ingest: "failed", error: "ingest_failed" }) }, results: {} })],
       ["拒否", one({ run: runDoc({ state: "rejected", rejectReason: "deploying" }), summary: undefined, shards: {}, results: {} })],
       ["確認待ち", one({ results: { [ID]: resultDoc({ status: "unconfirmed", unconfirmedReason: "pin_mismatch" }) } })],
     ];

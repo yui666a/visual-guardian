@@ -453,9 +453,11 @@ describe("直す", () => {
   test("全てのサイトを合わせて大きくなりすぎる保存は断る", async () => {
     const big = (id: string, slot: string) => ({ ...siteInput, id, slot, environments: { prod: { baseUrl: `https://${id}.example.com` } }, ignore: [{ selector: `.${"a".repeat(240_000)}` }] });
     w = world(generation([siteInput, big("b1", "s02"), big("b2", "s03"), big("b3", "s04")]));
-    const r = await w.post("/sites/corp/settings", editing((await w.get("/sites/corp/settings")).html, { name: "改名" }));
+    const r = await w.post("/sites/corp/settings", editing((await w.get("/sites/corp/settings")).html, { name: "元より長い名前にして大きくする" }));
     assert.deepEqual([r.status, w.generations()], [409, 1]);
     assert.match(r.html, /合わせた大きさが上限/);
+    assert.equal((await w.post("/sites/b1/state", { hash: await w.hashOf("b1"), state: "paused" })).status, 303, "上限を超えていても、止められる");
+    assert.equal((await w.post("/sites/corp/remove", { hash: await w.hashOf("corp") })).location, "/sites?done=removed", "減らす操作は、まだ上限を超えていても通す");
   });
 
   test("外すときも、使えなくなる「前」を出して止まる", async () => {

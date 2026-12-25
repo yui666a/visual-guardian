@@ -200,7 +200,7 @@ const CREDENTIALS = /^\s*[a-z][a-z0-9+.-]*:\/\/[^/?#\s]*@|\/\/[^/?#\s[\]'"]+@/i;
 /** 画面に戻す前に、URL の認証情報を消す。strict は、含んでいると分かっているとき（セレクタの一部まで消しうる） */
 export const withoutCredentials = (text: string, strict = false): string =>
   text.replace(strict ? /(\/\/)[^/?#\r\n]*@/g : /(\/\/)[^/?#\s[\]'"]+@/g, "$1");
-// 正規表現だけに任せないのは、空白を含むパスワードの URL を見つけられないため
+// 正規表現だけに任せないのは、空白を含むパスワードの URL を見つけられないため。// で始まる文字列を URL として読まないのは、XPath のセレクタと見分けられないため
 const hasCredentials = (text: string): boolean => {
   if (CREDENTIALS.test(text)) return true;
   const url = URL.parse(text.trim());
@@ -232,8 +232,9 @@ export function sourceOf(
   before: unknown,
 ): Result.Result<unknown, FormError> {
   if (hasCredentials(form.url)) return Result.fail({ kind: "credentials_in_url", path: "url" });
-  // 解析の後だけで見ないのは、項目の多い YAML の解析が、画面のほかの要求まで止めるため
-  if (Buffer.byteLength(form.details) > SOURCE_MAX_BYTES) return Result.fail({ kind: "too_large" });
+  // 解析の後だけで見ないのは、項目の多い YAML の解析が、画面のほかの要求まで止めるため。
+  // 上限そのものにしないのは、詰めて書いて保存した設定を開くと、字下げの分だけ長くなり、開いたまま保存できなくなるため
+  if (Buffer.byteLength(form.details) > SOURCE_MAX_BYTES * 4) return Result.fail({ kind: "too_large" });
   const parsed = parseDetails(form.details);
   if (Result.isFailure(parsed)) return parsed;
   const details = parsed.value;

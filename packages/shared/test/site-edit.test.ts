@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { Result } from "@praha/byethrow";
 import { parseSite } from "../src/config.ts";
 import {
-  addSite, formOf, freeSlots, privateHosts, recordStraySecrets, removeSite, replaceSite, restoreSources, setSiteState, siteIdFromUrl, sourceHash, sourceOf,
+  addSite, formOf, freeSlots, privateHosts, recordStraySecrets, removeSite, replaceSite, restoreSources, setSiteState, siteIdFromUrl, SOURCE_MAX_BYTES, sourceHash, sourceOf,
   type EditResult, type SiteForm,
 } from "../src/site-edit.ts";
 import { buildGeneration, type Generation, type Retired } from "../src/site-generation.ts";
@@ -211,6 +211,12 @@ test("大きすぎる詳細は、解析せずに断る", () => {
   const started = Date.now();
   assert.deepEqual(sourceOf({ ...formOf(source("corp", "s01")), details: many }, fixed, undefined), Result.fail({ kind: "too_large" }));
   assert.ok(Date.now() - started < 1_000);
+});
+test("詰めて書いて上限の近くまで大きくした設定も、開いてそのまま送れる", () => {
+  const include = Array.from({ length: 6_000 }, (_, i) => `/${i}`);
+  const s = Result.unwrap(sourceOf({ ...blank, details: JSON.stringify({ pages: { include } }) }, fixed, undefined));
+  assert.ok(Buffer.byteLength(JSON.stringify(s)) < SOURCE_MAX_BYTES && Buffer.byteLength(formOf(s).details) > SOURCE_MAX_BYTES);
+  assert.ok(Result.isSuccess(sourceOf(formOf(s), fixed, s)));
 });
 test("ユーザー名やパスワードを含む URL を断り、誤りに値を入れない", () => {
   for (const [form, path] of [

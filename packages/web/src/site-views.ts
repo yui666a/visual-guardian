@@ -206,7 +206,7 @@ ${stateForm(input, "active", start)}`;
     }
   })();
   const guide = site.state !== "onboarding" ? "" : prod
-    ? html`<p>最初の撮影の結果で「新しいページ」を承認してから、「見守りを始める」を押してください。押すまで、毎朝の撮影はなく、通知チャンネルに出るのは撮影の失敗だけです。</p>${input.lastRunId === undefined ? "" : html`<p><a href="/runs/${encodeURIComponent(input.lastRunId)}">一番新しい撮影の結果</a></p>`}`
+    ? html`<p>最初の撮影の結果で「新しいページ」を承認してから、「見守りを始める」を押してください。押すまで、毎朝の撮影はなく、通知チャンネルには失敗の知らせのほかは出ません。</p>${input.lastRunId === undefined ? "" : html`<p><a href="/runs/${encodeURIComponent(input.lastRunId)}">一番新しい撮影の結果</a></p>`}`
     : html`<p>本番の URL が無いので、毎朝の撮影はありません。${site.kind === "app"
       ? html`<a href="${sitePath(site.id, "release-check")}">リリース前チェック</a>`
       : html`<a href="${sitePath(site.id, "update?env=stg")}">更新前後チェック</a>`}で使います。「使い始める」を押すまで、結果は通知チャンネルに出ません。</p>`;
@@ -261,13 +261,14 @@ ${input.befores === undefined ? "" : html`<p role="alert">${BEFORES_TEXT}</p>`}
 <p><a href="${sitePath(site.id)}">外さずに戻る</a></p>`, { script: true });
 }
 
-/** 準備中のサイトの撮影の結果。other は、撮影中か、設定の誤りではない理由（ほかの撮影と重なった、担当の確認待ちなど）で撮れなかった */
-export type FirstShot = "shot" | "not_shot" | "other";
+/** 準備中のサイトの撮影の結果。retry は、撮り直せば済む失敗。other は、撮影中か、画面に出ている理由のとおりに待つもの（ほかの撮影との重なり、担当の確認待ちなど） */
+export type FirstShot = "shot" | "not_shot" | "retry" | "other";
 /** 準備中のサイトの撮影の結果に出す、次にすること */
 export function onboardingGuide(site: SiteConfig, result: FirstShot, fixedIp: boolean): Html {
   const screen = html`<a href="${sitePath(site.id)}">サイトの画面</a>`;
   if (result === "other") return html`<section class="box"><p>このサイトは準備中です。設定は${screen}で変えられます。</p></section>`;
   if (result === "shot") return html`<section class="box"><p>このサイトは準備中です。撮れたページを確かめて「新しいページ」を承認したら、${screen}で「見守りを始める」を押してください。</p></section>`;
+  if (result === "retry") return html`<section class="box warn"><p>次にすること：${screen}で「最初の撮影をする」を押し直してください。続くときは運用チームに連絡してください。</p></section>`;
   const basic = site.environments.prod?.basicAuthSecret !== undefined;
   return html`<section class="box warn"><p>次にすること：${screen}で URL${basic ? "と Basic 認証" : "と、Basic 認証が要らないか"}を確かめて直し、「最初の撮影をする」を押してください。${basic ? JUST_SET_TEXT : ""}${fixedIp ? "固定の IP から撮るサイトなので、URL を変えた後は、デプロイ担当が許すまで撮れません。" : ""}続くときは運用チームに連絡してください。</p></section>`;
 }

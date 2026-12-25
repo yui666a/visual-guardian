@@ -166,7 +166,9 @@ async function change(
     const { siteId, edit, before, after } = planned.value;
     const built = buildGeneration({ ...edit, mattermostUsers: active.generation.mattermostUsers, slots: deps.slots });
     if (Result.isFailure(built)) return stop(invalid([generationErrorText(built.error)]));
-    if (Buffer.byteLength(JSON.stringify(built.value.sites)) > ALL_SITES_MAX_BYTES) return stop(refused(409, "全てのサイトの設定を合わせた大きさが上限を超えます。詳細の設定を減らすか、エンジニアに相談してください。"));
+    const size = (sites: readonly SiteConfig[]) => Buffer.byteLength(JSON.stringify(sites));
+    // 減らす操作を断らないのは、上限を超えた設定から戻れなくしないため
+    if (size(built.value.sites) > ALL_SITES_MAX_BYTES && size(built.value.sites) > size(active.generation.sites)) return stop(refused(409, "全てのサイトの設定を合わせた大きさが上限を超えます。詳細の設定を減らすか、エンジニアに相談してください。"));
     const siteIn = (sites: readonly SiteConfig[]) => sites.find((s) => s.id === siteId);
     const [was, now] = [siteIn(active.generation.sites), siteIn(built.value.sites)];
     if (accepted !== undefined && was !== undefined && (now === undefined || configHash(was) !== configHash(now))) {
@@ -274,7 +276,7 @@ const NOTICES = {
   secret_cleared: "枠に残っていた Basic 認証の値を使えなくしました。",
   clear_failed: "前に入れた Basic 認証の値を使えなくできませんでした。ほかの設定は保存してあります。もう一度「保存する」を押すと、やり直します。",
   capture_failed: "最初の撮影を始められませんでした。「最初の撮影をする」を押してください。",
-  prod_added: "本番の URL を足したので、準備中に戻りました。最初の撮影と承認の後に「見守りを始める」を押すまで、毎朝の撮影はなく、通知チャンネルに出るのは撮影の失敗だけです。",
+  prod_added: "本番の URL を足したので、準備中に戻りました。最初の撮影と承認の後に「見守りを始める」を押すまで、毎朝の撮影はなく、通知チャンネルには失敗の知らせのほかは出ません。",
   prod_removed: "本番の URL を消したので、毎朝の撮影は無くなりました。",
   started: "始めました。次の毎朝の撮影（3:00）から見守ります。",
   used: "使用中にしました。",
