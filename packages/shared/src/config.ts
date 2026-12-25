@@ -242,6 +242,25 @@ export function configHash({ slot, state: _state, ...site }: SiteConfig): string
   return createHash("sha256").update(canonicalJson({ ...site, environments, roles })).digest("hex");
 }
 
+/**
+ * パスワードの使い道を決める項目（docs/superpowers/specs/2026-12-24-site-config-from-ui-design.md 10 節）。
+ * 使う項目を並べないのは、設定に項目が増えたとき、固定し忘れる側に倒れるため
+ */
+export function credentialUse(site: SiteConfig, env: Env): Readonly<Record<string, unknown>> {
+  const { name: _name, state: _state, notify: _notify, keepAllImages: _keep, environments, roles, threshold, ...pinned } = site;
+  const used = environments[env];
+  if (used === undefined) throw new Error(`サイトに ${env} の環境がありません`);
+  const { expectedErrors: _errors, ...environment } = used;
+  const { pixelThreshold: _pixel, shiftTolerancePx: _shift, dilatePx: _dilate, minRegionPx: _region, ...shooting } = threshold;
+  return { ...pinned, env, environment, roles: roles.map(({ label: _label, ...role }) => role), threshold: shooting };
+}
+
+/** シークレットの annotation vg-pin に書く値。configHash を使わないのは、枠の違いを読み替えて消すため */
+export const credentialUseHash = (site: SiteConfig, env: Env): string => createHash("sha256").update(canonicalJson(credentialUse(site, env))).digest("hex");
+
+/** 画面が値を書く、本番の Basic 認証のシークレット。使い道を vg-pin で固定せず、送り先を値と一緒に固定する */
+export const isProdBasicSecret = (name: string): boolean => /^vg-s[0-9]{2}-prod-basic$/.test(name);
+
 const isRecord = (v: unknown): v is Readonly<Record<string, unknown>> => v !== null && typeof v === "object" && !Array.isArray(v);
 
 /**

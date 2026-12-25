@@ -103,7 +103,7 @@ export type Shard = Readonly<{
 
 export type ResultStatus = "captured" | "unchanged" | "changed" | "new" | "missing" | "unconfirmed";
 export const UNCONFIRMED_REASONS = [
-  "timeout", "denied", "http_4xx", "http_5xx", "page_error", "login_failed", "logged_out", "unstable",
+  "timeout", "denied", "http_4xx", "http_5xx", "page_error", "login_failed", "pin_mismatch", "logged_out", "unstable",
   "no_before", "off_origin", "version_changed", "too_tall", "too_large",
 ] as const;
 export type UnconfirmedReason = (typeof UNCONFIRMED_REASONS)[number];
