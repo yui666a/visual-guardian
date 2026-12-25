@@ -1,4 +1,5 @@
 import { Result } from "@praha/byethrow";
+import { MATTERMOST_ID } from "@vg/shared/mattermost";
 import { AUDIENCE_PATTERN } from "./iap.ts";
 
 export type MattermostLoginConfig = Readonly<{
@@ -19,7 +20,7 @@ const url = (value: string): URL | undefined => {
   return u?.protocol === "https:" && u.username === "" && u.password === "" && !/[?#\s]/.test(value) ? u : undefined;
 };
 /** Mattermost の NewId() の形。client secret も同じ形で作られる */
-const isId = (v: string): boolean => /^[a-z0-9]{26}$/.test(v);
+const isId = (v: string): boolean => MATTERMOST_ID.test(v);
 
 const CHECKS = {
   VG_LOGIN_MATTERMOST_URL: (v) => url(v) !== undefined,

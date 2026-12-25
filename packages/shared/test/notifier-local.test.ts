@@ -9,6 +9,7 @@ function local(env: Readonly<Record<string, string>> = {}) {
   const n = notifierFromEnv({ VG_PLATFORM: "local", ...env }, {
     log: (event, fields) => logs.push({ event, ...fields }),
     loadUsers: async () => assert.fail("対応表は読まない"),
+    recordedUser: async () => assert.fail("記録は読まない"),
     fetch: async () => assert.fail("通信しない"),
   });
   return { n, logs };
@@ -34,7 +35,7 @@ describe("VG_PLATFORM=local の通知", () => {
   });
 
   test("設定から来た断片は、Mattermost と同じく改行とメンションを効かなくする", () => {
-    const real = notifierFromEnv(MATTERMOST, { log: () => {}, loadUsers: async () => ({}) });
+    const real = notifierFromEnv(MATTERMOST, { log: () => {}, loadUsers: async () => ({}), recordedUser: async () => undefined });
     assert.equal(local().n.escape("a\n@all <b>"), real.escape("a\n@all <b>"));
   });
 
@@ -54,7 +55,7 @@ describe("VG_PLATFORM=local の通知", () => {
     test(`VG_PLATFORM が ${platform.VG_PLATFORM ?? "無い"} なら、設定した通知先に投稿する`, async () => {
       let posts = 0;
       const fetch = async () => (posts++, Response.json({ id: "p" }, { status: 201 }));
-      await notifierFromEnv({ ...platform, ...MATTERMOST }, { log: () => assert.fail("ログに出さない"), loadUsers: async () => ({}), fetch }).postChannel("本文", { event: "summary" });
+      await notifierFromEnv({ ...platform, ...MATTERMOST }, { log: () => assert.fail("ログに出さない"), loadUsers: async () => ({}), recordedUser: async () => undefined, fetch }).postChannel("本文", { event: "summary" });
       assert.equal(posts, 1);
     });
   }

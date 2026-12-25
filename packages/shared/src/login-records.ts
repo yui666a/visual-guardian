@@ -1,6 +1,7 @@
 import { setTimeout } from "node:timers/promises";
 import type { Firestore } from "@google-cloud/firestore";
 import { z } from "zod";
+import { MATTERMOST_ID } from "./mattermost.ts";
 import { timestampSchema } from "./models.ts";
 
 /**
@@ -11,7 +12,7 @@ import { timestampSchema } from "./models.ts";
 export const LOGIN_RECORD_VALID_MS = 7 * 24 * 60 * 60 * 1000;
 export const LOGIN_RECORD_TIMEOUT_MS = 3_000;
 
-const recordSchema = z.object({ userId: z.string().regex(/^[a-z0-9]{26}$/), at: timestampSchema });
+const recordSchema = z.object({ userId: z.string().regex(MATTERMOST_ID), at: timestampSchema });
 
 // 接頭辞を付けるのは、__ で始まり __ で終わる ID を Firestore が拒むため
 const refOf = (db: Firestore, email: string) => db.collection("mattermostLogins").doc(`m:${encodeURIComponent(email.toLowerCase())}`);

@@ -1,4 +1,5 @@
 import { Result } from "@praha/byethrow";
+import { MATTERMOST_ID } from "@vg/shared/mattermost";
 import { z } from "zod";
 import { EMAIL_PATTERN, type WebUser } from "./auth.ts";
 import type { Warn } from "./data.ts";
@@ -21,7 +22,7 @@ export type Identify = (code: string, verifier: string) => Result.ResultAsync<Ve
 export const REQUEST_TIMEOUT_MS = 10_000;
 export const callbackUrl = (origin: string): string => `${origin}/auth/callback`;
 
-const userIdSchema = z.string().regex(/^[a-z0-9]{26}$/);
+const userIdSchema = z.string().regex(MATTERMOST_ID);
 const tokenSchema = z.object({ access_token: z.string().regex(/^[A-Za-z0-9]+$/) });
 const errorSchema = z.object({ id: z.string().min(1) });
 // is_bot を省けるようにするのは、Mattermost が人の応答ではこの欄を出さないため

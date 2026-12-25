@@ -18,12 +18,15 @@ export function parseMattermostEnv(env: Readonly<Record<string, string | undefin
   return Result.succeed({ url: url.data.replace(/\/+$/, ""), channelId: env["VG_MATTERMOST_CHANNEL_ID"] ?? "", token: env["VG_MATTERMOST_TOKEN"] ?? "" });
 }
 
+/** Mattermost の ID（利用者・チーム・OAuth のクライアント）の形 */
+export const MATTERMOST_ID = /^[a-z0-9]{26}$/;
+
 export type MattermostDeps = Readonly<{
   log: Log;
   /** config の世代の mattermostUsers（キーは小文字のメール）。users/email が 403・404 のときだけ読む */
   loadUsers: () => Promise<Readonly<Record<string, string>>>;
   /** ログインの記録にある利用者 ID。メールの検索より先に引くのは、画面から起動した本人が起動の直前に書いたもので、メールの今の持ち主より確かなため */
-  recordedUser?: (email: string) => Promise<string | undefined>;
+  recordedUser: (email: string) => Promise<string | undefined>;
   fetch?: typeof fetch;
   /** 1 つの要求の待ちの上限。既定 30 秒 */
   timeoutMs?: number;
@@ -94,7 +97,7 @@ export function mattermostTransport(env: MattermostEnv, deps: MattermostDeps): T
   const findUser = async (email: string): Promise<DmTarget> => {
     try {
       botId ??= idOf(await call("GET", "/users/me"), 200, "users/me");
-      const recorded = await deps.recordedUser?.(email).catch(() => {
+      const recorded = await deps.recordedUser(email).catch(() => {
         // 黙って次の順に進まないのは、メールの今の持ち主に送ることになり、記録で守っているはずの宛先が変わるため
         deps.log("login_record_read_failed", { severity: "WARNING" });
         return undefined;

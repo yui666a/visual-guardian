@@ -85,7 +85,7 @@ describe("VG_NOTIFY_KIND=webhook", () => {
   const notifier = (env: Readonly<Record<string, string>>, log: (event: string, fields: Readonly<Record<string, unknown>>) => void = () => {}) => {
     const texts: string[] = [];
     const fake: typeof fetch = async (_url, init) => (texts.push(JSON.parse(String(init?.body)).text), new Response("ok"));
-    return { texts, n: notifierFromEnv({ VG_NOTIFY_KIND: "webhook", ...env }, { log, loadUsers: async () => assert.fail("対応表は読まない"), fetch: fake }) };
+    return { texts, n: notifierFromEnv({ VG_NOTIFY_KIND: "webhook", ...env }, { log, loadUsers: async () => assert.fail("対応表は読まない"), recordedUser: async () => undefined, fetch: fake }) };
   };
 
   test("URL は https だけを通し、無い・形の違うときは、値を含めずに名前を返す", () => {
