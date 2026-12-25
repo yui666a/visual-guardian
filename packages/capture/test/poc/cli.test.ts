@@ -124,7 +124,7 @@ test("書き換えの途中で止まったら、原因と、やり直しか戻�
   const cwd = await siteWithRun(t, completed);
   await mkdir(join(cwd, "data/fx/baselines", `${key}.png`), { recursive: true });
   const r = start(cwd, ADOPT);
-  assert.match(r.stderr, /^止まりました: .+\nもう一度 adopt するか、README の「採用を取り消す」の手順で戻してください。\nこの adopt を始める直前の状態は data\/fx\/runs\/20261103-090000\/baselines\.bak-\d{8}-\d{6}-\d{3} にあります。/);
+  assert.match(r.stderr, /^止まりました: .+\n {2}もう一度 adopt するか、README の「採用を取り消す」の手順で戻してください。\n {2}この adopt を始める直前の状態は data\/fx\/runs\/20261103-090000\/baselines\.bak-\d{8}-\d{6}-\d{3} にあります。/);
   assert.equal(r.status, 1);
 });
 

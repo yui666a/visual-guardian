@@ -280,6 +280,8 @@ if [[ $mode != infra-only ]] && { ((migrate)) || [[ $config_state == ready ]]; }
     restore_args=()
     if [[ -n $restore ]]; then
       gcloud storage cat "$config_bucket/sites/$restore.json" >"$tmp/restore.json" || die "戻す先の世代 $restore を読めません"
+      # jq の誤りの文を出さないのは、世代の中身が混ざりうるため
+      jq -e . "$tmp/restore.json" >/dev/null 2>&1 || die "戻す先の世代 $restore が JSON ではありません"
       restore_args=(--sources-from "$tmp/restore.json")
     fi
     # 一覧に失敗したら止めるのは、空とみなすと、シークレットの残る枠を片付け済みにして、次のサイトの撮影ジョブに読ませるため

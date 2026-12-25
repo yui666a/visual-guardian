@@ -174,6 +174,15 @@ test("--restore は、前の世代の設定を渡して今の世代から作り�
   assert.ok(switched(r));
 });
 
+test("--restore は、戻す先の世代が JSON でなければ、中身を出さず、設定を作り直さずに止める", () => {
+  const r = deploy(["--config-only", "--restore", "broken"], { STUB_ACTIVE: "old", STUB_GENERATIONS: TOKEN });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /戻す先の世代 broken が JSON ではありません/);
+  assert.doesNotMatch(r.stdout + r.stderr, /FAKE/);
+  assert.ok(!has(r, "pnpm vg config rebuild") && !switched(r));
+  assert.ok(fsCalls(r).includes(`release ${TOKEN}`));
+});
+
 test("世代の名前の形でない sites/active では、その値を出さず、パスにも使わずに止める", () => {
   for (const name of ["../x", "a b", "g*", "g1\nx", "g\u001b[31m"]) {
     for (const args of [["--config-only"], ["--infra-only"]]) {

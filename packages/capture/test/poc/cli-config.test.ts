@@ -253,6 +253,18 @@ test("rebuild の誤りの文に、世代の値の制御文字と書式文字を
   assert.doesNotMatch(r.stderr, /[^\P{Cc}\n]|\p{Cf}/u);
 });
 
+test("rebuild の誤りの文は、JSON でない世代の中の改行も字下げし、行頭から始まる別の行に見せない", async (t) => {
+  const { cwd } = await vgConfig(t, ["check"], { files: { "corp1.yaml": valid }, users: "users: {}\n" });
+  await writeFile(join(cwd, "good.json"), JSON.stringify(active));
+  await writeFile(join(cwd, "bad.json"), "x\nFAKE\n");
+  for (const args of [["--active", "bad.json"], ["--active", "good.json", "--sources-from", "bad.json"]]) {
+    const r = spawnSync(process.execPath, [script, "config", "rebuild", ...args, "--out", "g.json", ...SLOTS], { cwd, encoding: "utf8" });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /^止まりました: .*\n {2}FAKE/);
+    assert.doesNotMatch(r.stderr, /^FAKE/m);
+  }
+});
+
 // ---- パスワードの使い道 ----
 
 const bizSource = {

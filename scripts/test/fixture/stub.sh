@@ -137,6 +137,7 @@ case $cmd in
         [[ ${STUB_ACTIVE_AFTER:-} != unreadable ]] || ! grep -q '^gcloud storage cp .*/sites/active$' "$STUB_LOG" || exit 1
         if grep -q '^gcloud storage cp .*/sites/active$' "$STUB_LOG"; then echo "${STUB_ACTIVE_AFTER-$STUB_ACTIVE}"; else echo "$STUB_ACTIVE"; fi
         ;;
+      "storage cat "*/sites/broken.json) printf 'x\nFAKE\n' ;;
       "storage cat "*)
         current=${STUB_CURRENT:-}
         [[ $current != missing ]] || {
