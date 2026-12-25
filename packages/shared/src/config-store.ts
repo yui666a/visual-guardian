@@ -3,20 +3,24 @@ import { Result } from "@praha/byethrow";
 import { z } from "zod";
 import { readRequired, type BlobStore, type BlobVersion } from "./blob.ts";
 import { CONFIG_ACTIVE_PATH, CONFIG_MAX_BYTES, configGenerationPath } from "./models.ts";
-import { parseGeneration, type Generation } from "./site-generation.ts";
+import { isBeforeSlots, parseGeneration, type Generation } from "./site-generation.ts";
 
 // 世代の名前を検証するのは、sites/active の中身でパスを組み立てるため（deploy.sh と画面が作る名前は UUID）
 const generationNameSchema = z.string().regex(/^[A-Za-z0-9_-]+$/);
 
-/** activeVersion は、読んだときの sites/active の版。publishGeneration が、間に別の切り替えが無いことを確かめるのに使う */
-export type ActiveGeneration = Readonly<{ name: string; activeVersion: BlobVersion; generation: Generation }>;
+/**
+ * activeVersion は、読んだときの sites/active の版。publishGeneration が、間に別の切り替えが無いことを確かめるのに使う。
+ * beforeSlots は、移行の前の世代を読み替えたとき true。画面の変更は、これを見て断る
+ */
+export type ActiveGeneration = Readonly<{ name: string; activeVersion: BlobVersion; generation: Generation; beforeSlots: boolean }>;
 
 /** 今の世代。読めない・形が崩れているときは例外にする（続けられない誤りとして、呼び出し側が記録する） */
 export async function readActiveGeneration(config: Pick<BlobStore, "read">): Promise<ActiveGeneration> {
   const active = await readRequired(config, CONFIG_ACTIVE_PATH, CONFIG_MAX_BYTES);
   const name = generationNameSchema.parse(active.bytes.toString("utf8").trim());
   const { bytes } = await readRequired(config, configGenerationPath(name), CONFIG_MAX_BYTES);
-  return { name, activeVersion: active.version, generation: parseGeneration(JSON.parse(bytes.toString("utf8"))) };
+  const raw: unknown = JSON.parse(bytes.toString("utf8"));
+  return { name, activeVersion: active.version, generation: parseGeneration(raw), beforeSlots: isBeforeSlots(raw) };
 }
 
 /**

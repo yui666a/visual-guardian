@@ -4,6 +4,8 @@
 #   scripts/deploy.sh --config-only   設定の作り直しと切り替えだけ（config/mattermost-users.yaml の反映）
 #   scripts/deploy.sh --config-only --migrate
 #                                     config/sites の YAML から最初の世代を作って切り替える（枠への移行と、新しい環境で 1 回だけ）
+#   scripts/deploy.sh --config-only --restore <世代の名前>
+#                                     サイトの設定を前の世代に戻す（見守りの状態と、外したサイトの記録は今のまま）
 #   scripts/deploy.sh --infra-only    今のイメージのまま terraform apply だけ（実行中の run が終わるまで最大 60 分待つ）
 #   scripts/deploy.sh --unlock        外れ損ねたデプロイのロックを、持ち主と取得時刻を確かめてから外す
 #   --force                           実行中の run や組にできる「前」があっても、一覧を出して続ける（通常と --config-only だけ）
@@ -14,14 +16,17 @@ die() {
   exit 1
 }
 usage() {
-  echo "使い方: scripts/deploy.sh [--config-only [--migrate] | --infra-only | --unlock] [--force]" >&2
+  echo "使い方: scripts/deploy.sh [--config-only [--migrate | --restore <世代の名前>] | --infra-only | --unlock] [--force]" >&2
   exit 64
 }
 
 mode=full
 force=0
 migrate=0
-for arg in "$@"; do
+restore=
+while (($#)); do
+  arg=$1
+  shift
   case $arg in
     --config-only | --infra-only | --unlock)
       [[ $mode == full ]] || usage
@@ -29,11 +34,18 @@ for arg in "$@"; do
       ;;
     --force) force=1 ;;
     --migrate) migrate=1 ;;
+    --restore)
+      # 名前を絞るのは、この値でバケットのパスを組み立てるため
+      [[ ${1:-} =~ ^[A-Za-z0-9_-]+$ ]] || usage
+      restore=$1
+      shift
+      ;;
     *) usage ;;
   esac
 done
 if ((force)) && [[ $mode == infra-only || $mode == unlock ]]; then usage; fi
 if ((migrate)) && [[ $mode != config-only ]]; then usage; fi
+if [[ -n $restore ]] && { ((migrate)) || [[ $mode != config-only ]]; }; then usage; fi
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -253,7 +265,12 @@ if [[ $mode != infra-only ]] && { ((migrate)) || [[ $config_state == ready ]]; }
     pnpm vg config migrate --slots "$slots" --out "$tmp/sites.json"
   else
     [[ -n $slots ]] || die "枠の撮影ジョブが 1 つもありません。scripts/deploy.sh --infra-only で作ってから流し直してください"
-    pnpm vg config rebuild --active "$tmp/current.json" --slots "$slots" --out "$tmp/sites.json" ||
+    restore_args=()
+    if [[ -n $restore ]]; then
+      gcloud storage cat "$config_bucket/sites/$restore.json" >"$tmp/restore.json" || die "戻す先の世代 $restore を読めません"
+      restore_args=(--sources-from "$tmp/restore.json")
+    fi
+    pnpm vg config rebuild --active "$tmp/current.json" --slots "$slots" ${restore_args[@]+"${restore_args[@]}"} --out "$tmp/sites.json" ||
       die "設定を作り直せませんでした。上に「枠 … はありません」と出ていれば、scripts/deploy.sh --infra-only で枠の撮影ジョブを作ってから流し直してください"
   fi
   built=1

@@ -43,6 +43,7 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 |---|---|---|
 | `shared/src/config.ts` | サイト設定と Mattermost の対応表のスキーマ、YAML の読み込み、`slot` の無い設定への枠の割り当て | ファイルを読む |
 | `shared/src/site-generation.ts` | 設定の世代のスキーマと組み立て（id・枠の重複、無い枠、外した id を拒む）、移行の前の世代の読み替え | 無し |
+| `shared/src/site-edit.ts` | 空き枠の選び方、サイトの足す・直す・外す・前の世代に戻すの計算、画面のフォームと設定の変換、公開でない宛先の見分け、サイト id の作り方 | 無し |
 | `shared/src/config-store.ts` | 今の設定の世代の読み取りと、版を条件にした切り替え | `blob.ts` の口 |
 | `shared/src/models.ts` | Firestore の文書の型、時刻の形の検査と `Date` への変換、URL の正規化と `pageKey`、文書 ID と GCS のパスの組み立て（v1。計画 3 章） | 無し |
 | `shared/src/manifest.ts` | 撮影の出力（`manifest.json`）のスキーマと上限、一覧の切り方、書く前と取り込むときの検証（計画 2.1-4・2.1-5） | 無し |

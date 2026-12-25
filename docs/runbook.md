@@ -492,6 +492,7 @@ users:
 |---|---|
 | コード | `scripts/deploy.sh` |
 | `config/mattermost-users.yaml` だけ | `scripts/deploy.sh --config-only` |
+| サイトの設定を前の世代に戻す | `scripts/deploy.sh --config-only --restore <世代の名前>`（下の「サイトの設定を前の世代に戻す」） |
 | IAM・Terraform・枠の数（`capture_slots`）・`mattermost_token_version`・`notify_webhook_url_version` だけ | `scripts/deploy.sh --infra-only` |
 | 最初の設定の世代を作る（枠への移行と、新しい環境で 1 回だけ） | `scripts/deploy.sh --config-only --migrate`（下の「枠に移す」） |
 
@@ -727,15 +728,29 @@ gcloud storage restore "gs://vg-example-123456-config/sites/active#<世代番号
 
 1 つ目で残っている世代を、2 つ目で消えた `sites/active` とその世代番号を確かめ、3 つ目で戻します（番号を省くと、直近の版が戻ります）。`sites/active` が指す世代のファイルが消えていれば（`deploy.sh` が「今の設定の世代 … を読めません」で止まります）、同じ 2 つ目と 3 つ目のコマンドを `sites/<世代の名前>.json` に使います。
 
-設定を前の世代に戻すだけなら、次の順に行います。使っている世代を含めて、新しい順に 20 個が残っています。
+`sites/active` が、枠への移行の前の世代（`sources` の無いもの）を指しているときも、ここで直します。上の「戻すとき」の 1 と同じコマンドで、`A` に、移行の後の一番新しい世代の名前を入れます。次のコマンドが `true` を出す世代です。
 
-1. 戻したい世代が、枠への移行の後のもの（`sources` のあるもの）であることを確かめます。次のコマンドが `true` を出さなければ、その世代には戻しません。移行の前の世代に戻すと、`deploy.sh` が移行の前と見なし、`--migrate` で移行の後の変更を消せてしまいます。
+```sh
+gcloud storage cat gs://vg-example-123456-config/sites/<世代の名前>.json $I | jq 'has("sources")'
+```
 
-   ```sh
-   gcloud storage cat gs://vg-example-123456-config/sites/<戻したい世代の名前>.json $I | jq 'has("sources")'
-   ```
+間違えた変更を取り消すときは、この手順ではなく、次の「サイトの設定を前の世代に戻す」を使います。
 
-2. 上の「戻すとき」の 1 と同じコマンドで、`A` に戻したい世代の名前（`.json` を除いたもの）を入れます。
+#### サイトの設定を前の世代に戻す
+
+まず画面で直せないかを考えます。多くのサイトをまとめて戻すときと、画面で直せないときに使います。
+
+```sh
+scripts/deploy.sh --config-only --restore <戻したい世代の名前>
+```
+
+今の世代と戻したい世代の差が出るので、確かめて `yes` を入力します。前の世代のサイトの設定から新しい世代を作って切り替えるので、`sites/active` を前の世代に直接向けません。直接向けると、見守りの状態（止めた・始めた）も古い値に戻り、外したサイトの id と片付け待ちの枠の記録も消えるためです。
+
+- 戻るのはサイトの設定だけです。見守りの状態、外したサイトの記録、見守りを始めた日時は今のままです。
+- サイトの一覧、枠、本番の URL、Basic 認証の要否のどれかが今と違うと、「画面で直してください」と出て止まります。枠とシークレットは、設定と一緒には戻らないためです。
+- 使っている世代を含めて、新しい順に 20 個が残っています。名前と日時は、上の「消えた設定を戻す」の 1 つ目のコマンドで確かめます。
+
+コードを、`retired` の理由 `secrets_dropped` を知らない前の版に戻すと、その理由の記録がある世代を読めず、撮影と画面が止まります。今の世代を `gcloud storage cat` で見て、`secrets_dropped` があれば、前の版には戻さずに直した版を出します。
 
 ### 最初の撮影の結果を基準画像にする
 

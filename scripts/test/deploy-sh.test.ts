@@ -146,6 +146,22 @@ test("設定は、今の世代と手元の対応表から、今ある枠の一�
   assert.match(line ?? "", /^pnpm vg config rebuild --active \S+ --slots s01,s02 --out \S+$/);
 });
 
+test("--restore は、前の世代の設定を渡して今の世代から作り直し、今の版を条件に切り替える", () => {
+  const r = deploy(["--config-only", "--restore", "g01"], { STUB_ACTIVE: "old", STUB_GENERATIONS: TOKEN });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(has(r, "gcloud storage cat gs://vg-example-123456-config/sites/g01.json"));
+  assert.ok(r.log.some((l) => /^pnpm vg config rebuild --active \S+current\.json --slots s01,s02 --sources-from \S+restore\.json --out \S+$/.test(l)));
+  assert.ok(switched(r));
+});
+
+test("--restore は、--config-only と世代の名前が要り、--migrate と一緒に使えない", () => {
+  for (const args of [["--restore", "g01"], ["--config-only", "--restore"], ["--config-only", "--restore", "../x"], ["--config-only", "--migrate", "--restore", "g01"], ["--infra-only", "--restore", "g01"]]) {
+    const r = deploy(args);
+    assert.equal(r.status, 64, args.join(" "));
+    assert.equal(r.log.length, 0);
+  }
+});
+
 test("移行の前（sources の無い世代）と、世代がまだ無い環境の通常のデプロイは、apply と疎通確認まで行い、世代を作らず切り替えずに、次の操作を出す", () => {
   for (const env of [{ STUB_ACTIVE: "old", STUB_CURRENT: BEFORE_SLOTS, STUB_CAP_JOBS: "vg-cap-a vg-cap-b" }, { STUB_CAP_JOBS: "" }] as Record<string, string>[]) {
     const r = deploy([], env, "yes\n");
