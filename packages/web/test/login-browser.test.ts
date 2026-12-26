@@ -298,3 +298,20 @@ describe(`一括承認とログアウト（${name}）`, { timeout: 60_000 }, () 
     assert.ok(!w.logs.includes("web_logout"));
   });
 });
+
+test("ヘッダーのメールとログアウトは、長いメールとスマホの幅でもはみ出さず、比較の画面では 1 段に収まる", { timeout: 60_000 }, async (t) => {
+  const w = await start(t);
+  w.mm.state.user.email = "taro.yamada-with-a-very-long-name@department.mattermost.example.com";
+  const page = await w.context.newPage();
+  const heightOf = async (selector: string) => (await page.locator(selector).boundingBox())?.height ?? assert.fail(selector);
+  for (const path of ["/", RESULT]) {
+    await page.setViewportSize({ width: 360, height: 780 });
+    await page.goto(w.origin + path);
+    await page.locator(".account").waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), 0, path);
+    assert.ok((await heightOf(".account button")) >= 44, path);
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+  assert.equal(await heightOf(".account button"), 32);
+  assert.ok((await heightOf("header")) < 40);
+});
