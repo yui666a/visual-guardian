@@ -13,7 +13,7 @@ mattermost_token_version = "1"
 # notify_webhook_url_version = "1"
 
 ops_group = "group:vg-ops@example.com"
-# 画面（IAP）を使う利用者。組織のアカウントだけを、招待でしか入れないグループに入れる。デプロイ担当 2 名とも手元の terraform.tfvars に書く
+# 画面（IAP）を使う利用者。Mattermost でログインする環境でも要る（Google に戻したときに使う）。組織のアカウントだけを、招待でしか入れないグループに入れる。デプロイ担当 2 名とも手元の terraform.tfvars に書く
 users_group = "group:vg-users@example.com"
 deployers   = ["user:deployer-a@example.com", "user:deployer-b@example.com"]
 
@@ -37,6 +37,15 @@ deployers   = ["user:deployer-a@example.com", "user:deployer-b@example.com"]
 
 # vg-web の独自ドメイン。マッピングを手で作って確かめてから書く（docs/runbook.md 4 章「vg-web に独自ドメインを付ける」）。デプロイ担当 2 名とも手元の terraform.tfvars に書く
 # web_domain = "vg.example.com"
+
+# 画面のログインを Google（IAP）から Mattermost に替えるときに書く。前もってする手順がある（docs/runbook.md 4 章「画面のログインを Mattermost にする」）。書かなければ IAP のまま。
+# デプロイ担当 2 名とも手元の terraform.tfvars に書く。片方だけだと、もう 1 人のデプロイで IAP や前の鍵に戻る
+# mattermost_login = {
+#   client_id             = "<OAuth 2.0 のアプリの ID。26 文字>"
+#   team_id               = "<入れる人のチームの ID。26 文字>"
+#   client_secret_version = "1"
+#   session_key_version   = "1"
+# }
 
 # 前もって作る枠の数（1〜50。既定は 10）。サイト 1 つが枠を 1 つ使う。使っていない枠の撮影ジョブは動かない。デプロイ担当 2 名とも手元の terraform.tfvars に書く
 # capture_slots = 10

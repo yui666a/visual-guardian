@@ -39,6 +39,11 @@ locals {
     "Workflows の失敗" = "resource.type=\"workflows.googleapis.com/Workflow\" AND resource.labels.workflow_id=\"vg-run\" AND (severity>=ERROR OR jsonPayload.state=\"FAILED\")"
   }
 
+  # 上と分けるのは、Mattermost のログインを使わない環境に、鳴ることの無いアラートの費用をかけないため
+  login_alerts = var.mattermost_login == null ? {} : {
+    "web_login_failed" = "jsonPayload.event=\"web_login_failed\" AND ${local.src_web}"
+  }
+
   alert_channels = [for c in google_monitoring_notification_channel.email : c.id]
 }
 
@@ -51,7 +56,7 @@ moved {
 # 1 つにまとめないのは、ログ一致のポリシーは通知が 1 日 20 件・新しいアラートが毎分 2 件までとポリシーごとに数えられ、騒がしい event が他の event の通知を使い切るため。
 # label_extractors を使わないのは、ラベルの組ごとに別のアラートになって毎分 2 件の上限で同時の失敗を落とし、抽出した外からの値がメールに入るため
 resource "google_monitoring_alert_policy" "log_match" {
-  for_each     = local.log_alerts
+  for_each     = merge(local.log_alerts, local.login_alerts)
   display_name = "vg: ${each.key}"
   combiner     = "OR"
 

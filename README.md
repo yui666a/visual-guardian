@@ -27,7 +27,7 @@ POC が撮るのは `environments.prod`（本番）だけです。基準画像�
 
 ### Mattermost の対応表
 
-v1 は、Mattermost でメールから利用者を引けないサーバーのとき、`config/mattermost-users.yaml` の対応表で本人あての DM の宛先を決めます。社員のメールが入るので、git の管理から外しています。
+v1 は、Mattermost でメールから利用者を引けないサーバーのとき、`config/mattermost-users.yaml` の対応表で本人あての DM の宛先を決めます（画面のログインを Mattermost にした環境では、ログインした人の分は要りません）。社員のメールが入るので、git の管理から外しています。
 
 ```yaml
 users:

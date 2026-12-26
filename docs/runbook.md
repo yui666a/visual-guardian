@@ -17,7 +17,7 @@
 - 依存: リポジトリのルートで `pnpm install --frozen-lockfile`
 - 認証: `gcloud auth login`。`scripts/deploy.sh` は、このアカウントの token を元に `vg-tf-admin` を借ります（Terraform を含みます。下の「手で terraform を流すとき」）。ADC（`gcloud auth application-default login`）を使うのは、借りずに流す段 A・B と、`vg rediff`（5 章）だけです。gcloud の設定に `auth/impersonate_service_account`・`auth/access_token_file`・`auth/credential_file_override` を入れません（gcloud が `gcloud auth login` のアカウントと別の主体の token を返し、`scripts/deploy.sh` が止まります）
 - git で追跡しないファイル（デプロイ担当が手元に持ちます）
-  - `infra/terraform.tfvars`: `infra/terraform.tfvars.example` を写して値を入れます。`users_group`（画面を使う利用者のグループ）は必須で、2 名とも同じ値を書きます。書いていないと `scripts/deploy.sh` の plan が通りません（手で流す段 A・C では入力を求められます。下の `billing_account` は入力を求められず、validation のエラーで止まります）。グループの作り方は 2 章の前提のとおりです。`alert_emails`（アラートと予算の通知の宛先。1〜5 件）と `billing_account`（予算を作る請求先アカウント。`create_project = false` でも要ります）も必須で、2 名とも同じ値を書きます。例では `alert_emails` をコメントにしてあり、`billing_account` も例の値をコメントにしてあるので、写したら外して実際の値を書きます（例の値のままだと、宛先に届かないか、予算の作成が失敗します）。宛先は個人のアドレスか、通知の受け取り専用のグループにし、`ops_group` のアドレスは使いません（グループで受けるには外部の送信元からの投稿を受け付ける設定が要り、IAM の権限を持つ運用チームのグループに外部からメールが届くようになるため）。請求先アカウントの通貨（Cloud Console の請求先アカウントの概要で見られます。段 A の後に `vg-tf-admin` に costsManager が付いてからは `gcloud billing accounts describe <id> --format='value(currencyCode)' --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` でも読めます。最初の構築で `budget` を使うのは段 C からなので、段 C の前に確かめれば間に合います）が USD でなければ、`budget` にその通貨で $50 相当を書きます（通貨が違うと予算の作成が拒まれます）。Cloud NAT を通すサイトを増やすときは、`budget` を見直します（spec 8 章）
+  - `infra/terraform.tfvars`: `infra/terraform.tfvars.example` を写して値を入れます。`users_group`（画面を使う利用者のグループ）は必須で、2 名とも同じ値を書きます（Mattermost でログインする環境でも要ります。Google に戻したときに使います）。書いていないと `scripts/deploy.sh` の plan が通りません（手で流す段 A・C では入力を求められます。下の `billing_account` は入力を求められず、validation のエラーで止まります）。グループの作り方は 2 章の前提のとおりです。`mattermost_login` は必須ではなく、画面のログインを Mattermost にする環境だけで書きます（4 章「画面のログインを Mattermost にする」。最初の構築は IAP で行い、画面を開けると確かめてから替えます）。`alert_emails`（アラートと予算の通知の宛先。1〜5 件）と `billing_account`（予算を作る請求先アカウント。`create_project = false` でも要ります）も必須で、2 名とも同じ値を書きます。例では `alert_emails` をコメントにしてあり、`billing_account` も例の値をコメントにしてあるので、写したら外して実際の値を書きます（例の値のままだと、宛先に届かないか、予算の作成が失敗します）。宛先は個人のアドレスか、通知の受け取り専用のグループにし、`ops_group` のアドレスは使いません（グループで受けるには外部の送信元からの投稿を受け付ける設定が要り、IAM の権限を持つ運用チームのグループに外部からメールが届くようになるため）。請求先アカウントの通貨（Cloud Console の請求先アカウントの概要で見られます。段 A の後に `vg-tf-admin` に costsManager が付いてからは `gcloud billing accounts describe <id> --format='value(currencyCode)' --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` でも読めます。最初の構築で `budget` を使うのは段 C からなので、段 C の前に確かめれば間に合います）が USD でなければ、`budget` にその通貨で $50 相当を書きます（通貨が違うと予算の作成が拒まれます）。Cloud NAT を通すサイトを増やすときは、`budget` を見直します（spec 8 章）
 - 複製で追跡するファイル（`git add -f`。このリポジトリには置きません。6 章「運用する組織の複製」）
   - `config/sites/*.yaml`: 最初の設定の世代を作るときだけ使うサイト設定（`example.yaml` は書式の見本で、撮影しません）。世代を作った後は、直しても反映されません（4 章「枠に移す」）
   - `config/mattermost-users.yaml`: メールから Mattermost の利用者 ID への対応表。空でも `users: {}` と書いたファイルを置きます（無いと `scripts/deploy.sh` が止まります）。メールは小文字で書きます。要るかと埋め方は 3 章「本人あての DM の宛先」のとおりです
@@ -204,7 +204,7 @@ done
 - 組織管理者
 - `vg-tf-admin`（owner）
 - デプロイ担当（`deployers`。`vg-tf-admin` の `serviceAccountTokenCreator` で `iam.serviceAccounts.getAccessToken` に届く）
-- `infra/iam.tf` が付けたサービスアカウント（`vg-ops`・`vg-web`・`vg-launcher` の `datastore.user`、`vg-launcher` の `run.jobsExecutorWithOverrides`、`vg-cap-*` の条件付きの `secretmanager.secretAccessor`、`mattermost-bot-token`（webhook に送る環境では `notify-webhook-url` も）の `vg-ops`・`vg-web` の `secretmanager.secretAccessor`（結果に出ないことがあります。確かめるのは「Policy Analyzer で見えないもの」の側です）、`vg-ops` などのバケットの付与）と、`infra/ci.tf` が付けたもの（Cloud Build の CI を作ったときの、`vg-ci-build` の CI のログのバケットの付与）
+- `infra/iam.tf` が付けたサービスアカウント（`vg-ops`・`vg-web`・`vg-launcher` の `datastore.user`、`vg-launcher` の `run.jobsExecutorWithOverrides`、`vg-cap-*` の条件付きの `secretmanager.secretAccessor`、`mattermost-bot-token`（webhook に送る環境では `notify-webhook-url` も）の `vg-ops`・`vg-web` の `secretmanager.secretAccessor`、Mattermost でログインする環境では `mattermost-login-client-secret`・`web-session-key` の `vg-web` の `secretmanager.secretAccessor`（どちらも結果に出ないことがあります。確かめるのは「Policy Analyzer で見えないもの」の側です）、`vg-ops` などのバケットの付与）と、`infra/ci.tf` が付けたもの（Cloud Build の CI を作ったときの、`vg-ci-build` の CI のログのバケットの付与）
 - Google のサービスエージェント
 
 ただし、2 つ目の組の最後の 4 つの権限に届く主体は、上の一覧ではなく、権限ごとに次のものだけであることを確かめます。上の一覧には、運用チームのように、ほかの権限に届いてはならない主体を入れていないためです。
@@ -217,7 +217,8 @@ done
 | `iap.webServiceVersions.accessViaIAP` | 組織管理者の付与の分だけ（owner は含まない。`vg-tf-admin` が出たら付与を確かめる） | プロジェクト・フォルダ・組織の段で画面に入れる |
 
 3〜6 つ目の組に届く主体は、`vg-tf-admin`（owner）、サービスエージェント、組織管理者として認められた主体だけであることを確かめます。ロールの名前（`roles/iap.admin`・`roles/iam.securityAdmin` など）では判断せず、この組の権限に届くほかの主体が出たら、組織管理者に確かめます。
-- 3 つ目の組: IAP・ログビュー・managed folder のポリシーを書き換える権限。この 3 つは分析の対象外で、Terraform が次の apply で戻すまでのあいだ、書き換えた付与が効くためです。`run.services.setIamPolicy`・`run.services.update` は `vg-web` を IAP の外に開けられる（invoker の付与、`iap_enabled` の切り替え）ため、`logging.sinks.delete` は監査ログの sink を消せる（次の apply まで行が `vg-audit` に入らない）ためです
+- 3 つ目の組: IAP・ログビュー・managed folder のポリシーを書き換える権限。この 3 つは分析の対象外で、Terraform が次の apply で戻すまでのあいだ、書き換えた付与が効くためです。`run.services.setIamPolicy`・`run.services.update` は `vg-web` を IAP の外に開けられる（invoker の付与、IAP と invoker の検査の切り替え）ため、`logging.sinks.delete` は監査ログの sink を消せる（次の apply まで行が `vg-audit` に入らない）ためです
+- Mattermost でログインする環境では、IAP は外れていて、`vg-web` には誰でも届きます。invoker に誰が付いているかは、入れる人を決めません。入れる人を変えられるのは、`run.services.update`（環境変数の差し替え）を持つ主体と、`web-session-key` を読める主体（`secretmanager.versions.access`。セッションを偽れます）です
 - 4 つ目の組: IAP の設定を変える権限。OAuth のクライアント、外部 ID、Workforce Identity Federation に替えると、組織外のアカウントを画面に通せるためです。IAP の設定は Terraform で決めていないので、変えられた設定は apply でも戻りません（今の値は「Policy Analyzer で見えないもの」で見ます）。組織・フォルダの段の設定を変える権限（`iap.organizations.updateSettings`・`iap.folders.updateSettings`）はこの問いに出ないので、フォルダの `setIamPolicy` と同じく組織管理者の信頼の範囲として扱います
 - 5 つ目の組: Cloud Build の GitHub との接続（6 章「Cloud Build の CI」）の token を取る・差し替える権限と、接続を作る権限。複製（App の入れ方によっては組織の全てのリポジトリ）の中身を読み、Checks と commit status を書ける token に届き、PR の CI の結果を偽れるためです。接続を作れると、Cloud Build のサービスエージェントが読めるシークレットを token に指定して、外部のホストに向けた接続を作れます。CI を作っていない環境では、権限を持つ主体が出ても届く接続がありません
 - 6 つ目の組: シークレットの annotation を変える権限。送り先（`vg-origin`）と、使い道を確かめた印（`vg-pin`。6 章「使い道を確かめて vg-pin を書く」）を書けるのを、デプロイ担当が借りる `vg-tf-admin` だけにするためです。`vg-web` だけは、枠の本番の Basic 認証のシークレット（`vg-<枠>-prod-basic`）への付与の分で出てかまいません（画面から値と送り先を入れるため）。`vg-web` がプロジェクトの段か、ほかのシークレットで出たら、付与を外します
@@ -270,7 +271,7 @@ else echo '!! リージョンのシークレットの一覧を取れません'; 
 - managed folder: capture のバケットに、枠ごとの `<枠>/in/` と `<枠>/out/`（`s01` から `capture_slots` の数まで）だけがあり、ほかのバケットには無いこと。CI のログのバケットには、PR のコードが作ったフォルダがありえます（`vg-ci-build` の `objectAdmin` で作れ、ポリシーは付けられないため）。そこでは付与が空であることだけを確かめます（どのバケットも UBLA なので、managed folder の付与が効き、Terraform も Policy Analyzer も見ないため）。ほかのフォルダがあれば、`gcloud storage managed-folders get-iam-policy gs://<バケット>/<フォルダ> $I` で付与を見て、組織管理者に確かめます（上のフォルダのポリシーは、名前の接頭辞が一致するオブジェクトに効くため）
 - ログビュー: `_AllLogs` だけであること
 - Cloud Build の接続（6 章「Cloud Build の CI」を作ったときだけ出ます。作っていない環境では、Cloud Build API が無効というエラーになるのが正常です。`--quiet` は、API を有効にするかの問いに答えず止めるためで、有効にすると旧来の SA に `cloudbuild.builds.builder` が付き、`ci` が無いと Terraform が外しません）: どの接続のポリシーにも `bindings` が無いこと（リポジトリは IAM のポリシーを持たず、接続の付与が効きます）。接続とリポジトリは Policy Analyzer の分析の対象外で、接続のポリシーは Terraform が決めていないので、付けられた付与は apply でも外れず、5 つ目の組の token に届くためです（https://docs.cloud.google.com/asset-inventory/docs/supported-asset-types ）
-- シークレット（グローバル）: `mattermost-bot-token` の付与が `vg-ops`・`vg-web` の `roles/secretmanager.secretAccessor` だけで（webhook に送る環境では、`notify-webhook-url` にも同じ 2 つがあるのが正しい状態です。送っていない環境では付与が無いこと）、枠の `vg-<枠>-prod-basic` の付与が `vg-web` の `vgWebSiteSecretWriter` だけで、ほかのシークレット（ロールのログインや STG の `vg-<枠>-…` など）には付与が無いこと。サイトのシークレットは、プロジェクトの条件付きの付与（段 D の全てのロールの表）で撮影ジョブが読むためです。シークレット単体の付与は、Policy Analyzer の結果に出るかを文書から決められないので（上の Policy Analyzer の段落）、ここで見ます。`== secret mattermost-bot-token` の行が出ないときと、`!!` の行が出たときは、確かめられていません
+- シークレット（グローバル）: `mattermost-bot-token` の付与が `vg-ops`・`vg-web` の `roles/secretmanager.secretAccessor` だけで（webhook に送る環境では、`notify-webhook-url` にも同じ 2 つがあるのが正しい状態です。送っていない環境では付与が無いこと。Mattermost でログインする環境では、`mattermost-login-client-secret` と `web-session-key` に `vg-web` の `roles/secretmanager.secretAccessor` だけがあるのが正しい状態です。外すと画面が起動できず、全員が入れなくなります）、枠の `vg-<枠>-prod-basic` の付与が `vg-web` の `vgWebSiteSecretWriter` だけで、ほかのシークレット（ロールのログインや STG の `vg-<枠>-…` など）には付与が無いこと。サイトのシークレットは、プロジェクトの条件付きの付与（段 D の全てのロールの表）で撮影ジョブが読むためです。シークレット単体の付与は、Policy Analyzer の結果に出るかを文書から決められないので（上の Policy Analyzer の段落）、ここで見ます。`== secret mattermost-bot-token` の行が出ないときと、`!!` の行が出たときは、確かめられていません
 - リージョンのシークレット: Cloud Build の接続の token のシークレット（6 章「Cloud Build の CI」）だけで、付与が Cloud Build のサービスエージェントの `roles/secretmanager.secretAccessor` だけであること。グローバルのシークレットと同じく（https://docs.cloud.google.com/secret-manager/regional-secrets/analyze-resources-rs ）、結果に出ない付与が 5 つ目の組の token に届きうるためです。CI を作っていない環境では、`== regional secrets: 以上` の行だけが出るのが正常です（この行も出ないか、`!!` の行が出たら、確かめられていません）。調べるのは asia-northeast1 だけで、ほかのリージョンに作れないことは 2 章の前提の組織ポリシー `gcp.resourceLocations` に頼ります（前提の確認で、許されたリージョンを控えておきます。asia-northeast1 のほかにもあれば、そのリージョンも、`CLOUDSDK_API_ENDPOINT_OVERRIDES_SECRETMANAGER` の URL と `--location` の 2 か所をそのリージョンに替えた同じループで調べます）
 - 監査の設定: `iam.googleapis.com` と `secretmanager.googleapis.com` の `DATA_READ` と、`storage.googleapis.com` の `DATA_WRITE` だけで、`exemptedMembers` が無いこと。監査の設定はプロジェクト・祖先・`allServices` の和集合で決まり、Terraform が決めるのはこの 3 つのサービスだけなので、`allServices` に除外を足されても apply で戻らないためです。このコマンドで見えるのはプロジェクトの設定だけです。組織とフォルダの設定の除外は、組織管理者の信頼の範囲として扱います
 - SA の鍵と SA ごとの付与: 4 章「デプロイ担当を替える」の 3 のコマンドを流します（「デプロイ担当を替える」の 4 から流しているときは、3 で流したので飛ばします）
@@ -451,7 +452,9 @@ URL が漏れたときは、先に受け手の側で古い URL を失効させ�
 
 この節は Mattermost に送る環境だけのものです。
 
-リリース前チェックと更新前後チェックの結果は、押した本人に DM で届きます。ボットは IAP のメール（画面を開いた Google のアカウント）で Mattermost の利用者を引き（`GET /api/v4/users/email/<メール>`）、403（サーバーの設定でメールを見せない）か 404（そのメールの利用者がいない）が返ったときだけ、この対応表を読みます。引けなければ、通知チャンネルに宛先を書いて送り、`dm_unresolved` のアラートが出ます（4 章「アラートの表」）。
+リリース前チェックと更新前後チェックの結果は、押した本人に DM で届きます。Mattermost でログインする環境では、画面から起動した人には、ログインのときに残した利用者 ID で届くので、対応表は要りません（手で `ops:<メール>` を付けて起動する人だけ、下と同じように決めます）。IAP の環境では、ボットは IAP のメール（画面を開いた Google のアカウント）で Mattermost の利用者を引き（`GET /api/v4/users/email/<メール>`）、403（サーバーの設定でメールを見せない）か 404（そのメールの利用者がいない）が返ったときだけ、この対応表を読みます。引けなければ、通知チャンネルに宛先を書いて送り、`dm_unresolved` のアラートが出ます（4 章「アラートの表」）。
+
+**Mattermost でログインする環境では、ここから先の「人」は、`ops:<メール>` を付けて手で起動する人だけです**（画面でボタンを押すだけの人は書きません）。
 
 対応表が要るかは、デプロイ担当が、自分のメールをボットのトークンで引いて決めます。トークンを読むと、監査ログに残ります（運用チームはトークンを読めないので、デプロイ担当が読みます）。作業を途中でやめるときも、最後に `unset T` します。
 
@@ -463,11 +466,11 @@ printf 'Authorization: Bearer %s\n' "$T" | curl -sS -o /dev/null -w '%{http_code
 # 対応表が要らなければ、ここで unset T
 ```
 
-- `403`: サーバーがボットにメールを見せない設定です。画面でボタンを押す人（`users_group` と `ops_group` のメンバー）を全員、対応表に書きます
+- `403`: サーバーがボットにメールを見せない設定です。IAP の環境では、画面でボタンを押す人（`users_group` と `ops_group` のメンバー）を全員、対応表に書きます
 - `200`: メールで引けるので、対応表は空（`users: {}`）でかまいません。ただし、IAP のメール（Google のアカウント）と Mattermost に登録したメールが違う人は、その人の分だけ 404 になります。そういう人は対応表に書きます
 - `404`: そのメールの利用者が見つかりません。下のコマンドで自分のユーザー名を引いて ID が出れば、Mattermost のメールが IAP のメールと違うので、対応表に書きます。出なければ、Mattermost にアカウントがありません
 
-対応表のキーは IAP のメールを小文字で、値は Mattermost の利用者 ID（26 文字の英小文字と数字）です。ユーザー名（Mattermost の `@` の後ろ）から ID を出すには、同じシェルで次を流します。ID が出ない行は、ユーザー名の誤りか、ボットからその人が見えないか、`T` が空か無効です。
+対応表のキーは IAP のメール（`ops:` で起動する人は、`ops:` の後ろに書くメール）を小文字で、値は Mattermost の利用者 ID（26 文字の英小文字と数字）です。ユーザー名（Mattermost の `@` の後ろ）から ID を出すには、同じシェルで次を流します。ID が出ない行は、ユーザー名の誤りか、ボットからその人が見えないか、`T` が空か無効です。
 
 ```sh
 for u in <ユーザー名> <ユーザー名>; do
@@ -494,6 +497,7 @@ users:
 |---|---|
 | コード | `scripts/deploy.sh` |
 | `config/mattermost-users.yaml` だけ | `scripts/deploy.sh --config-only` |
+| 画面のログイン（`mattermost_login`）だけを、急いで | `scripts/deploy.sh --infra-only --login-only`（実行中のチェックを待たない。ログインに関わるリソースのほかに差があれば止まる。リソースの中の差は plan で確かめる。急がなければ `--infra-only`） |
 | サイトの設定を前の世代に戻す | `scripts/deploy.sh --config-only --restore <世代の名前>`（下の「サイトの設定を前の世代に戻す」） |
 | IAM・Terraform・枠の数（`capture_slots`）・`mattermost_token_version`・`notify_webhook_url_version` だけ | `scripts/deploy.sh --infra-only` |
 | 最初の設定の世代を作る（枠への移行と、新しい環境で 1 回だけ） | `scripts/deploy.sh --config-only --migrate`（下の「枠に移す」） |
@@ -525,12 +529,14 @@ users:
        --format='table(timestamp,protoPayload.authenticationInfo.principalEmail,protoPayload.methodName,protoPayload.resourceName)'
      ```
    - `vg-daily`・`vg-check-daily` の `paused` の変更が出たら、tfvars の `daily_paused`・`check_daily_paused` を変えたときか、誰かが `gcloud` で止めた・動かしたままのときです。tfvars を変えていないのに出たら、向きにかかわらず `yes` を押さずに止め、2 名の tfvars が揃っているか（片方の書き忘れが無いか）と、誰がなぜ止めた・動かしたかを確かめます（下の「Scheduler を止めて試し、再開する」）
+   - `google_cloud_run_v2_service.web` の `iap_enabled`・`invoker_iam_disabled`・`VG_IAP_AUDIENCE`・`VG_LOGIN_*`（シークレットの版を含む）に、今回自分が変えた値からは出ないはずの変更が出たら、`yes` を押さずに止め、2 名の tfvars の `mattermost_login`・`mattermost_url`・`web_domain` をそろえます（`mattermost_url` を変えたときは `VG_LOGIN_MATTERMOST_URL`、`web_domain` を変えたときは `VG_LOGIN_ORIGIN` の差が出るのが正しい状態です）。片方の値が古いと、ログインの方法が Google に戻る、前のチームの人が入れる、無効にした鍵の版を指して画面が起動できない、のどれかになります。普段のデプロイでも vg-web の差は必ず出る（イメージのダイジェスト）ので、紛れさせないよう、この名前を探して見ます
    - `google_project_iam_member_remove.compute_default_editor` の作成が出たら、Compute Engine の既定の SA に自動で付いた `roles/editor` を外す差分です。このリソースを含む最初のデプロイと、API を新たに有効にして付与が付け直されたときに出ます。知らない変更ではないので `yes` で外します（2 章の段 D）
    - tfvars の `static_egress_slots` を変えていないのに、撮影ジョブの `vpc_access` の追加・削除が出たら、`yes` を押さずに止め、2 名の値をそろえます（下の「撮影ジョブの出口の IP を固定する」）
    - `google_cloud_run_domain_mapping.web` の置き換え（`-/+`）・削除・作成が出たら、`yes` を押さずに止めます（下の「vg-web に独自ドメインを付ける」）。マッピングについて出てよいのは、取り込んだ直後の `deletion_policy` の変更だけです
-4. 終わったら、ブラウザで `vg-web` の URL（`gcloud run services describe vg-web --region=asia-northeast1 --project=vg-example-123456 --format='value(uri)'`）を開き、一覧が出ること（401・503 でないこと）を確かめます。独自ドメインを付けていれば、その URL（`https://<web_domain>`）も開きます。Cloud Run の Ready の確認では、IAP の JWT の検証の誤り（`VG_IAP_AUDIENCE` の取り違えなど）で全員が 401 になることに気づけないためです。デプロイ担当は `ops_group` にいる前提です。
+4. 終わったら、ブラウザで `vg-web` の URL（`gcloud run services describe vg-web --region=asia-northeast1 --project=vg-example-123456 --format='value(uri)'`）を開き、一覧が出ること（401・503 でないこと）を確かめます。独自ドメインを付けていれば、その URL（`https://<web_domain>`）も開きます。Cloud Run の Ready の確認では、IAP の JWT の検証の誤り（`VG_IAP_AUDIENCE` の取り違えなど）で全員が 401 になることや、Mattermost のログインの誤りに気づけないためです。Mattermost でログインする環境では、シークレットウィンドウで開き、ログインから試します。デプロイ担当は `ops_group`（Mattermost でログインする環境では、入れる人のチーム）にいる前提です。
    - 401（「ログインを確かめられませんでした」）: vg-web のログの `iap_rejected` の `cause` を見ます（「アラートの表」の「vg: iap_rejected」）
    - 503（「IAP の公開鍵を取得できません」）: 「アラートの表」の「vg: iap_keys_fetch_failed」
+   - Mattermost でログインする環境で入れないとき: 下の「ログインできないと言われたら」
    - IAP の 403: 開いた人が `users_group` にも `ops_group` にもいません。デプロイの失敗ではありません
 
 ### 止まったとき
@@ -547,6 +553,8 @@ users:
 | 実行中の run と「前」を確かめられない | `--force` でも続けません。時間をおいて実行し直します。最初の構築の直後は、Firestore の複合インデックスの作成が終わるまで（数分）この表示で止まることがあります |
 | 実行中の run が終わらない（`--infra-only`） | 60 分待っても終わらない run を確かめます（運用チームの `vg-run` の `unlock`） |
 | `--config-only` で、今のイメージの `vg-ops` が `--self-check` に失敗した | イメージは変えていません。今動いている版そのものが壊れているので、直した版をマージして `scripts/deploy.sh` を実行します |
+| `terraform apply` が vg-web の更新で失敗し、vg-web のリビジョンのログに `Mattermost のログインの設定が無いか、形が違います: …` | 出た名前の変数の値の形が違います（シークレットの末尾の改行や空白など）。IAP から切り替えている途中なら、IAP は外れているので全員が入れません（急ぐなら「Google に戻す」）。鍵などの差し替えなら、前の版が応え続けます。「画面のログインを Mattermost にする」の「鍵・クライアントシークレット・チームを替える反映が失敗したら」のとおり、正しい値の版に替えます |
+| `--login-only` が「ログイン以外の差があるので」で止まった | 出た差を確かめ、知っている変更なら `--login-only` を外して流します |
 | `terraform apply` が vg-web（`google_cloud_run_v2_service.web`）の更新で失敗し、vg-web のリビジョンのログに `VG_IAP_AUDIENCE は … の形で指定してください` | vg-web の Cloud Run に IAP の audience（`/projects/<番号>/locations/asia-northeast1/services/vg-web`）が渡っていません。Terraform の vg-web の `VG_IAP_AUDIENCE`（`infra/run.tf`）を確かめます。ログは `gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="vg-web"' --limit=20 --freshness=1d --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で見ます。全ての Job（`google_cloud_run_v2_job.jobs`）は vg-ops に渡す vg-web の URL（`VG_WEB_URL`）を参照して vg-web の後に更新されるので、前のイメージのまま残ります。vg-web は前のリビジョンが応答を続け、`sites/active` も前の世代のままです。vg-web にも Job にも依存しないリソース（`vg-run` の Workflow、IAM など）は新しくなっていることがあるので、次の毎日の見守り（3:00）までに、直した版をマージするか main でその変更を revert して、`scripts/deploy.sh` を実行し直します。P3・P4 の変更か、`VG_NOTIFY_KIND` を入れた変更を戻すときは、表の下の「P3・P4 の Terraform は戻さない」に従います。疎通確認で Ready でないと出たとき（apply は済んでいる）は下の行に従います |
 | vg-web が Ready でない、`vg-ops --self-check` が失敗した（通常のデプロイ） | apply は済んでいて、Job と service はもう新しいイメージで動いています（`sites/active` だけが前の世代のままです）。次の毎日の見守り（3:00）までに、main でその変更を revert するか直した版をマージして（upstream の取り込みの merge を戻すときは `git revert -m 1 <merge のコミット>` か GitHub の Revert。P3・P4 の Terraform か `VG_NOTIFY_KIND` を入れた変更を含むときは表の下の段落に従います）、`scripts/deploy.sh` を実行し直します（`--infra-only` は今のイメージ、つまり失敗した版のまま apply するので、戻すのには使えません）。P3・P4 の変更か、`VG_NOTIFY_KIND` を入れた変更を戻すときは、表の下の「P3・P4 の Terraform は戻さない」に従います |
 | まだ枠の世代がありません・枠への移行の前なので、--infra-only は使えません | 枠への移行の途中なら、下の「枠に移す」の順に進めます。「今の設定は、枠への移行の前の世代です」も同じですが、版は戻さず、設定だけを移行の前の世代に戻したのなら、`sources` のある世代に切り替え直します（「消えた設定を戻す」）。移行を終えた環境で「まだ枠の世代がありません」と出たら、`sites/active` が消えています。`--migrate` で作り直さず（移行の後の変更が消えます）、「消えた設定を戻す」に進みます |
@@ -810,7 +818,7 @@ scripts/deploy.sh --config-only --restore <戻したい世代の名前>
 P3 の結果画面を入れた後に行います。基準画像が無いあいだの毎日の見守りでは、全ページが「新しいページ」になります。承認するのは、この手順のために撮った run です（古い run を承認すると、翌朝はその古い画像と比べるので変化が出ます。P2 の完了条件を確かめた run は、壊した URL などで一部のページが欠けています）。
 
 1. 運用チームが、`gcloud workflows execute vg-run --location=asia-northeast1 --project=vg-example-123456 --data='{"kind":"daily","env":"prod","idempotencyKey":"ops-baseline-<日付>","triggeredBy":"ops:<実行者のメール>"}'` で全サイトを撮ります（run は `ops-all-baseline-<日付>`。`execute` は終わるまで待ちません）。
-2. 集計の投稿の `結果:` のリンクから、その run のチェック結果の画面（`/runs/<runId>`）を開き、サイトごとの「新しいページ」の「全て選ぶ」で選んで「選んだ結果を承認する」を押します。画面が 100 件ずつに分けて順に送り、進み具合と、記録できなかった結果の一覧を出します。承認した人は IAP の利用者として記録され、監査ログに残ります。P3 のデプロイの後の最初の承認なら、「監査ログを見る」で `approval` の行が出ることも確かめます。
+2. 集計の投稿の `結果:` のリンクから、その run のチェック結果の画面（`/runs/<runId>`）を開き、サイトごとの「新しいページ」の「全て選ぶ」で選んで「選んだ結果を承認する」を押します。画面が 100 件ずつに分けて順に送り、進み具合と、記録できなかった結果の一覧を出します。承認した人は、ログインした利用者として記録され、監査ログに残ります。P3 のデプロイの後の最初の承認なら、「監査ログを見る」で `approval` の行が出ることも確かめます。
 3. 承認し終えたら、デプロイ担当に伝え、下の「毎日の見守りと完了確認を動かす・止める」に進んでもらいます。
 
 - 投稿に「撮影ジョブが失敗しました」などの失敗の行があるサイトは、結果が一覧に出ません。計画 9 章のとおり、そのサイトを `ops-` のキーで撮り直し（`siteId` を指定した `daily`）、撮り直した run で承認します
@@ -874,7 +882,7 @@ gcloud scheduler jobs describe $J --location=asia-northeast1 --project=vg-exampl
 | vg: lock_check_failed | ロックの持ち主の Workflows の実行の状態を確かめられなかった。check-daily では後始末をしなかった run（`runId` 付き）、prepare では拒否した要求、finalize では撮らなかったシャード（`shard` 付き）。手動の unlock はこの event を出さず、`unlock_skipped` を出す | `reason` を、下の「unlock の結果を読む」の `unknown` と同じく読む。prepare・finalize のものは、時間をおいて撮り直す（`ops-` のキー）か、続くなら Workflows API の障害を疑う |
 | vg: daily_overdue | 今日の毎日の見守りが揃っていない | その日の `vg-run` の実行と、下の「`vg-run` の失敗を見る」。実行が「デプロイ中です」で拒まれていれば、外れ損ねたデプロイのロックなので、デプロイ担当に「ロックを外す」を頼み、外れた後に、計画 9 章の撮り直し（`kind: daily`、`ops-` のキー）で撮り直します |
 | vg: notify_post_failed | 通知の投稿に失敗した（`vg-ops` と、迂回の記録と記録の後の DM を投稿する `vg-web`）。`post` が `summary`（集計）と `bypass`（迂回の記録。`deploymentId` 付き）のものは、1 時間後から完了確認が 3 回まで送り直す（`vg-check-daily` を止めている間は、手で起動した完了確認だけが送り直す）。`deploy_recorded`（記録した本人あて）と `before_invalidated`（使えなくなった「前」を撮った人あて）は vg-web が出し、送り直さない。`stopped`・`rejected` などは送り直さない（止まった run は `run_failed` でも届き、拒否は画面に出る） | 通知先の状態と、通知の環境変数・シークレット（3 章）。`error` に理由。webhook では、`HTTP 403`・`404`・`410` は URL の失効か投稿先の廃止、`HTTP 429` は短い時間の送りすぎ、`HTTP 3xx` は転送（追わない）。「通知の環境変数が…」のときは、書かれた名前で直す先が違う。`VG_NOTIFY_WEBHOOK_URL`・`VG_MATTERMOST_TOKEN` はシークレットの値の誤り（webhook の URL は `https://` で、利用者名を含まないもの）なので、正しい値の版を足して版の番号を替える。ほかは Terraform の値の誤り。どちらも当日中に直す（完了確認は 3 回で送り直しを諦める。毎日の見守りの集計なら、早ければ翌朝 5:00 の回まで）。イメージが前の版のあいだは、ログの event は旧名の `mattermost_post_failed` で出る。`error` が「集計の文書を読めません」で始まるときは通知先ではなく、`runSummaries/<runId>` と `runs/<runId>/shards` の形か、`runs/<runId>/results` の問い合わせを疑う（この失敗も送り直しの回数に数えられ、3 回で諦める） |
-| vg: dm_unresolved | 本人あての DM を送れず、通知チャンネルに宛先を書いて送った（`vg-ops` と、「本番に出した」の記録の後に DM を送る `vg-web`） | `reason` が `not_found` なら `config/mattermost-users.yaml` にその人が無い（3 章「本人あての DM の宛先」）。`lookup_error` なら Mattermost の状態と、ボットのトークンの版（無効だと 401 になる）と、設定の世代（`sites/active`）を読めるか。`dm_failed` なら Mattermost の状態と、対応表の ID が古くないか。メールに本文に書けない文字があると、宛先は「表示できない宛先」と出る（値はログにも出さない） |
+| vg: dm_unresolved | 本人あての DM を送れず、通知チャンネルに宛先を書いて送った（`vg-ops` と、「本番に出した」の記録の後に DM を送る `vg-web`） | `reason` が `not_found` なら `config/mattermost-users.yaml` にその人が無い（3 章「本人あての DM の宛先」）。Mattermost でログインする環境で、画面から起動した人なら、`web_login_record_failed` が出ていないかを見て、ログインし直してもらう。`lookup_error` なら Mattermost の状態と、ボットのトークンの版（無効だと 401 になる）と、設定の世代（`sites/active`）を読めるか。`dm_failed` なら Mattermost の状態と、対応表の ID が古くないか（Mattermost でログインした人は、ログインし直すと、先に使う記録の ID が書き直される）。メールに本文に書けない文字があると、宛先は「表示できない宛先」と出る（値はログにも出さない） |
 | vg: sitemap_failed_repeated | 同じサイトのサイトマップの取得の失敗が、毎日の見守りで 3 日続いた（`siteId`） | サイトマップの URL（`pages.sitemap`。リダイレクトは追わない。`auto` なら `/sitemap.xml`、`/sitemap_index.xml`、`/wp-sitemap.xml` の順に試し、同じ origin へのリダイレクトだけを追う。撮影ジョブのログの `sitemap_failed` に、残した失敗の URL が出る）と WAF。完了確認は 1 日 2 回（5:00・17:00）動くので、直るまで 1 日 2 通届きます |
 | vg: login_failed_repeated | 同じサイト・ロールで、全ページが「ログインの失敗」の毎日の見守りが 3 日続いた（`siteId`、`roleId`）。設定の確認待ち（`pin_mismatch`）も数えます | 結果の画面の理由が「ログインに関わる設定の変更を、デプロイ担当がまだ確かめていません」なら、「使い道を確かめて vg-pin を書く」。「ログインできませんでした」なら、撮影用アカウントのパスワード（期限切れなど。「サイトのシークレット（ロールのログインと Basic 認証）」）と、シークレットの `vg-origin`。撮影ジョブの `login_failed` の `kind` が `wrong_use` なら、ロールの `secret` に本番の Basic 認証のシークレットを書いているので、設定を直します。直るまで 1 日 2 通届きます |
 | vg: baseline_unreadable | 基準画像の文書（`baselines/<baselineKey>`）が読み取りのスキーマに合わず、撮るページの一覧から飛ばした（`baselineKey`）。そのページは後ろに回り、`maxPages` を超えるサイトでは撮られなくなりうる（見つからなくなったページにもならない） | Firestore のコンソールで `baselines/<baselineKey>` の形を見る。複数の文書に出ていれば、コードの版のずれ（読み取りのスキーマの変更）を疑う。1 件だけなら issue にする（文書 ID にはサイト id が入るので、issue には書かない） |
@@ -886,7 +894,8 @@ gcloud scheduler jobs describe $J --location=asia-northeast1 --project=vg-exampl
 | vg: decision_failed | 判断の記録の途中で例外になった（`runId`、`scope`、`resultId`（ID の形でなければ null）、一括承認なら要求の中の `index`、`message`）。画面には「記録できたか確かめられませんでした」と出る | 記録できたかは、比較の画面 `/runs/<runId>/results/<resultId>` の判断の記録で確かめる。`message` が Firestore・GCS の一時的な失敗なら、利用者に開き直して送り直してもらう。`message` が「結果の baselineKey（…）が」で始まるなら取り込みの不具合で、送り直しても直らないので issue にする（結果の ID とサイトは issue に書かない） |
 | vg: site_needs_deployer | 画面でサイトの設定が変わり、デプロイ担当の作業が要る（`siteId`・`reason`） | `reason: pin` は、ログインや STG の Basic 認証の使い道を決める項目が変わった。確かめて固定を書き直すまで、そのロールは撮れない（6 章「サイトのシークレット」）。`reason: egress` は、固定の IP から撮るサイトの URL が変わった。許すまで撮れない（4 章「撮影ジョブの出口の IP を固定する」の「サイトの URL が変わったとき」）。`reason: cleanup` は、サイトが離れた枠に、消すシークレットが残っている。6 章「離れた枠を片付ける」 |
 | vg: iap_keys_fetch_failed | IAP の JWT を検証する公開鍵（`https://www.gstatic.com/iap/verify/public_key`）を取得できなかった（`message`、`hasKeys`） | `hasKeys: true` は前に取れた鍵で動いていて、1 回だけなら次の取得で直るので様子を見てよい。続くと、最後に取れてから 24 時間で全員が 503（「IAP の公開鍵を取得できません」）になる。`hasKeys: false` は今、全員が 503。vg-web からその URL に届くか（外への通信）を確かめる |
-| vg: iap_rejected | IAP の JWT を拒み、401（「ログインを確かめられませんでした」）を返した（`cause`、`path`）。`cause` は、`shape`（JWT の形が崩れている）、`kid`（鍵の ID が公開鍵に無い。鍵の入れ替えの直後なら次の取得で直る）、`signature`（署名が合わない）、`iss`（発行者が IAP でない）、`aud`（audience が `VG_IAP_AUDIENCE` と違う）、`time`（期限切れか未来の時刻）、`email`（メールが無い） | IAP を通らない経路は無いので、利用者の操作では出ない。デプロイの直後に全員が 401 で `aud` なら、Terraform の `VG_IAP_AUDIENCE`（`infra/run.tf`）を確かめる。`signature`・`iss`・`aud` が続くなら、設定の誤りか改ざんを疑い、組織管理者に知らせる |
+| vg: iap_rejected | IAP の JWT を拒み、401（「ログインを確かめられませんでした」）を返した（`cause`、`path`）。`cause` は、`shape`（JWT の形が崩れている）、`kid`（鍵の ID が公開鍵に無い。鍵の入れ替えの直後なら次の取得で直る）、`signature`（署名が合わない）、`iss`（発行者が IAP でない）、`aud`（audience が `VG_IAP_AUDIENCE` と違う）、`time`（期限切れか未来の時刻）、`email`（メールが無い） | IAP を通らない経路は無いので、利用者の操作では出ない（Mattermost に切り替える途中と、その apply が失敗した後は、画面を開くだけで出る。「画面のログインを Mattermost にする」）。デプロイの直後に全員が 401 で `aud` なら、Terraform の `VG_IAP_AUDIENCE`（`infra/run.tf`）を確かめる。`signature`・`iss`・`aud` が続くなら、設定の誤りか改ざんを疑い、組織管理者に知らせる |
+| vg: web_login_failed | Mattermost のログインで、Mattermost に確かめられなかったか、設定に誤りがある（`reason`）。`client_refused` は設定の誤り、`*_unreachable` は届かない・10 秒で応答が無い・別の URL へのリダイレクトが返る（`mattermost_url` の誤り）、`token_5xx`・`token_internal_error`・`*_unexpected_status`・`*_unexpected_body`・`token_unreadable_error` は Mattermost かその手前の応答の異常。このアラートは、Mattermost のログインにした環境だけにある | `client_refused` なら、クライアント ID・シークレットの版・公開クライアントの設定（「画面のログインを Mattermost にする」）。ほかは Mattermost の状態と、手前のプロキシや WAF。入っている人は期限（4 時間）まで使える。長引くなら「Google に戻す」。`token_5xx` だけが散発するときは、複数のタブで同時にログインした人がいたか（開き直して入れれば、対処は要らない）、チームの外の人が同時のログインを繰り返しているかの、どちらかのこともある |
 | vg: Workflows の失敗 | `vg-run` の実行が失敗したか、撮影の種類で例外を後始末した（`workflow_error`・`cleanup_failed`・`ingest_cancel_failed`・`stop_failed` の ERROR のログ）。check-daily・unlock では、vg-ops が 1 で終わった（下の「vg-ops のログの event」の表の event）ときも届く。ロックを外した後も撮影ジョブが本番を撮り続けているかもしれない `orphan_capture_cancel_failed`・`orphan_capture_check_failed` も、check-daily・unlock ではここで届く（prepare で出たときは vg-ops を 1 で終えない（新しい run を失敗にしないため）ので届かず、ログの検索でだけ見つかる） | 下の「`vg-run` の失敗を見る」。同じ時刻の vg-ops のログで、下の表の event と `orphan_capture_*` を探す。`orphan_capture_*` なら、ログの `job` の撮影ジョブ（`orphan_capture_check_failed` のログには `job` が無いので、`runId` の Firestore の `runs/<runId>` の `slots` にある枠の `vg-cap-<枠>` の全て）について、`gcloud run jobs executions list --job=vg-cap-<枠> --region=asia-northeast1 --project=vg-example-123456` で終わっていない実行を確かめ、`gcloud run jobs executions describe <実行名> --region=asia-northeast1 --project=vg-example-123456` の引数にログの `runId` があるものだけを（ロックを外した後なので、同じ枠で次の run の正常な撮影が動いていることがある）、デプロイ担当が `gcloud run jobs executions cancel <実行名> --region=asia-northeast1 --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` で取り消す（運用チームの権限では取り消せない） |
 | vg: check_daily_alive の途絶 | 毎朝の完了確認の生存のログ（`check_daily_alive`。完了確認の最後に、手順の成否に関わらず出る）が 13 時間無い。`vg-check-daily` を動かす前に手で check-daily を起動した後と、止めた後に 1 通届くのは想定どおり | `gcloud scheduler jobs describe vg-check-daily --location=asia-northeast1 --project=vg-example-123456` の `state`、check-daily の `vg-run` の実行の一覧、`gcloud run jobs executions list --job=vg-ops --region=asia-northeast1 --project=vg-example-123456` の実行の状態と、vg-ops のログ（クライアントの組み立ての失敗は `mode_failed`、落ちたときは stderr）。完了確認が長引いて遅れただけのこともある（5:00 と 17:00 の間隔 12 時間に対し、余裕は約 50 分）ので、check-daily の `vg-run` の実行の所要時間も見る |
 | 予算（50%・90%・100%） | このプロジェクトの月の費用が、予算（`budget`。既定 USD 50）の割合を超えた。請求先アカウントの管理者にも届く | 50% が月の後半なら想定どおり。月の前半の 50% と、90%・100% は、Cloud Console の請求のレポートで増えたサービスを確かめ、撮影の枚数か保存期間の設定を見直す。`create_project = false` の環境で一度も届かないときは、プロジェクトの請求先が `billing_account` と同じか（「P4（監視と予算）を動いている環境に入れる」の 2）を確かめる |
@@ -992,17 +1001,22 @@ issue に残すのは、コレクションと理由のコードと `audit_resend
 
 #### vg-web のログの event
 
-アラートを持つ vg-web の event（`web_error`・`decision_failed`・`baseline_orphans_exhausted`・`site_needs_deployer`・`iap_keys_fetch_failed`・`iap_rejected`）は、上の「アラートの表」にあります。次の event は独自のアラートを持ちません。どれも 1 画面の一部が欠けるだけか、外から起こせるか、次の完了確認が直すか、押した人の画面に失敗が出るものです（`deployment_failed` は画面に「記録できたか確かめられませんでした」と出て、判定に使う文書の崩れは画面を開いたときの `web_error` のアラートでも届きます。「前」の DM が欠けても、その「前」で「後」を押すと拒否されて気づけます）。利用者からの問い合わせを受けたら、vg-web のログを `jsonPayload.event="<event>"` で探します。`audit_emit_failed` は、画面で承認・差し戻し・確認不要を記録したとき（vg-web が `decide` を呼んだとき）に出ます。`audit_emit_failed`・`deployment_failed`・`before_unreadable`・`before_lookup_failed`・`post_commit_timeout`・`bypass_mark_failed` は「本番に出した」を記録したときに出ます。
+アラートを持つ vg-web の event（`web_error`・`decision_failed`・`baseline_orphans_exhausted`・`site_needs_deployer`・`iap_keys_fetch_failed`・`iap_rejected`・`web_login_failed`）は、上の「アラートの表」にあります。次の event は独自のアラートを持ちません。どれも 1 画面の一部が欠けるだけか、外から起こせるか、次の完了確認が直すか、押した人の画面に失敗が出るものです（`deployment_failed` は画面に「記録できたか確かめられませんでした」と出て、判定に使う文書の崩れは画面を開いたときの `web_error` のアラートでも届きます。「前」の DM が欠けても、その「前」で「後」を押すと拒否されて気づけます）。利用者からの問い合わせを受けたら、vg-web のログを `jsonPayload.event="<event>"` で探します。`audit_emit_failed` は、画面で承認・差し戻し・確認不要を記録したとき（vg-web が `decide` を呼んだとき）に出ます。`audit_emit_failed`・`deployment_failed`・`before_unreadable`・`before_lookup_failed`・`post_commit_timeout`・`bypass_mark_failed` は「本番に出した」を記録したときに出ます。
 
 | event | 意味 | 最初に見るもの |
 |---|---|---|
+| `web_login_record_failed`（WARNING） | Mattermost でログインした人の利用者 ID を、DM の宛先のために Firestore に書けなかった。ログインはできている | その人が起動した分の DM が `dm_unresolved` になることがある。ログアウトしてログインし直してもらえば書き直す。続くなら vg-web の Firestore の権限を見る |
+| `login_record_read_failed`（WARNING。`vg-ops` も出す） | ログインの記録を読めず、メールの検索と対応表で DM の宛先を引いた | Firestore の一時的な失敗なら様子を見る。続くなら、出した側のサービスアカウントの Firestore の権限を見る |
+| `web_login_revoke_failed`（WARNING） | ログインの確かめに使った Mattermost の token を失効できなかった（`reason`）。拒んだ人や、確かめられなかった人のときにも出るので、入れたかは、同じ時刻に `web_login` があるかで見る。token は vg-web に残っていない | 続くなら Mattermost の状態を見る。残った token は、Mattermost の SSO のセッションの期限で切れる。本人が Mattermost の設定の「OAuth 2.0 アプリケーション」で許可を取り消しても消える |
+| `web_login_retried`（INFO） | 同時のログインなどで Mattermost が 5xx か 401 を返し、自動で 1 回やり直した（`reason`） | 対処は要らない。やり直しても失敗すれば、ほかの event が出る |
+| `web_login_callback_invalid`（INFO） | ログインの戻りが使えなかった（`reason`） | 「ログインできないと言われたら」 |
 | `web_site_status_failed`（WARNING） | トップの画面で、サイトごとの最新の状態を読めなかった（`siteId`、`message`）。そのサイトだけ状態が出ない | `message` が Firestore の一時的な失敗なら、開き直してもらう。続くなら、そのサイトの run の文書の形を疑う |
 | `web_config_unreadable`（WARNING） | サイト設定（`sites/active` の世代）を読めなかった（`message`）。画面はサイト名の代わりにサイト id を出し、「サイト設定を読めませんでした」と表示する | config バケットの `sites/active` と、それが指す世代のファイルがあるか。直前のデプロイが途中で止まっていないか |
 | `web_malformed_doc`（WARNING） | Firestore の文書が読み取りのスキーマに合わず、画面に出さなかった（`path`、合わなかった欄の `issues`） | 複数の文書に出ていれば、vg-web と vg-ops・vg-ingest の版のずれ（書く側と読む側のスキーマ）を疑う。1 件だけなら issue にする（`path` にはサイト id が入りうるので、issue には書かない） |
 | `relay_failed`（WARNING） | 画像や通信の一覧の中継で、GCS のファイルを開けず 502 を返した（`bucket`、`message`） | 保存期間を過ぎて消えたファイルは 404 で、この event は出ない。`message` が権限なら vg-web のバケットの付与、一時的な失敗なら開き直してもらう |
 | `web_result_list_failed`（WARNING） | 比較の画面で、前後の移動に使う run の結果の一覧を読めなかった（`runId`、`message`）。画面は「前後の結果を読めませんでした」と出し、判断はできる | Firestore の問い合わせ自体の失敗でだけ出る（形の崩れた結果の文書は読み飛ばし、`web_malformed_doc` に出る）。`message` が一時的な失敗なら、開き直してもらう。続くなら、vg-web のサービスアカウントの Firestore の権限・クォータ・障害を見る。同じ run のチェック結果の画面も開けなければ `web_error` も出ている |
 | `web_before_unreadable`（WARNING） | 更新前後チェックの比較の画面で、「前」の run の文書を読めず、「前」の画像なしで出した（`beforeRunId`、`message`） | 「前」の run が消えていないか、文書の形が崩れていないか |
-| `origin_rejected`（WARNING） | 状態を変える要求の `Origin` が画面自身の origin（`https://<Host>`）と違ったので 403 にした（`origin`、`host`、`path`） | 利用者が「この操作は受け付けられません」と言うときは、`host` が開いた run.app の URL か独自ドメイン（「vg-web に独自ドメインを付ける」）か、`origin` が `null` でないかを見る。外のサイトが利用者のブラウザから送らせても出るので、アラートにはしない |
+| `origin_rejected`（WARNING） | 状態を変える要求の `Origin` が画面自身の origin（`https://<Host>`）と違ったので 403 にした（`origin`、`host`、`path`）。Mattermost でログインする環境では、正規の URL と比べ、出る欄が 3 通りに分かれる。`host` だけ: 正規でない URL への、ページを開く以外の要求（画像や HEAD も含む）。`origin` だけ: ログアウト。`origin` と `path`: ログインした後の要求。前の 2 つは、届いた値の代わりに `missing`・`null`・`other` の種類が出る | 利用者が「この操作は受け付けられません」と言うときは、`host` が開いた run.app の URL か独自ドメイン（「vg-web に独自ドメインを付ける」）か、`origin` が `null` でないかを見る（Mattermost でログインする環境では、`host` だけの行なら正規の URL で開き直してもらい、ほかの行なら `origin` を見る）。外のサイトが利用者のブラウザから送らせても出るので、アラートにはしない |
 | `audit_emit_failed`（WARNING） | 承認（`auditId` 付き）かデプロイ記録（`deploymentId` 付き）かサイトの設定の変更（`siteChangeId` 付き）は記録できたが、直後の監査ログの 1 行を出せなかったか、出した後に印（`auditPending`）を外せなかった。デプロイ記録で、記録を読み直せなかったとき（`error` が読み取りの失敗か `schema_mismatch`）は、使えなくなった「前」の DM も送られない（記録の時刻を読めないため）。印が残る（出した後なら、出し直しで同じ承認がもう 1 行出る） | 対処は要らない。次の完了確認が `reemitted: true` 付きで出し直す（`vg-check-daily` を止めている間は、手で起動した完了確認だけ）。同じ日に何件も出ていれば、`error` で切り分ける。`schema_mismatch`・`audit_id_mismatch` なら、書いた文書が読み取りのスキーマに合わないコードの不具合。それ以外なら Firestore の一時的な障害か stdout への書き出し（その間の承認は `reemitted` の行だけで監査ログに入る） |
 | `site_change_uncertain`（ERROR） | サイトの設定の切り替えが例外で終わり、切り替わったか分からない（`siteId`、`message`）。画面には「変更できたか確かめられませんでした」と出る。切り替わっていても、担当への知らせ（`site_needs_deployer`）は出ない | `/sites` の一覧とサイトの画面で、変更が入っているかを見る。入っていて、ログインや固定の IP に関わる変更なら、`site_needs_deployer` と同じ作業をする。`message` が一時的な失敗なら、入っていないときだけやり直してもらう |
 | `site_change_record_failed`（ERROR） | 監査の記録（`siteChanges`）を書けず、設定を変えなかった（`siteId`、`message`） | Firestore の一時的な失敗なら、やり直してもらう。続くなら、vg-web の Firestore の権限を見る |
@@ -1022,11 +1036,15 @@ issue に残すのは、コレクションと理由のコードと `audit_resend
 
 ### 監査ログを見る
 
-承認・デプロイ記録・画面からのサイトの設定の変更と、サービスアカウントを誰がいつ借りたか（`vg-tf-admin` を含む）と、シークレットの値を誰がいつ読んだかと、`config` バケットにどの主体がいつ書いたか・消したかの記録は、ロックしたログバケット `vg-audit` に 400 日残ります（計画 4 章）。運用チーム（デプロイ担当を含む）は、自分のアカウントで `_AllLogs` のビューを読みます。`--freshness` の既定は 1 日なので、遡る日数を付けます。
+承認・デプロイ記録・画面からのサイトの設定の変更と、Mattermost でログインする環境ではログイン・拒否・ログアウト（`sub` と、拒否のほかはメール）と、サービスアカウントを誰がいつ借りたか（`vg-tf-admin` を含む）と、シークレットの値を誰がいつ読んだかと、`config` バケットにどの主体がいつ書いたか・消したかの記録は、ロックしたログバケット `vg-audit` に 400 日残ります（計画 4 章）。運用チーム（デプロイ担当を含む）は、自分のアカウントで `_AllLogs` のビューを読みます。`--freshness` の既定は 1 日なので、遡る日数を付けます。
 
 ```sh
 gcloud logging read 'jsonPayload.event="approval" OR jsonPayload.event="deployment"' --project=vg-example-123456 \
   --bucket=vg-audit --location=asia-northeast1 --view=_AllLogs --freshness=30d
+# Mattermost でログインする環境だけ。入った人・拒んだ人・ログアウト
+gcloud logging read 'jsonPayload.event="web_login" OR jsonPayload.event="web_login_rejected" OR jsonPayload.event="web_logout"' --project=vg-example-123456 \
+  --bucket=vg-audit --location=asia-northeast1 --view=_AllLogs --freshness=30d \
+  --format='table(timestamp,jsonPayload.event,jsonPayload.sub,jsonPayload.email,jsonPayload.reason)'
 gcloud logging read 'jsonPayload.event="site_config_changed"' --project=vg-example-123456 \
   --bucket=vg-audit --location=asia-northeast1 --view=_AllLogs --freshness=30d \
   --format='json(timestamp,jsonPayload)'
@@ -1041,6 +1059,7 @@ gcloud logging read 'protoPayload.serviceName="storage.googleapis.com"' --projec
   --format='json(timestamp,protoPayload.authenticationInfo,protoPayload.resourceName,protoPayload.methodName)'
 ```
 
+- 人を特定するのは `sub` です。`mattermost:` で始まる値は Mattermost の利用者 ID で、変わりません。Mattermost のメールは本人が変えられるので、メールだけが残る記録（チェックの起動）は、同じ時刻より前の `web_login` の行で `sub` とメールの組を引いて確かめます。同じ人でも、Google で入ったとき（`accounts.google.com:`）とは別の利用者として残ります
 - 承認の行は監査 ID（`jsonPayload.auditId`）、デプロイ記録の行は記録の ID（`jsonPayload.deploymentId`）で重複を見分けます。毎朝の完了確認が、出し損ねた行を `reemitted: true` を付けて出し直すためです（計画 2.4）
 - サイトの設定の変更の行は、`by` が変えた人、`action` が操作、`before`・`after` が前後の設定、`generation` が切り替えた世代です。`scripts/deploy.sh --restore` に渡す名前は、戻したい時点の行の `generation` で見つけます。`outcome` が `unknown` の行は、切り替わったか分からないまま終わった操作です。前後の設定が大きすぎるときは、中身の代わりに `contentOmitted: true` が出るので、世代のファイルで見ます
 - シークレットの読み取りの行の `principalEmail` が読んだ主体、`resourceName` が読んだシークレットと版です。行に値は入りません。`vg-ops` の SA の読み取りには、同じ SA で動く `vg-ingest` からのものも含まれ、区別できません（#177）。Cloud Run が環境変数のシークレットを起動時に解決する読み取りが記録されるか、記録されるならどの主体になるかは、まだ GCP で確かめていません（P4 の導入の 6）。記録される場合、`vg-web` は最小インスタンス 0 の service なので、画面を開いてインスタンスが起動するたびに読み取りの行が出ます（時刻では見分けられません）。`vg-ops` は Job の実行のたびに出るので、Job の実行の時刻と合わない `vg-ops` の SA の読み取りと、人のアカウント・`vg-tf-admin` の読み取りは調べる対象です。P5 からは、撮影ジョブの SA（`vg-cap-<枠>`）がログインのシークレットを撮影のたびに読むので、撮影の時刻と突き合わせます
@@ -1069,15 +1088,184 @@ gcloud logging read 'protoPayload.serviceName="storage.googleapis.com"' --projec
    done
    ```
 
-4. 段 D の全てのロールの表、Policy Analyzer の結果（組織管理者に依頼）、段 D の「Policy Analyzer で見えないもの」をもう一度出し、外した人や知らない主体が無いことを確かめます。あわせて、次の 2 つを見ます。
+4. 段 D の全てのロールの表、Policy Analyzer の結果（組織管理者に依頼）、段 D の「Policy Analyzer で見えないもの」をもう一度出し、外した人や知らない主体が無いことを確かめます。あわせて、次も見ます。
    - 「監査ログを見る」の借用の記録で、外した人の借用が外した後に無いこと（`principalEmail` で絞ります）。外した直後は確かめられる時間が短いので、替えた担当が、運用チームの非公開の予定（カレンダーなど）に 7 日後の確認を入れ、その日にもう一度見ます。公開リポジトリの issue には、担当者のメールなどを書きません
+   - Mattermost でログインする環境では、入れる人のチームが招待制のままか（「画面のログインを Mattermost にする」の「Mattermost に切り替える」の 4）と、担当を外れた人がチームに残っていないかを見ます
    - 組織管理者に、`users_group` と `ops_group` の参加の設定（2 章の前提）を見てもらうこと。招待だけになっていなかったなら、2 つのグループの今のメンバーを、運用チームが把握している顔ぶれと突き合わせます（自分で入った人は、設定を直しても残り、Policy Analyzer にも出ないため）
+
+5. Mattermost でログインする環境では、外した人が在任中に読めた値を使えなくするため、「全員のセッションを切る・鍵を替える」と「クライアントシークレットを替える」を行います。
 
 ### 通知の先を替える
 
 - 通知のチャンネル（webhook に送る環境では、3 章「URL か投稿先のチャンネルを替える」に従います）: Mattermost では、先に bot を新しいチャンネルに入れてから、2 名とも `infra/terraform.tfvars` の `mattermost_channel_id` を替え、`scripts/deploy.sh --infra-only` で反映します（逆の順だと、そのあいだの投稿が失敗します）。試験運用のあいだは、運用チーム専用のチャンネルにします
 - アラートのメールの宛先: 2 名とも `alert_emails` を替え、`scripts/deploy.sh --infra-only` で反映します。個人のアドレスか、通知の受け取り専用のグループにし、`ops_group` のアドレスは使いません（1 章）。反映した後、「毎日の見守りと完了確認を動かす・止める」のとおり `vg-check-daily` の `state` を確かめ（途絶のポリシーが変わるため）、2 章の段 C の後と同じく、未知の `kind` の Workflows の失敗で全ての宛先に届くことを確かめます
 - 運用チームのメンバーやデプロイ担当が替わったら、`alert_emails` と、運用する組織の複製のアクセス権（「運用する組織の複製」）を見直します
+
+### 画面のログインを Mattermost にする
+
+画面のログインは、環境ごとに Google（IAP）か Mattermost のどちらか 1 つです。`infra/terraform.tfvars` の `mattermost_login` を書くと Mattermost になり、書かなければ IAP のままです。Mattermost にすると、`mattermost_login` の `team_id` のチームのメンバー（無効・ゲスト・ボットを除く）だけが入れ、承認や起動に個人が残ります。URL・独自ドメイン・通知のリンクは変わりません。
+
+どの手順にも共通:
+
+- `mattermost_login` を変えるときは、デプロイ担当の 2 名とも手元の `infra/terraform.tfvars` に同じ値を書き、書き終えるまで、もう 1 人はデプロイしません。片方が古いままだと、次のデプロイで方法や鍵が元に戻ります
+- 「反映する」は `scripts/deploy.sh --infra-only` です。実行中のチェックが終わるのを最大 60 分待ちます。**急ぐときは `scripts/deploy.sh --infra-only --login-only`** を使います。待たない代わりに、plan に、ログインに関わるリソースのほかの差があると止まります。見分けるのはリソースの単位なので、`google_cloud_run_v2_service.web` と `google_logging_project_sink.audit` の中の、ログインと関係の無い変更（main に入ったがまだ反映していないもの）では止まりません。plan を読み、そういう変更が混ざっていたら、`yes` と答えずに止め、一緒に反映してよいかを決めます。先に反映するなら、2 名とも `mattermost_login` を元の値に戻してから `--infra-only` を流し、終わったら書き直します（戻さずに流すと、ログインの変更も一緒に反映されます）。急ぐときと、Mattermost の側の値を既に替えた後は、先に反映しません。そのあいだ、古い値のまま待つことになるためです
+  - 止まったら、出た差を確かめ、`--login-only` を外して流します
+  - 「別のデプロイがロックを持っています」と出たら、持ち主に中断（Ctrl-C。ロックは外れます）を頼みます
+- 反映した後は、必ずシークレットウィンドウで画面を開き、ログインから試します。残ったセッションで開けると、ログインの失敗に気づけません
+
+#### Mattermost に切り替える
+
+1. `mattermost_url` が、ログインに使うサーバーであることを確かめます。通知を webhook に送る環境では、形だけ合う仮の値のことがあります。違えば 2 名とも直します。そのうえで、`mattermost_login` は書かずに `scripts/deploy.sh` でデプロイし、最後まで成功させます。切り替えと同時に `mattermost_url` を変えると全ての Job に差が出て、失敗したときに `--login-only` を使えません。切り替えた後に別のサーバーへ替えるときは、「入れるチームを替える」に従います
+2. 画面の正規の URL を決めます。`web_domain` があれば `https://<web_domain>`、無ければ `https://vg-web-<プロジェクト番号>.asia-northeast1.run.app` です（番号は `gcloud projects describe vg-example-123456 --format='value(projectNumber)'`。`gcloud run services describe` が返すもう 1 つの run.app の URL ではありません。そちらを開いた人は、正規の URL へ送られます）
+3. Mattermost のシステム管理者に頼み、システムコンソールで OAuth 2.0 サービスプロバイダーが有効なことを確かめ（無効だとアプリを作れません）、「統合機能」で OAuth 2.0 アプリケーションを作ります。コールバック URL は `<正規の URL>/auth/callback` の 1 つだけにし、公開クライアント（public client）にはしません。クライアント ID を控えます。クライアントシークレットは、5 でデプロイ担当が入れるまで画面を開いたままにし、チャットやメールで送りません（アプリを作った人がデプロイ担当でなければ、同じ画面の前で入れます）。アプリを消したりシークレットを作り直したりすると誰も入れなくなることを、管理者に伝えます
+4. 入れる人のチームを確かめます。Mattermost にログインしたブラウザで `https://<Mattermost のサーバー>/api/v4/teams/name/<URL に出るチーム名>` を開き、`id`（26 文字）を控えます。**`allow_open_invite` が `false` であること**を確かめます。`true` のチームには、サーバーのアカウントを持つ全員が自分で参加でき、この画面にも入れてしまいます。チームの管理者には、次の 2 つを伝えます。このチームを誰でも参加できる設定に変えないこと（変えると画面も全員に開き、どこにも通知されません）、チームに人を招ける人と、チームの招待リンクを持つ人は、画面に入れる人を増やせること（リンクは、作り直すまで何度でも使えます。https://docs.mattermost.com/end-user-guide/collaborate/invite-people ）。設定は、2 名のデプロイ担当のどちらかが、デプロイ担当を替えるときと、半年に 1 回、同じ URL で見直します
+5. デプロイ担当が、シークレットを 2 つ作ります。セッションの鍵を知る人は、ログインの跡を残さずに誰でも名乗れるので、値を画面にもファイルにも出しません
+
+   ```sh
+   P=vg-example-123456
+   I=--impersonate-service-account=vg-tf-admin@$P.iam.gserviceaccount.com
+   for s in mattermost-login-client-secret web-session-key; do
+     gcloud secrets create $s --replication-policy=user-managed --locations=asia-northeast1 --project=$P $I
+   done
+   openssl rand -base64 48 | tr -d '\n' | gcloud secrets versions add web-session-key --data-file=- --project=$P $I
+   read -rs T && printf %s "$T" | gcloud secrets versions add mattermost-login-client-secret --data-file=- --project=$P $I; unset T
+   ```
+
+   最後の `read` の行は、入力を表示せずにクライアントシークレットを読みます（貼り付けて Enter）。版の番号には、自分のコマンドが出した番号だけを使います。運用チームも版を足せるため、一覧から選ぶと、ほかの人の知る鍵を使うおそれがあります
+6. `vg-web` のサービスアカウントに、2 つのシークレットを読む権限を先に付け、**10 分ほど待ちます**。権限が行き渡る前に切り替えると、新しい版が起動できず、全員が入れなくなります
+
+   ```sh
+   P=vg-example-123456
+   I=--impersonate-service-account=vg-tf-admin@$P.iam.gserviceaccount.com
+   for s in mattermost-login-client-secret web-session-key; do
+     gcloud secrets add-iam-policy-binding $s --member=serviceAccount:vg-web@$P.iam.gserviceaccount.com --role=roles/secretmanager.secretAccessor --project=$P $I
+   done
+   ```
+
+7. 組織管理者に、組織ポリシー `constraints/run.managed.requireInvokerIam` がこのプロジェクトで強制されていないことを確かめてもらいます。強制されていると、invoker の検査を切れず、apply が失敗します
+8. Google に戻れることを確かめます。共用の Google アカウントなど、`users_group` に残す人を決め、今その人で画面に入れることを見ます。切り替えた後も残し、誰が管理するかを決めておきます
+9. 今の利用者とデプロイ担当の全員が、4 のチームに、ゲストでない自分のアカウントで入っていることを確かめます。漏れた人は、切り替えた後に初めて拒まれます。あわせて、チームの外の人の確認に使うアカウントを、Mattermost の管理者に 1 つ用意してもらい、Mattermost の回数制限（`RateLimitSettings`）が有効かを確かめてもらいます。画面からのログインは、全員分がまとめて 1 つの送信元として数えられるためです
+10. `mattermost_login` を書く前に、`scripts/deploy.sh --infra-only --login-only` を流し、止まらずに plan まで進み、差が無いことを見て、`yes` と答えずに止めます。ほかの差が残っていると、切り替えに失敗して急いで戻すときに `--login-only` が止まるためです。差があれば、先に `--infra-only` で反映します
+11. 使う人が少ない時間に、2 名とも `mattermost_login` を書き、反映します。plan に出てよい差は、次のものだけです
+    - `google_cloud_run_v2_service.web` の `iap_enabled`・`invoker_iam_disabled`・`VG_IAP_AUDIENCE`・`VG_LOGIN_*`・`scaling`
+    - `google_secret_manager_secret_iam_member.web_login` の 2 つ、`google_monitoring_alert_policy.log_match["web_login_failed"]`、`google_logging_project_exclusion.login_callback` の作成
+    - `google_logging_project_sink.audit` の `filter`
+12. apply が失敗したら、全員が 401 のままになりえます。権限（Secret Manager）が理由なら、10 分待って、`--login-only` で 1 回だけ流し直します。ほかの理由のとき、流し直しの plan に `google_cloud_run_v2_service.web` の差が出ないとき（新しい版が作られません）、流し直しても失敗したときは、「Google に戻す」に進みます
+13. すぐに、シークレットウィンドウで次を確かめます
+    - 自分が入れ、右上に自分のメールが出ること。入れなければ「Google に戻す」に進みます
+    - シークレットウィンドウを全て閉じて開き直し（自分のログインが残っていると、入れたように見えます）、9 のアカウントでは「この画面を使えません」になること。**入れてしまったら、すぐ Google に戻します**。`team_id` の誤りか、誰でも参加できるチームが原因です。直して切り替え直すときは、`session_key_version` も替えます。同じ鍵のままだと、発行済みのセッションが最長 4 時間使えます。戻した後に、監査ログで、切り替えてから後の `web_login` にほかの知らない人がいないか、いればその `sub` の承認・デプロイ記録・サイトの設定の変更が無いかを調べます
+    - 数分待ってから（sink の条件が効くまでに時間がかかります）、監査ログに自分の `web_login` の行が、`mattermost:` で始まる `sub` で出ること。出なければ、シークレットウィンドウを開き直して自分でログインし直し、もう一度見ます
+
+      ```sh
+      gcloud logging read 'jsonPayload.event="web_login" OR jsonPayload.event="web_login_rejected"' --project=vg-example-123456 \
+        --bucket=vg-audit --location=asia-northeast1 --view=_AllLogs --freshness=1d --format='table(timestamp,jsonPayload.event,jsonPayload.sub,jsonPayload.email,jsonPayload.reason)'
+      ```
+14. 利用者に伝えます。最初の 1 回は Mattermost の許可の画面が出ること、4 時間ごとにログインし直すこと（ふだんは自動で済みます）、切り替えの前に共用のアカウントで撮った「前」は既定では選ばれないので自分で選ぶこと
+
+切り替えの途中の数秒から数十秒は、全員が 401（「ログインを確かめられませんでした」）になり、`iap_rejected` のアラートが届くことがあります。
+
+#### Google に戻す
+
+Mattermost が長く使えないときや、切り替えに失敗したときに使います。
+
+1. 2 名とも `mattermost_login` を消し、反映します（誰も入れないときは `--login-only`）。IAP の付与は残してあるので、apply が終わればすぐ `users_group` と `ops_group` の人が入れます
+2. ブラウザで開いて、一覧が出ることを確かめます
+
+- 記録、シークレット、Mattermost のアプリは残ります。**もう一度 Mattermost にするときは、「Mattermost に切り替える」の 6（権限を付けて 10 分待つ）から**行います。シークレットを読む権限は、戻したときに消えるためです
+- 戻した後も、最後の Mattermost でのログインから 7 日のあいだは、同じメールの人への DM は、そのときの Mattermost の利用者に届きます
+- apply の途中の短い間、Mattermost で入った人の記録が監査ログに入らないことがあります
+- `vg-web` のインスタンスの上限は 3 のまま残り、plan にも出ません。外すなら `gcloud run services update vg-web --max-instances=default --region=asia-northeast1 --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com` を流します
+
+#### 入れる人を足す・外す
+
+- 足す・外すのは、Mattermost のチームのメンバーです。`users_group` は、Google に戻したときにだけ効きます
+- 外した人（Mattermost で無効にした人を含む）は、最後のログインから最長 4 時間入れます。急ぐときは、次の「全員のセッションを切る」を行います。1 人だけを切ることはできません
+- チームをアーカイブしても、メンバーはそのまま画面に入れます（Mattermost にメンバーの行が残るため）。人を外すか、「入れるチームを替える」に従います
+- チームから外すだけでは、招待リンクを控えている人は自分で入り直せ、どこにも通知されません。外した後に、チームの管理者がチームの設定で招待コードを作り直します。組織を離れた人は、Mattermost のアカウントも無効にしてもらいます
+- 自分が起動したチェックの DM は、最後のログインから 7 日のあいだ届くことがあります
+- 組織を離れた人は、`users_group` からも外し、Google に戻すために残した共用のアカウントのパスワードを替えます。Google に戻したときに入れてしまうためです
+
+#### 全員のセッションを切る・鍵を替える
+
+1. デプロイ担当が、新しい鍵で `web-session-key` に版を足します
+
+   ```sh
+   P=vg-example-123456
+   I=--impersonate-service-account=vg-tf-admin@$P.iam.gserviceaccount.com
+   openssl rand -base64 48 | tr -d '\n' | gcloud secrets versions add web-session-key --data-file=- --project=$P $I
+   ```
+
+2. 2 名とも `session_key_version` を出た番号に替え、反映します（急ぐときは `--login-only`）。全員が、次に画面を開いたときにログインし直します
+3. `gcloud run services describe vg-web --region=asia-northeast1 --project=vg-example-123456 --format=yaml` の `spec` の `VG_LOGIN_SESSION_KEY` の版が新しい番号で、`status` の `latestCreatedRevisionName` と `latestReadyRevisionName` が同じことを確かめてから、古い版を無効にします。番号を替え忘れたまま古い版を無効にすると、次に起動するインスタンスが立ち上がらず、全員が入れなくなります（`gcloud secrets versions disable <古い版の番号> --secret=web-session-key --project=vg-example-123456 --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com`）
+
+#### クライアントシークレットを替える
+
+Mattermost でシークレットを作り直すと、古い値はその場で使えなくなり、反映するまで新しいログインが止まります（入っている人は、期限まで使えます）。
+
+1. 先に `scripts/deploy.sh --infra-only --login-only` を流し、止まらずに plan まで進み、差が無いことを見て、`yes` と答えずに止めます
+2. Mattermost で作り直し、続けて、版を足し（`read` の行は、入力を表示せずに読みます。貼り付けて Enter）、2 名とも `client_secret_version` を出た番号に替え、`--login-only` で反映します
+
+   ```sh
+   P=vg-example-123456
+   I=--impersonate-service-account=vg-tf-admin@$P.iam.gserviceaccount.com
+   read -rs T && printf %s "$T" | gcloud secrets versions add mattermost-login-client-secret --data-file=- --project=$P $I; unset T
+   ```
+
+3. シークレットウィンドウで入れることと、`gcloud run services describe vg-web --region=asia-northeast1 --project=vg-example-123456 --format=yaml` の `spec` の `VG_LOGIN_CLIENT_SECRET` の版が新しい番号で、`status` の `latestCreatedRevisionName` と `latestReadyRevisionName` が同じことを確かめてから、古い版を無効にします（「全員のセッションを切る・鍵を替える」の 3 と同じ理由です）
+
+#### 入れるチームを替える
+
+新しいチームが招待制であることを、「Mattermost に切り替える」の 4 と同じように確かめます。「全員のセッションを切る・鍵を替える」の 1 で `web-session-key` に版を足し、2 名とも `team_id` と `session_key_version` を一緒に替えて反映します。鍵も替えるのは、前のチームの人のセッションが最長 4 時間残るためです。
+
+Mattermost のサーバーごと替えるときは、新しいサーバーで「Mattermost に切り替える」の 3・4 を行い、`mattermost-login-client-secret` にも版を足し、`mattermost_url`・`client_id`・`client_secret_version` も同じ反映で一緒に替えます（通知の bot とチャンネルも新しいサーバーのものにします。3 章）。全ての Job に差が出るので、`--login-only` は使えません。対応表 `config/mattermost-users.yaml` に書いた人がいれば、利用者 ID も新しいサーバーのものに直します（3 章「本人あての DM の宛先」）。まだログインし直していない人への DM は、最長 7 日、前のサーバーの利用者 ID あてになって失敗し、通知チャンネルに出ます。
+
+#### 鍵・クライアントシークレット・チームを替える反映が失敗したら
+
+同じ番号のまま流し直しません。差なしで成功に見え、古い値の版が応え続けることがあります。正しい値で版を足し、その番号に替えて反映し、`gcloud run services describe vg-web --region=asia-northeast1 --project=vg-example-123456 --format='yaml(status.latestCreatedRevisionName,status.latestReadyRevisionName,status.traffic)'` で、最新のリビジョンが Ready で、トラフィックを受けていることを確かめます。
+
+#### `vg-web` が侵害された後に、ログインを立て直す
+
+Mattermost でログインする環境で、ログインのために増えた分だけを扱います。承認・デプロイ記録・基準画像などに届く範囲は、計画 4.1「`vg-web` が侵害されたとき」にあります。
+
+1. 直した版をデプロイし、最新のリビジョンだけがトラフィックを受けていることを確かめます。先に下の手順を行うと、侵害された版が新しい値を読み、宛先を書き直します
+2. 「全員のセッションを切る・鍵を替える」と「クライアントシークレットを替える」を行います。鍵を読まれていると、ログインの記録を残さずに、誰のセッションでも作られます。1 を確かめてから 1 時間半以上たった後に、もう一度行ってから 3 に進みます。持ち出された `vg-web` のサービスアカウントの token は、版を替えても期限（既定で最長 1 時間。https://docs.cloud.google.com/docs/security/compromised-credentials ）まで使え、1 回目に足した値も読めるためです（前の版のインスタンスが、トラフィックを受けなくなった後もしばらく残る分を足しています）
+3. DM の宛先の記録を全て消します。人のアカウントは Firestore に書けないので、デプロイ担当が `vg-tf-admin` を借ります。宛先はメールの検索と対応表に戻り、次のログインで書き直されます
+
+   ```sh
+   T=$(gcloud auth print-access-token --impersonate-service-account=vg-tf-admin@vg-example-123456.iam.gserviceaccount.com)
+   D='https://firestore.googleapis.com/v1/projects/vg-example-123456/databases/(default)/documents'
+   curl -s -H "Authorization: Bearer $T" "$D/mattermostLogins?pageSize=300" | jq '{writes: [.documents[]? | {delete: .name}]}' \
+     | curl -s -X POST -H "Authorization: Bearer $T" -H 'Content-Type: application/json' --data @- "${D}:commit"
+   curl -s -H "Authorization: Bearer $T" "$D/mattermostLogins"
+   unset T
+   ```
+
+   最後の `curl` が `{}` を返せば、残っていません。返らなければ、もう一度流します
+4. 画面を使う全員と、侵害されているあいだにログインを試して拒まれた人に、Mattermost の設定の「OAuth 2.0 アプリケーション」で、この画面の許可を取り消してもらいます。クライアントシークレットを替えても、発行済みの token は消えません。侵害された版は記録を残さないこともできるので、ログインの記録の有無で人を絞りません
+5. Mattermost のシステム管理者に、侵害されていたあいだの、身に覚えの無い操作（新しい統合機能やボットなど）を見てもらいます。token は本人の権限をほぼそのまま持つためです
+
+#### ログインできないと言われたら
+
+画面に出た文と、vg-web のログの event で切り分けます。
+
+| 画面 | event と `reason` | すること |
+|---|---|---|
+| この画面を使えません | `web_login_rejected`。下の「拒まれた人を調べる」で `reason` を見る | `not_member`: 使う人なら、チームに入れる。`guest`: ゲストでは入れないので、使う人なら Mattermost の管理者に通常のメンバーに替えてもらう。`deactivated`: 無効なアカウント。使う人なら有効に戻してもらう。`email`: メールが空か使えない形。Mattermost のメールを直してもらう。`bot`: 人のアカウントで入ってもらう。直した後は、画面の「もう一度ログインする」で入れる |
+| ログインしていません | `web_login_callback_invalid` の `denied` | 許可の画面で「許可」を押してもらう |
+| ログインできませんでした | `web_login_callback_invalid`。`state_mismatch`・`state_expired`（時間がたった、ほかのタブと重なった）、`code_refused`・`code_shape`、`server_error`・`other_error` | もう一度ログインしてもらう。`server_error` が続くなら Mattermost の状態を見る |
+| Mattermost に確かめられませんでした | `web_login_failed`（「アラートの表」の「vg: web_login_failed」）か、`web_login_callback_invalid` の `*_rate_limited`（Mattermost の回数制限。アラートは出ない）・`*_unauthorized` | 同じ人だけ続くときは、その人に Mattermost の設定の「OAuth 2.0 アプリケーション」でこの画面の許可を取り消し、入り直してもらう |
+| ログインの設定に誤りがあります | `web_login_failed` の `client_refused` | クライアント ID・シークレット・公開クライアントの設定を確かめる |
+| Mattermost のエラーの画面か、ログインの画面で止まる | **vg-web のログにもアラートにも出ない** | クライアント ID の誤り、コールバック URL の不一致（独自ドメインを付け外しした後など）、Mattermost の OAuth 2.0 の無効化、アプリの削除を確かめる。1 人だけなら、その人のアカウントが無効になっていないかを見る |
+| Google のエラーの画面で、全員が開けない | **event もアラートも出ない**（vg-web が起動できていない） | vg-web のリビジョンのログと、`VG_LOGIN_CLIENT_SECRET`・`VG_LOGIN_SESSION_KEY` が指すシークレットの版が有効か、`vg-web` に読む権限があるかを見る。急ぐなら「Google に戻す」 |
+
+拒まれた人を調べる: 記録に残るのは利用者 ID（`sub`）と理由だけなので、先に ID を引きます。Mattermost にログインしたブラウザで `https://<Mattermost のサーバー>/api/v4/users/username/<ユーザー名>` を開き、`id` を次のコマンドに入れます。
+
+```sh
+gcloud logging read 'jsonPayload.sub="mattermost:<id>" AND (jsonPayload.event="web_login" OR jsonPayload.event="web_login_rejected")' --project=vg-example-123456 \
+  --bucket=vg-audit --location=asia-northeast1 --view=_AllLogs --freshness=7d --format='table(timestamp,jsonPayload.event,jsonPayload.reason)'
+```
+
+行が無ければ、数分待って引き直します。それでも無ければ、利用者を確かめる前に止まっています。上の表を画面の文で引き、`web_login_callback_invalid` と `web_login_failed` は、vg-web のログを開いた時刻で探します（この 2 つには `sub` が付きません）。
 
 ### vg-web に独自ドメインを付ける
 
@@ -1089,6 +1277,7 @@ gcloud logging read 'protoPayload.serviceName="storage.googleapis.com"' --projec
 - マッピングを作れる・消せるのは、ベースのドメイン（`vg.example.com` なら `example.com`）の Search Console での確認済みの所有者で、かつプロジェクトの Editor を持つアカウントだけです（Cloud Run のロールはマッピングに効きません。https://docs.cloud.google.com/run/docs/reference/iam/roles ）。Terraform（`vg-tf-admin`）では作らず、作ったものを取り込んで追跡します。`vg-tf-admin` を所有者にすると、借りられる人がそのドメインの任意のサブドメインのマッピングを作り、ほかのプロジェクトのマッピングも上書きできるためです
 - ベースのドメインの所有者は、どれも同じ理由で、このマッピングを上書きできます。Search Console の所有者の一覧を組織管理者と確かめて受け入れ、一覧を控えておきます
 - デプロイ担当が所有者でなければ、下の「作る」「外す」と証明書を見直すときに、デプロイ担当を一時的に所有者に足します。そのあいだ、デプロイ担当（とその端末を乗っ取った人）は、Editor を持つどのプロジェクトからでも、そのドメインの任意のサブドメインのマッピングを作り、ほかのプロジェクトのマッピングを上書きでき、作ったものは所有者を外した後も残ります。プロジェクトの外に及ぶ権限なので、ドメインの所有者と組織管理者に、このことを伝えて受け入れてもらってから行い、どの場面でも、足してから外すまでを同じ日のうちに済ませ、外した後に所有者の一覧が元に戻ったことを確かめます（「作る」の 3）。受け入れられないときは、vg-web 専用に登録したドメインを使うか、ロードバランサーで独自ドメインを付けます（この runbook と `infra/` は扱いません）
+- Mattermost でログインする環境では、ドメインを付け外しすると正規の URL が変わります。**先に** Mattermost のアプリのコールバック URL に、新しい `https://<新しい正規の URL>/auth/callback` を足します（複数書けます）。足さずに `web_domain` を反映すると、全員がログインできなくなります。反映して入れることを確かめてから、古い方を消します。外すときも同じ順です
 - 証明書は CT ログで公開されます。ホスト名に、顧客名や社内の事情が分かる語を入れません
 
 作る（デプロイ担当）:
@@ -1122,11 +1311,13 @@ curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' https://vg.example.com
 curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' -X POST https://vg.example.com/
 ```
 
+**Mattermost でログインする環境では**、代わりに次を確かめます。`curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' -H 'Accept: text/html' https://vg.example.com/` が、今の正規の URL への `302` になり、上の POST が `403` になること。ブラウザで一覧と承認を確かめるのは、`web_domain` を反映した後にします（前は今の正規の URL へ送られるため）。違う応答なら、取り込まずに組織管理者に知らせ、下の「外す」の 3・4・5 でマッピングを消します。合えば「取り込む」に進みます。次の段落は IAP の環境のものです。
+
 GET は、`302` で `https://accounts.google.com/` へ送られることを確かめます（IAP がこのドメインの要求を止めてログインに送っています）。POST は、`2xx` でないことを確かめたうえで、2 分ほど待ってから（ログの書き込みには遅れがあり、直後に読むと届いた要求を見逃すため）、vg-web のログに `T0` 以降の `iap_rejected` が出ていないことを見ます（`gcloud logging read "resource.labels.service_name=\"vg-web\" AND jsonPayload.event=\"iap_rejected\" AND timestamp>=\"$T0\"" --project=vg-example-123456 $I`）。何も出ないのが読めていないためでないことは、下のブラウザの確認で一度開いた後に、同じコマンドから `jsonPayload.event` の条件を外して、`T0` 以降の vg-web の行（ブラウザで開いた要求）が出ることで確かめます。vg-web 自身も JWT の無い要求に `401` を返す（そのとき `iap_rejected` を出す）ので、応答のコードだけでは、IAP が止めたのか vg-web まで届いたのかを見分けられないためです。GET が `302` で `accounts.google.com` へ送られない、`2xx` が返る、`iap_rejected` が出る、本文が「IAP の公開鍵を取得できません」の `503` が返る（vg-web が返すもので、`iap_rejected` を出しません）、のどれかなら、IAP を通らずに vg-web に届いているか確かめられていないので、取り込まずに組織管理者に知らせ、下の「外す」の 3・4・5 でマッピングを消します（取り込んでいないので、1・2 は要りません）。続けて、ブラウザでこの URL を開いて一覧が出ることと、承認などの操作が通ることを確かめます（状態を変える POST は `Origin` を `https://<Host>` と比べるので、独自ドメインでも通ります）。あわせて、`users_group` にも `ops_group` にもいない組織のアカウントで開き、IAP の 403 になることを確かめます。認証だけでなく、IAP のアクセスの付与もこのドメインで効いていることを見るためです。そういうアカウントが手元に無ければ、組織管理者に頼みます。403 にならず画面が開いたら、組織の誰でも開ける入口になっているので、取り込まずに組織管理者に知らせ、下の「外す」の 3・4・5 でマッピングを消します。ここまで済んでから取り込みます。通知のリンクを、開けると確かめたドメインに切り替えるためです。
 
 取り込む（2 名とも）:
 
-1. 2 名とも、手元の `infra/terraform.tfvars` に `web_domain = "vg.example.com"` を書きます。片方だけだと、もう 1 人のデプロイの plan にマッピングの削除が出ます（3 の後は `deletion_policy` で止まり、apply が失敗します。2 と 3 のあいだは止まらないので、取り込む人は、もう 1 人が書き終えたことを確かめ、3 が終わるまでデプロイしないよう頼みます）
+1. Mattermost でログインする環境では、先に Mattermost のアプリのコールバック URL に `https://vg.example.com/auth/callback` を足します。続けて、2 名とも、手元の `infra/terraform.tfvars` に `web_domain = "vg.example.com"` を書きます。片方だけだと、もう 1 人のデプロイの plan にマッピングの削除が出ます（3 の後は `deletion_policy` で止まり、apply が失敗します。2 と 3 のあいだは止まらないので、取り込む人は、もう 1 人が書き終えたことを確かめ、3 が終わるまでデプロイしないよう頼みます）
 2. 1 章「手で terraform を流すとき」で、マッピングを state に取り込みます。ほかのデプロイ担当のデプロイと重ねません。`capture_digest`・`web_digest` は取り込みでは使わないので、0 を並べた値を渡します
 
    ```sh
@@ -1135,18 +1326,18 @@ GET は、`302` で `https://accounts.google.com/` へ送られることを確�
      locations/asia-northeast1/namespaces/vg-example-123456/domainmappings/vg.example.com
    ```
 
-3. `scripts/deploy.sh --infra-only` を流します。plan に出てよいのは、マッピングの `deletion_policy` の変更と、`vg-ops` の `VG_WEB_URL` の変更（`https://vg.example.com`）だけです
+3. `scripts/deploy.sh --infra-only` を流します。plan に出てよいのは、マッピングの `deletion_policy` の変更と、`vg-ops` の `VG_WEB_URL` の変更（`https://vg.example.com`）だけです（Mattermost でログインする環境では、`vg-web` の `VG_LOGIN_ORIGIN` の変更も出ます）
 
 plan にマッピングの置き換え（`-/+`）・削除・作成が出たら: マッピングの属性の差は、`deletion_policy` のほかは全て置き換えになります。作成は、ほかのプロジェクトで同じドメインのマッピングが作られ、こちらが消えたときに出ます。どれも `yes` を押さずに止め、次の順で Terraform の管理から外します（マッピングそのものは消えません）。作成が出たときは、ほかのプロジェクトがこのドメインを受けているので、1 の前に DNS のレコードを消し、組織管理者に知らせて、`SECURITY.md` の「メンテナーの扱い」の 1（Security Advisory の下書き）で扱います。過去の通知のリンクとブックマークが、そのプロジェクトのサービスに届き続けるためです。
 
 1. 1 章「手で terraform を流すとき」で `vg_tf state rm 'google_cloud_run_domain_mapping.web[0]'`
-2. 2 名の tfvars から `web_domain` を消し、`scripts/deploy.sh --infra-only` で `VG_WEB_URL` を `run.app` に戻します
+2. Mattermost でログインする環境では、先に Mattermost のアプリのコールバック URL に、`run.app` の正規の URL の `/auth/callback` を足します。作成が出たときは、独自ドメインの方をここで消します（反映が終わるまで、新しいログインはできません）。続けて、2 名の tfvars から `web_domain` を消し、`scripts/deploy.sh --infra-only` で `VG_WEB_URL` を `run.app` に戻します。Mattermost でログインする環境で、作成のほかのときは、入れることを確かめてから、独自ドメインのコールバック URL を消します
 3. 差の出た属性か、作成が出た経緯（Cloud Run のマッピングの一覧とドメインの所有者の一覧）を調べ、issue にします。攻撃が疑われるときは、公開の issue にせず `SECURITY.md` の「メンテナーの扱い」に従います
 
 外す:
 
 1. 1 章「手で terraform を流すとき」で `vg_tf state rm 'google_cloud_run_domain_mapping.web[0]'`（Terraform は `deletion_policy` でマッピングを消しません）。もう 1 人のデプロイ担当に、2 が終わるまでデプロイしないよう頼みます（そのあいだのデプロイは、plan にマッピングの作成を出します）
-2. 2 名の tfvars から `web_domain` を消し、`scripts/deploy.sh --infra-only` を流します（`VG_WEB_URL` が `run.app` に戻ります。DNS を消す前に戻すのは、そのあいだ通知のリンクが開けないドメインを指さないようにするためです）
+2. Mattermost でログインする環境では、先に Mattermost のアプリのコールバック URL に、`run.app` の正規の URL の `/auth/callback` を足します。続けて、2 名の tfvars から `web_domain` を消し、`scripts/deploy.sh --infra-only` を流します（`VG_WEB_URL` が `run.app` に戻ります。DNS を消す前に戻すのは、そのあいだ通知のリンクが開けないドメインを指さないようにするためです）
 3. DNS のレコードを消します。マッピングより先に消すのは、マッピングを消してから DNS を消すと、そのあいだ、ほかの人が同じドメインのマッピングを作って受けられる宙に浮いたレコードが残るためです
 4. 作るときの 1〜3 と同じく（2 の `I=`・`ME=` を定義し直します）、一時的な所有者と `roles/editor` を付けてから `gcloud beta run domain-mappings delete --domain=vg.example.com --region=asia-northeast1 --project=vg-example-123456` を流し、両方を外します
 5. 段 D の全てのロールの表で、`roles/editor` が残っていないことを確かめます

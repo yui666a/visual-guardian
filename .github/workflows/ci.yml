@@ -63,3 +63,4 @@ jobs:
       # lock ファイルの更新し忘れを通さないため、init に書き換えさせない
       - run: terraform -chdir=infra init -backend=false -input=false -lockfile=readonly
       - run: terraform -chdir=infra validate
+      - run: terraform -chdir=infra test

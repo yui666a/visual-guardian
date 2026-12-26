@@ -21,7 +21,7 @@ test("監査ログの sink は、vg-web と vg-ops の承認・デプロイ記�
   const audit = tf("audit.tf");
   assert.match(audit, /^\s*filter\s*=\s*"\(\$\{local\.audit_app\}\) OR \(\$\{local\.audit_data_access\}\) OR \(\$\{local\.audit_config_write\}\)"$/m);
   const app =
-    '(jsonPayload.event=\\"approval\\" OR jsonPayload.event=\\"deployment\\" OR jsonPayload.event=\\"site_config_changed\\") AND ' +
+    '(jsonPayload.event=\\"approval\\" OR jsonPayload.event=\\"deployment\\" OR jsonPayload.event=\\"site_config_changed\\"${local.audit_login}) AND ' +
     '((resource.type=\\"cloud_run_revision\\" AND resource.labels.service_name=\\"${local.web_name}\\") OR ' +
     '(resource.type=\\"cloud_run_job\\" AND resource.labels.job_name=\\"vg-ops\\"))';
   assert.match(audit, new RegExp(`^\\s*audit_app\\s*=\\s*"${escape(app)}"$`, "m"));
@@ -123,8 +123,92 @@ test("vg-web には撮影ジョブのイメージダイジェストを VG_CAPTUR
   assert.match(web, /k != "VG_IMAGE_DIGEST"/, "vg-web 自身のイメージと読み違えないよう、VG_IMAGE_DIGEST は渡さない");
 });
 
-test("vg-web の template に scaling のブロックを書かない（0 は API が返さず、plan に毎回出るため）", () => {
-  assert.doesNotMatch(block(tf("run.tf"), 'resource "google_cloud_run_v2_service" "web"'), /^\s*scaling\s*\{/m);
+test("vg-web のインスタンスの上限は、Mattermost のログインのときだけ 3 と書き、IAP のときは scaling のブロックを書かない（最小の 0 も書かない。API が返さず、plan に毎回出るため）", () => {
+  const web = block(tf("run.tf"), 'resource "google_cloud_run_v2_service" "web"');
+  assert.doesNotMatch(web, /^\s*scaling\s*\{/m);
+  assert.match(web, /dynamic "scaling" \{\s*for_each = var\.mattermost_login == null \? \[\] : \[1\]\s*content \{\s*max_instance_count = 3\s*\}\s*\}/);
+  assert.doesNotMatch(web, /min_instance_count/);
+});
+
+// ---- Mattermost のログイン ----
+
+test("ログインの方法は mattermost_login だけで決まり、IAP・invoker・アプリに渡す設定を同じ変数から導く", () => {
+  assert.doesNotMatch(allTf(), /var\.iap_enabled|variable "iap_enabled"/, "IAP だけを外せる変数を作らない");
+  const web = block(tf("run.tf"), 'resource "google_cloud_run_v2_service" "web"');
+  assert.match(web, /^\s*iap_enabled\s*=\s*var\.mattermost_login == null$/m);
+  assert.match(web, /^\s*invoker_iam_disabled\s*=\s*var\.mattermost_login != null$/m);
+  assert.match(web, /dynamic "env" \{\s*for_each = var\.mattermost_login == null \? \[1\] : \[\]\s*content \{\s*name\s*=\s*"VG_IAP_AUDIENCE"/);
+  assert.match(web, /dynamic "env" \{\s*for_each = local\.login_env\s*content \{\s*name\s*=\s*env\.key\s*value\s*=\s*env\.value/);
+  assert.match(web, /dynamic "env" \{\s*for_each = local\.login_secrets\s*content \{\s*name\s*=\s*env\.key\s*value_source \{\s*secret_key_ref \{\s*secret\s*=\s*env\.value\.secret\s*version\s*=\s*env\.value\.version/);
+  const run = tf("run.tf");
+  for (const name of ["login_env", "login_secrets"]) assert.match(run, new RegExp(`^\\s*${name} = var\\.mattermost_login == null \\? \\{\\} : \\{$`, "m"));
+  // アプリの起動の検査と同じ 6 つを渡す（1 つでも欠けると起動しない）
+  const names = [...run.matchAll(/^\s*(VG_LOGIN_[A-Z_]+)\s*=/gm)].map((m) => m[1]).sort();
+  const app = readFileSync(join(import.meta.dirname, "../../packages/web/src/login-env.ts"), "utf8");
+  assert.deepEqual(names, [...new Set([...app.matchAll(/^ {2}(VG_LOGIN_[A-Z_]+): /gm)].map((m) => m[1]))].sort());
+  // ID どうしと版の番号どうしは同じ形で、取り違えても plan と起動では止まらない
+  const values = Object.fromEntries([...run.matchAll(/^\s*(VG_LOGIN_[A-Z_]+)\s*=\s*(.+)$/gm)].map((m) => [m[1], m[2]]));
+  assert.deepEqual(values, {
+    VG_LOGIN_MATTERMOST_URL: "var.mattermost_url",
+    VG_LOGIN_CLIENT_ID: "var.mattermost_login.client_id",
+    VG_LOGIN_TEAM_ID: "var.mattermost_login.team_id",
+    VG_LOGIN_ORIGIN: "local.web_origin",
+    VG_LOGIN_CLIENT_SECRET: '{ secret = "mattermost-login-client-secret", version = var.mattermost_login.client_secret_version }',
+    VG_LOGIN_SESSION_KEY: '{ secret = "web-session-key", version = var.mattermost_login.session_key_version }',
+  });
+  assert.match(run, /^\s*web_origin = var\.web_domain == null \? "https:\/\/\$\{local\.web_name\}-\$\{local\.project_number\}\.\$\{local\.region\}\.run\.app" : "https:\/\/\$\{var\.web_domain\}"$/m);
+});
+
+test("mattermost_login は省け、ID と版の番号の形、ログインに使えない mattermost_url を plan で止める", () => {
+  const variable = block(tf("variables.tf"), 'variable "mattermost_login"');
+  assert.match(variable, /^\s*default\s*=\s*null$/m);
+  assert.doesNotMatch(variable, /optional\(/, "欄の書き忘れを通さない");
+  const patterns = [...variable.matchAll(/regex\("(.*?)", (?:v|var\.mattermost_url)\)/g)].map((m) => new RegExp(m[1]!));
+  const [id, version, shape, forbidden] = patterns;
+  assert.equal(patterns.length, 4);
+  // 括弧がずれると、正しい URL まで拒む（can の中に && が入る）ので、式の全体を見る
+  assert.ok(variable.includes(`condition     = var.mattermost_login == null || (can(regex("${shape!.source.replaceAll("\\/", "/")}", var.mattermost_url)) && !can(regex("[?#]", var.mattermost_url)))`));
+  const url = { test: (v: string) => shape!.test(v) && !forbidden!.test(v) };
+  assert.ok(id!.test("a1".repeat(13)));
+  for (const bad of ["", "a".repeat(25), "a".repeat(27), "A".repeat(26), `${"a".repeat(26)} `]) assert.ok(!id!.test(bad), bad);
+  assert.ok(version!.test("12"));
+  for (const bad of ["latest", "", "0", "1 "]) assert.ok(!version!.test(bad), bad);
+  for (const ok of ["https://mattermost.example.com", "https://example.com/chat/", "https://mattermost.example.com:8443", "https://mattermost.example.com:18065"]) assert.ok(url.test(ok), ok);
+  for (const bad of ["http://mattermost.example.com", "https://mattermost.example.com?", "https://mattermost.example.com/#", "https://u:p@mattermost.example.com", "https://mattermost.example.com ", "https://mattermost.example.com\u3000", "https://mattermost.example.com:99999"]) assert.ok(!url.test(bad), bad);
+});
+
+test("ログインのシークレットの付与と callback のログの除外は、Mattermost のときだけ、vg-web より先に作って後に消す。IAP の付与は消さない", () => {
+  const grant = block(tf("iam.tf"), 'resource "google_secret_manager_secret_iam_member" "web_login"');
+  assert.match(grant, /for_each\s*=\s*toset\(\[for s in local\.login_secrets : s\.secret\]\)/);
+  assert.match(grant, /member\s*=\s*google_service_account\.web\.member/);
+  assert.match(grant, /role\s*=\s*"roles\/secretmanager\.secretAccessor"/);
+  const exclusion = block(tf("audit.tf"), 'resource "google_logging_project_exclusion" "login_callback"');
+  assert.match(exclusion, /^\s*count\s*=\s*var\.mattermost_login == null \? 0 : 1$/m);
+  const web = block(tf("run.tf"), 'resource "google_cloud_run_v2_service" "web"');
+  for (const [body, name] of [[grant, "google_secret_manager_secret_iam_member.web_login"], [exclusion, "google_logging_project_exclusion.login_callback"]] as const) {
+    assert.match(body, /lifecycle \{\s*create_before_destroy\s*=\s*true\s*\}/, name);
+    assert.match(web, new RegExp(`^ {2}depends_on = \\[.*\\b${escape(name)}\\b.*\\]$`, "m"), name);
+  }
+  for (const header of ['resource "google_cloud_run_v2_service_iam_member" "web_invoker_iap"', 'resource "google_iap_web_cloud_run_service_iam_policy" "web"']) assert.doesNotMatch(block(tf("iam.tf"), header), /mattermost_login|^\s*(?:count|for_each)\s*=/m, header);
+});
+
+test("callback のログの除外は、vg-web の要求のログの、パスの全体が /auth/callback の行だけに当たる", () => {
+  const filter = hclString(block(tf("audit.tf"), 'resource "google_logging_project_exclusion" "login_callback"'), "filter");
+  const [log, type, service, url, ...rest] = filter.split(" AND ");
+  assert.deepEqual([log, type, service, rest], ['logName=\\"projects/${var.project_id}/logs/run.googleapis.com%2Frequests\\"', 'resource.type=\\"cloud_run_revision\\"', 'resource.labels.service_name=\\"${local.web_name}\\"', []]);
+  const pattern = new RegExp(/^httpRequest\.requestUrl=~\\"(.*)\\"$/.exec(url!)![1]!);
+  for (const hit of ["https://vg.example.com/auth/callback?code=x&state=y", "https://vg.example.com/auth/callback"]) assert.ok(pattern.test(hit), hit);
+  for (const miss of ["https://vg.example.com/?x=/auth/callback", "https://vg.example.com/?x=https://a/auth/callback", "https://vg.example.com/auth/callbacks", "https://vg.example.com/x/auth/callback"]) assert.ok(!pattern.test(miss), miss);
+});
+
+test("ログインの event を監査ログに送るのは Mattermost のときだけで、名前はコードと一致する", () => {
+  const login = hclString(tf("audit.tf").replace(/audit_login = var\.mattermost_login == null \? "" : /, "audit_login = "), "audit_login");
+  assert.match(tf("audit.tf"), /audit_login = var\.mattermost_login == null \? "" : "/);
+  const events = [...login.matchAll(/ OR jsonPayload\.event=\\"([a-z_]+)\\"/g)].map((m) => m[1]);
+  assert.equal(events.map((e) => ` OR jsonPayload.event=\\"${e}\\"`).join(""), login);
+  assert.deepEqual(events, ["web_login", "web_login_rejected", "web_logout"]);
+  const code = readFileSync(join(import.meta.dirname, "../../packages/web/src/login.ts"), "utf8");
+  for (const e of events) assert.match(code, new RegExp(`deps\\.warn\\("${e}"`), e);
 });
 
 test("独自ドメインのマッピングは web_domain があるときだけ置き、vg-web を名前で指し、Terraform からは消さず、手で作ったものを import しても置き換えにならない", () => {
@@ -235,7 +319,10 @@ const ALERT_SOURCES: Record<string, "ops" | "web" | "both"> = {
   iap_keys_fetch_failed: "web",
   iap_rejected: "web",
   site_needs_deployer: "web",
+  web_login_failed: "web",
 };
+/** Mattermost のログインのときだけ作るアラート */
+const LOGIN_ALERTS = ["web_login_failed"];
 // 名前を変えた event の旧名。イメージが前の版のあいだも届くよう、同じポリシーで受ける
 const OLD_NAMES: Readonly<Record<string, string>> = { notify_post_failed: "mattermost_post_failed" };
 const WORKFLOW_ALERT = "Workflows の失敗";
@@ -244,9 +331,10 @@ const hclString = (src: string, name: string) => {
   assert.ok(m, `${name} が無い`);
   return m[1];
 };
-const logAlerts = () => {
+const alertsIn = (header: string) => {
   const src = tf("monitoring.tf");
-  const start = src.indexOf("log_alerts = {");
+  const start = src.indexOf(header);
+  assert.ok(start >= 0, `${header} が無い`);
   const lines = src
     .slice(src.indexOf("\n", start) + 1, src.indexOf("\n  }", start))
     .split("\n")
@@ -256,13 +344,16 @@ const logAlerts = () => {
   for (const [i, m] of entries.entries()) assert.ok(m, `log_alerts の行を読めない: ${lines[i]}`);
   return new Map(entries.map((m) => [m![1], m![2]]));
 };
+const loginAlerts = () => alertsIn("login_alerts = var.mattermost_login == null ? {} : {");
+const logAlerts = () => new Map([...alertsIn("log_alerts = {"), ...loginAlerts()]);
 
-test("ログ一致のアラートは、計画 4 章「監視」の 18 件の event と Workflows の失敗だけで、event ごとに送り元を括弧でくくって絞る", () => {
+test("ログ一致のアラートは、計画 4 章「監視」の 18 件の event と Workflows の失敗、Mattermost のログインのときの 1 件だけで、event ごとに送り元を括弧でくくって絞る", () => {
   const src = tf("monitoring.tf");
   assert.equal(hclString(src, "src_ops"), '(resource.type=\\"cloud_run_job\\" AND resource.labels.job_name=\\"vg-ops\\")');
   assert.equal(hclString(src, "src_web"), '(resource.type=\\"cloud_run_revision\\" AND resource.labels.service_name=\\"${local.web_name}\\")');
   const alerts = logAlerts();
   assert.deepEqual([...alerts.keys()].sort(), [...Object.keys(ALERT_SOURCES), WORKFLOW_ALERT].sort());
+  assert.deepEqual([...loginAlerts().keys()], LOGIN_ALERTS);
   const source = { ops: "${local.src_ops}", web: "${local.src_web}", both: "(${local.src_ops} OR ${local.src_web})" };
   for (const [event, from] of Object.entries(ALERT_SOURCES)) {
     const old = OLD_NAMES[event];
@@ -314,7 +405,8 @@ test("通知の認証情報は、使う通知先の 1 つだけを vg-ops の Jo
   );
   const reference = /name\s*=\s*local\.notify_secret\.env\s*value_source \{\s*secret_key_ref \{\s*secret\s*=\s*local\.notify_secret\.secret\s*version\s*=\s*local\.notify_secret\.version\s*\}/g;
   assert.equal([...run.matchAll(reference)].length, 2);
-  assert.equal([...run.matchAll(/secret_key_ref \{/g)].length, 2);
+  // 残りの 1 つは、Mattermost のログインのシークレット
+  assert.equal([...run.matchAll(/secret_key_ref \{/g)].length, 3);
   assert.deepEqual([...run.matchAll(/^\s*"?([\w$-]+(?:\{s\})?)"? = \{ sa = .*\btoken = true\b/gm)].map((m) => m[1]), ["vg-ops"]);
 });
 
@@ -358,7 +450,7 @@ test("アラートにする event は、計画 4 章「監視」に全て書か�
 test("ログ一致のアラートは、全ての宛先に 5 分おきまで通知し、30 分で閉じ、開いたときだけ通知する。説明に外から来る値を差し込まない", () => {
   const src = tf("monitoring.tf");
   const policy = block(src, 'resource "google_monitoring_alert_policy" "log_match"');
-  assert.match(policy, /^\s*for_each\s*=\s*local\.log_alerts$/m);
+  assert.match(policy, /^\s*for_each\s*=\s*merge\(local\.log_alerts, local\.login_alerts\)$/m);
   assert.match(policy, /filter\s*=\s*each\.value/);
   assert.match(policy, /notification_rate_limit \{\s*period\s*=\s*"300s"\s*\}/);
   assert.match(policy, /auto_close\s*=\s*"1800s"/);
@@ -679,6 +771,7 @@ test("vg-web への付与は、ここに並べたものだけ。定義済みの�
     `"web/workflows.invoker" = { ${member}, role = "roles/workflows.invoker" }`,
     "google_cloud_run_v2_service.web: service_account = google_service_account.web.email",
     `google_secret_manager_secret_iam_member.token_web: ${member}, role = "roles/secretmanager.secretAccessor"`,
+    `google_secret_manager_secret_iam_member.web_login: ${member}, role = "roles/secretmanager.secretAccessor"`,
     `google_secret_manager_secret_iam_member.web_slot_basic: ${member}, role = google_project_iam_custom_role.web_site_secret_writer.id`,
     `google_secret_manager_secret_iam_member.webhook_web: ${member}, role = "roles/secretmanager.secretAccessor"`,
     `google_storage_bucket_iam_member.web_config: ${member}, role = each.value.role`,

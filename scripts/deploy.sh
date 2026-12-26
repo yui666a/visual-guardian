@@ -7,6 +7,8 @@
 #   scripts/deploy.sh --config-only --restore <世代の名前>
 #                                     サイトの設定を前の世代に戻す（見守りの状態と、外したサイトの記録は今のまま）
 #   scripts/deploy.sh --infra-only    今のイメージのまま terraform apply だけ（実行中の run が終わるまで最大 60 分待つ）
+#   scripts/deploy.sh --infra-only --login-only
+#                                     画面のログインの差だけを、実行中の run を待たずに apply する（ログインに関わるリソースのほかに差があれば止まる）
 #   scripts/deploy.sh --unlock        外れ損ねたデプロイのロックを、持ち主と取得時刻を確かめてから外す
 #   --force                           実行中の run や組にできる「前」があっても、一覧を出して続ける（通常と --config-only だけ）
 set -euo pipefail
@@ -16,13 +18,14 @@ die() {
   exit 1
 }
 usage() {
-  echo "使い方: scripts/deploy.sh [--config-only [--migrate | --restore <世代の名前>] | --infra-only | --unlock] [--force]" >&2
+  echo "使い方: scripts/deploy.sh [--config-only [--migrate | --restore <世代の名前>] | --infra-only [--login-only] | --unlock] [--force]" >&2
   exit 64
 }
 
 mode=full
 force=0
 migrate=0
+login_only=0
 restore=
 while (($#)); do
   arg=$1
@@ -34,6 +37,7 @@ while (($#)); do
       ;;
     --force) force=1 ;;
     --migrate) migrate=1 ;;
+    --login-only) login_only=1 ;;
     --restore)
       # 名前を絞るのは、この値でバケットのパスを組み立てるため
       [[ ${1:-} =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]] || usage
@@ -45,6 +49,7 @@ while (($#)); do
 done
 if ((force)) && [[ $mode == infra-only || $mode == unlock ]]; then usage; fi
 if ((migrate)) && [[ $mode != config-only ]]; then usage; fi
+if ((login_only)) && [[ $mode != infra-only ]]; then usage; fi
 if [[ -n $restore ]] && { ((migrate)) || [[ $mode != config-only ]]; }; then usage; fi
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -53,6 +58,10 @@ cd "$root"
 # infra/main.tf の local.region と同じ値
 region=asia-northeast1
 registry_host=$region-docker.pkg.dev
+
+# --login-only で許す差。画面のログインの方法・鍵・チームを替えたときに変わるものと、Google に戻すときに直ることのある IAP の付与だけ。
+# vg-web を許すのは、実行中の撮影ジョブと Workflow が使わないため
+login_addresses='["google_cloud_run_v2_service.web","google_secret_manager_secret_iam_member.web_login[\"mattermost-login-client-secret\"]","google_secret_manager_secret_iam_member.web_login[\"web-session-key\"]","google_monitoring_alert_policy.log_match[\"web_login_failed\"]","google_logging_project_sink.audit","google_logging_project_exclusion.login_callback[0]","google_cloud_run_v2_service_iam_member.web_invoker_iap","google_iap_web_cloud_run_service_iam_policy.web"]'
 
 [[ -f infra/terraform.tfvars ]] || die "infra/terraform.tfvars がありません（docs/runbook.md の 1 章）"
 project=$(sed -nE 's/^[[:space:]]*project_id[[:space:]]*=[[:space:]]*"([a-z][a-z0-9-]{4,28}[a-z0-9])"[[:space:]]*$/\1/p' infra/terraform.tfvars | head -1)
@@ -295,7 +304,10 @@ if [[ $mode != infra-only ]] && { ((migrate)) || [[ $config_state == ready ]]; }
   built=1
 fi
 
-if [[ $mode == infra-only ]]; then
+if ((login_only)); then
+  # 待たないのは、誰も入れないときの戻しと、全員のセッションを切るのを急ぐため。実行中の run に触る差は、plan の後で止める
+  echo "実行中の run を待たずに続けます（--login-only）。" >&2
+elif [[ $mode == infra-only ]]; then
   set +e
   fs wait-idle
   rc=$?
@@ -384,6 +396,11 @@ if [[ $mode != config-only ]]; then
     ! LC_ALL=C grep -qvE '^s[0-9]{2}$' "$tmp/used" || die "今の設定の世代の slot が、枠の形ではありません。docs/runbook.md の「消えた設定を戻す」で確かめてください"
     missing=$(comm -23 "$tmp/used" "$tmp/planned" | paste -sd' ' -)
     [[ -z $missing ]] || die "サイトが使う枠が、この plan の後に無くなります: ${missing}。infra/terraform.tfvars の capture_slots を増やしてください"
+  fi
+  if ((login_only)); then
+    # resource_changes が無いときも止まるよう、? を付けない
+    others=$(tf show -json "$tmp/tfplan" | jq -r --argjson login "$login_addresses" '.resource_changes[] | select(.change.actions != ["no-op"] and .change.actions != ["read"]) | .address | select(IN($login[]) | not)') || die "plan の差を読めませんでした。apply せずに止めました"
+    [[ -z $others ]] || die "ログイン以外の差があるので、apply せずに止めました。差を確かめ、--login-only を外して流してください（実行中の run が終わるまで最大 60 分待ちます）:"$'\n'"$others"
   fi
   confirm "上の plan を apply します。" || die "apply せずに止めました"
   # 画面は、ロックを確かめた直後にデプロイが始まると、その後でサイトを足しうる。足したサイトの枠を消さないため
