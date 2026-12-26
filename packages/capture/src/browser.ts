@@ -102,7 +102,10 @@ const PLAYWRIGHT_DISABLED_FEATURES = [
 // （Playwright の公開 API には既定の一覧に足す手段が無く、ignoreDefaultArgs で外して足し直しても既定の文字列を写すことになる）。同じ理由で、この後ろに --disable-features を足さない。
 // Chromium 側の修正（issue 536385539）を含む版を同梱する Playwright に上げたら、無効化なしでも shoot.test.ts の「移るのと同時に閉じ」る
 // 2 件が通ることを確かめ、guard.test.ts の期待値も直してから外す
-export const LAUNCH_ARGS: readonly string[] = ["--block-new-web-contents", `--disable-features=${[...PLAYWRIGHT_DISABLED_FEATURES, "RenderDocument"].join(",")}`];
+//
+// --disable-checker-imaging は、Chromium が画像の展開を待たずに空白で描き、後から描き足す動作を止める。CPU の足りない撮影ジョブでは、展開が撮影に間に合わず写真が空白になる。
+// 撮る前に img.decode() を待たないのは、待った後でも空白になるため（CPU 1 つで 3 つの画面幅を同時に撮って実測）。decoding="sync" に書き替えないのは、既に描いた画像では効かないことがあるため
+export const LAUNCH_ARGS: readonly string[] = ["--block-new-web-contents", "--disable-checker-imaging", `--disable-features=${[...PLAYWRIGHT_DISABLED_FEATURES, "RenderDocument"].join(",")}`];
 
 export function launch(): Promise<Browser> {
   // 撮るサイトの JS は信頼しない入力なので、レンダラーを OS のサンドボックスに閉じ込める（Playwright の既定は false）。
