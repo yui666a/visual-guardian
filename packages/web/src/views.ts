@@ -8,7 +8,7 @@ import { BEFORE_VALID_MS, FAILED_CONDITION_TEXT, resultState, type BeforeDocs, t
 import { countable } from "@vg/shared/store";
 import { tryGetContext } from "hono/context-storage";
 import { html } from "hono/html";
-import { expiresAtOf, type ApprovalRow, type BeforeDocsView, type BucketName, type ResultRow, type ResultView, type RunPage, type RunRow, type RunView, type ShardView } from "./data.ts";
+import { expiresAtOf, type ApprovalRow, type BeforeDocsView, type BucketName, type ResultRow, type ResultView, type RunPage, type RunRow, type RunView, type ShardView, type SummaryView } from "./data.ts";
 import type { WebEnv } from "./http.ts";
 import { readableUrl } from "./readable-url.ts";
 
@@ -23,6 +23,9 @@ export const STATE_TEXT = {
   failed: "撮影できませんでした",
   rejected: "受け付けられませんでした",
 } as const satisfies Record<RunState, string>;
+
+const STATE_TONE = { active: "badge", finalized: "badge", notified: "badge", failed: "badge danger", rejected: "badge danger" } as const satisfies Record<RunState, string>;
+export const stateBadge = (state: RunState): Html => html`<span class="${STATE_TONE[state]}">${STATE_TEXT[state]}</span>`;
 
 /** 計画 3.1「拒否の理由と画面の文言」 */
 export const REJECT_TEXT = {
@@ -219,29 +222,30 @@ const more = (shown: number, total: number | undefined, truncated: boolean): Htm
 
 // ---- トップ ----
 
+/** attention は確認待ちのうち注意ありの判断が残る数、waived は確認できなかったページのうち確認不要にした数 */
+export type SiteCounts = Readonly<{ pending: number; attention: number; unconfirmed: number; waived: number; failedShards: boolean }>;
+
 export type SiteStatus = Readonly<
   | { kind: "none" }
   | { kind: "incomplete"; latest: RunRow }
   | {
       kind: "summary";
       run: RunRow;
-      pending: number;
-      unconfirmed: number;
-      failedShards: boolean;
       newer?: Readonly<{ kind: "active" | "incomplete"; run: RunRow }>;
-    }
+    } & SiteCounts
 >;
 
-export type TopSite = Readonly<{ id: string; rows: readonly RunRow[]; summary?: Readonly<{ pending: number; unconfirmed: number; failedShards: boolean }> }>;
+export type TopSite = Readonly<{ id: string; rows: readonly RunRow[]; summary?: SiteCounts }>;
 
 /** 集計済み（結果を一覧に出せる）run か */
-export const isDone = (r: RunRow): boolean => r.run.state === "finalized" || r.run.state === "notified";
+const isDoneState = (state: RunState): boolean => state === "finalized" || state === "notified";
+export const isDone = (r: RunRow): boolean => isDoneState(r.run.state);
 
 export type LatestDecisions = ReadonlyMap<string, ApprovalRow>;
 const latestFor = (latest: LatestDecisions, scope: ApprovalScope, resultId: string): ApprovalRow | undefined => latest.get(decisionTargetKey({ scope, resultId }));
 
 // 本番デプロイの判定と同じ関数で数えるのは、画面の確認待ちと判定の未完了が食い違わないようにするため
-const settled = (latest: LatestDecisions, scope: "visual" | "health", resultId: string): boolean => resultState(latest, scope, resultId) === "settled";
+const settled = (latest: LatestDecisions, scope: "visual" | "health" | "unconfirmed", resultId: string): boolean => resultState(latest, scope, resultId) === "settled";
 
 /** 確認待ちは、needsDecision の visual と health のうち、そのサイトの結果で、入っている scope のどれかが片付いていないものの数（重複を除く） */
 export const pendingFor = (siteId: string, needs: Readonly<{ visual: readonly string[]; health: readonly string[] }>, latest: LatestDecisions): number =>
@@ -250,8 +254,20 @@ export const pendingFor = (siteId: string, needs: Readonly<{ visual: readonly st
     ...needs.health.filter((id) => !settled(latest, "health", id)),
   ].filter((id) => id.startsWith(`${siteId}_`))).size;
 
+export const siteCounts = (siteId: string, s: SummaryView, latest: LatestDecisions): SiteCounts => {
+  const settledCount = (scope: "health" | "unconfirmed", ids: readonly string[]) => ids.filter((id) => settled(latest, scope, id)).length;
+  const own = (scope: "health" | "unconfirmed") => s.needsDecision[scope].filter((id) => id.startsWith(`${siteId}_`));
+  return {
+    pending: pendingFor(siteId, s.needsDecision, latest),
+    attention: own("health").length - settledCount("health", own("health")),
+    unconfirmed: s.perSite[siteId]?.unconfirmed ?? 0,
+    waived: settledCount("unconfirmed", own("unconfirmed")),
+    failedShards: s.failedShards.some((id) => id.startsWith(`${siteId}_`)),
+  };
+};
+
 /** rows は新しい順。summaryOf は集計済みの run の集計から、そのサイトの数を返す */
-export function siteStatus(rows: readonly RunRow[], summaryOf: (run: RunRow) => Readonly<{ pending: number; unconfirmed: number; failedShards: boolean }> | undefined): SiteStatus {
+export function siteStatus(rows: readonly RunRow[], summaryOf: (run: RunRow) => SiteCounts | undefined): SiteStatus {
   const latest = rows[0];
   if (latest === undefined) return { kind: "none" };
   const i = rows.findIndex(isDone);
@@ -260,6 +276,23 @@ export function siteStatus(rows: readonly RunRow[], summaryOf: (run: RunRow) => 
   if (done === undefined || counts === undefined) return { kind: "incomplete", latest };
   const newer = i > 0 ? { kind: latest.run.state === "active" ? ("active" as const) : ("incomplete" as const), run: latest } : undefined;
   return { kind: "summary", run: done, ...counts, ...(newer === undefined ? {} : { newer }) };
+}
+
+/** 読めなかった状態を含めるのは見落とさせないため。停止中と本番の無いサイトを外すのは、撮影の失敗や期限切れが、次の実行が無いと消えないため。準備中を外さないのは、最初の撮影の結果を確かめてもらうため */
+function needsAction(s: SiteStatus | undefined, noDaily: boolean): boolean {
+  if (s === undefined) return true;
+  if (noDaily || s.kind === "none") return false;
+  if (s.kind === "incomplete") return s.latest.run.state !== "active";
+  return s.pending > 0 || s.unconfirmed > s.waived || s.failedShards || s.newer?.kind === "incomplete";
+}
+
+/** 件数の文。トップとチェック結果で同じ言い方にする */
+function countItems(c: SiteCounts): readonly string[] {
+  return [
+    ...(c.pending > 0 ? [`確認待ち ${c.pending} 件${c.attention > 0 ? `（うち注意あり ${c.attention} 件）` : ""}`] : []),
+    ...(c.unconfirmed > 0 ? [`確認できなかったページ ${c.unconfirmed} 件${c.waived > 0 ? `（うち確認不要 ${c.waived} 件）` : ""}`] : []),
+    ...(c.failedShards ? ["撮影できなかった部分があります"] : []),
+  ];
 }
 
 function statusLine(s: SiteStatus): Html {
@@ -271,19 +304,43 @@ function statusLine(s: SiteStatus): Html {
         ? html`<a href="${runPath(s.latest.id)}">撮影中</a>`
         : html`<a href="${runPath(s.latest.id)}">直近のチェックが完了していません</a>`;
     case "summary": {
-      const items = [
-        ...(s.pending > 0 ? [`確認待ち ${s.pending} 件`] : []),
-        ...(s.unconfirmed > 0 ? [`確認できなかったページ ${s.unconfirmed} 件`] : []),
-        ...(s.failedShards ? ["撮影できなかった部分があります"] : []),
-      ];
+      const items = countItems(s);
       const newer = s.newer === undefined
         ? ""
         : s.newer.kind === "active"
           ? html` <span class="badge">撮影中</span>`
-          : html` <a href="${runPath(s.newer.run.id)}" class="badge warn">直近のチェックが完了していません</a>`;
+          : html` <a href="${runPath(s.newer.run.id)}">直近のチェックが完了していません</a>`;
       return html`<a href="${runPath(s.run.id)}">${items.length === 0 ? "異常なし" : items.join("／")}</a> <span class="note">${when(s.run.run.startedAt)}</span>${newer}`;
     }
   }
+}
+
+type SiteStatusRow = Readonly<{ siteId: string; status: SiteStatus | undefined }>;
+
+/** 設定を読めないときに「ありません」と言わないのは、最近の実行に出たサイトしか分からないため。緑の枠で出さないのは、見守りが止まって古い結果が残っていても、済んだように見えるため（日時は一覧に出る）。確認が要るサイトを先に出す。異常なしのサイトに混ぜると、開いて最初に見る場所が決まらないため */
+function statusBlocks(sites: readonly SiteConfig[] | undefined, statuses: readonly SiteStatusRow[]): Html {
+  const list = (rows: readonly SiteStatusRow[], cls: string) => html`<ul class="${cls}">
+${rows.map((s) => html`<li><strong>${siteName(sites, s.siteId)}</strong>${stoppedBadge(sites, s.siteId)} ${s.status === undefined ? html`<span class="warn">状態を読めませんでした</span>` : statusLine(s.status)}</li>`)}
+</ul>`;
+  const noDaily = (siteId: string) => {
+    const site = sites?.find((s) => s.id === siteId);
+    return site !== undefined && (site.state === "paused" || site.environments.prod === undefined);
+  };
+  const todo = statuses.filter((s) => needsAction(s.status, noDaily(s.siteId)));
+  const rest = statuses.filter((s) => !todo.includes(s));
+  const summarized = statuses.some((s) => s.status?.kind === "summary");
+  // 直近の実行に集計済みの結果が無いので、確認待ちが残っていないとは言えない
+  const shooting = statuses.some((s) => s.status?.kind === "incomplete" && s.status.latest.run.state === "active");
+  const quiet = summarized
+    ? `最新の毎日の見守りで、確認が要るサイトはありません${shooting ? "（結果がまだ出ていない、撮影中のサイトを除く）" : ""}`
+    : shooting ? "毎日の見守りの撮影中です。結果はまだ出ていません" : "毎日の見守りの結果は、まだありません";
+  return html`${todo.length === 0
+    ? sites === undefined ? "" : html`<p class="box">${statuses.length === 0 ? "サイトはまだありません" : quiet}</p>`
+    : html`<h2>確認が要るサイト（${todo.length}）</h2>
+${list(todo, "status todo")}`}
+${statuses.length === 0 ? "" : html`<p class="note">毎日の見守りの結果です${sites === undefined ? "" : "（停止中のサイトと本番の無いサイトは、状態を読めないときを除いて「確認が要る」に数えません）"}。更新前後チェックとリリース前チェックの結果は「最近のチェック」から開いてください</p>`}
+${rest.length === 0 ? "" : html`<h2>${todo.length === 0 ? "サイト" : "そのほかのサイト"}（${rest.length}）</h2>
+${list(rest, "status")}`}`;
 }
 
 /** 本番デプロイの判定は業務システム（kind: app）だけ。設定を読めなければ、どのサイトが対象か分からないので出さない */
@@ -295,31 +352,30 @@ function releaseSitesBlock(sites: readonly SiteConfig[] | undefined): Html | str
 
 /** 直近の結果だけだと、毎朝撮っているように見えるため */
 function stoppedBadge(sites: readonly SiteConfig[] | undefined, siteId: string): Html | "" {
-  const state = sites?.find((s) => s.id === siteId)?.state;
-  if (state === undefined || state === "active") return "";
-  return html` <span class="badge warn">${state === "paused" ? "停止中" : "準備中（毎朝は撮りません）"}</span>`;
+  const site = sites?.find((s) => s.id === siteId);
+  if (site === undefined) return "";
+  if (site.state === "active") return site.environments.prod === undefined ? html` <span class="badge">本番なし</span>` : "";
+  return html` <span class="badge warn">${site.state === "paused" ? "停止中" : "準備中（毎朝は撮りません）"}</span>`;
 }
 
 /** status が undefined のサイトは、毎日の見守りの run を読めなかった */
-export function topPage(input: Readonly<{ sites: readonly SiteConfig[] | undefined; statuses: readonly Readonly<{ siteId: string; status: SiteStatus | undefined }>[]; recent: readonly RunRow[] }>): Html {
+export function topPage(input: Readonly<{ sites: readonly SiteConfig[] | undefined; statuses: readonly SiteStatusRow[]; recent: readonly RunRow[] }>): Html {
   return layout("トップ", html`<h1>サイトごとの最新の状態</h1>
-<p><a href="/sites">サイトを足す・直す</a></p>
-${input.sites === undefined ? html`<p class="warn">サイト設定を読めませんでした。サイト名の代わりにサイト id を出しています。</p>` : ""}
-<ul class="sites">
-${input.statuses.map((s) => html`<li><strong>${siteName(input.sites, s.siteId)}</strong>${stoppedBadge(input.sites, s.siteId)}：${s.status === undefined ? html`<span class="warn">状態を読めませんでした</span>` : statusLine(s.status)}</li>`)}
-</ul>
+${input.sites === undefined ? html`<p class="box warn">サイト設定を読めませんでした。サイト名の代わりにサイト id を出しています。</p>` : ""}
+${statusBlocks(input.sites, input.statuses)}
+<p><a class="button" href="/sites">サイトを足す・直す</a></p>
 ${input.sites === undefined ? "" : html`<h2>更新前後チェック</h2>
 <ul class="sites">
 ${input.sites.flatMap((s) => (["prod", "stg"] as const).flatMap((env) => (s.environments[env] === undefined ? [] : [html`<li><a href="/sites/${encodeURIComponent(s.id)}/update?env=${env}">${s.name}（${ENV_TEXT[env]}）</a></li>`])))}
 </ul>`}
 ${releaseSitesBlock(input.sites)}
 <h2>最近のチェック</h2>
-<table>
+${input.recent.length === 0 ? html`<p>まだありません。</p>` : html`<table>
 <thead><tr><th>開始</th><th>種類</th><th>サイト</th><th>環境</th><th>状態</th><th>起動した人</th></tr></thead>
 <tbody>
-${input.recent.map((r) => html`<tr><td><a href="${runPath(r.id)}">${when(r.run.startedAt)}</a></td><td>${RUN_KIND_NAMES[r.run.kind]}</td><td>${r.run.siteIds.map((id) => siteName(input.sites, id)).join("、")}</td><td>${ENV_TEXT[r.run.env]}</td><td>${STATE_TEXT[r.run.state]}</td><td>${r.run.triggeredBy}</td></tr>`)}
+${input.recent.map((r) => html`<tr><td data-label="開始"><a href="${runPath(r.id)}">${when(r.run.startedAt)}</a></td><td data-label="種類">${RUN_KIND_NAMES[r.run.kind]}</td><td data-label="サイト">${r.run.siteIds.map((id) => siteName(input.sites, id)).join("、")}</td><td data-label="環境">${ENV_TEXT[r.run.env]}</td><td data-label="状態">${stateBadge(r.run.state)}</td><td data-label="起動した人">${r.run.triggeredBy}</td></tr>`)}
 </tbody>
-</table>`);
+</table>`}`);
 }
 
 // ---- チェック結果 ----
@@ -388,8 +444,8 @@ const BUTTON_TEXT = { approve: "承認する", reject: "差し戻す", waive: "�
 const VISUAL_FORM_ID = "f-visual";
 
 /** 判断のボタン。form はフォームの外（比較の画面の帯）に置くときに結び付けるフォームの id、describedBy は「承認する」の説明にする文の id */
-const decisionButtons = (decisions: readonly Decision[], opts: Readonly<{ form?: string; describedBy?: string }> = {}): Html =>
-  html`<p class="buttons">${decisions.map((d) => html`<button type="submit"${opts.form === undefined ? "" : html` form="${opts.form}"`} name="decision" value="${d}"${d === "approve" && opts.describedBy !== undefined ? html` aria-describedby="${opts.describedBy}"` : ""}>${BUTTON_TEXT[d]}</button>`)}</p>`;
+const decisionButtons = (decisions: readonly Decision[], opts: Readonly<{ form?: string; describedBy?: string; approveFirst?: boolean }> = {}): Html =>
+  html`<p class="buttons">${decisions.map((d) => html`<button type="submit"${buttonClass(d === "approve" && opts.approveFirst !== false)}${opts.form === undefined ? "" : html` form="${opts.form}"`} name="decision" value="${d}"${d === "approve" && opts.describedBy !== undefined ? html` aria-describedby="${opts.describedBy}"` : ""}>${BUTTON_TEXT[d]}</button>`)}</p>`;
 
 /**
  * 判断を送るフォーム。expectedLatest は画面に出したこの対象の最新の判断（無ければ空）。labelledBy はフォームの名前にする見出しの id
@@ -398,7 +454,7 @@ const decisionButtons = (decisions: readonly Decision[], opts: Readonly<{ form?:
  * コメント欄の下のボタンには同じ文を添える。帯にボタンがあってもコメント欄の下のボタンを省かないのは、省くと、見た目のコメント欄のすぐ下が
  * 注意ありのフォームのボタンになり、見た目のつもりで注意ありの判断を記録させるため
  */
-function decisionForm(runId: string, target: Readonly<{ scope: ApprovalScope; resultId?: string }>, expected: string | undefined, decisions: readonly Decision[], labelledBy: string, barEffect?: string): Html {
+function decisionForm(runId: string, target: Readonly<{ scope: ApprovalScope; resultId?: string }>, expected: string | undefined, decisions: readonly Decision[], labelledBy: string, barEffect?: string, approveFirst = true): Html {
   const reasonOnly = decisions.length === 1 && decisions[0] === "waive";
   const label = reasonOnly ? "理由（必須）" : decisions.includes("waive") ? "コメント（確認不要にするときは必須）" : "コメント";
   // autocomplete="off" にするのは、Firefox が再読み込みで hidden の scope・expectedLatest を前の画面の並びのまま戻し、別の対象や古い最新の判断で送らせないため。
@@ -408,13 +464,13 @@ function decisionForm(runId: string, target: Readonly<{ scope: ApprovalScope; re
 ${target.resultId === undefined ? "" : html`<input type="hidden" name="resultId" value="${target.resultId}">`}
 <input type="hidden" name="expectedLatest" value="${expected ?? ""}">
 <label>${label}<br><textarea name="comment" maxlength="${COMMENT_MAX_CODE_POINTS}" rows="2"${reasonOnly ? html` required` : ""}></textarea></label>
-${barEffect === undefined ? decisionButtons(decisions) : html`<div class="side-decide"><p class="note" id="effect-side">${barEffect}</p>${decisionButtons(decisions, { describedBy: "effect-side" })}</div>`}
+${barEffect === undefined ? decisionButtons(decisions) : html`<div class="side-decide"><p class="note" id="effect-side">${barEffect}</p>${decisionButtons(decisions, { describedBy: "effect-side", approveFirst })}</div>`}
 </form>`;
 }
 
 const noticeBlock = (done: string | undefined): Html | string => {
   const text = noticeText(done);
-  return text === undefined ? "" : html`<p class="${done === "recorded" ? "box" : "box warn"}" role="status" data-notice="${done}">${text}</p>`;
+  return text === undefined ? "" : html`<p class="box ${done === "recorded" ? "ok" : done === "unknown" ? "warn" : "danger"}" role="status" data-notice="${done}">${text}</p>`;
 };
 
 /** 承認で基準の画像に起きること（押す前に出す）。基準を変えるのは毎日の見守りと本番の更新前後チェックだけ（§5.5） */
@@ -470,6 +526,14 @@ export const unconfirmedOf = (docs: BeforeDocsView, siteId: string): number | un
   const perSite = docs.summary === undefined || docs.summary === "malformed" ? undefined : docs.summary.perSite;
   return perSite === undefined || !Object.hasOwn(perSite, siteId) ? undefined : perSite[siteId]?.unconfirmed;
 };
+/**
+ * 「前を撮る」を主なボタンにするか。期限（24 時間）を過ぎた後もさらに 24 時間は主にしないのは、更新・デプロイを済ませて「後」を撮りに来た人に
+ * 今から「前」を撮らせると、変化を見逃すため。渡すのは一覧に出す「前」だけ
+ */
+export const startsNewCycle = (befores: readonly BeforeDocsView[], now: number): boolean =>
+  befores.every(({ run }) => run !== undefined && run !== "malformed" && run.state !== "active" && !(isDoneState(run.state) && run.completedAt !== undefined && now - run.completedAt.toMillis() <= 2 * BEFORE_VALID_MS));
+export const buttonClass = (primary: boolean): Html | "" => (primary ? html` class="primary"` : "");
+export const REQUIRED = html` <span class="req">必須</span>`;
 export const hidden = (name: string, value: string) => html`<input type="hidden" name="${name}" value="${value}">`;
 
 export const configNow = (sites: readonly SiteConfig[] | undefined, siteId: string | undefined): SiteConfigNow => {
@@ -492,7 +556,7 @@ const failedNext = (kind: RunKind): Html | "" =>
 
 function rejectBlock(run: RunRow["run"], versions: RejectVersions): Html {
   const reason = run.rejectReason;
-  if (reason === undefined) return html`<p>受け付けられませんでした。</p>`;
+  if (reason === undefined) return html`<p class="box danger">受け付けられませんでした。</p>`;
   const t = REJECT_TEXT[reason];
   const cond = run.failedCondition;
   const condText = cond === undefined ? undefined : (CONDITION_TEXTS.get(cond) ?? cond);
@@ -501,7 +565,7 @@ function rejectBlock(run: RunRow["run"], versions: RejectVersions): Html {
   const condNext = cond === undefined ? (reason === "no_valid_before" && run.kind === "update-after" ? updateRedoNext(run.env) : undefined) : conditionNext(run.kind, run.env, deployedFirst ? "deployed_since_before" : cond);
   // 「後」が拒否されたときだけ、撮ってある「前」をそのまま使える（「前」自身が拒否されたときは使える「前」が無い）
   const next = reason === "running" && run.kind.endsWith("-after") ? `${t.next}（「前」はそのまま使えます）` : t.next;
-  return html`<section class="box warn"><p><strong>${t.text}</strong></p>
+  return html`<section class="box danger"><p><strong>${t.text}</strong></p>
 ${reason === "version_mismatch" ? html`<p>STG が返した版：<code>${shaOrUnreadable(versions.observed ?? "")}</code></p>` : ""}
 ${condText === undefined ? "" : html`<p>満たさなかった条件：${condText}</p>`}
 ${reason === "no_valid_before" && (versions.before !== undefined || run.releaseId !== undefined)
@@ -561,7 +625,7 @@ ${runWaivable(run) ? html`${run.kind === "release-after" ? html`<p class="note">
     : html`<section class="box" data-js hidden data-batch="${runPath(page.id)}/decisions/batch">
 <h2>選んだ結果をまとめて承認する</h2>
 <p class="note">${approveEffectText(run, "batch")}</p>
-<p class="buttons"><button type="button" data-batch-start>選んだ結果を承認する</button></p>
+<p class="buttons"><button type="button" class="primary" data-batch-start>選んだ結果を承認する</button></p>
 <p role="status" data-batch-status></p>
 <ul data-batch-items></ul>
 </section>`;
@@ -572,7 +636,7 @@ ${noticeBlock(input.done)}
 <dt>環境</dt><dd>${ENV_TEXT[run.env]}</dd>
 <dt>開始・終了</dt><dd>${when(run.startedAt)} 〜 ${when(run.completedAt)}</dd>
 <dt>起動した人</dt><dd>${run.triggeredBy}</dd>
-<dt>状態</dt><dd>${STATE_TEXT[run.state]}</dd>
+<dt>状態</dt><dd>${stateBadge(run.state)}</dd>
 </dl>
 ${run.siteIds.flatMap((id) => (run.afterDeployment !== undefined && Object.hasOwn(run.afterDeployment, id) ? [html`<p class="box">${siteName(sites, id)}：リリース（${run.afterDeployment[id]}）の後の最初のチェック</p>`] : []))}
 ${input.extra ?? ""}`;
@@ -581,17 +645,16 @@ ${input.extra ?? ""}`;
     switch (run.state) {
       case "active":
         // 「前」は種類ごとの表示（extra）が「終わるまで更新・デプロイしない」を添えて撮影中を出すので、重ねて出さない
-        return (run.kind === "update-before" || run.kind === "release-before") && input.extra ? "" : html`<p>撮影中です。</p>`;
+        return (run.kind === "update-before" || run.kind === "release-before") && input.extra ? "" : html`<p class="box">撮影中です。</p>`;
       case "rejected":
         return rejectBlock(run, input.versions ?? {});
       case "failed":
-        return html`<section class="box warn"><p><strong>${run.failReason === undefined ? "撮影できませんでした" : FAIL_REASON_TEXT[run.failReason]}</strong></p>${input.extraGuides === true ? "" : failedNext(run.kind)}</section>
+        return html`<section class="box danger"><p><strong>${run.failReason === undefined ? "撮影できませんでした" : FAIL_REASON_TEXT[run.failReason]}</strong></p>${input.extraGuides === true ? "" : failedNext(run.kind)}</section>
 ${runDecisionBlock}`;
       case "finalized":
       case "notified":
         break;
     }
-    const needs = summary?.needsDecision ?? { visual: [], health: [] };
     const sectionsOf = (siteId: string, rows: readonly ResultRow[]) => sections(rows, attention).map((s) => {
       if (s.rows.length === 0) return "";
       const pick = PICK_SECTIONS.has(s.key) ? { section: `${siteId}:${s.key}`, pickable } : undefined;
@@ -603,7 +666,11 @@ ${runDecisionBlock}`;
         ? html`<details><summary>${s.title}（${s.rows.length} 件）</summary>${list}</details>`
         : html`<h3>${s.title}（${s.rows.length} 件）</h3>${selectAll}${list}`;
     });
-    return html`${(summary?.failedShards ?? []).length === 0 ? "" : html`<section class="box warn"><h2>撮影できなかった部分</h2><ul>
+    const leadText = (siteId: string): string => {
+      const items = summary === undefined ? [] : countItems({ ...siteCounts(siteId, summary, latest), failedShards: false });
+      return items.length === 0 ? "確認待ち 0 件" : items.join("／");
+    };
+    return html`${(summary?.failedShards ?? []).length === 0 ? "" : html`<section class="box danger"><h2>撮影できなかった部分</h2><ul>
 ${(summary?.failedShards ?? []).map((id) => html`<li>${shardLabel(run, id, sites)}：${shardReasonText(page.shards[id], ingestShards.has(id))}</li>`)}
 </ul></section>`}
 ${runDecisionBlock}
@@ -613,7 +680,7 @@ ${run.siteIds.map((siteId) => {
   const shard = page.shards[shardId(siteId, run.env)];
   // 集計に数えないシャードは結果を確かめていないので、「確認待ち 0 件」と出して判断の要るものが無いように見せない
   return html`<section class="site"><h2>${siteName(sites, siteId)}</h2>
-${countable(shard) ? html`<p>確認待ち ${pendingFor(siteId, needs, latest)} 件</p>` : html`<p class="warn">撮影できなかったため確認していません</p>`}
+${countable(shard) ? html`<p class="lead">${leadText(siteId)}</p>` : html`<p class="box danger">撮影できなかったため確認していません</p>`}
 ${logUrl(shard) === undefined ? "" : html`<p><a href="${logUrl(shard)}">通信の一覧をダウンロード</a></p>`}
 ${sectionsOf(siteId, rows)}
 </section>`;
@@ -750,6 +817,8 @@ ${isBroadSelector(c.selector) ? html`<p class="warn">class も id も無いか�
   const visualExpired = expired || expiresAt === undefined;
   const visualForm = needsVisual && !baselined && !visualExpired;
   const approveEffect = approveEffectText(page.run, r.status);
+  // 承認できないと伝えている画面で、承認を勧めない
+  const approveFirst = input.done !== "stale_baseline";
   const newestVisual = needsVisual ? latestFor(latest, "visual", id) : undefined;
   const formOf = (scope: "visual" | "health" | "unconfirmed"): Html | string => {
     const expected = latestFor(latest, scope, id)?.auditId;
@@ -757,7 +826,7 @@ ${isBroadSelector(c.selector) ? html`<p class="warn">class も id も無いか�
       case "visual":
         if (baselined) return html`<p class="box">${r.status === "missing" ? RETIRED_TEXT : BASELINED_TEXT}</p>`;
         if (visualExpired) return html`<p class="box warn">${EXPIRED_TEXT}</p>`;
-        return decisionForm(page.id, { scope, resultId: id }, expected, ["approve", "reject"], `h-${scope}`, approveEffect);
+        return decisionForm(page.id, { scope, resultId: id }, expected, ["approve", "reject"], `h-${scope}`, approveEffect, approveFirst);
       case "health":
         return decisionForm(page.id, { scope, resultId: id }, expected, ["approve", "reject", "waive"], `h-${scope}`);
       case "unconfirmed":
@@ -798,7 +867,7 @@ ${pager(page, id, input.results)}
 <div class="bar-status"><h1 tabindex="-1">${STATUS_TEXT[r.status]}${attention ? html` <span class="badge warn">注意あり</span>` : ""}</h1>
 ${visualBadge(newestVisual)}${needsVisual && !baselined && visualExpired ? html`<span class="badge warn">期限切れ</span>` : ""}</div>
 ${visualForm
-  ? html`<div class="bar-decide" role="group" aria-label="${SCOPE_HEADING.visual}">${decisionButtons(["approve", "reject"], { form: VISUAL_FORM_ID, describedBy: "effect-bar" })}<p class="note" id="effect-bar">${approveEffect}</p></div>`
+  ? html`<div class="bar-decide" role="group" aria-label="${SCOPE_HEADING.visual}">${decisionButtons(["approve", "reject"], { form: VISUAL_FORM_ID, describedBy: "effect-bar", approveFirst })}<p class="note" id="effect-bar">${approveEffect}</p></div>`
   : ""}
 </div>
 <div class="bar-row">
@@ -817,4 +886,4 @@ ${sideFirst ? "" : side}
 </div>`, { script: true });
 }
 
-export const notFoundPage = (): Html => layout("見つかりません", html`<h1>見つかりません</h1><p><a href="/">トップに戻る</a></p>`);
+export const notFoundPage = (): Html => layout("見つかりません", html`<h1>見つかりません</h1><p><a class="button" href="/">トップに戻る</a></p>`);

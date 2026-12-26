@@ -4,6 +4,7 @@ import { Timestamp } from "@google-cloud/firestore";
 import type { Blocker } from "@vg/shared/release";
 import type { ReleaseView } from "../src/deploy.ts";
 import { BLOCKER_TEXT, DEPLOY_NOTICE_TEXT, releasePage } from "../src/release-page.ts";
+import { dangerButtons, primaryButtons, unmarkedRequired } from "./fixtures.ts";
 
 const C = "c".repeat(40);
 const P = "a".repeat(40);
@@ -79,6 +80,34 @@ describe("判定の画面", () => {
     assert.match(forms(s)[0] ?? "", /<textarea name="bypassReason" maxlength="1000" rows="3" required>/);
   });
 
+  test("「本番に出した」は、判定が未完了なら戻しにくい操作、記録済みの版の出し直しなら補助、それ以外は主なボタンにする", async () => {
+    const incomplete = { deploymentId: LATEST_ID, blockers: [{ reason: "no_verified_check" }] as Blocker[] };
+    const cases: readonly (readonly [string, Partial<ReleaseView>, boolean, "primary" | "danger" | "補助"])[] = [
+      ["完了", {}, false, "primary"],
+      ["完了で最新の記録と同じ版", { sha: P }, false, "補助"],
+      ["同じ版で続きの操作", { sha: P }, true, "primary"],
+      ["未完了", { status: incomplete }, false, "danger"],
+      ["未完了で最新の記録と同じ版", { status: incomplete, sha: P }, false, "danger"],
+    ];
+    for (const [name, over, retry, expected] of cases) {
+      const s = String(await releasePage({ siteId: "biz", siteName: "業務", view: view(over), key: KEY, retry }));
+      const kind = primaryButtons(s).includes("本番に出した") ? "primary" : dangerButtons(s).includes("本番に出した") ? "danger" : "補助";
+      assert.equal(kind, expected, name);
+      assert.deepEqual(unmarkedRequired(s), [], name);
+    }
+    const initial = await render(view({ latest: undefined, status: undefined }));
+    assert.deepEqual(primaryButtons(initial), ["本番に出した（導入時の記録）"]);
+    assert.deepEqual(unmarkedRequired(initial), []);
+  });
+
+  test("記録の後の文は、記録できたら成功、記録できたか分からなければ注意、記録されなかったら失敗の枠で出す", async () => {
+    const tones: Readonly<Record<keyof typeof DEPLOY_NOTICE_TEXT, string>> = {
+      recorded: "ok", recorded_reason_dropped: "ok", recorded_initial: "ok", unknown_recorded: "ok", unknown: "warn",
+      reason_required: "danger", reason_too_long: "danger", stale: "danger", initial_exists: "danger", key_conflict: "danger", invalid_sha: "danger", malformed: "danger",
+    };
+    for (const [code, tone] of Object.entries(tones)) assert.ok((await render(view(), code)).includes(`<p class="box ${tone}" role="status" data-notice="${code}">`), code);
+  });
+
   test("進み具合は、run ごとの開始の時刻・状態・見た目の判断の数・実行全体の確認不要を出し、集計の済んでいない run には判断の数を出さない", async () => {
     const s = await render(view({
       progress: [
@@ -124,9 +153,9 @@ describe("判定の画面", () => {
   });
 
   test("done の文言を出し、記録できたときだけ警告の色にしない。知らない done と Object.prototype の名前は出さない", async () => {
-    assert.match(await render(view(), "recorded"), /<p class="box" role="status" data-notice="recorded">本番デプロイを記録しました。次のリリース前チェックは『デプロイ前を撮る』から/);
-    assert.match(await render(view(), "recorded_reason_dropped"), /<p class="box" role="status"[^>]*>本番デプロイを記録しました。押した時点で判定が完了していたので、迂回の理由は記録も投稿もしていません/);
-    assert.match(await render(view(), "stale"), /<p class="box warn" role="status" data-notice="stale">別の人が先に記録しました/);
+    assert.match(await render(view(), "recorded"), /<p class="box ok" role="status" data-notice="recorded">本番デプロイを記録しました。次のリリース前チェックは『デプロイ前を撮る』から/);
+    assert.match(await render(view(), "recorded_reason_dropped"), /<p class="box ok" role="status"[^>]*>本番デプロイを記録しました。押した時点で判定が完了していたので、迂回の理由は記録も投稿もしていません/);
+    assert.match(await render(view(), "stale"), /<p class="box danger" role="status" data-notice="stale">別の人が先に記録しました/);
     for (const done of ["nothing", "constructor", "toString"]) assert.doesNotMatch(await render(view(), done), /data-notice/, done);
   });
 });
