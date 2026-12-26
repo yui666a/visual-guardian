@@ -156,7 +156,7 @@ emulatorTest("トップ・チェック結果・比較の画面を開け、集計
     const page = await (await signedIn(browser)).newPage();
     await page.goto(`${base}/`);
     const top = await page.locator("main").innerText();
-    assert.match(top, /会社 HP：確認待ち 3 件/);
+    assert.match(top, /会社 HP\s+確認待ち 3 件（うち注意あり 1 件）/);
     assert.match(top, /毎日の見守り/, "最近のチェックに run の行がある");
     await page.goto(`${base}/runs/${RUN}`);
     const text = await page.locator("main").innerText();
@@ -1054,6 +1054,28 @@ emulatorTest("画像の表示の切り替えはスクリプトが無くても動
   });
 });
 
+emulatorTest("「承認する」は、ポインタを乗せても、送って無効になっても、文字と地の色が 4.5:1 以上に分かれる", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    await page.goto(`${base}/runs/${RUN}/results/${CHANGED}`);
+    const button = page.locator('.bar-decide button[value="approve"]');
+    const ratio = () => button.evaluate((e) => {
+      const luminance = (color: string) => {
+        const [r, g, b] = (color.match(/[\d.]+/g) ?? []).map(Number).map((v) => (v / 255 <= 0.04045 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
+        return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+      };
+      const style = getComputedStyle(e);
+      const [hi, lo] = [luminance(style.color), luminance(style.backgroundColor)].sort((x, y) => y - x);
+      return (hi! + 0.05) / (lo! + 0.05);
+    });
+    assert.ok((await ratio()) >= 4.5, "通常");
+    await button.hover();
+    assert.ok((await ratio()) >= 4.5, "ポインタを乗せたとき");
+    await button.evaluate((e) => { (e as HTMLButtonElement).disabled = true; });
+    assert.ok((await ratio()) >= 4.5, "無効になったとき");
+  });
+});
+
 emulatorTest("画像が 1 枚の結果は切り替えを出さず、画像を出す", async (db) => {
   await withLayout(db, async (base, browser) => {
     const page = await sized(browser, 1280, 720);
@@ -1182,7 +1204,7 @@ emulatorTest("横の欄を閉じたまま帯のボタンで送ると、書いて
     // Firefox は再読み込みの後もスクリプトで変えた無効の状態を引き継ぐ。無効のまま届いた HTML で、読み込み時に有効へ戻すことを確かめる
     await page.route("**/results/*", async (route) => {
       const response = await route.fetch();
-      const body = (await response.text()).replaceAll('<button type="submit" form="f-visual"', '<button type="submit" form="f-visual" disabled');
+      const body = (await response.text()).replaceAll(' form="f-visual"', ' form="f-visual" disabled');
       assert.equal(body.match(/form="f-visual" disabled/g)?.length, 2, "帯の 2 つのボタンを無効にして返す");
       await route.fulfill({ response, body });
     }, { times: 1 });

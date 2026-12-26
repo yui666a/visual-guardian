@@ -14,7 +14,7 @@ export const movingPage = (href: string): Html =>
 
 export const expiredFormPage = (): Html =>
   layout("ログインが切れています", html`<h1>ログインが切れています</h1>
-<div class="box warn"><p><strong>送った内容は記録していません。</strong>次の順に進むと、同じ内容を送り直せます。</p>
+<div class="box danger"><p><strong>送った内容は記録していません。</strong>次の順に進むと、同じ内容を送り直せます。</p>
 <ol>
 <li><a class="button" href="/" target="_blank" rel="noopener">別のタブでログインする</a>（同じ人でログインしてください。送り直した内容は、ログインした人の名前で記録されます）</li>
 <li>このタブに戻り、画面を再読み込みします。</li>
@@ -32,7 +32,7 @@ const REJECT_TEXT = {
 
 export const rejectedPage = (reason: RejectReason, email: string, href: string): Html =>
   layout("この画面を使えません", html`<h1>この画面を使えません</h1>
-<div class="box warn"><p>${REJECT_TEXT[reason]}</p>
+<div class="box danger"><p>${REJECT_TEXT[reason]}</p>
 <p>ログインしたアカウント: ${email === "" ? "（メールアドレスなし）" : email}</p></div>
 <p>使う必要があるときは、運用チームに連絡してください。使えるようになった後や、Mattermost からログアウトして別のアカウントに替えた後は、もう一度ログインしてください。</p>
 ${retryLink(href)}`);
@@ -44,17 +44,17 @@ ${retryLink(href)}`);
 
 export const stalePage = (href: string): Html =>
   layout("ログインできませんでした", html`<h1>ログインできませんでした</h1>
-<p class="box warn">ログインの途中で時間がたったか、ほかのタブのログインと重なりました。</p>
+<p class="box danger">ログインの途中で時間がたったか、ほかのタブのログインと重なりました。</p>
 ${retryLink(href)}`);
 
 export const unconfirmedPage = (href: string): Html =>
   layout("Mattermost に確かめられませんでした", html`<h1>Mattermost に確かめられませんでした</h1>
-<p class="box warn">しばらくしてから、もう一度ログインしてください。続くときは運用チームに連絡してください。</p>
+<p class="box danger">しばらくしてから、もう一度ログインしてください。続くときは運用チームに連絡してください。</p>
 ${retryLink(href)}`);
 
 export const misconfiguredPage = (href: string): Html =>
   layout("ログインの設定に誤りがあります", html`<h1>ログインの設定に誤りがあります</h1>
-<p class="box warn">このまま待っても直りません。運用チームに連絡してください。</p>
+<p class="box danger">このまま待っても直りません。運用チームに連絡してください。</p>
 ${retryLink(href)}`);
 
 export const loggedOutPage = (): Html =>

@@ -8,7 +8,7 @@ import { runViewSchema, shardViewSchema, summaryViewSchema, type BeforeDocsView,
 import {
   releaseAfterBlock, releaseBeforeBlock, releaseCheckPage, releaseLaunchInput, releasePairing, type ReleaseCheckInput, type ReleaseExtrasInput,
 } from "../src/release-check.ts";
-import { counts, runDoc, summaryDoc, T1 } from "./fixtures.ts";
+import { counts, primaryButtons, runDoc, summaryDoc, T1, unlabeledCells, unmarkedRequired } from "./fixtures.ts";
 
 const render = async (h: unknown): Promise<string> => String(await h);
 const HOUR = 60 * 60 * 1000;
@@ -191,7 +191,41 @@ describe("リリース前チェックの画面", () => {
 
   test("撮った「前」の一覧に、状態・組にできるか・有効期限・確認できなかったページ・STG の版を出す", async () => {
     const out = await render(releaseCheckPage(base({ befores: [entry("own", beforeDoc())] })));
-    assert.match(out, new RegExp(`<td>集計済み</td><td>組にできます</td><td>2026/12/02 02:40</td><td>1</td><td><code>${P}</code></td>`));
+    assert.match(out, new RegExp(`<td data-label="状態"><span class="badge">集計済み</span></td><td data-label="「後」と組にできるか">組にできます</td><td data-label="有効期限">2026/12/02 02:40</td><td data-label="確認できなかったページ">1</td><td data-label="STG の版"><code>${P}</code></td>`));
+  });
+
+  test("表の値には全て見出しの名前が付き、必須の欄にはそう書く", async () => {
+    const out = await render(releaseCheckPage(base({ befores: [entry("own", beforeDoc()), { id: "broken", listed: true, docs: { run: "malformed", summary: undefined } }] })));
+    assert.deepEqual(unlabeledCells(out), []);
+    assert.deepEqual(unmarkedRequired(out), []);
+  });
+
+  test("主なボタンは、本人の「前」が選ばれていれば「後」、デプロイの始まりなら「前」。どちらとも言えなければ両方とも補助にする", async () => {
+    const BEFORE = "デプロイ前を撮る";
+    const AFTER = "デプロイ後を撮って比べる";
+    const others = entry("other", beforeDoc({ triggeredBy: "other@example.com" }));
+    const old = (hours: number) => entry("old", beforeDoc({ completedAt: Timestamp.fromMillis(NOW - hours * HOUR) }));
+    const cases: readonly (readonly [string, Partial<ReleaseCheckInput>, readonly string[]])[] = [
+      ["「前」が無い", {}, [BEFORE]],
+      ["本人の「前」", { befores: [entry("own", beforeDoc())] }, [AFTER]],
+      ["他の人の「前」だけ", { befores: [others] }, []],
+      ["他の人の「前」を指定", { befores: [others], requested: "other" }, []],
+      ["本人の「前」を指定", { befores: [others, entry("own", beforeDoc())], requested: "own" }, [AFTER]],
+      ["指定した「前」が組にできない", { befores: [entry("own", beforeDoc()), old(25)], requested: "old" }, []],
+      ["撮影中", { befores: [entry("own", beforeDoc({ state: "active", completedAt: undefined }))] }, []],
+      ["新しい「前」を撮影中で、組にできる古い「前」もある", { befores: [entry("new", beforeDoc({ state: "active", completedAt: undefined })), entry("own", beforeDoc())] }, []],
+      ["その古い「前」を指定した", { befores: [entry("new", beforeDoc({ state: "active", completedAt: undefined })), entry("own", beforeDoc())], requested: "own" }, [AFTER]],
+      ["期限が切れた直後", { befores: [old(25)] }, []],
+      ["48 時間ちょうど", { befores: [old(48)] }, []],
+      ["48 時間より後", { befores: [old(49)] }, [BEFORE]],
+      ["失敗だけ", { befores: [entry("f", beforeDoc({ state: "failed" }))] }, [BEFORE]],
+      ["拒否だけ", { befores: [entry("r", beforeDoc({ state: "rejected" }))] }, [BEFORE]],
+      ["読めない「前」", { befores: [{ id: "broken", listed: true, docs: { run: "malformed", summary: undefined } }] }, []],
+      ["一覧の外の「前」は数えない", { befores: [{ ...old(25), listed: false }] }, [BEFORE]],
+      ["「前」を読めない", { befores: "unreadable" }, []],
+      ["最新の記録を読めない", { latest: "unreadable" }, []],
+    ];
+    for (const [name, over, expected] of cases) assert.deepEqual(primaryButtons(await render(releaseCheckPage(base(over)))), expected, name);
   });
 
   test("リリースごとのチェックは、拒否を除く「後」をリリース ID ごとにまとめ、判定の画面と各 run へのリンクを出す", async () => {
@@ -224,7 +258,7 @@ describe("チェック結果の画面のリリース前チェックの表示", (
 
     test("失敗は、投稿と同じ撮り直しの文と、リリース前チェックの画面へのリンクを出す", async () => {
       const out = await render(releaseBeforeBlock(extras(before({ state: "failed" })), "biz"));
-      assert.match(out, /この撮影は使えません。デプロイせずに「デプロイ前を撮る」から撮り直してください。既に STG にデプロイしていたら、前の版に戻してから撮ってください/);
+      assert.match(out, /^<section class="box danger"><p><strong>この撮影は使えません。デプロイせずに「デプロイ前を撮る」から撮り直してください。既に STG にデプロイしていたら、前の版に戻してから撮ってください/);
       assert.match(out, /<a href="\/sites\/biz\/release-check">/);
     });
 
@@ -233,7 +267,7 @@ describe("チェック結果の画面のリリース前チェックの表示", (
       assert.match(out, /STG にデプロイしてよい。/);
       assert.match(out, /有効期限：2026\/12\/02 02:40/);
       assert.match(out, new RegExp(`確認できなかったページ：1 件／STG の版：<code>${P}</code>`));
-      assert.match(out, /<a href="\/sites\/biz\/release-check\?before=rb">デプロイ後を撮って比べる<\/a>/);
+      assert.match(out, /<a class="button" href="\/sites\/biz\/release-check\?before=rb">デプロイ後を撮って比べる<\/a>/);
     });
 
     test("組にできなければ、条件ごとの次にすることを出す", async () => {
@@ -291,8 +325,8 @@ describe("チェック結果の画面のリリース前チェックの表示", (
     });
 
     test("拒否・失敗した「後」には、同じ「前」で直る理由なら押し直すリンクを（入力の誤りでありうる理由では SHA を付けずに）、直らない理由なら画面を開くリンクを出す", async () => {
-      const withSha = new RegExp(`<a href="/sites/biz/release-check\\?before=rb&amp;sha=${A}">同じ「前」で押し直す</a>`);
-      const withoutSha = /<a href="\/sites\/biz\/release-check\?before=rb">同じ「前」で押し直す<\/a>/;
+      const withSha = new RegExp(`<a class="button" href="/sites/biz/release-check\\?before=rb&amp;sha=${A}">同じ「前」で押し直す</a>`);
+      const withoutSha = /<a class="button" href="\/sites\/biz\/release-check\?before=rb">同じ「前」で押し直す<\/a>/;
       const open = /<a href="\/sites\/biz\/release-check">リリース前チェックの画面を開く<\/a>/;
       const cases: [string, Record<string, unknown>, RegExp][] = [
         ["失敗", { state: "failed" }, withSha],
@@ -314,7 +348,7 @@ describe("チェック結果の画面のリリース前チェックの表示", (
       const vc = { biz_stg: { status: "version_changed", ingest: "ok", versionAtClose: "c".repeat(40) } };
       const out = await render(releaseAfterBlock(extras(pageOf("ra", afterRun(), failed, vc), { before: beforeDocs }), "biz"));
       assert.match(out, new RegExp(`STG が今返している版：<code>${"c".repeat(40)}</code></p><p>自分の版を STG に入れ直してから（デプロイした人と調整して）、同じ「前」で同じ SHA を入れて押してください。`));
-      assert.match(out, new RegExp(`<a href="/sites/biz/release-check\\?before=rb&amp;sha=${A}">同じ「前」で撮り直す</a>`));
+      assert.match(out, new RegExp(`<a class="button" href="/sites/biz/release-check\\?before=rb&amp;sha=${A}">同じ「前」で撮り直す</a>`));
       const unreadable = await render(releaseAfterBlock(extras(pageOf("ra", afterRun(), failed, { biz_stg: { status: "version_changed", ingest: "ok", versionAtClose: "unreadable" } }), { before: beforeDocs }), "biz"));
       assert.match(unreadable, /STG が今返している版：<code>読めない値<\/code>/);
     });

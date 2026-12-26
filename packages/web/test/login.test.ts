@@ -5,6 +5,7 @@ import { emulatorTest } from "../../shared/test/emulator.ts";
 import { createApp, mattermostLogin, type AppDeps } from "../src/app.ts";
 import type { MattermostLoginConfig } from "../src/login-env.ts";
 import { challengeOf, SESSION_TTL_MS, signSession, STATE_TTL_MS } from "../src/login-token.ts";
+import { deniedPage, expiredFormPage, loggedOutPage, misconfiguredPage, rejectedPage, stalePage, unconfirmedPage } from "../src/login-views.ts";
 import { mattermostIdentity } from "../src/mattermost-login.ts";
 import { CLIENT_ID, CLIENT_SECRET, fakeMattermost, TEAM_ID, USER_ID } from "./fake-mattermost.ts";
 
@@ -458,4 +459,12 @@ describe("切れた後の送信とログアウト", () => {
     }
     assert.ok(b.jar.has("__Host-vg_session"));
   });
+});
+
+test("ログインできなかった画面と、記録しなかった画面は失敗の枠で、許可しなかった・ログアウトした画面は案内の枠で出す", async () => {
+  const failed = [expiredFormPage(), rejectedPage("guest", "dev@example.com", "/"), stalePage("/"), unconfirmedPage("/"), misconfiguredPage("/")];
+  const guided = [deniedPage("/"), loggedOutPage()];
+  for (const [pages, box] of [[failed, "box danger"], [guided, "box"]] as const) {
+    for (const page of pages) assert.deepEqual([...String(await page).matchAll(/class="(box[^"]*)"/g)].map((m) => m[1]), [box]);
+  }
 });
