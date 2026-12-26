@@ -103,7 +103,7 @@ const PLAYWRIGHT_DISABLED_FEATURES = [
 // Chromium 側の修正（issue 536385539）を含む版を同梱する Playwright に上げたら、無効化なしでも shoot.test.ts の「移るのと同時に閉じ」る
 // 2 件が通ることを確かめ、guard.test.ts の期待値も直してから外す
 //
-// --disable-checker-imaging は、Chromium が画像の展開を待たずに空白で描き、後から描き足す動作を止める。CPU の足りない撮影ジョブでは、展開が撮影に間に合わず写真が空白になる。
+// --disable-checker-imaging は、Chromium が decoding="async" の大きな静止画（WordPress は既定で付ける）を、展開を待たずに空白で描き、後から描き足す動作を止める。CPU の足りない撮影ジョブでは、展開が撮影に間に合わず写真が空白になる。
 // 撮る前に img.decode() を待たないのは、待った後でも空白になるため（CPU 1 つで 3 つの画面幅を同時に撮って実測）。decoding="sync" に書き替えないのは、既に描いた画像では効かないことがあるため
 export const LAUNCH_ARGS: readonly string[] = ["--block-new-web-contents", "--disable-checker-imaging", `--disable-features=${[...PLAYWRIGHT_DISABLED_FEATURES, "RenderDocument"].join(",")}`];
 
