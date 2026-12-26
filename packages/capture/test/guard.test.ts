@@ -479,6 +479,18 @@ test("読み込みの後にページの JS が別の origin へ移そうとす�
   assert.ok(entries.some((e) => e.decision === "blocked" && e.reason === "navigation" && e.url.endsWith("/jumped")));
 });
 
+// 空白の写真そのもので確かめないのは、CPU に余裕のある端末では、引数が無くても展開が間に合って写るため
+test("撮影ブラウザは、画像の展開を待たずに空白で描く動作を止めて起動する", async () => {
+  const b = await chromium.launch({ args: [...LAUNCH_ARGS, "--enable-automation"] });
+  try {
+    const cdp = await b.newBrowserCDPSession();
+    const { arguments: args } = await cdp.send("Browser.getBrowserCommandLine");
+    assert.ok(args.includes("--disable-checker-imaging"));
+  } finally {
+    await b.close();
+  }
+});
+
 test("起動引数の --disable-features は、Playwright が既定で無効にする機能の全てと RenderDocument だけを無効にする", async () => {
   // --enable-automation が無いと Browser.getBrowserCommandLine は起動引数を返さない
   const b = await chromium.launch({ args: [...LAUNCH_ARGS, "--enable-automation"] });
