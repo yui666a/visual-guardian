@@ -1108,7 +1108,7 @@ gcloud logging read 'protoPayload.serviceName="storage.googleapis.com"' --projec
 どの手順にも共通:
 
 - `mattermost_login` を変えるときは、デプロイ担当の 2 名とも手元の `infra/terraform.tfvars` に同じ値を書き、書き終えるまで、もう 1 人はデプロイしません。片方が古いままだと、次のデプロイで方法や鍵が元に戻ります
-- 「反映する」は `scripts/deploy.sh --infra-only` です。実行中のチェックが終わるのを最大 60 分待ちます。**急ぐときは `scripts/deploy.sh --infra-only --login-only`** を使います。待たない代わりに、plan に、ログインに関わるリソースのほかの差があると止まります。見分けるのはリソースの単位なので、`google_cloud_run_v2_service.web` と `google_logging_project_sink.audit` の中の、ログインと関係の無い変更（main に入ったがまだ反映していないもの）では止まりません。plan を読み、そういう変更が混ざっていたら、`yes` と答えずに止め、一緒に反映してよいかを決めます。先に反映するなら、2 名とも `mattermost_login` を元の値に戻してから `--infra-only` を流し、終わったら書き直します（戻さずに流すと、ログインの変更も一緒に反映されます）
+- 「反映する」は `scripts/deploy.sh --infra-only` です。実行中のチェックが終わるのを最大 60 分待ちます。**急ぐときは `scripts/deploy.sh --infra-only --login-only`** を使います。待たない代わりに、plan に、ログインに関わるリソースのほかの差があると止まります。見分けるのはリソースの単位なので、`google_cloud_run_v2_service.web` と `google_logging_project_sink.audit` の中の、ログインと関係の無い変更（main に入ったがまだ反映していないもの）では止まりません。plan を読み、そういう変更が混ざっていたら、`yes` と答えずに止め、一緒に反映してよいかを決めます。先に反映するなら、2 名とも `mattermost_login` を元の値に戻してから `--infra-only` を流し、終わったら書き直します（戻さずに流すと、ログインの変更も一緒に反映されます）。急ぐときと、Mattermost の側の値を既に替えた後は、先に反映しません。そのあいだ、古い値のまま待つことになるためです
   - 止まったら、出た差を確かめ、`--login-only` を外して流します
   - 「別のデプロイがロックを持っています」と出たら、持ち主に中断（Ctrl-C。ロックは外れます）を頼みます
 - 反映した後は、必ずシークレットウィンドウで画面を開き、ログインから試します。残ったセッションで開けると、ログインの失敗に気づけません
