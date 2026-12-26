@@ -250,7 +250,7 @@ describe("色と余白", () => {
 });
 
 describe("siteStatus と topPage", () => {
-  const counts = (pending: number, unconfirmed = 0, failedShards = false) => () => ({ pending, attention: 0, unconfirmed, waived: 0, failedShards });
+  const counts = (pending: number, unconfirmed = 0, failedShards = false) => () => ({ pending, attention: 0, notice: 0, unconfirmed, waived: 0, failedShards });
 
   test("最新の集計済みの run の項目がすべて 0 のときだけ「異常なし」", async () => {
     const ok = siteStatus([runRow("d1")], counts(0));
@@ -298,7 +298,7 @@ describe("siteStatus と topPage", () => {
   };
 
   test("確認待ち・確認不要にしていないページ・撮影の失敗・終わらなかったチェック・読めない状態のサイトを「確認が要るサイト」に出す", async () => {
-    const none = { pending: 0, attention: 0, unconfirmed: 0, waived: 0, failedShards: false };
+    const none = { pending: 0, attention: 0, notice: 0, unconfirmed: 0, waived: 0, failedShards: false };
     const done = (over: Partial<typeof none>) => siteStatus([runRow("d1")], () => ({ ...none, ...over }));
     const cases: readonly (readonly [string, Parameters<typeof needs>[0], boolean])[] = [
       ["異常なし", done({}), false],
@@ -380,10 +380,20 @@ describe("siteStatus と topPage", () => {
       approval({ auditId: "a3", resultId: ID.unconfirmed, scope: "unconfirmed", decision: "waive" }),
       approval({ auditId: "a4", resultId: rid("biz"), scope: "unconfirmed", decision: "waive" }),
     ]);
-    const got = siteCounts("corp", summary, latest);
-    assert.deepEqual(got, { pending: 2, attention: 2, unconfirmed: 2, waived: 1, failedShards: false });
+    const got = siteCounts("corp", "daily", summary, latest);
+    assert.deepEqual(got, { pending: 1, attention: 0, notice: 2, unconfirmed: 2, waived: 1, failedShards: false });
     const out = await render(topPage({ sites: [site], statuses: [{ siteId: "corp", status: siteStatus([runRow("d1")], () => got) }], recent: [] }));
-    assert.match(out, />確認待ち 2 件（うち注意あり 2 件）／確認できなかったページ 2 件（うち確認不要 1 件）<\/a>/);
+    assert.match(out, />確認待ち 1 件／確認できなかったページ 2 件（うち確認不要 1 件）／注意あり 2 件<\/a>/);
+    assert.deepEqual(siteCounts("corp", "release-after", summary, latest), { pending: 2, attention: 2, notice: 0, unconfirmed: 2, waived: 1, failedShards: false }, "毎日の見守りのほかは、注意ありも確認待ちに数える");
+  });
+
+  test("毎日の見守りの変化を全て承認すると、注意ありが残っていても「確認が要るサイト」から外れ、注意ありの件数は出る", async () => {
+    const summary = summaryViewSchema.parse(summaryDoc({ needsDecision: { visual: [ID.changed], health: [ID.changed, ID.quiet], unconfirmed: [] } }));
+    const status = (approvals: readonly ApprovalRow[]) => siteStatus([runRow("d1")], () => siteCounts("corp", "daily", summary, latestDecisions(approvals)));
+    assert.equal(await needs(status([])), true);
+    const approved = status([approval({ resultId: ID.changed })]);
+    assert.equal(await needs(approved), false);
+    assert.match(await render(topPage({ sites: [site], statuses: [{ siteId: "corp", status: approved }], recent: [] })), />注意あり 2 件<\/a>/);
   });
 
   test("最近のチェックの状態は、失敗と拒否だけを失敗の印にし、集計済みを異常なしに見せない。表の値には全て見出しの名前が付く", async () => {
@@ -732,9 +742,19 @@ describe("判断のフォームと一括承認", () => {
   });
 
   test("サイトごとの節の先頭に、トップと同じ言い方の件数を出し、判断が無ければ「確認待ち 0 件」と出す", async () => {
-    const lead = async (summary: Record<string, unknown>) => /<p class="lead">([^<]*)<\/p>/.exec(await render(runPage({ now: T1.toMillis(), page: page({ summary }), results: [], approvals: [], sites: [site] })))?.[1];
+    const lead = async (summary: Record<string, unknown>, run: Record<string, unknown> = {}) => /<p class="lead">([^<]*)<\/p>/.exec(await render(runPage({ now: T1.toMillis(), page: page({ summary, run }), results: [], approvals: [], sites: [site] })))?.[1];
     assert.equal(await lead({}), "確認待ち 0 件");
-    assert.equal(await lead({ perSite: { corp: resultCounts({ unconfirmed: 1 }) }, needsDecision: { visual: [ID.changed], health: [ID.quiet], unconfirmed: [ID.unconfirmed] } }), "確認待ち 2 件（うち注意あり 1 件）／確認できなかったページ 1 件");
+    const summary = { perSite: { corp: resultCounts({ unconfirmed: 1 }) }, needsDecision: { visual: [ID.changed], health: [ID.quiet], unconfirmed: [ID.unconfirmed] } };
+    assert.equal(await lead(summary), "確認待ち 1 件／確認できなかったページ 1 件／注意あり 1 件");
+    assert.equal(await lead(summary, { kind: "update-after" }), "確認待ち 2 件（うち注意あり 1 件）／確認できなかったページ 1 件");
+    assert.equal(await lead({ needsDecision: { visual: [], health: [ID.quiet], unconfirmed: [] } }), "確認待ち 0 件／注意あり 1 件");
+  });
+
+  test("注意ありの判断が任意であることは、毎日の見守りの比較の画面にだけ出す", async () => {
+    const r = row(ID.quiet);
+    const out = (kind: string) => render(resultPage({ results: [], page: page({ run: { kind }, summary: { needsDecision: { visual: [], health: [r.id], unconfirmed: [] } } }), id: r.id, result: r.result, images: {}, approvals: [], sites: [site], now: T1.toMillis() }));
+    assert.match(await out("daily"), /まだ判断されていません（毎日の見守りでは、判断しなくてもかまいません）/);
+    assert.match(await out("update-after"), /まだ判断されていません<\/p>/);
   });
 
   test("チェック結果の画面は、見た目の判断が要り、最新が承認でなく、期限の内の結果にだけチェックボックスを付け、最新の判断を人と時刻付きの印で出す", async () => {
@@ -1022,7 +1042,7 @@ describe("比較の画面の帯・横の欄と前後の移動", () => {
 
   test("履歴が 1 件も無ければ「判断の記録」の節を出さない", async () => {
     const out = await compare(rid("corp", "c000000000000003"));
-    assert.match(out, /<h2 id="h-health">注意ありの判断<\/h2><p>まだ判断されていません<\/p>/);
+    assert.match(out, /<h2 id="h-health">注意ありの判断<\/h2><p>まだ判断されていません（毎日の見守りでは、判断しなくてもかまいません）<\/p>/);
     assert.doesNotMatch(out, /判断の記録/);
   });
 });
