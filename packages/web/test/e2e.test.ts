@@ -156,7 +156,7 @@ emulatorTest("トップ・チェック結果・比較の画面を開け、集計
     const page = await (await signedIn(browser)).newPage();
     await page.goto(`${base}/`);
     const top = await page.locator("main").innerText();
-    assert.match(top, /会社 HP\s+確認待ち 3 件（うち注意あり 1 件）/);
+    assert.match(top, /会社 HP\s+確認待ち 2 件／(?:.*／)?注意あり 1 件/);
     assert.match(top, /毎日の見守り/, "最近のチェックに run の行がある");
     await page.goto(`${base}/runs/${RUN}`);
     const text = await page.locator("main").innerText();

@@ -222,8 +222,8 @@ const more = (shown: number, total: number | undefined, truncated: boolean): Htm
 
 // ---- トップ ----
 
-/** attention は確認待ちのうち注意ありの判断が残る数、waived は確認できなかったページのうち確認不要にした数 */
-export type SiteCounts = Readonly<{ pending: number; attention: number; unconfirmed: number; waived: number; failedShards: boolean }>;
+/** attention は確認待ちのうち注意ありの判断が残る数、notice は注意ありの判断が残るが確認待ちに数えない数（毎日の見守り）、waived は確認できなかったページのうち確認不要にした数 */
+export type SiteCounts = Readonly<{ pending: number; attention: number; notice: number; unconfirmed: number; waived: number; failedShards: boolean }>;
 
 export type SiteStatus = Readonly<
   | { kind: "none" }
@@ -247,19 +247,24 @@ const latestFor = (latest: LatestDecisions, scope: ApprovalScope, resultId: stri
 // 本番デプロイの判定と同じ関数で数えるのは、画面の確認待ちと判定の未完了が食い違わないようにするため
 const settled = (latest: LatestDecisions, scope: "visual" | "health" | "unconfirmed", resultId: string): boolean => resultState(latest, scope, resultId) === "settled";
 
-/** 確認待ちは、needsDecision の visual と health のうち、そのサイトの結果で、入っている scope のどれかが片付いていないものの数（重複を除く） */
+/** 確認待ちは、渡された visual と health（毎日の見守りの health は siteCounts が渡さない）のうち、そのサイトの結果で、入っている scope のどれかが片付いていないものの数（重複を除く） */
 export const pendingFor = (siteId: string, needs: Readonly<{ visual: readonly string[]; health: readonly string[] }>, latest: LatestDecisions): number =>
   new Set([
     ...needs.visual.filter((id) => !settled(latest, "visual", id)),
     ...needs.health.filter((id) => !settled(latest, "health", id)),
   ].filter((id) => id.startsWith(`${siteId}_`))).size;
 
-export const siteCounts = (siteId: string, s: SummaryView, latest: LatestDecisions): SiteCounts => {
+// 毎日の見守りで注意ありを確認待ちに数えないのは、判断が次の実行に引き継がれず、同じ原因（見守りが止めた通信など）の判断を毎日求めることになるため。
+// ほかのチェックで数えるのは、本番デプロイの判定が注意ありの判断を求めるため
+export const siteCounts = (siteId: string, kind: RunRow["run"]["kind"], s: SummaryView, latest: LatestDecisions): SiteCounts => {
   const settledCount = (scope: "health" | "unconfirmed", ids: readonly string[]) => ids.filter((id) => settled(latest, scope, id)).length;
   const own = (scope: "health" | "unconfirmed") => s.needsDecision[scope].filter((id) => id.startsWith(`${siteId}_`));
+  const daily = kind === "daily";
+  const attention = own("health").length - settledCount("health", own("health"));
   return {
-    pending: pendingFor(siteId, s.needsDecision, latest),
-    attention: own("health").length - settledCount("health", own("health")),
+    pending: pendingFor(siteId, daily ? { visual: s.needsDecision.visual, health: [] } : s.needsDecision, latest),
+    attention: daily ? 0 : attention,
+    notice: daily ? attention : 0,
     unconfirmed: s.perSite[siteId]?.unconfirmed ?? 0,
     waived: settledCount("unconfirmed", own("unconfirmed")),
     failedShards: s.failedShards.some((id) => id.startsWith(`${siteId}_`)),
@@ -292,6 +297,7 @@ function countItems(c: SiteCounts): readonly string[] {
     ...(c.pending > 0 ? [`確認待ち ${c.pending} 件${c.attention > 0 ? `（うち注意あり ${c.attention} 件）` : ""}`] : []),
     ...(c.unconfirmed > 0 ? [`確認できなかったページ ${c.unconfirmed} 件${c.waived > 0 ? `（うち確認不要 ${c.waived} 件）` : ""}`] : []),
     ...(c.failedShards ? ["撮影できなかった部分があります"] : []),
+    ...(c.notice > 0 ? [`注意あり ${c.notice} 件`] : []),
   ];
 }
 
@@ -667,8 +673,9 @@ ${runDecisionBlock}`;
         : html`<h3>${s.title}（${s.rows.length} 件）</h3>${selectAll}${list}`;
     });
     const leadText = (siteId: string): string => {
-      const items = summary === undefined ? [] : countItems({ ...siteCounts(siteId, summary, latest), failedShards: false });
-      return items.length === 0 ? "確認待ち 0 件" : items.join("／");
+      if (summary === undefined) return "確認待ち 0 件";
+      const c = { ...siteCounts(siteId, run.kind, summary, latest), failedShards: false };
+      return [...(c.pending === 0 && c.unconfirmed === 0 ? ["確認待ち 0 件"] : []), ...countItems(c)].join("／");
     };
     return html`${(summary?.failedShards ?? []).length === 0 ? "" : html`<section class="box danger"><h2>撮影できなかった部分</h2><ul>
 ${(summary?.failedShards ?? []).map((id) => html`<li>${shardLabel(run, id, sites)}：${shardReasonText(page.shards[id], ingestShards.has(id))}</li>`)}
@@ -835,7 +842,7 @@ ${isBroadSelector(c.selector) ? html`<p class="warn">class も id も無いか�
   };
   const decide = scopes.map((scope) => {
     const newest = latestFor(latest, scope, id);
-    return html`<section><h2 id="h-${scope}">${SCOPE_HEADING[scope]}</h2>${newest === undefined ? html`<p>まだ判断されていません</p>` : html`<ul class="decisions">${decisionLine(newest, r.status, false)}</ul>`}
+    return html`<section><h2 id="h-${scope}">${SCOPE_HEADING[scope]}</h2>${newest === undefined ? html`<p>まだ判断されていません${scope === "health" && page.run.kind === "daily" ? "（毎日の見守りでは、判断しなくてもかまいません）" : ""}</p>` : html`<ul class="decisions">${decisionLine(newest, r.status, false)}</ul>`}
 ${formOf(scope)}</section>`;
   });
   const history = scopes.flatMap((scope) => {

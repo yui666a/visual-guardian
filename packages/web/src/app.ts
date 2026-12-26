@@ -112,7 +112,7 @@ async function topStatus(data: WebData, siteId: string, perRun: PerRun): Promise
   const rows = await data.latestDailyRuns(siteId, 5);
   const done = rows.find(isDone);
   const [summary, latest] = done === undefined ? [undefined, undefined] : await Promise.all([perRun.summaryOf(done.id), perRun.latestOf(done.id)]);
-  return siteStatus(rows, (r) => (r.id === done?.id && summary !== undefined && latest !== undefined ? siteCounts(siteId, summary, latest) : undefined));
+  return siteStatus(rows, (r) => (r.id === done?.id && summary !== undefined && latest !== undefined ? siteCounts(siteId, r.run.kind, summary, latest) : undefined));
 }
 
 function oncePerRun<T>(read: (runId: string) => Promise<T>): (runId: string) => Promise<T> {
