@@ -10,8 +10,8 @@ import { siteChangeAuditLine } from "./site-changes.ts";
 // ---- 入力（web との契約） ----
 
 /**
- * web が確かめた利用者。要求の本文とは別の引数で受ける。sub は、本番では IAP の JWT の sub をそのまま（accounts.google.com: の接頭辞付き）、
- * 手元では local: の接頭辞の値を受けて、userSub に記録する。接頭辞を外さないのは、監査ログを IAP 側の記録と同じ値で突き合わせ、手元の行を見分けられるようにするため
+ * web が確かめた利用者。要求の本文とは別の引数で受ける。sub は、ログインの方法ごとの接頭辞（accounts.google.com:・mattermost:・local:）が付いたまま受けて、userSub に記録する。
+ * 接頭辞を外さないのは、監査ログを IAP やログインの記録と同じ値で突き合わせ、方法の違う利用者と手元の行を見分けられるようにするため
  */
 export type Decider = Readonly<{ sub: string; email: string }>;
 
@@ -607,7 +607,7 @@ function assertDecider(by: Decider): void {
   if (by.sub === "" || by.email === "") throw new Error("判断した人（sub とメール）がありません");
 }
 
-/** 判定 → 画像の確かめ → 基準画像のファイルの写し → トランザクションで立て直して記録 → 監査ログ。入力は信頼境界の外の値、by は web が確かめた利用者（本番では IAP で検証した値、手元では sub が local: の接頭辞の値） */
+/** 判定 → 画像の確かめ → 基準画像のファイルの写し → トランザクションで立て直して記録 → 監査ログ。入力は信頼境界の外の値、by は web が確かめた利用者 */
 export async function decide(deps: ApprovalDeps, by: Decider, raw: unknown): Result.ResultAsync<DecisionOutcome, DecisionError> {
   assertDecider(by);
   const parsed = decisionInputSchema.safeParse(raw);

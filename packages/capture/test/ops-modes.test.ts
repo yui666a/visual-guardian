@@ -215,7 +215,7 @@ emulatorTest("本人あてを送らない通知先で、通知を切ったサイ
   const logs: LogLine[] = [];
   const log = (event: string, fields: Readonly<Record<string, unknown>>) => void logs.push({ event, fields });
   const env = { VG_NOTIFY_KIND: "webhook", VG_NOTIFY_WEBHOOK_URL: "https://hooks.example.com/x" };
-  const w = world(db, { log, notifier: notifierFromEnv(env, { log, loadUsers: async () => ({}), fetch: async () => assert.fail("送らない") }) });
+  const w = world(db, { log, notifier: notifierFromEnv(env, { log, loadUsers: async () => ({}), recordedUser: async () => undefined, fetch: async () => assert.fail("送らない") }) });
   assert.equal(await runMode(w.ctx, finalize("ui-before")), 0);
   assert.equal(await stateOf(db, "ui-before"), "notified");
   assert.deepEqual(logs.find((l) => l.event === "person_post_skipped")?.fields, { severity: "INFO", post: "summary", runId: "ui-before" });
@@ -278,7 +278,7 @@ emulatorTest("prepare の拒否の投稿が失敗しても、notify_post_failed 
   assert.deepEqual(postFailures(failing), failing.metas.map(({ event, runId }) => ({ post: event, runId })));
   assert.equal(failing.metas[0]?.event, "rejected");
   assert.equal(severityOf(failing, "notify_post_failed"), "ERROR");
-  const noEnv = world(db, { notifier: notifierFromEnv({}, { log: () => {}, loadUsers: async () => ({}) }) });
+  const noEnv = world(db, { notifier: notifierFromEnv({}, { log: () => {}, loadUsers: async () => ({}), recordedUser: async () => undefined }) });
   assert.equal(await runMode(noEnv.ctx, prepare({ execId: "exec-2" })), 0);
   assert.match(String(noEnv.logs.find((l) => l.event === "notify_post_failed")?.fields["error"]), /VG_MATTERMOST_URL/);
 });

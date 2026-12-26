@@ -5,6 +5,10 @@ import { Result } from "@praha/byethrow";
 import { RUN_KIND_NAMES } from "@vg/shared/models";
 import { mattermostTransport, parseMattermostEnv, plainText, type MattermostDeps, type MattermostEnv } from "@vg/shared/mattermost";
 import { notifierFromEnv, notifierOf, recipientOf, type PersonFailure, type PostMeta, type Transport } from "@vg/shared/notifier";
+import { recordLogin } from "@vg/shared/login-records";
+import type { Platform } from "@vg/shared/platform";
+import { emulatorTest } from "../../shared/test/emulator.ts";
+import { openOps } from "../src/main.ts";
 import {
   checkUnconfirmedMessage, overdueMessage, rejectedMessage, stoppedMessage, summaryMessage,
   notifyImages, versionChangedMessage, webOrigin, type ChangeView, type RunView, type ShardView, type SummaryView,
@@ -72,7 +76,7 @@ const logged = () => {
 const META: PostMeta = { event: "summary" };
 const mattermost = (env: MattermostEnv, deps: MattermostDeps) => notifierOf(mattermostTransport(env, deps), deps.log);
 const client = (url: string, log = logged().log, users: Readonly<Record<string, string>> = {}, timeoutMs?: number) =>
-  mattermost({ url, channelId: "chan", token: TOKEN }, { log, loadUsers: async () => users, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+  mattermost({ url, channelId: "chan", token: TOKEN }, { log, loadUsers: async () => users, recordedUser: async () => undefined, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
 
 const posts = (received: readonly Received[]) => received.filter((r) => r.path === "/api/v4/posts").map((r) => r.body);
 
@@ -108,10 +112,56 @@ test("users/email が 404 でも対応表にあれば DM を送り、bot の id 
   assert.deepEqual(posts(mm.received), [{ channel_id: DM, message: "1" }, { channel_id: DM, message: "2" }]);
 });
 
+test("ログインの記録があれば、メールの検索と対応表より先に、その利用者に DM を送る", async (t) => {
+  const mm = await fakeMattermost(t, routes());
+  const asked: string[] = [];
+  const deps: MattermostDeps = { log: logged().log, loadUsers: async () => assert.fail("対応表は読まない"), recordedUser: async (email) => (asked.push(email), "z".repeat(26)) };
+  await mattermost({ url: mm.url, channelId: "chan", token: TOKEN }, deps).postTo("ops:dev@example.com", "本文", META, true);
+  assert.deepEqual(asked, ["dev@example.com"]);
+  assert.deepEqual(mm.received.find((r) => r.path === "/api/v4/channels/direct")?.body, [BOT, "z".repeat(26)]);
+  assert.ok(!mm.received.some((r) => r.path.includes("/users/email/")));
+});
+
+emulatorTest("vg-ops の本番の組み立てで、ログインの記録にある人へ DM を送る", async (db) => {
+  await recordLogin(db, "dev@example.com", "z".repeat(26), new Date());
+  const saved = { env: { ...process.env }, fetch: globalThis.fetch };
+  const direct: unknown[] = [];
+  Object.assign(process.env, { VG_NOTIFY_KIND: "mattermost", VG_MATTERMOST_URL: "https://mattermost.example.com", VG_MATTERMOST_CHANNEL_ID: "chan", VG_MATTERMOST_TOKEN: TOKEN });
+  delete process.env["VG_PLATFORM"];
+  globalThis.fetch = async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith("/channels/direct")) direct.push(JSON.parse(String(init?.body)));
+    const r = routes()({ method: init?.method ?? "GET", path, auth: undefined, body: undefined });
+    return new Response(JSON.stringify(r.json ?? {}), { status: r.status });
+  };
+  try {
+    const unused = () => { throw new Error("使わない"); };
+    const platform = { project: "demo-vg-test", db: () => db, blobs: () => ({}), jobs: async () => ({}), workflows: () => ({ start: unused, executionState: unused }) } as unknown as Platform;
+    await (await openOps(platform)).notifier.postTo("dev@example.com", "本文", META, true);
+    assert.deepEqual(direct, [[BOT, "z".repeat(26)]]);
+  } finally {
+    globalThis.fetch = saved.fetch;
+    process.env = saved.env;
+  }
+});
+
+test("ログインの記録が無い・読めないときは、メールの検索、対応表の順に引く", async (t) => {
+  for (const [recordedUser, events] of [[async () => undefined, []], [async () => Promise.reject(new Error("読めない")), [{ event: "login_record_read_failed", fields: { severity: "WARNING" } }]]] as const) {
+    const found = await fakeMattermost(t, routes());
+    await mattermost({ url: found.url, channelId: "chan", token: TOKEN }, { log: logged().log, loadUsers: async () => assert.fail("対応表は読まない"), recordedUser }).postTo("dev@example.com", "本文", META, true);
+    assert.deepEqual(found.received.find((r) => r.path === "/api/v4/channels/direct")?.body, [BOT, USER]);
+    const hidden = await fakeMattermost(t, routes({ "GET /api/v4/users/email/dev%40example.com": () => ({ status: 403 }) }));
+    const l = logged();
+    await mattermost({ url: hidden.url, channelId: "chan", token: TOKEN }, { log: l.log, loadUsers: async () => ({ "dev@example.com": USER }), recordedUser }).postTo("dev@example.com", "本文", META, true);
+    assert.deepEqual(hidden.received.find((r) => r.path === "/api/v4/channels/direct")?.body, [BOT, USER]);
+    assert.deepEqual(l.events, events);
+  }
+});
+
 test("対応表を読めない・users/email の 200 の本文が JSON でないか id が無い・応答が待ちの上限を超えたときは、lookup_error として通知チャンネルに退避する", async (t) => {
   const forbidden = await fakeMattermost(t, routes({ "GET /api/v4/users/email/dev%40example.com": () => ({ status: 403 }) }));
   const l1 = logged();
-  await mattermost({ url: forbidden.url, channelId: "chan", token: TOKEN }, { log: l1.log, loadUsers: async () => Promise.reject(new Error("読めない")) }).postTo("dev@example.com", "本文", META, true);
+  await mattermost({ url: forbidden.url, channelId: "chan", token: TOKEN }, { log: l1.log, loadUsers: async () => Promise.reject(new Error("読めない")), recordedUser: async () => undefined }).postTo("dev@example.com", "本文", META, true);
   assert.equal(l1.events[0]?.fields["reason"], "lookup_error");
 
   for (const body of [{ raw: "<html>" }, { json: { username: "dev" } }]) {
@@ -131,7 +181,7 @@ test("対応表を読めない・users/email の 200 の本文が JSON でない
     }
     return fetch(input, init);
   };
-  await mattermost({ url: mm.url, channelId: "chan", token: TOKEN }, { log: l3.log, loadUsers: async () => ({}), fetch: delayed, timeoutMs: 50 }).postTo("dev@example.com", "本文", META, true);
+  await mattermost({ url: mm.url, channelId: "chan", token: TOKEN }, { log: l3.log, loadUsers: async () => ({}), recordedUser: async () => undefined, fetch: delayed, timeoutMs: 50 }).postTo("dev@example.com", "本文", META, true);
   assert.equal(l3.events[0]?.fields["reason"], "lookup_error");
   assert.deepEqual(posts(mm.received), [{ channel_id: "chan", message: "宛先: dev＠example.com\n本文" }]);
 });
@@ -255,7 +305,7 @@ for (const [name, env] of [
   ["https でない URL の", { VG_MATTERMOST_URL: "http://mm.example.com", VG_MATTERMOST_CHANNEL_ID: "c", VG_MATTERMOST_TOKEN: TOKEN }],
 ] as const) {
   test(`環境変数が${name} notifier は、作るときではなく投稿のたびに、値を含まない例外を投げる`, async () => {
-    const n = notifierFromEnv(env, { log: () => {}, loadUsers: async () => ({}) });
+    const n = notifierFromEnv(env, { log: () => {}, loadUsers: async () => ({}), recordedUser: async () => undefined });
     await assert.rejects(n.postChannel("本文", META), (e: Error) => /VG_MATTERMOST/.test(e.message) && !e.message.includes(TOKEN));
     await assert.rejects(n.postTo("dev@example.com", "本文", META, true));
     assert.equal(n.escape("業務@all"), "業務＠all");
@@ -267,13 +317,13 @@ for (const kind of [undefined, "", "mattermost"]) {
   test(`VG_NOTIFY_KIND が ${JSON.stringify(kind)} なら Mattermost に投稿する`, async () => {
     const urls: string[] = [];
     const fake: typeof fetch = async (input) => (urls.push(String(input)), Response.json({ id: "p" }, { status: 201 }));
-    await notifierFromEnv({ ...fullEnv, VG_NOTIFY_KIND: kind }, { log: () => {}, loadUsers: async () => ({}), fetch: fake }).postChannel("本文", META);
+    await notifierFromEnv({ ...fullEnv, VG_NOTIFY_KIND: kind }, { log: () => {}, loadUsers: async () => ({}), recordedUser: async () => undefined, fetch: fake }).postChannel("本文", META);
     assert.deepEqual(urls, ["https://mm.example.com/api/v4/posts"]);
   });
 }
 
 test("知らない VG_NOTIFY_KIND は、Mattermost の環境変数がそろっていても、投稿のたびに、値を含まない例外になる", async () => {
-  const n = notifierFromEnv({ ...fullEnv, VG_NOTIFY_KIND: "Mattermost" }, { log: () => {}, loadUsers: async () => ({}), fetch: async () => assert.fail("投稿しない") });
+  const n = notifierFromEnv({ ...fullEnv, VG_NOTIFY_KIND: "Mattermost" }, { log: () => {}, loadUsers: async () => ({}), recordedUser: async () => undefined, fetch: async () => assert.fail("投稿しない") });
   const message = "通知の環境変数が正しくありません: VG_NOTIFY_KIND";
   await assert.rejects(n.postChannel("本文", META), { message });
   await assert.rejects(n.postTo("dev@example.com", "本文", META, true), { message });

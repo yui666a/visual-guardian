@@ -571,7 +571,7 @@ emulatorTest("エスケープが例外を投げても、記録は成功し、投
 });
 
 emulatorTest("通知の環境変数に不備があっても、記録は成功し、投稿の失敗だけがログに出る", async (db) => {
-  const w = world(db, { notifier: notifierFromEnv({}, { log: () => {}, loadUsers: async () => ({}) }) });
+  const w = world(db, { notifier: notifierFromEnv({}, { log: () => {}, loadUsers: async () => ({}), recordedUser: async () => undefined }) });
   assert.equal(await record(w, form({ sha: P })), "recorded_initial");
   assert.deepEqual(w.logs.filter((l) => l.event === "notify_post_failed").map((l) => l.fields), [
     { severity: "ERROR", post: "deploy_recorded", deploymentId: await guardOf(db), error: "通知の環境変数がありません: VG_MATTERMOST_URL、VG_MATTERMOST_CHANNEL_ID、VG_MATTERMOST_TOKEN" },

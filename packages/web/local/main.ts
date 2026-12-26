@@ -5,12 +5,12 @@
 import { Result } from "@praha/byethrow";
 import { loadPlatformConfig } from "@vg/shared/platform";
 import { fail, listen, openApp, portFromEnv } from "../src/app.ts";
-import type { IapUser } from "../src/iap.ts";
+import type { WebUser } from "../src/auth.ts";
 import { inContainer, localBind } from "./bind.ts";
 
 const EMAIL = "dev@example.com";
 /** 監査ログに混ざっても IAP の利用者（accounts.google.com:）と見分けられる値にする */
-const USER: IapUser = { sub: `local:${EMAIL}`, email: EMAIL };
+const USER: WebUser = { sub: `local:${EMAIL}`, email: EMAIL };
 
 /** ログインが無いので、外のページが DNS の付け替えで手元の画面を操作するのを Host で止める（Origin と Host は一致するので、Origin の検査では止まらない） */
 const LOCAL_HOST = /^(?:localhost|127\.0\.0\.1)(?::\d+)?$/;

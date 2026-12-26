@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { once } from "node:events";
+import { request } from "node:http";
 import { Readable } from "node:stream";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Timestamp } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { decisionInputSchema, type BatchReport, type DecisionError } from "@vg/shared/approvals";
-import { cachedUsers, createApp, jsonLog, type AppDeps, type Decide, type DecideBatch } from "../src/app.ts";
+import { cachedUsers, createApp, jsonLog, type AppDeps, type Decide, type DecideBatch, type Entrance } from "../src/app.ts";
 import { pendingPage } from "../src/update-views.ts";
 import type { ReleasePort, ReleaseView } from "../src/deploy.ts";
 import {
@@ -94,6 +95,35 @@ describe("起動", () => {
       assert.match(r.stderr, /VG_IAP_AUDIENCE は/, String(audience));
       assert.equal(r.status, 1, String(audience));
     }
+  });
+
+  const loginEnv = {
+    VG_LOGIN_MATTERMOST_URL: "https://mattermost.example.com", VG_LOGIN_CLIENT_ID: "c".repeat(26), VG_LOGIN_CLIENT_SECRET: "s".repeat(26), VG_LOGIN_TEAM_ID: "t".repeat(26),
+    VG_LOGIN_ORIGIN: "https://vg.example.com", VG_LOGIN_SESSION_KEY: "k".repeat(43),
+  };
+
+  test("ログインの方法が両方ある・設定が欠けていると、待ち受けずに 1 で終わり、値を出さない", () => {
+    for (const env of [{ ...startEnv, ...loginEnv }, { ...startEnv, ...loginEnv, VG_IAP_AUDIENCE: undefined, VG_LOGIN_SESSION_KEY: undefined }]) {
+      const r = spawnSync(process.execPath, [app], { encoding: "utf8", env, timeout: 10_000 });
+      assert.match(r.stderr, /VG_LOGIN_/);
+      assert.doesNotMatch(r.stderr, /ssssss|kkkkkk/);
+      assert.equal(r.status, 1);
+    }
+  });
+
+  test("VG_LOGIN_* だけなら Mattermost の方法で待ち受け、IAP のヘッダーでは入れず、画面を開くと Mattermost へ移る", async (t) => {
+    const child = spawn(process.execPath, [app], { env: { ...startEnv, ...loginEnv, VG_IAP_AUDIENCE: undefined } });
+    t.after(() => child.kill());
+    const [line] = await once(child.stdout, "data");
+    const port = Number(/listening on (\d+)/.exec(String(line))?.[1]);
+    // fetch を使わないのは、差し替えた Host を捨てて送るため
+    const get = (headers: Readonly<Record<string, string>>) => new Promise<Readonly<{ status: number | undefined; refresh: string | undefined }>>((done, reject) => {
+      request({ host: "127.0.0.1", port, path: "/", headers: { host: "vg.example.com", ...headers } }, (res) => { res.resume(); done({ status: res.statusCode, refresh: res.headers.refresh as string | undefined }); }).on("error", reject).end();
+    });
+    const opened = await get({ accept: "text/html", [IAP_JWT_HEADER]: "ok" });
+    assert.equal(opened.status, 200);
+    assert.match(opened.refresh ?? "", /^0; url=https:\/\/mattermost\.example\.com\/oauth\/authorize\?/);
+    assert.equal((await get({ accept: "*/*" })).status, 401);
   });
 
   test("VG_PLATFORM が知らない値なら、待ち受けずに理由を出して 1 で終わる", () => {
@@ -264,7 +294,7 @@ const noSites: SitesPort = {
 /** 判断もチェックの起動もしないテストの createApp に渡す口 */
 const noDecisions = {
   decide: shapeOnlyDecide, decideBatch: noBatch, release: noRelease, launch: noLaunch, executionState: noExecution, sites: noSites, scheme: "http",
-} as const satisfies Pick<AppDeps, "sites" | "decide" | "decideBatch" | "release" | "launch" | "executionState" | "scheme">;
+} as const satisfies Pick<AppDeps, "sites" | "decide" | "decideBatch" | "release" | "launch" | "executionState"> & Pick<Extract<Entrance, { scheme: string }>, "scheme">;
 
 type Logged = Readonly<{ event: string; fields: Readonly<Record<string, unknown>> }>;
 
@@ -297,6 +327,16 @@ describe("IAP", () => {
     }
     assert.equal(h.blobs.opened.length, 0, "検証の前に GCS を読まない");
     assert.ok(h.warned.includes("iap_rejected"));
+  });
+
+  test("画面に、ログアウトとメールの欄も、ログインの経路も出さない", async () => {
+    const h = harness();
+    const text = await (await h.get("/")).text();
+    assert.match(text, /<header><a href="\/">見た目の守り神<\/a><\/header>/);
+    for (const path of ["/auth/callback", "/auth/logged-out"]) {
+      assert.equal((await h.get(path, null)).status, 401, path);
+      assert.equal((await h.get(path)).status, 404, path);
+    }
   });
 
   test("IAP の鍵を得られなければ 503 を返す", async () => {
