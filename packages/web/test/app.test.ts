@@ -9,18 +9,20 @@ import { Timestamp } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { decisionInputSchema, type BatchReport, type DecisionError } from "@vg/shared/approvals";
 import { cachedUsers, createApp, jsonLog, type AppDeps, type Decide, type DecideBatch } from "../src/app.ts";
+import { pendingPage } from "../src/update-views.ts";
 import type { ReleasePort, ReleaseView } from "../src/deploy.ts";
 import {
   approvalViewSchema, resultViewSchema, runViewSchema, shardViewSchema, summaryViewSchema,
   type Blobs, type ResultView, type RunPage, type WebData,
 } from "../src/data.ts";
 import { IAP_ISSUER, IAP_JWT_HEADER, type Verify } from "../src/iap.ts";
+import { PAGE_HEADERS } from "../src/http.ts";
 import type { ExecutionState, Launcher } from "../src/launch.ts";
 import type { SitesPort } from "../src/sites.ts";
 import { configHash, parseSite } from "@vg/shared/config";
 import type { LatestDeployment } from "@vg/shared/release";
 import { prepareOutcomeDocSchema } from "@vg/shared/store";
-import { approvalDoc, biz, counts, PAGE_KEY, resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1 } from "./fixtures.ts";
+import { approvalDoc, biz, bizInput, counts, PAGE_KEY, primaryButtons, resultDoc, rid, runDoc, shardDoc, site, summaryDoc, T0, T1, unlabeledCells, unmarkedRequired } from "./fixtures.ts";
 
 const app = fileURLToPath(new URL("../src/app.ts", import.meta.url));
 const AUDIENCE = "/projects/123/locations/asia-northeast1/services/vg-web";
@@ -279,7 +281,7 @@ function harness(docs: Docs = baseDocs, over: Partial<AppDeps> = {}, dataOpts: P
   /** 画面自身の origin（http://vg.example）からの POST。headers で Origin・Host を差し替える */
   const post = (path: string, body: BodyInit, headers: Record<string, string> = {}) =>
     a.request(path, { method: "POST", body, headers: { [IAP_JWT_HEADER]: "ok", host: "vg.example", origin: "http://vg.example", ...headers } });
-  return { get, post, blobs, warned, logs, data };
+  return { app: a, get, post, blobs, warned, logs, data };
 }
 
 describe("IAP", () => {
@@ -326,7 +328,7 @@ describe("画面", () => {
 
   test("トップ・チェック結果・比較の画面を出す", async () => {
     const h = harness();
-    assert.match(await (await h.get("/")).text(), /会社 HP<\/strong>：<a href="\/runs\/daily-20261201-1">確認待ち 1 件/);
+    assert.match(await (await h.get("/")).text(), /会社 HP<\/strong> <a href="\/runs\/daily-20261201-1">確認待ち 1 件/);
     assert.match(await (await h.get(`/runs/${RUN}`)).text(), /<h3>変化あり（1 件）/);
     const compare = await (await h.get(`/runs/${RUN}/results/${ID}`)).text();
     assert.match(compare, /src="\/files\/artifacts\/public\/runs\/r\/e\/base\.png"/);
@@ -348,8 +350,8 @@ describe("画面", () => {
     };
     const h = harness(docs, {}, { sites: [site, biz] });
     const out = await (await h.get("/")).text();
-    assert.match(out, /会社 HP<\/strong>：<a href="\/runs\/daily-20261201-1">確認できなかったページ 2 件<\/a>/);
-    assert.match(out, /業務システム<\/strong>：<a href="\/runs\/daily-20261201-1">確認待ち 1 件／撮影できなかった部分があります<\/a>/);
+    assert.match(out, /会社 HP<\/strong> <a href="\/runs\/daily-20261201-1">確認できなかったページ 2 件<\/a>/);
+    assert.match(out, /業務システム<\/strong> <a href="\/runs\/daily-20261201-1">確認待ち 1 件／撮影できなかった部分があります<\/a>/);
     assert.equal(h.data.reads.filter((r) => r === `summary ${RUN}`).length, 1);
   });
 
@@ -391,8 +393,8 @@ describe("画面", () => {
     const approvals = data.approvals;
     Object.assign(data, { approvals: async (runId: string) => [...(await approvals(runId)), approved] });
     const out = await (await h.get("/")).text();
-    assert.match(out, /会社 HP<\/strong>：<a href="\/runs\/daily-20261201-1">異常なし/, "承認した結果は確認待ちに数えない");
-    assert.match(out, /業務システム<\/strong>：<a href="\/runs\/daily-20261201-1">確認待ち 1 件/);
+    assert.match(out, /会社 HP<\/strong> <a href="\/runs\/daily-20261201-1">異常なし/, "承認した結果は確認待ちに数えない");
+    assert.match(out, /業務システム<\/strong> <a href="\/runs\/daily-20261201-1">確認待ち 1 件/);
     assert.deepEqual(h.data.reads.filter((r) => r.startsWith("summary") || r.startsWith("approvals")), [`summary ${RUN}`, `approvals ${RUN}`]);
   });
 
@@ -554,15 +556,18 @@ describe("画像の中継", () => {
     assert.equal(h.blobs.streams[0]?.destroyed, true);
   });
 
-  test("中継の読み出しの例外は 502、処理の例外の 500 にも nosniff と sandbox を付ける", async () => {
+  test("中継の読み出しの例外は 502、中継の処理の例外の 500 にも nosniff と sandbox を付ける", async () => {
     const throwing: Blobs["artifacts"] = { open: async () => { throw new Error("down"); } };
     const a = createApp({ data: fakeData(baseDocs), blobs: { artifacts: throwing, baselines: throwing }, verify, now: () => 0, warn: () => {}, ...noDecisions });
     const res = await a.request("/files/artifacts/public/a.png", { headers: { [IAP_JWT_HEADER]: "ok" } });
     assert.equal(res.status, 502);
-    const crashing = createApp({ data: { ...fakeData(baseDocs), recentRuns: async () => { throw new Error("db down"); } }, blobs: fakeBlobs({}), verify, now: () => 0, warn: () => {}, ...noDecisions });
-    const err = await crashing.request("/", { headers: { [IAP_JWT_HEADER]: "ok" } });
-    assert.equal(err.status, 500);
-    assert.deepEqual(relayHeaders(err), { nosniff: "nosniff", csp: "sandbox" });
+    const crashing = createApp({ data: fakeData(baseDocs), blobs: fakeBlobs({}), verify: async () => { throw new Error("db down"); }, now: () => 0, warn: () => {}, ...noDecisions });
+    for (const path of ["/files/artifacts/public/a.png", "/static/app.css", `/runs/${RUN}/decisions/batch`]) {
+      const err = await crashing.request(path, { method: path.endsWith("batch") ? "POST" : "GET", headers: { [IAP_JWT_HEADER]: "ok" } });
+      assert.equal(err.status, 500, path);
+      assert.equal(await err.text(), "画面を表示できませんでした", path);
+      assert.deepEqual(relayHeaders(err), { nosniff: "nosniff", csp: "sandbox" }, path);
+    }
   });
 
   test("無いオブジェクトは 404、読み出しの失敗は 502 で、どちらもキャッシュさせない", async () => {
@@ -1083,7 +1088,7 @@ describe("exec を付けて開いた run の画面", () => {
     const docs: Docs = { runs: { [PENDING]: baseDocs.runs[RUN] ?? assert.fail() }, outcomes: { "exec-1": outcome({ outcome: "rejected", rejectReason: "key_conflict" }), "exec-2": outcome({ outcome: "rejected" }), "exec-3": outcome({ outcome: "existing" }) } };
     const h = harness(docs);
     assert.match(await (await h.get(`/runs/${PENDING}?exec=exec-1`)).text(), /同じ操作が別の内容で既に受け付けられています/);
-    assert.match(await (await h.get(`/runs/${PENDING}?exec=exec-2`)).text(), /<p>受け付けられませんでした。<\/p>/);
+    assert.match(await (await h.get(`/runs/${PENDING}?exec=exec-2`)).text(), /<section class="box danger"><p>受け付けられませんでした。<\/p>/);
     assert.match(await (await h.get(`/runs/${PENDING}?exec=exec-3`)).text(), /<h1>毎日の見守り<\/h1>/);
   });
 
@@ -1112,11 +1117,17 @@ describe("exec を付けて開いた run の画面", () => {
     assert.equal(moved.headers.get("location"), `/runs/${PENDING}`);
   });
 
+  test("サイトを足した直後の撮影の画面は、サイトの画面へ戻るボタンの形のリンクを出す", async () => {
+    for (const p of [{ kind: "preparing" }, { kind: "not_started" }, { kind: "rejected", reason: "running" }] as const) {
+      assert.match(String(await pendingPage(p, "/sites/corp/settings")), /<a class="button" href="\/sites\/corp\/settings">サイトの画面を開く<\/a>/, p.kind);
+    }
+  });
+
   test("prepare の結果が無いまま実行が終わって（成功・失敗・取り消し）いれば「始められませんでした」、動いているか状態を読めなければ「準備しています」", async () => {
     const ended = [{ kind: "state", state: "SUCCEEDED" }, { kind: "state", state: "FAILED" }, { kind: "state", state: "CANCELLED" }] as const;
     for (const s of ended) {
       const out = await (await harness(withOutcome(), { executionState: stateOf(s) }).get(`/runs/${PENDING}?exec=exec-1`)).text();
-      assert.match(out, /始められませんでした/, JSON.stringify(s));
+      assert.match(out, /<h1>始められませんでした<\/h1><p class="box danger">/, JSON.stringify(s));
     }
     for (const s of [{ kind: "state", state: "ACTIVE" }, { kind: "state", state: "QUEUED" }] as const) {
       assert.match(await (await harness(withOutcome(), { executionState: stateOf(s) }).get(`/runs/${PENDING}?exec=exec-1`)).text(), /準備しています/);
@@ -1201,6 +1212,29 @@ describe("更新前後チェックの画面", () => {
     assert.match(out, /組にできません（「前」が撮影できなかった・受け付けられなかった）/);
   });
 
+  test("表の値には全て見出しの名前が付き、必須の欄にはそう書く", async () => {
+    const { out } = await open({ runs: { b1: before(3), b2: before(1, { state: "failed" }) } });
+    assert.deepEqual(unlabeledCells(out), []);
+    assert.deepEqual(unmarkedRequired(out), []);
+  });
+
+  test("主なボタンは、組にする「前」が選ばれて使用済みでなければ「後」、更新の始まりなら「前」。どちらとも言えなければ両方とも補助にする", async () => {
+    const used = (id: string) => ({ [`after-${id}`]: after(id) });
+    const cases: readonly (readonly [string, Docs, string, readonly string[]])[] = [
+      ["「前」が無い", { runs: {} }, "", ["更新前を撮る"]],
+      ["組にできる「前」", { runs: { b1: before(1) } }, "", ["更新後を撮って比べる"]],
+      ["使用済みの「前」", { runs: { b1: before(1), ...used("b1") } }, "", []],
+      ["使用済みの「前」の撮り直し", { runs: { b1: before(1), ...used("b1") } }, "&before=b1&retake=1", ["更新後を撮って比べる"]],
+      ["指定した「前」が組にできない", { runs: { b1: before(1), old: before(30) } }, "&before=old", []],
+      ["撮影中", { runs: { b1: before(1, { state: "active", completedAt: undefined }) } }, "", []],
+      ["新しい「前」を撮影中で、組にできる古い「前」もある", { runs: { b1: before(5), b2: before(1, { state: "active", completedAt: undefined }) } }, "", []],
+      ["その古い「前」を指定した", { runs: { b1: before(5), b2: before(1, { state: "active", completedAt: undefined }) } }, "&before=b1", ["更新後を撮って比べる"]],
+      ["期限が切れた直後", { runs: { b1: before(30) } }, "", []],
+      ["期限が切れてから 1 日より後", { runs: { b1: before(50) } }, "", ["更新前を撮る"]],
+    ];
+    for (const [name, docs, query, expected] of cases) assert.deepEqual(primaryButtons((await open(docs, query)).out), expected, name);
+  });
+
   test("組にできる「前」が無ければフォームを出さず、更新の前と更新済みのそれぞれの次にすることを案内する", async () => {
     const { out } = await open({ runs: { b1: before(30), b2: before(1, {}, { failedShards: ["corp_prod"] }), b3: before(1, { configHashes: { corp: "old" } }) } });
     assert.deepEqual(radios(out), []);
@@ -1219,7 +1253,7 @@ describe("更新前後チェックの画面", () => {
       },
     };
     const { out } = await open(docs);
-    const notices = [...out.matchAll(/value="(b\d)" required(?: checked)?(?: aria-describedby="notice-\1")?>[^<]*<\/label>(<br><span class="warn" id="notice-\1">([^<]+)<\/span>)?/g)].map((m) => [m[1], m[3]]);
+    const notices = [...out.matchAll(/value="(b\d)" required(?: checked)?(?: aria-describedby="notice-\1")?><span>[^<]*<\/span><\/label>(<br><span class="warn" id="notice-\1">([^<]+)<\/span>)?/g)].map((m) => [m[1], m[3]]);
     assert.deepEqual(notices, [["b3", undefined], ["b2", undefined], ["b1", "この「前」は既に別の更新の比較に使われています。間の更新で起きた変化を見逃すおそれがあります"]]);
   });
 
@@ -1227,8 +1261,8 @@ describe("更新前後チェックの画面", () => {
     const docs: Docs = { runs: { b1: before(3), b2: before(2), a1: after("b1"), a2: after("b2") } };
     const { out } = await open(docs, "&before=b1&retake=1");
     assert.deepEqual(checked(out), ["b1"]);
-    assert.match(out, /value="b1" required checked aria-describedby="notice-b1">[^<]*<\/label><br><span class="warn" id="notice-b1">撮り直しなら問題ありません。別の更新の後なら「更新前を撮る」から<\/span>/);
-    assert.match(out, /value="b2" required aria-describedby="notice-b2">[^<]*<\/label><br><span class="warn" id="notice-b2">この「前」は既に別の更新の比較に使われています/);
+    assert.match(out, /value="b1" required checked aria-describedby="notice-b1"><span>[^<]*<\/span><\/label><br><span class="warn" id="notice-b1">撮り直しなら問題ありません。別の更新の後なら「更新前を撮る」から<\/span>/);
+    assert.match(out, /value="b2" required aria-describedby="notice-b2"><span>[^<]*<\/span><\/label><br><span class="warn" id="notice-b2">この「前」は既に別の更新の比較に使われています/);
   });
 
   test("?before の「前」が組にできれば既定にし、組にできない・形が違えば既定を空にして満たさなかった条件を出す", async () => {
@@ -1242,7 +1276,7 @@ describe("更新前後チェックの画面", () => {
       const out = (await open(docs, q)).out;
       assert.match(out, /指定した「前」は組にできません（満たさなかった条件：指定した「前」が無い）/, q);
       assert.deepEqual(checked(out), [], q);
-      assert.doesNotMatch(out, /<td>gone<\/td>/, q);
+      assert.doesNotMatch(out, />gone<\/td>/, q);
     }
   });
 
@@ -1299,7 +1333,7 @@ describe("更新前後チェックの画面", () => {
 
   test("組にできない「前」の行には有効期限を出さない", async () => {
     const { out } = await open({ runs: { b1: before(1, {}, { failedShards: ["corp_prod"] }) } });
-    assert.match(out, /組にできません（撮影できなかった部分がある）<\/td><td>—<\/td>/);
+    assert.match(out, /組にできません（撮影できなかった部分がある）<\/td><td data-label="有効期限">—<\/td>/);
   });
 
   test("サイト・環境が設定に無ければ 404、設定を読めなければ 503", async () => {
@@ -1341,7 +1375,7 @@ describe("チェック結果の画面の更新前後チェックの表示", () =
     const out = await view({ runs: { [BEFORE]: beforeRun() } }, BEFORE);
     assert.match(out, /「後」と組にできます。/);
     assert.match(out, /確認できなかったページ：2 件／有効期限：2026\/12\/02 02:40/);
-    assert.match(out, new RegExp(`<a href="/sites/corp/update\\?env=prod&amp;before=${BEFORE}">更新後を撮って比べる</a>`));
+    assert.match(out, new RegExp(`<a class="button" href="/sites/corp/update\\?env=prod&amp;before=${BEFORE}">更新後を撮って比べる</a>`));
   });
 
   test("組にできない「前」には、使えないことと条件を出し、設定を読めなければ確かめられなかったと出す", async () => {
@@ -1365,7 +1399,7 @@ describe("チェック結果の画面の更新前後チェックの表示", () =
 
   test("確認できなかったページのある「後」には「同じ『前』で撮り直す」を出し、理由が全て「前」で撮れなかったなら出さない", async () => {
     const docs = (reason: string): Docs => ({ runs: { [BEFORE]: beforeRun(), [AFTER]: afterRun({ needsDecision: { visual: [], health: [], unconfirmed: [U] } }, reason) } });
-    assert.match(await view(docs("timeout"), AFTER), new RegExp(`<a href="/sites/corp/update\\?env=prod&amp;before=${BEFORE}&amp;retake=1">同じ「前」で撮り直す</a>`));
+    assert.match(await view(docs("timeout"), AFTER), new RegExp(`<a class="button" href="/sites/corp/update\\?env=prod&amp;before=${BEFORE}&amp;retake=1">同じ「前」で撮り直す</a>`));
     assert.doesNotMatch(await view(docs("no_before"), AFTER), /同じ「前」で撮り直す/);
   });
 
@@ -1568,6 +1602,141 @@ describe("リリース前チェックの画面と起動", () => {
     const out = await (await h.get("/runs/ra1")).text();
     assert.ok(h.data.reads.includes("beforeDocs rb1"));
     assert.match(out, new RegExp(`STG が今返している版：<code>${"d".repeat(40)}</code>`));
-    assert.match(out, new RegExp(`<a href="/sites/biz/release-check\\?before=rb1&amp;sha=${"c".repeat(40)}">同じ「前」で撮り直す</a>`));
+    assert.match(out, new RegExp(`<a class="button" href="/sites/biz/release-check\\?before=rb1&amp;sha=${"c".repeat(40)}">同じ「前」で撮り直す</a>`));
+  });
+});
+
+// ---- エラーの画面 ----
+
+describe("エラーの画面", () => {
+  const KEY = "ui-0123abcd-0000-4000-8000-0123456789ab";
+  const SHA = "b".repeat(40);
+  const withStg = [site, Result.unwrap(parseSite({ ...bizInput, environments: { prod: { baseUrl: "https://biz.example.com" }, stg: { baseUrl: "https://stg.biz.example.com", versionUrl: "/version.txt" } } }))];
+  const down = async (): Promise<never> => { throw new Error("secret detail"); };
+  /** 画面として返したことと、見出し・枠・リンク・送った内容を確かめる */
+  const errorOf = async (res: Response) => {
+    const out = await res.text();
+    for (const [name, value] of Object.entries(PAGE_HEADERS)) assert.equal(res.headers.get(name), value, name);
+    assert.match(res.headers.get("content-type") ?? "", /^text\/html/);
+    assert.doesNotMatch(out, /secret detail/, "例外の中身を出さない");
+    const main = out.slice(out.indexOf("<main>"));
+    return {
+      status: res.status,
+      title: /<h1>([^<]*)<\/h1>/.exec(main)?.[1],
+      tone: /class="box (\w+)" role="alert"/.exec(main)?.[1],
+      text: /role="alert">([^<]*)</.exec(main)?.[1],
+      links: [...main.matchAll(/<a class="button" href="([^"]*)">([^<]*)<\/a>/g)].map((m) => [m[2], m[1]!.replaceAll("&amp;", "&")]),
+      sent: [...main.matchAll(/<dt>([^<]*)<\/dt><dd><pre class="code">([^<]*)<\/pre>/g)].map((m) => [m[1], m[2]]),
+      out,
+    };
+  };
+  const TOP = ["トップに戻る", "/"];
+
+  test("設定を読めない画面は、同じ URL を開き直すリンクとトップへのリンクを出す", async () => {
+    const h = harness(baseDocs, {}, { sites: null });
+    for (const path of ["/sites/corp/update?env=prod&before=x", "/sites/biz/release-check?sha=abc"]) {
+      const e = await errorOf(await h.get(path));
+      assert.deepEqual([e.status, e.title, e.tone, e.links], [503, "画面を表示できませんでした", "danger", [["もう一度開く", path], TOP]], path);
+      assert.match(e.text ?? "", /サイト設定を読めませんでした。しばらくしてから開き直してください/);
+    }
+  });
+
+  test("予期しない例外は、画面なら開き直すリンクを、操作ならできたか分からないことを出し、送った内容は出さない", async () => {
+    const crashing = harness(baseDocs, { verify: down }).app;
+    const headers = { [IAP_JWT_HEADER]: "ok" };
+    const got = await errorOf(await crashing.request("/runs/x?done=unknown", { headers }));
+    assert.deepEqual([got.status, got.title, got.tone, got.links], [500, "画面を表示できませんでした", "danger", [["もう一度開く", "/runs/x?done=unknown"], TOP]]);
+    const posted = await errorOf(await crashing.request("/sites/corp/prepare", { method: "POST", headers, body: form({ basicUser: "viewer", basicPassword: "p4ss" }) }));
+    assert.deepEqual([posted.status, posted.title, posted.tone, posted.links, posted.sent], [500, "操作できたか分かりません", "warn", [TOP], []]);
+    assert.match(posted.text ?? "", /押し直す前に、画面を開いて確かめてください。書いた内容は残っていないことがあります/);
+    assert.doesNotMatch(posted.out, /viewer|p4ss/);
+  });
+
+  test("別の origin に読める URL で例外が起きても、開き直すリンクは自分の origin から出ない", async () => {
+    const crashing = harness(baseDocs, { verify: down }).app;
+    for (const path of ["//evil.example.com", "/%5Cevil.example.com", "/%09/evil.example.com", "/\\evil.example.com"]) {
+      const e = await errorOf(await crashing.request(new Request(`http://localhost${path}`, { headers: { [IAP_JWT_HEADER]: "ok" } })));
+      for (const [, href] of e.links) assert.equal(new URL(href ?? "", "http://localhost").origin, "http://localhost", `${path} → ${href}`);
+      assert.ok(e.links.some(([text]) => text === "トップに戻る"), path);
+    }
+  });
+
+  test("更新前後チェックを始められなければ、環境と選んだ「前」を引き継いで画面へ戻す。環境が分からなければトップへ戻す", async () => {
+    const BACK = ["チェックの画面を開く", `/sites/corp/update?env=prod&before=${BEFORE}`];
+    const body = { kind: "update-after", env: "prod", key: KEY, beforeRunId: BEFORE };
+    const cases: readonly (readonly [string, ReturnType<typeof harness>, Record<string, string>, number, RegExp, readonly (string | undefined)[]])[] = [
+      ["起動の失敗", harness(baseDocs, { launch: down }), body, 502, /始められませんでした。しばらくしてから押し直してください。押し直す前に、トップの「最近のチェック」/, BACK],
+      ["枠の準備の前", harness(baseDocs, { launch: async () => Result.fail("not_prepared") }), body, 409, /枠の準備が済んでいません/, ["サイトの画面を開く", "/sites/corp/settings"]],
+      ["設定を読めない", harness(baseDocs, {}, { sites: null }), body, 503, /しばらくしてから押し直してください/, BACK],
+      ["形の違うキー", harness(), { ...body, key: "x" }, 400, /送った内容を読めませんでした/, BACK],
+      ["形の違う「前」", harness(), { ...body, key: "x", beforeRunId: "../../evil" }, 400, /送った内容を読めませんでした/, ["チェックの画面を開く", "/sites/corp/update?env=prod"]],
+      ["環境が無い", harness(), { kind: "update-before", key: KEY }, 400, /送った内容を読めませんでした/, TOP],
+      ["使えない環境", harness(), { ...body, env: "stg" }, 400, /このサイト・環境ではこのチェックを使えません/, TOP],
+    ];
+    for (const [name, h, fields, status, text, link] of cases) {
+      const e = await errorOf(await h.post("/sites/corp/update", form(fields)));
+      assert.deepEqual([e.status, e.title, e.tone, e.links, e.sent], [status, "チェックを始められませんでした", "danger", status === 502 ? [link, TOP] : [link], []], name);
+      assert.match(e.text ?? "", text, name);
+      assert.ok(!e.out.includes(KEY), "隠した欄のキーを出さない");
+    }
+  });
+
+  test("撮り直しを始められなければ、撮り直しのまま開き直し、使用済みの「前」の警告に変えない", async () => {
+    const docs: Docs = { runs: {
+      [BEFORE]: { run: runDoc({ kind: "update-before", configHashes: { corp: configHash(site) } }), summary: summaryDoc(), shards: { corp_prod: shardDoc() }, results: {} },
+      [AFTER]: { run: runDoc({ kind: "update-after", beforeRunId: BEFORE }), shards: {}, results: {} },
+    } };
+    const h = harness(docs, { launch: down });
+    const path = `/sites/corp/update?env=prod&before=${BEFORE}&retake=1`;
+    const action = /<form method="post" action="([^"]*)">\n<input type="hidden" name="kind" value="update-after">/.exec(await (await h.get(path)).text())?.[1] ?? assert.fail("後のフォームが無い");
+    const e = await errorOf(await h.post(action, form({ kind: "update-after", env: "prod", key: KEY, beforeRunId: BEFORE })));
+    assert.deepEqual(e.links, [["チェックの画面を開く", path], TOP]);
+    const again = await (await h.get(path)).text();
+    assert.match(again, /撮り直しなら問題ありません/);
+    assert.deepEqual(primaryButtons(again), ["更新後を撮って比べる"]);
+  });
+
+  test("リリース前チェックを始められなければ、書いたリリース ID を出し、読めるものだけをリンクに引き継ぐ", async () => {
+    const body = { kind: "release-after", key: KEY, beforeRunId: "rb1", releaseId: SHA };
+    const BACK = `/sites/biz/release-check?before=rb1&sha=${SHA}`;
+    const noStg = harness(baseDocs, {}, { sites: [site, biz] });
+    const cases: readonly (readonly [string, ReturnType<typeof harness>, Record<string, string>, number, readonly (string | undefined)[]])[] = [
+      ["起動の失敗", harness(baseDocs, { launch: down }, { sites: withStg }), body, 502, ["チェックの画面を開く", BACK]],
+      ["枠の準備の前", harness(baseDocs, { launch: async () => Result.fail("not_prepared") }, { sites: withStg }), body, 409, ["サイトの画面を開く", "/sites/biz/settings"]],
+      ["設定を読めない", harness(baseDocs, {}, { sites: null }), body, 503, ["チェックの画面を開く", BACK]],
+      ["読めない SHA", harness(baseDocs, {}, { sites: withStg }), { ...body, releaseId: "v1.2.3" }, 400, ["チェックの画面を開く", "/sites/biz/release-check?before=rb1"]],
+      ["使えないサイト", noStg, body, 400, TOP],
+    ];
+    for (const [name, h, fields, status, link] of cases) {
+      const e = await errorOf(await h.post("/sites/biz/release-check", form(fields)));
+      assert.deepEqual([e.status, e.title, e.links, e.sent], [status, "チェックを始められませんでした", status === 502 ? [link, TOP] : [link], [["リリース ID", fields["releaseId"]]]], name);
+      assert.match(e.out, /<h2>送った内容<\/h2>/, name);
+      assert.ok(!e.out.includes(KEY), name);
+    }
+    const xss = await errorOf(await harness(baseDocs, {}, { sites: withStg }).post("/sites/biz/release-check", form({ ...body, releaseId: "<img src=x onerror=alert(1)>" })));
+    assert.match(xss.out, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.doesNotMatch(xss.out, /<img/);
+    const file = new FormData();
+    file.set("releaseId", new File(["中身"], "a.txt"));
+    assert.deepEqual((await errorOf(await harness(baseDocs, {}, { sites: withStg }).post("/sites/biz/release-check", file))).sent, [], "文字列でない値は出さない");
+  });
+
+  test("本番に出したことを記録できなければ、版と迂回の理由を出し、キーを引き継いで判定の画面へ戻す", async () => {
+    const h = harness(baseDocs, {}, { sites: null });
+    const body = { key: KEY, sha: SHA, expectedDeploymentId: "biz_00000000-0000-0000-0000-000000000000", bypassReason: "障害の修正\n2 行目" };
+    const e = await errorOf(await h.post("/sites/biz/deployments", form(body)));
+    assert.deepEqual([e.status, e.title, e.tone, e.links], [503, "記録できませんでした", "danger", [["判定の画面を開く", `/sites/biz/release?sha=${SHA}&key=${KEY}&done=unknown`]]]);
+    assert.deepEqual(e.sent, [["commit SHA", SHA], ["迂回の理由", "障害の修正\n2 行目"]]);
+    const initial = await errorOf(await h.post("/sites/biz/deployments", form({ ...body, key: "x y", expectedDeploymentId: "" })));
+    assert.deepEqual(initial.links, [["判定の画面を開く", "/sites/biz/release"]], "形の違うキーと、判定の対象でない SHA は付けない");
+  });
+
+  test("利用者を確かめられない要求と、別の origin からの送信は、今までどおり文字だけで断る", async () => {
+    const h = harness();
+    const refusedUser = await h.get("/", "nokeys");
+    assert.equal(refusedUser.status, 503);
+    const crossOrigin = await h.app.request("/sites/corp/update", { method: "POST", headers: { [IAP_JWT_HEADER]: "ok", host: "localhost", origin: "https://evil.example.com" } });
+    assert.equal(crossOrigin.status, 403);
+    for (const res of [refusedUser, crossOrigin]) assert.match(res.headers.get("content-type") ?? "", /^text\/plain/);
   });
 });

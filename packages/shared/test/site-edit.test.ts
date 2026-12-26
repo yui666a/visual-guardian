@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { Result } from "@praha/byethrow";
 import { parseSite } from "../src/config.ts";
 import {
-  addSite, formOf, freeSlots, privateHosts, recordStraySecrets, removeSite, replaceSite, restoreSources, setSiteState, siteIdFromUrl, SOURCE_MAX_BYTES, sourceHash, sourceOf,
+  addSite, withoutUserinfo, formOf, freeSlots, privateHosts, recordStraySecrets, removeSite, replaceSite, restoreSources, setSiteState, siteIdFromUrl, SOURCE_MAX_BYTES, sourceHash, sourceOf,
   type EditResult, type SiteForm,
 } from "../src/site-edit.ts";
 import { buildGeneration, type Generation, type Retired } from "../src/site-generation.ts";
@@ -217,6 +217,26 @@ test("詰めて書いて上限の近くまで大きくした設定も、開い�
   const s = Result.unwrap(sourceOf({ ...blank, details: JSON.stringify({ pages: { include } }) }, fixed, undefined));
   assert.ok(Buffer.byteLength(JSON.stringify(s)) < SOURCE_MAX_BYTES && Buffer.byteLength(formOf(s).details) > SOURCE_MAX_BYTES);
   assert.ok(Result.isSuccess(sourceOf(formOf(s), fixed, s)));
+});
+test("URL の欄に @ があれば断り、スキームの後から最後の @ までを消す", () => {
+  for (const [url, shown] of [
+    ["https://user:SECRET@new.example.com", "https://new.example.com"],
+    ["https://user:SECRET/ss@new.example.com", "https://new.example.com"],
+    ["https://user:123/SECRET@new.example.com", "https://new.example.com"],
+    ["https://user:SECRET?a#b@c@new.example.com", "https://new.example.com"],
+    ["https:/user:SECRET@new.example.com", "https:/new.example.com"],
+    ["user:SECRET@new.example.com", "new.example.com"],
+    ["https://www.example.com/@shop", "https://shop"],
+  ] as const) {
+    assert.deepEqual(sourceOf({ ...blank, url }, fixed, undefined), Result.fail({ kind: "credentials_in_url", path: "url" }), url);
+    assert.equal(withoutUserinfo(url), shown);
+  }
+  for (const url of ["https://www.example.com", "", "example.com"]) assert.equal(withoutUserinfo(url), url);
+  const long = `https:${"/".repeat(200_000)}`;
+  const started = Date.now();
+  assert.equal(withoutUserinfo(long), long);
+  assert.equal(withoutUserinfo(`${long}user:SECRET@new.example.com`), `${long}new.example.com`);
+  assert.ok(Date.now() - started < 1_000, "長い URL で、画面のほかの要求まで止めない");
 });
 test("ユーザー名やパスワードを含む URL を断り、誤りに値を入れない", () => {
   for (const [form, path] of [

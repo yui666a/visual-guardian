@@ -30,13 +30,13 @@ import { AUDIENCE_PATTERN, EMAIL_PATTERN, iapVerify, keyStoreFromEnv, type Verif
 import { KEY_PATTERN, runIdOf, workflowsLauncher, type CheckInput, type ExecutionState, type Launcher } from "./launch.ts";
 import { RELEASE_AFTERS_READ, releaseCheckable, releaseCheckPage, releaseLaunchInput, type Latest } from "./release-check.ts";
 import { releasePage } from "./release-page.ts";
-import { siteRoutes, type SitesPort } from "./sites.ts";
+import { page500, showFailedPage, siteRoutes, type SitesPort } from "./sites.ts";
 import { fileWriter, firestorePreparations, launchable, secretManagerWriter } from "./site-secrets.ts";
-import { notPreparedPage, onboardingGuide, sitePath, type FirstShot } from "./site-views.ts";
+import { CHECK_STARTED_TEXT, CONFIG_UNREADABLE_TEXT, notPreparedPage, onboardingGuide, refusedPage, sitePath, START_FAILED_TITLE, TO_TOP, type FirstShot, type NextLink } from "./site-views.ts";
 import { APP_CSS, APP_JS } from "./static.ts";
 import { pendingPage, runExtras, updatePage, updatePairing, type BeforeEntry, type Pending } from "./update-views.ts";
 import {
-  isDone, keptText, NOTICE_TEXT, notFoundPage, pendingFor, resultPage, runPage, siteStatus, topPage,
+  isDone, keptText, NOTICE_TEXT, notFoundPage, siteCounts, resultPage, runPage, siteStatus, topPage,
   type ImageRef, type LatestDecisions, type NoticeCode, type RejectVersions, type SiteStatus,
 } from "./views.ts";
 
@@ -97,12 +97,6 @@ function objectName(url: string, prefix: string): string | undefined {
     return undefined;
   }
 }
-
-const siteCounts = (siteId: string, s: SummaryView, latest: LatestDecisions) => ({
-  pending: pendingFor(siteId, s.needsDecision, latest),
-  unconfirmed: s.perSite[siteId]?.unconfirmed ?? 0,
-  failedShards: s.failedShards.some((id) => id.startsWith(`${siteId}_`)),
-});
 
 type PerRun = Readonly<{ summaryOf: (runId: string) => Promise<SummaryView | undefined>; latestOf: (runId: string) => Promise<LatestDecisions> }>;
 
@@ -198,6 +192,47 @@ function firstShotOf(p: RunPage, results: readonly ResultRow[]): FirstShot {
 
 const BEFORES_LISTED = 10;
 const envOf = (v: unknown): "prod" | "stg" | undefined => (v === "prod" || v === "stg" ? v : undefined);
+
+type FormBody = Readonly<Record<string, unknown>> | undefined;
+const START_FAILED_TEXT = `チェックを始められませんでした。しばらくしてから押し直してください。${CHECK_STARTED_TEXT}`;
+
+const notStarted = (c: Context, status: 400 | 502 | 503, text: string, next: NextLink, sent?: Readonly<Record<string, string>>) =>
+  // 起動の失敗にだけトップへのリンクを足すのは、始まっていないかを確かめてから押し直させるため
+  page(c, refusedPage({ title: START_FAILED_TITLE, text, next, ...(status === 502 && next !== TO_TOP ? { also: TO_TOP } : {}), ...(sent === undefined ? {} : { sent }) }), status);
+
+/** 送った内容のうち、人が書いた欄だけを、画面での名前で出す。名前を渡した欄に限るのは、キーなどの隠した欄を出さないため */
+function sentTexts(body: FormBody, labels: Readonly<Record<string, string>>): Readonly<Record<string, string>> | undefined {
+  const texts = Object.entries(labels).flatMap(([name, label]) => {
+    const value = body?.[name];
+    return typeof value === "string" ? [[label, value] as const] : [];
+  });
+  return texts.length === 0 ? undefined : Object.fromEntries(texts);
+}
+
+/** 開き直す画面に引き継ぐのは、その画面が受け取る形に合う値だけ */
+const linkTo = (path: string, text: string, params: Readonly<Record<string, string | undefined>>): NextLink => {
+  const query = new URLSearchParams(Object.entries(params).flatMap(([k, v]) => (v === undefined ? [] : [[k, v]]))).toString();
+  return { href: query === "" ? path : `${path}?${query}`, text };
+};
+const beforeOf = (body: FormBody): string | undefined => {
+  const v = body?.["beforeRunId"];
+  return typeof v === "string" && BEFORE_RUN_ID_PATTERN.test(v) ? v : undefined;
+};
+/** 環境が分からなければトップへ（環境の無い URL は「見つかりません」になる） */
+const updateLink = (siteId: string, body: FormBody, retake: boolean): NextLink => {
+  const env = envOf(body?.["env"]);
+  return env === undefined ? TO_TOP : linkTo(sitePath(siteId, "update"), "チェックの画面を開く", { env, before: beforeOf(body), retake: retake ? "1" : undefined });
+};
+const releaseCheckLink = (siteId: string, body: FormBody): NextLink => {
+  const releaseId = body?.["releaseId"];
+  return linkTo(sitePath(siteId, "release-check"), "チェックの画面を開く", { before: beforeOf(body), sha: typeof releaseId === "string" ? normalizeSha(releaseId) : undefined });
+};
+/** キーを引き継ぐのは、記録できたか分からなかった操作の続きだったとき、新しいキーで押し直すと記録が 2 件になるため */
+const judgmentLink = (siteId: string, body: FormBody): NextLink => {
+  const key = body?.["key"];
+  const kept = typeof key === "string" && KEY_PATTERN.test(key) ? key : undefined;
+  return linkTo(sitePath(siteId, "release"), "判定の画面を開く", { sha: body === undefined ? undefined : returnSha(body), ...(kept === undefined ? {} : { key: kept, done: "unknown" }) });
+};
 
 /** 更新前後チェックの起動の本文。形が違えば undefined（vg-run の入力検証で実行を FAILED にせず、画面で 400 にする） */
 function updateLaunchInput(siteId: string, body: Readonly<Record<string, unknown>>, email: string): CheckInput | undefined {
@@ -419,7 +454,7 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
     const siteId = c.req.param("siteId");
     const env = envOf(c.req.query("env"));
     const sites = await data.sites();
-    if (sites === undefined) return plain(c, 503, "サイト設定を読めませんでした。しばらくしてから開き直してください");
+    if (sites === undefined) return page(c, showFailedPage(c, CONFIG_UNREADABLE_TEXT), 503);
     const site = sites.find((s) => s.id === siteId);
     if (site === undefined || env === undefined || site.environments[env] === undefined) return page(c, notFoundPage(), 404);
     const param = c.req.query("before");
@@ -445,17 +480,18 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
     const siteId = c.req.param("siteId");
     const body = await c.req.parseBody().catch(() => undefined);
     const input = body === undefined ? undefined : updateLaunchInput(siteId, body, c.get("user").email);
-    if (input === undefined) return plain(c, 400, "送った内容を読めませんでした。画面を開き直してください");
+    const next = updateLink(siteId, body, c.req.query("retake") === "1");
+    if (input === undefined) return notStarted(c, 400, "送った内容を読めませんでした。画面を開き直してください", next);
     const sites = await data.sites();
-    if (sites === undefined) return plain(c, 503, "サイト設定を読めませんでした。しばらくしてから押し直してください");
-    if (sites.find((s) => s.id === siteId)?.environments[input.env] === undefined) return plain(c, 400, "このサイト・環境ではこのチェックを使えません");
+    if (sites === undefined) return notStarted(c, 503, "サイト設定を読めませんでした。しばらくしてから押し直してください", next);
+    if (sites.find((s) => s.id === siteId)?.environments[input.env] === undefined) return notStarted(c, 400, "このサイト・環境ではこのチェックを使えません", TO_TOP);
     try {
       const started = await deps.launch(input);
       if (Result.isFailure(started)) return page(c, notPreparedPage(siteId), 409);
       return c.redirect(`/runs/${runIdOf(siteId, input.kind, input.idempotencyKey)}?exec=${encodeURIComponent(started.value)}`, 303);
     } catch (e) {
       deps.warn("launch_failed", { severity: "ERROR", siteId, kind: input.kind, message: messageOf(e) });
-      return plain(c, 502, "チェックを始められませんでした。しばらくしてから押し直してください");
+      return notStarted(c, 502, START_FAILED_TEXT, next);
     }
   });
 
@@ -515,7 +551,7 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
   app.get("/sites/:siteId/release-check", async (c) => {
     const siteId = c.req.param("siteId");
     const sites = await data.sites();
-    if (sites === undefined) return plain(c, 503, "サイト設定を読めませんでした。しばらくしてから開き直してください");
+    if (sites === undefined) return page(c, showFailedPage(c, CONFIG_UNREADABLE_TEXT), 503);
     const site = sites.find((s) => s.id === siteId);
     if (!releaseCheckable(site)) return page(c, notFoundPage(), 404);
     const param = c.req.query("before");
@@ -547,18 +583,20 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
     const siteId = c.req.param("siteId");
     const body = await c.req.parseBody().catch(() => undefined);
     const input = body === undefined ? undefined : releaseLaunchInput(siteId, body, c.get("user").email);
-    if (input === "invalid_sha") return plain(c, 400, "commit SHA は 40 桁の 16 進で入力してください");
-    if (input === undefined) return plain(c, 400, "送った内容を読めませんでした。画面を開き直してください");
+    const next = releaseCheckLink(siteId, body);
+    const sent = sentTexts(body, { releaseId: "リリース ID" });
+    if (input === "invalid_sha") return notStarted(c, 400, "commit SHA は 40 桁の 16 進で入力してください", next, sent);
+    if (input === undefined) return notStarted(c, 400, "送った内容を読めませんでした。画面を開き直してください", next, sent);
     const sites = await data.sites();
-    if (sites === undefined) return plain(c, 503, "サイト設定を読めませんでした。しばらくしてから押し直してください");
-    if (!releaseCheckable(sites.find((s) => s.id === siteId))) return plain(c, 400, "このサイトではリリース前チェックを使えません");
+    if (sites === undefined) return notStarted(c, 503, "サイト設定を読めませんでした。しばらくしてから押し直してください", next, sent);
+    if (!releaseCheckable(sites.find((s) => s.id === siteId))) return notStarted(c, 400, "このサイトではリリース前チェックを使えません", TO_TOP, sent);
     try {
       const started = await deps.launch(input);
-      if (Result.isFailure(started)) return page(c, notPreparedPage(siteId), 409);
+      if (Result.isFailure(started)) return page(c, notPreparedPage(siteId, sent), 409);
       return c.redirect(`/runs/${runIdOf(siteId, input.kind, input.idempotencyKey)}?exec=${encodeURIComponent(started.value)}`, 303);
     } catch (e) {
       deps.warn("launch_failed", { severity: "ERROR", siteId, kind: input.kind, message: messageOf(e) });
-      return plain(c, 502, "チェックを始められませんでした。しばらくしてから押し直してください");
+      return notStarted(c, 502, START_FAILED_TEXT, next, sent);
     }
   });
 
@@ -596,9 +634,12 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
     const siteId = c.req.param("siteId");
     const site = await releaseSite(siteId);
     if (site.kind === "not_found") return page(c, notFoundPage(), 404);
-    // 存在しないサイトに deploymentGuards を作らないよう、設定を読めないときは記録しない
-    if (site.kind === "unknown") return plain(c, 503, "サイト設定を読めないため記録できません。しばらくしてから開き直してください");
     const body = await c.req.parseBody().catch(() => undefined);
+    // 存在しないサイトに deploymentGuards を作らないよう、設定を読めないときは記録しない
+    if (site.kind === "unknown") {
+      const sent = sentTexts(body, { sha: "commit SHA", bypassReason: "迂回の理由" });
+      return page(c, refusedPage({ title: "記録できませんでした", text: "サイト設定を読めないため記録できません。しばらくしてから開き直してください", next: judgmentLink(siteId, body), ...(sent === undefined ? {} : { sent }) }), 503);
+    }
     const done = body === undefined
       ? "malformed"
       : await deps.release.record(c.get("user"), siteId, { name: site.name, notify: site.notify }, body).catch((e: unknown) => {
@@ -615,7 +656,13 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
   app.notFound((c) => page(c, notFoundPage(), 404));
   app.onError((e, c) => {
     deps.warn("web_error", { severity: "ERROR", path: c.req.path, message: e.message });
-    return plain(c, 500, "画面を表示できませんでした");
+    if (/^\/(?:files|static)\/|\/decisions\/batch$/.test(c.req.path)) return plain(c, 500, "画面を表示できませんでした");
+    if (c.req.method === "GET" || c.req.method === "HEAD") return page500(c, showFailedPage(c, "画面を表示できませんでした。しばらくしてから、もう一度開いてください"));
+    // 送った内容を出さないのは、どの操作の本文か分からないまま出すと、パスワードが混ざるため
+    return page500(c, refusedPage({
+      title: "操作できたか分かりません", uncertain: true, next: TO_TOP,
+      text: "送った操作ができたか確かめられませんでした。押し直す前に、画面を開いて確かめてください。書いた内容は残っていないことがあります",
+    }));
   });
   return app;
 }
