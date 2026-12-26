@@ -247,7 +247,7 @@ const latestFor = (latest: LatestDecisions, scope: ApprovalScope, resultId: stri
 // 本番デプロイの判定と同じ関数で数えるのは、画面の確認待ちと判定の未完了が食い違わないようにするため
 const settled = (latest: LatestDecisions, scope: "visual" | "health" | "unconfirmed", resultId: string): boolean => resultState(latest, scope, resultId) === "settled";
 
-/** 確認待ちは、needsDecision の visual と health のうち、そのサイトの結果で、入っている scope のどれかが片付いていないものの数（重複を除く） */
+/** 確認待ちは、渡された visual と health（毎日の見守りの health は siteCounts が渡さない）のうち、そのサイトの結果で、入っている scope のどれかが片付いていないものの数（重複を除く） */
 export const pendingFor = (siteId: string, needs: Readonly<{ visual: readonly string[]; health: readonly string[] }>, latest: LatestDecisions): number =>
   new Set([
     ...needs.visual.filter((id) => !settled(latest, "visual", id)),
