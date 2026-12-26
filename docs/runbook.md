@@ -1007,7 +1007,7 @@ issue に残すのは、コレクションと理由のコードと `audit_resend
 |---|---|---|
 | `web_login_record_failed`（WARNING） | Mattermost でログインした人の利用者 ID を、DM の宛先のために Firestore に書けなかった。ログインはできている | その人が起動した分の DM が `dm_unresolved` になることがある。ログアウトしてログインし直してもらえば書き直す。続くなら vg-web の Firestore の権限を見る |
 | `login_record_read_failed`（WARNING。`vg-ops` も出す） | ログインの記録を読めず、メールの検索と対応表で DM の宛先を引いた | Firestore の一時的な失敗なら様子を見る。続くなら、出した側のサービスアカウントの Firestore の権限を見る |
-| `web_login_revoke_failed`（WARNING） | ログインの確かめに使った Mattermost の token を失効できなかった（`reason`）。拒んだ人や、確かめられなかった人のときにも出るので、入れたかは、同じ時刻の `web_login`・`web_login_rejected`・`web_login_failed` で見る。token は vg-web に残っていない | 続くなら Mattermost の状態を見る。残った token は、Mattermost の SSO のセッションの期限で切れる。本人が Mattermost の設定の「OAuth 2.0 アプリケーション」で許可を取り消しても消える |
+| `web_login_revoke_failed`（WARNING） | ログインの確かめに使った Mattermost の token を失効できなかった（`reason`）。拒んだ人や、確かめられなかった人のときにも出るので、入れたかは、同じ時刻に `web_login` があるかで見る。token は vg-web に残っていない | 続くなら Mattermost の状態を見る。残った token は、Mattermost の SSO のセッションの期限で切れる。本人が Mattermost の設定の「OAuth 2.0 アプリケーション」で許可を取り消しても消える |
 | `web_login_retried`（INFO） | 同時のログインなどで Mattermost が 5xx か 401 を返し、自動で 1 回やり直した（`reason`） | 対処は要らない。やり直しても失敗すれば、ほかの event が出る |
 | `web_login_callback_invalid`（INFO） | ログインの戻りが使えなかった（`reason`） | 「ログインできないと言われたら」 |
 | `web_site_status_failed`（WARNING） | トップの画面で、サイトごとの最新の状態を読めなかった（`siteId`、`message`）。そのサイトだけ状態が出ない | `message` が Firestore の一時的な失敗なら、開き直してもらう。続くなら、そのサイトの run の文書の形を疑う |
@@ -1108,7 +1108,7 @@ gcloud logging read 'protoPayload.serviceName="storage.googleapis.com"' --projec
 どの手順にも共通:
 
 - `mattermost_login` を変えるときは、デプロイ担当の 2 名とも手元の `infra/terraform.tfvars` に同じ値を書き、書き終えるまで、もう 1 人はデプロイしません。片方が古いままだと、次のデプロイで方法や鍵が元に戻ります
-- 「反映する」は `scripts/deploy.sh --infra-only` です。実行中のチェックが終わるのを最大 60 分待ちます。**急ぐときは `scripts/deploy.sh --infra-only --login-only`** を使います。待たない代わりに、plan に、ログインに関わるリソースのほかの差があると止まります。見分けるのはリソースの単位なので、`google_cloud_run_v2_service.web` と `google_logging_project_sink.audit` の中の、ログインと関係の無い変更（main に入ったがまだ反映していないもの）では止まりません。plan を読み、そういう変更が混ざっていたら、`yes` と答えずに止め、その変更を先に `--infra-only` で反映するか、一緒に反映してよいかを決めます
+- 「反映する」は `scripts/deploy.sh --infra-only` です。実行中のチェックが終わるのを最大 60 分待ちます。**急ぐときは `scripts/deploy.sh --infra-only --login-only`** を使います。待たない代わりに、plan に、ログインに関わるリソースのほかの差があると止まります。見分けるのはリソースの単位なので、`google_cloud_run_v2_service.web` と `google_logging_project_sink.audit` の中の、ログインと関係の無い変更（main に入ったがまだ反映していないもの）では止まりません。plan を読み、そういう変更が混ざっていたら、`yes` と答えずに止め、一緒に反映してよいかを決めます。先に反映するなら、2 名とも `mattermost_login` を元の値に戻してから `--infra-only` を流し、終わったら書き直します（戻さずに流すと、ログインの変更も一緒に反映されます）
   - 止まったら、出た差を確かめ、`--login-only` を外して流します
   - 「別のデプロイがロックを持っています」と出たら、持ち主に中断（Ctrl-C。ロックは外れます）を頼みます
 - 反映した後は、必ずシークレットウィンドウで画面を開き、ログインから試します。残ったセッションで開けると、ログインの失敗に気づけません
@@ -1144,7 +1144,7 @@ gcloud logging read 'protoPayload.serviceName="storage.googleapis.com"' --projec
 
 7. 組織管理者に、組織ポリシー `constraints/run.managed.requireInvokerIam` がこのプロジェクトで強制されていないことを確かめてもらいます。強制されていると、invoker の検査を切れず、apply が失敗します
 8. Google に戻れることを確かめます。共用の Google アカウントなど、`users_group` に残す人を決め、今その人で画面に入れることを見ます。切り替えた後も残し、誰が管理するかを決めておきます
-9. 今の利用者とデプロイ担当の全員が、4 のチームに、ゲストでない自分のアカウントで入っていることを確かめます。漏れた人は、切り替えた後に初めて拒まれます。あわせて、チームの外の人の確認に使うアカウントを、Mattermost の管理者に 1 つ用意してもらいます
+9. 今の利用者とデプロイ担当の全員が、4 のチームに、ゲストでない自分のアカウントで入っていることを確かめます。漏れた人は、切り替えた後に初めて拒まれます。あわせて、チームの外の人の確認に使うアカウントを、Mattermost の管理者に 1 つ用意してもらい、Mattermost の回数制限（`RateLimitSettings`）が有効かを確かめてもらいます。画面からのログインは、全員分がまとめて 1 つの送信元として数えられるためです
 10. `mattermost_login` を書く前に、`scripts/deploy.sh --infra-only --login-only` を流し、止まらずに plan まで進み、差が無いことを見て、`yes` と答えずに止めます。ほかの差が残っていると、切り替えに失敗して急いで戻すときに `--login-only` が止まるためです。差があれば、先に `--infra-only` で反映します
 11. 使う人が少ない時間に、2 名とも `mattermost_login` を書き、反映します。plan に出てよい差は、次のものだけです
     - `google_cloud_run_v2_service.web` の `iap_enabled`・`invoker_iam_disabled`・`VG_IAP_AUDIENCE`・`VG_LOGIN_*`・`scaling`
