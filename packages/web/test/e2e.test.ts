@@ -1253,15 +1253,38 @@ emulatorTest("「前」の画像を読めなければ、違いを赤枠の画像
   }, rest);
 });
 
-emulatorTest("ページが短くなったことを示す下端の帯は、「後」の画素が変わっていなくても塗る", async (db) => {
-  const white = encodePng({ width: 1280, height: 3000, data: new Uint8Array(1280 * 3000 * 4).fill(255) });
-  const same: StoredObject = { body: white, contentType: "image/png" };
-  await withDiff(db, { regions: [{ x: 0, y: 2999, w: 1280, h: 1 }], regionsTotal: 1 }, async (base, browser) => {
+emulatorTest("ページが短く・狭くなったことを示す 1px の帯は、「後」の画素が変わっていなくても、一部だけ変わっていても、全体を塗る", async (db) => {
+  const white = (): Image => ({ width: 1280, height: 3000, data: new Uint8Array(1280 * 3000 * 4).fill(255) });
+  const after = white();
+  for (let x = 0; x < 100; x++) after.data.set([0, 0, 0, 255], (2999 * 1280 + x) * 4);
+  const png = (img: Image): StoredObject => ({ body: encodePng(img), contentType: "image/png" });
+  await withDiff(db, { regions: [{ x: 1279, y: 0, w: 1, h: 3000 }, { x: 0, y: 2999, w: 1279, h: 1 }], regionsTotal: 2 }, async (base, browser) => {
     const page = await sized(browser, 1440, 900);
     await page.goto(lUrl(base, L.short));
     await painted(page);
-    assert.equal(await page.locator(".paint canvas").evaluate((e) => (e as HTMLCanvasElement).getContext("2d")!.getImageData(640, 0, 1, 1).data[3]), 255);
-  }, { "artifacts/public/runs/l/e/before.png": same, "artifacts/public/runs/l/e/after.png": same, "artifacts/public/runs/l/e/diff.png": same });
+    const tiles = await page.locator(".paint canvas").evaluateAll((els) => els.map((e) => {
+      const c = e as HTMLCanvasElement;
+      const d = c.getContext("2d")!.getImageData(0, 0, c.width, c.height).data;
+      return [c.width, c.height, d.filter((v, i) => i % 4 === 3 && v === 255).length];
+    }));
+    assert.deepEqual(tiles, [[1, 1024, 1024], [1, 1024, 1024], [1, 952, 952], [1279, 1, 1279]]);
+  }, { "artifacts/public/runs/l/e/before.png": png(white()), "artifacts/public/runs/l/e/after.png": png(after), "artifacts/public/runs/l/e/diff.png": png(after) });
+});
+
+emulatorTest("「違いに注目」を入れたまま「前」から「後」へ切り替えても、違いが見えていなければ、いちばん上の違いまで送る", async (db) => {
+  await withDiff(db, { regions: [DIFF_REGIONS[1]], regionsTotal: 1 }, async (base, browser) => {
+    const page = await sized(browser, 1440, 900);
+    await page.goto(lUrl(base, L.short));
+    await painted(page);
+    await tool(page, /違いに注目/).click();
+    await pickView(page, "前");
+    await page.locator(".stage").evaluate((e) => { e.scrollTop = 0; });
+    await pickView(page, "後");
+    await page.waitForFunction(() => {
+      const [hole, area] = [document.querySelector("[data-hole]")!, document.querySelector(".stage")!].map((e) => e.getBoundingClientRect());
+      return hole!.top >= area!.top && hole!.bottom <= area!.bottom;
+    });
+  });
 });
 
 emulatorTest("帯のボタンで送ると、下のコメント欄の内容も記録され、書いてあるあいだはそのことを帯に出す。無効のまま開き直した画面と bfcache から戻った画面では帯のボタンを押せる", async (db) => {

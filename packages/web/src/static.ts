@@ -161,7 +161,7 @@ body:has(.review) main { max-width: none; padding: 0; }
   .review:has([value="after"]:checked) .f-after,
   .review:has([value="diff"]:checked) .f-diff { display: block; }
   .review:has([value="slider"]:checked) .f-slider { display: inline-block; }
-  .f-after:not(:has([name="diff"]:checked)) .frames, .shot[data-paint] .frames { display: none; }
+  .f-after:not(:has([name="diff"]:checked)) .frames, .shot[data-paint="done"] .frames { display: none; }
   .f-after:has([name="diff"]:checked) [data-paint="done"] .paint,
   .f-after:has([name="spotlight"]:checked) .dim { display: block; }
   .views-switch label:has(:checked) { background: var(--surface); border-color: var(--control); font-weight: bold; }
@@ -385,6 +385,7 @@ if (viewSwitch !== null) {
         // フォーカスのある切り替えが画面の外へ出て、次の矢印キーでまた切り替えへ戻る、を繰り返すため（画像へは帯のリンクで移れる）
         if (stage instanceof HTMLElement && (stage.getBoundingClientRect().top >= innerHeight || stage.getBoundingClientRect().bottom <= 0)) stage.scrollIntoView();
       }
+      if (spotlight?.checked) reveal(byPointer);
       byPointer = false;
     });
   }
@@ -448,7 +449,8 @@ const dimLayer = (regions, width, height) => {
 const TILE = 1024;
 // 判定（packages/shared/src/diff.ts）と同じ式にしないのは、変化ありの領域の中だけを塗るので、判定をやり直す必要が無いため。圧縮の揺れは無い（PNG）
 const CHANNEL_DIFF = 8;
-const paintTile = (before, after, [x, y, w, h], whole) => {
+/** 塗った canvas と、塗った画素の数 */
+const paintTile = (before, after, [x, y, w, h]) => {
   const canvas = document.createElement("canvas");
   canvas.width = w;
   canvas.height = h;
@@ -470,17 +472,14 @@ const paintTile = (before, after, [x, y, w, h], whole) => {
     b[i + 3] = changed ? 255 : 0;
     if (changed) count++;
   }
-  // ページが短くなったことを示す下端の帯のように、「後」の画素が変わっていない領域は、塗る画素が無いので全体を塗る
-  if (count === 0 && whole) for (let i = 3; i < b.length; i += 4) b[i] = 255;
   ctx.putImageData(out, 0, 0);
-  return canvas;
+  return { canvas, count };
 };
 const shot = document.querySelector(".shot[data-regions]");
 const showDiff = async (shot) => {
   const after = shot.querySelector("img");
   const before = document.querySelector(".f-before img");
   const regions = shot.dataset.regions.split(";").map((r) => r.split(",").map(Number));
-  if (before !== null) shot.dataset.paint = "pending";
   await loaded(after);
   const { naturalWidth: width, naturalHeight: height } = after;
   shot.append(dimLayer(regions, width, height));
@@ -490,9 +489,13 @@ const showDiff = async (shot) => {
   const layer = document.createElement("div");
   layer.className = "paint";
   for (const [x, y, w, h] of regions) {
+    const tiles = [];
+    let painted = 0;
     for (let top = y; top < y + h; top += TILE) {
       const tile = [x, top, w, Math.min(TILE, y + h - top)];
-      const canvas = paintTile(before, after, tile, h <= TILE);
+      const { canvas, count } = paintTile(before, after, tile);
+      tiles.push(canvas);
+      painted += count;
       canvas.style.left = (x / width) * 100 + "%";
       canvas.style.top = (top / height) * 100 + "%";
       canvas.style.width = (w / width) * 100 + "%";
@@ -501,6 +504,14 @@ const showDiff = async (shot) => {
       // 大きい違いを塗るあいだも、判断と移動の操作を受け付ける
       await new Promise((resolve) => setTimeout(resolve));
     }
+    // 1px の帯は、ページが短く・狭くなったことを「後」の端に示す印で、「後」のその画素が変わったわけではない（spec §5.4）。
+    // 変わった画素だけを塗ると、印が消えるか途切れる
+    if (w > 1 && h > 1 && painted > 0) continue;
+    for (const canvas of tiles) {
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "rgb(0, 200, 60)";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
   }
   // 暗くする層より下に置くのは、余白にはみ出す色を残さないため
   shot.insertBefore(layer, shot.querySelector(".dim"));
@@ -508,8 +519,7 @@ const showDiff = async (shot) => {
 };
 if (shot instanceof HTMLElement) {
   showDiff(shot).catch((e) => {
-    // 塗れなければ、赤枠の画像に戻す
-    delete shot.dataset.paint;
+    // 塗り終えるまで赤枠の画像を隠さないので、塗れなければ赤枠のまま残る
     console.warn("違いを塗れませんでした", e);
   });
 }
