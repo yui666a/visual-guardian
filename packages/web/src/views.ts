@@ -716,30 +716,39 @@ function issueLine(i: ResultView["healthIssues"][number]): Html {
 
 const imageUrl = (img: ImageRef | undefined): string | undefined => (img === undefined ? undefined : fileUrl(img.bucket, img.path));
 
-function figure(cls: string, label: string, url: string | undefined): Html | string {
-  return url === undefined ? "" : html`<figure class="${cls}"><figcaption>${label}</figcaption><img src="${url}" alt="${label}"></figure>`;
-}
+/** 「前」の画像の出どころ。前後チェックの「後」だけが、基準でなく「前」の実行の画像と比べる */
+const beforeNote = (run: RunRow["run"]): string =>
+  run.beforeRunId === undefined ? "基準の画像" : run.kind === "update-after" ? "更新前" : "デプロイ前";
+
+/**
+ * 「後」の画像の上に置く違いの切り替え。regions は全ての領域を保存した結果にだけ渡す。
+ * 上限で切られた結果で「違いに注目」を出さないのは、保存していない違いまで暗くして隠すため
+ */
+const diffTools = (regions: boolean, truncated: boolean): Html => html`<span class="tools" role="group" aria-label="違いの見せ方">
+${regions ? html`<label data-js hidden><input type="checkbox" name="spotlight">違いに注目</label>` : truncated ? html`<span class="note">違いが多いため「違いに注目」は使えません</span>` : ""}
+<label><input type="checkbox" name="diff" checked>違い</label></span>`;
 
 const hasErrors = (r: ResultView): boolean =>
   r.errors.httpStatus !== undefined || r.errors.pageError !== undefined || r.unconfirmedReason !== undefined
   || r.healthIssues.length > 0 || (r.healthIssuesTotal ?? 0) > 0 || r.errors.failedResources.length > 0 || (r.failedResourcesTotal ?? 0) > 0
   || r.blockedRequests.length > 0 || (r.blockedRequestsTotal ?? 0) > 0 || r.errors.console.length > 0 || (r.consoleTotal ?? 0) > 0;
 
-/** 比較の画面の移動の行（一覧へ戻る・前・位置・次）。順はチェック結果の画面の一覧と同じ */
+/** 比較の画面の前後の結果への移動。順はチェック結果の画面の一覧と同じ */
 function pager(page: RunPage, id: string, results: readonly ResultRow[] | "failed"): Html {
-  const list = html`<a href="${runPath(page.id)}" data-nav="list"><span aria-hidden="true">← </span>チェック結果の一覧（${RUN_KIND_NAMES[page.run.kind]}・${when(page.run.startedAt)}）</a>`;
-  const status = html`<p role="status" data-nav-status></p>`;
-  if (results === "failed") return html`<nav class="pager" aria-label="結果の移動">${list}<span>前後の結果を読めませんでした</span>${status}</nav>`;
+  const nav = (body: Html): Html => html`<nav class="pager" aria-label="結果の移動">${body}<p role="status" data-nav-status></p></nav>`;
+  if (results === "failed") return nav(html`<span>前後の結果を読めませんでした</span>`);
   const order = resultOrder(page.run.siteIds, results, new Set(page.summary?.needsDecision.health ?? []));
   const i = order.findIndex((r) => r.id === id);
-  if (i < 0) return html`<nav class="pager" aria-label="結果の移動">${list}<span>この結果は一覧に見つかりませんでした</span>${status}</nav>`;
-  const prev = order[i - 1];
-  const next = order[i + 1];
-  return html`<nav class="pager" aria-label="結果の移動">${list}
-${prev === undefined ? html`<span class="pager-end">前の結果はありません</span>` : html`<a href="${resultPath(page.id, prev.id)}" data-nav="prev" aria-keyshortcuts="ArrowLeft"><span aria-hidden="true">← </span>前の結果</a>`}
+  if (i < 0) return nav(html`<span>この結果は一覧に見つかりませんでした</span>`);
+  const step = (to: ResultRow | undefined, key: "prev" | "next", mark: string, name: string): Html => {
+    const body = html`<span aria-hidden="true">${mark}</span><span class="vh">${name}${to === undefined ? "はありません" : ""}</span>`;
+    return to === undefined
+      ? html`<span class="pager-end">${body}</span>`
+      : html`<a href="${resultPath(page.id, to.id)}" data-nav="${key}" aria-keyshortcuts="${key === "prev" ? "ArrowLeft" : "ArrowRight"}" title="${name}">${body}</a>`;
+  };
+  return nav(html`${step(order[i - 1], "prev", "‹", "前の結果")}
 <span>全 ${order.length} 件中 ${i + 1} 件目</span>
-${next === undefined ? html`<span class="pager-end">次の結果はありません</span>` : html`<a href="${resultPath(page.id, next.id)}" data-nav="next" aria-keyshortcuts="ArrowRight">次の結果<span aria-hidden="true"> →</span></a>`}
-${status}</nav>`;
+${step(order[i + 1], "next", "›", "次の結果")}`);
 }
 
 export function resultPage(input: Readonly<{
@@ -767,12 +776,18 @@ export function resultPage(input: Readonly<{
   const before = imageUrl(input.images.before);
   const after = imageUrl(input.images.after);
   const diff = imageUrl(input.images.diff);
+  const truncated = r.truncated?.["regions"] === true || (r.regionsTotal ?? 0) > r.regions.length;
+  const regionList = r.regions.length === 0 || truncated ? undefined : r.regions.map((g) => [g.x, g.y, g.w, g.h].join(",")).join(";");
   const shown = [
-    { key: "before", tab: "前", label: "前", url: before },
+    ...(before === undefined ? [] : [{ key: "before", tab: "前", view: html`<figure class="f-before"><figcaption><span>前 <span class="note">${beforeNote(page.run)}</span></span></figcaption><img src="${before}" alt="前"></figure>` }]),
     // 「前」の run（撮影済み・確認できなかった）で撮った画像は「後」ではない
-    { key: "after", tab: shotName, label: shotName, url: after },
-    { key: "diff", tab: "違い", label: "違い（赤枠）", url: diff },
-  ].filter((v) => v.url !== undefined);
+    ...(after === undefined ? [] : [{
+      key: "after", tab: shotName,
+      view: html`<figure class="f-after"><figcaption><span>${shotName} <span class="note">${when(page.run.startedAt)}</span></span>${diff === undefined ? "" : diffTools(regionList !== undefined, truncated)}</figcaption>
+<div class="shot"${diff === undefined || regionList === undefined ? "" : html` data-regions="${regionList}"`}><img src="${after}" alt="${shotName}">${diff === undefined ? "" : html`<img class="frames" src="${diff}" alt="違い（赤枠）">`}</div></figure>`,
+    }]),
+    ...(diff === undefined || after !== undefined ? [] : [{ key: "diff", tab: "違い", view: html`<figure class="f-diff"><figcaption>違い（赤枠）</figcaption><img src="${diff}" alt="違い（赤枠）"></figure>` }]),
+  ];
   // 期限の後に消えるのは artifacts の画像だけで、基準の画像（baselines）は run の期限では消えない
   const expiredImages = expired && Object.values(input.images).some((i) => i?.bucket === "artifacts");
   const noImages = expiredImages || (shown.length === 0 && input.beforeExpired === true)
@@ -781,16 +796,17 @@ export function resultPage(input: Readonly<{
   const both = before !== undefined && after !== undefined;
   // スライダーはスクリプトが動くときだけ選べる（data-js）
   const options = noImages !== undefined || shown.length < 2 ? [] : [
-    ...(both ? [{ value: "side", text: "並べる", js: false }] : []),
+    ...(both ? [{ value: "side", text: "2 枚", js: false }] : []),
     ...shown.map((v) => ({ value: v.key, text: v.tab, js: false })),
     ...(both ? [{ value: "slider", text: "スライダー", js: true }] : []),
   ];
-  // 最初に選んでおくのは単独の表示。幅で変わる既定（並べる）と前に選んだ表示は、スクリプトが選び直す
+  const first = shown.at(-1)?.key;
+  // 最初に選んでおくのは、違いを重ねて出せる「後」。幅で変わる既定（2 枚）と前に選んだ表示は、スクリプトが選び直す
   const viewSwitch = options.length === 0 ? "" : html`<fieldset class="views-switch"><legend>画像の表示</legend>
-${options.map((o) => html`<label${o.js ? html` data-js hidden` : ""}><input type="radio" name="view" value="${o.value}"${o.value === shown[0]?.key ? html` checked` : ""}>${o.text}</label>`)}
+${options.map((o) => html`<label${o.js ? html` data-js hidden` : ""}><input type="radio" name="view" value="${o.value}"${o.value === first ? html` checked` : ""}>${o.text}</label>`)}
 </fieldset>`;
-  // 「前」が無い理由は、無い画像のある場所（画像の領域）に出す。横の欄の末尾では、理由を知らないまま帯のボタンで判断できてしまう
-  const stage = noImages ?? html`${input.beforeExpired === true ? html`<p class="note">「前」の画像は保存期間が過ぎています</p>` : ""}${shown.map((v) => figure(`f-${v.key}`, v.label, v.url))}
+  // 「前」が無い理由は、無い画像のある場所（画像の領域）に出す。判断と詳細の欄の末尾では、理由を知らないまま帯のボタンで判断できてしまう
+  const stage = noImages ?? html`${input.beforeExpired === true ? html`<p class="note">「前」の画像は保存期間が過ぎています</p>` : ""}${shown.map((v) => v.view)}
 ${both
   ? html`<div class="f-slider" data-slider><div class="slider-head"><p class="slider-ends">境目より左が「前」、右が「後」</p><input type="range" min="0" max="100" value="50" aria-label="「前」と「後」の境目"></div>
 <div class="slider-frame"><img src="${after}" alt="後"><img class="slider-top" src="${before}" alt="前"></div></div>`
@@ -833,9 +849,9 @@ ${isBroadSelector(c.selector) ? html`<p class="warn">class も id も無いか�
       case "visual":
         if (baselined) return html`<p class="box">${r.status === "missing" ? RETIRED_TEXT : BASELINED_TEXT}</p>`;
         if (visualExpired) return html`<p class="box warn">${EXPIRED_TEXT}</p>`;
-        return decisionForm(page.id, { scope, resultId: id }, expected, ["approve", "reject"], `h-${scope}`, approveEffect, approveFirst);
+        return decisionForm(page.id, { scope, resultId: id }, expected, ["reject", "approve"], `h-${scope}`, approveEffect, approveFirst);
       case "health":
-        return decisionForm(page.id, { scope, resultId: id }, expected, ["approve", "reject", "waive"], `h-${scope}`);
+        return decisionForm(page.id, { scope, resultId: id }, expected, ["waive", "reject", "approve"], `h-${scope}`);
       case "unconfirmed":
         return decisionForm(page.id, { scope, resultId: id }, expected, ["waive"], `h-${scope}`);
     }
@@ -849,40 +865,33 @@ ${formOf(scope)}</section>`;
     const rows = rowsOf(scope);
     return rows.length === 0 ? [] : [html`<h3>${SCOPE_HEADING[scope]}の履歴</h3><ul class="decisions">${rows.map((a) => decisionLine(a, r.status))}</ul>`];
   });
-  // 閉じた記憶を当ててよいのは、横の欄を閉じても判断に要るものが隠れない結果だけ（帯のボタンで足り、基準の画像についての文が無い）。
-  // 種類を読めない判断は帯に印が出ないので、閉じると判断があったことが見えなくなる
-  const restorable = visualForm && scopes.length === 1 && (newestVisual === undefined || (newestVisual.decision !== undefined && effectText(newestVisual, r.status) === ""));
-
-  const side = html`<details class="side" id="side" open${restorable ? html` data-restore` : ""}>
-<summary>判断のコメントと詳細</summary>
+  const side = html`<section class="side" id="side" aria-label="判断のコメントと詳細">
 ${decide}
 <section><h2>撮影時のエラー</h2>${hasErrors(r) ? lists : html`<p>ありません</p>`}</section>
 ${regions === "" && candidates === "" ? "" : html`<section><h2>違いの場所</h2>${regions}${candidates}</section>`}
 ${history.length === 0 ? "" : html`<section><h2>判断の記録</h2>${history}</section>`}
 ${imageNotes}
-</details>`;
-  // 帯にボタンの無い判断（注意あり・確認できなかったページ）が要る結果では、横の欄を画像より前に置く。
+</section>`;
+  // 帯にボタンの無い判断（注意あり・確認できなかったページ）が要る結果では、判断と詳細の欄を画像より前に置く。
   // 狭い画面の配置は DOM の順に縦に積むので、後ろに置くと、判断の欄が縦に長い画像の全長より下になる
-  const sideFirst = scopes.some((s) => s !== "visual");
+  const otherScope = scopes.find((s) => s !== "visual");
+  const sideFirst = otherScope !== undefined;
   // 名前を「画像」だけにしないのは、前後へ移った先でフォーカスを置く場所なので、何の結果に移ったかを読み上げで分かるようにするため
   const stageName = `画像：${STATUS_TEXT[r.status]}${attention ? "・注意あり" : ""}・${readableUrl(r.url)}`;
 
   return layout(`${STATUS_TEXT[r.status]} | ${readableUrl(r.url)}`, html`<div class="review">
 <div class="bar">
-<div class="bar-row">
-${pager(page, id, input.results)}
-<div class="bar-status"><h1 tabindex="-1">${STATUS_TEXT[r.status]}${attention ? html` <span class="badge warn">注意あり</span>` : ""}</h1>
-${visualBadge(newestVisual)}${needsVisual && !baselined && visualExpired ? html`<span class="badge warn">期限切れ</span>` : ""}</div>
-${visualForm
-  ? html`<div class="bar-decide" role="group" aria-label="${SCOPE_HEADING.visual}">${decisionButtons(["approve", "reject"], { form: VISUAL_FORM_ID, describedBy: "effect-bar", approveFirst })}<p class="note" id="effect-bar">${approveEffect}</p></div>`
-  : ""}
-</div>
-<div class="bar-row">
-<div class="bar-page"><p class="bar-url" title="${readableUrl(r.url)}">${pageUrl(r)}</p>
-<p class="note">${siteName(input.sites, r.siteId)}・${ENV_TEXT[r.env]}・${roleLabel(input.sites, r)}・${VIEWPORT_TEXT[r.viewport]}</p></div>
+<a class="bar-list" href="${runPath(page.id)}" data-nav="list"><span aria-hidden="true">← </span>一覧へ戻る</a>
+<div class="bar-page"><div class="bar-status"><h1 tabindex="-1">${STATUS_TEXT[r.status]}${attention ? html` <span class="badge warn">注意あり</span>` : ""}</h1>
+${visualBadge(newestVisual)}${needsVisual && !baselined && visualExpired ? html`<span class="badge warn">期限切れ</span>` : ""}
+${otherScope === undefined ? html`<a class="bar-jump" href="#side">コメントと詳細へ</a>` : html`<a class="bar-jump" href="#h-${otherScope}">${SCOPE_HEADING[otherScope]}へ</a><a class="bar-jump to-stage" href="#stage">画像へ</a>`}</div>
+<p class="bar-url" title="${readableUrl(r.url)}">${pageUrl(r)}</p>
+<p class="note">${RUN_KIND_NAMES[page.run.kind]}・${siteName(input.sites, r.siteId)}・${ENV_TEXT[r.env]}・${roleLabel(input.sites, r)}・${VIEWPORT_TEXT[r.viewport]}</p></div>
 ${viewSwitch}
-<a class="bar-jump" href="#side">判断のコメントと詳細へ</a>${sideFirst ? html`<a class="bar-jump" href="#stage">画像へ</a>` : ""}
-</div>
+${pager(page, id, input.results)}
+${visualForm
+  ? html`<div class="bar-decide" role="group" aria-label="${SCOPE_HEADING.visual}">${decisionButtons(["reject", "approve"], { form: VISUAL_FORM_ID, describedBy: "effect-bar", approveFirst })}<p class="note" id="effect-bar">${approveEffect}</p><p class="note" data-draft-note hidden>下のコメント欄の内容も一緒に送ります</p></div>`
+  : ""}
 </div>
 ${noticeBlock(input.done)}
 ${sideFirst ? side : ""}
