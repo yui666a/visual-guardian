@@ -41,8 +41,8 @@ import { CHECK_STARTED_TEXT, CONFIG_UNREADABLE_TEXT, notPreparedPage, onboarding
 import { APP_CSS, APP_JS } from "./static.ts";
 import { pendingPage, runExtras, updatePage, updatePairing, type BeforeEntry, type Pending } from "./update-views.ts";
 import {
-  isDone, keptText, NOTICE_TEXT, notFoundPage, siteCounts, resultPage, runPage, siteStatus, topPage,
-  type ImageRef, type LatestDecisions, type NoticeCode, type RejectVersions, type SiteStatus,
+  afterDecision, isDone, keptText, movedNotice, NOTICE_TEXT, notFoundPage, siteCounts, resultPage, runPage, siteStatus, topPage,
+  type AfterDecision, type ImageRef, type LatestDecisions, type NoticeCode, type RejectVersions, type SiteStatus,
 } from "./views.ts";
 
 export type Decide = (by: Decider, input: unknown) => Result.ResultAsync<DecisionOutcome, DecisionError>;
@@ -507,6 +507,13 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
     }
   });
 
+  const afterRecorded = async (runId: string, id: string): Promise<AfterDecision> => {
+    const p = await data.run(runId);
+    if (p === undefined) return { kind: "stay" };
+    const [results, approvals] = await Promise.all([data.results(p), data.approvals(runId)]);
+    return afterDecision({ page: p, results, approvals, id, now: deps.now() });
+  };
+
   // 欄をここで検証しないのは、decide の strict スキーマと同じ検証を 2 か所に持たないため。応答を 303 にするのは、再読み込みで送り直さないため
   app.post("/runs/:runId/decisions", async (c) => {
     const runId = c.req.param("runId");
@@ -530,7 +537,20 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
     };
     try {
       const out = await deps.decide(c.get("user"), input);
-      return back(Result.isSuccess(out) ? "recorded" : noticeOf(out.error));
+      if (Result.isFailure(out)) return back(noticeOf(out.error));
+      if (scope === "run" || typeof resultId !== "string" || body["stay"] !== undefined) return back("recorded");
+      const kept = out.value.baseline.kind === "kept" ? out.value.baseline.reason : undefined;
+      // 例外を外の catch に渡さないのは、記録できた判断を「確かめられませんでした」と伝えないため
+      const after = await afterRecorded(runId, resultId).catch((e: unknown) => {
+        deps.warn("web_next_result_failed", { severity: "WARNING", runId, message: messageOf(e) });
+        return { kind: "stay" } as const;
+      });
+      switch (after.kind) {
+        case "stay": return back("recorded");
+        case "next": return c.redirect(`/runs/${runId}/results/${after.id}?done=${movedNotice("next", kept)}`, 303);
+        case "all_done": return c.redirect(`/runs/${runId}?done=${movedNotice("all_done", kept)}`, 303);
+        case "left": return keptText(kept) === undefined ? c.redirect(`/runs/${runId}?done=recorded`, 303) : back("recorded");
+      }
     } catch (e) {
       deps.warn("decision_failed", { severity: "ERROR", runId, ...targetOf(scope, resultId), message: messageOf(e) });
       return back("unknown");

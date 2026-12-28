@@ -10,7 +10,7 @@ import {
   type ApprovalRow, type ResultView, type RunPage, type RunRow,
 } from "../src/data.ts";
 import {
-  isBroadSelector, NOTICE_TEXT, pendingFor, REJECT_TEXT, resultPage, runPage, sections, shardReasonText, siteCounts, siteStatus, topPage, UNCONFIRMED_TEXT,
+  afterDecision, isBroadSelector, NOTICE_TEXT, pendingFor, REJECT_TEXT, resultPage, runPage, sections, shardReasonText, siteCounts, siteStatus, topPage, UNCONFIRMED_TEXT,
 } from "../src/views.ts";
 import { APP_CSS, APP_JS } from "../src/static.ts";
 import { approvalDoc, biz, counts as resultCounts, LATER, resultDoc, rid, runDoc, shardDoc, site, siteInput, summaryDoc, T0, T1, unlabeledCells, primaryButtons } from "./fixtures.ts";
@@ -933,6 +933,36 @@ describe("比較の画面の帯・判断と詳細の欄と前後の移動", () =
     assert.match(nav, /^<nav class="pager" aria-label="結果の移動"><span class="pager-end"><span aria-hidden="true">‹<\/span><span class="vh">前の結果はありません<\/span><\/span>\n<span>全 14 件中 1 件目<\/span>\n<a href="[^"]+" data-nav="next" aria-keyshortcuts="ArrowRight" title="次の結果"><span aria-hidden="true">›<\/span><span class="vh">次の結果<\/span><\/a><p role="status" data-nav-status><\/p><\/nav>$/);
     const last = await compare(rid("biz", "b000000000000001"));
     assert.match(last, /data-nav="prev" aria-keyshortcuts="ArrowLeft"[^>]*>[\s\S]*?<span>全 14 件中 14 件目<\/span>\n<span class="pager-end">[\s\S]*?次の結果はありません/);
+  });
+
+  test("判断した後の行き先は、一覧の順で次の、まだ判断していない確認待ちの結果。差し戻した結果と、判断を受け付けない結果は飛ばす", () => {
+    const ids = ["1", "2", "3"].map((n) => rid("corp", `d00000000000000${n}`)) as [string, string, string];
+    const [a, b, c] = ids;
+    const list = ids.map((id, i) => row(id, { status: "changed", url: `https://www.example.com/${i}` }));
+    const after = (id: string, decided: readonly ApprovalRow[], over: Readonly<{ visual?: string[]; health?: string[]; kind?: string; expire?: Record<string, unknown> }> = {}) => afterDecision({
+      page: page({ run: { kind: over.kind ?? "daily" }, summary: { needsDecision: { visual: over.visual ?? ids, health: over.health ?? [], unconfirmed: [] }, ...(over.expire === undefined ? {} : { imagesExpireAt: over.expire }) } }),
+      results: list, approvals: decided, id, now: T1.toMillis(),
+    });
+    const did = (resultId: string, o: object = {}) => approval({ auditId: `x-${resultId}`, resultId, ...o });
+    assert.deepEqual(after(a, [did(a)]), { kind: "next", id: b });
+    assert.deepEqual(after(a, [did(a), did(b, { decision: "reject" })]), { kind: "next", id: c }, "差し戻した結果は飛ばす");
+    assert.deepEqual(after(c, [did(c), did(b)]), { kind: "next", id: a }, "末尾の次は先頭の残り");
+    assert.deepEqual(after(b, [did(a), did(b), did(c)]), { kind: "all_done" });
+    assert.deepEqual(after(a, [did(a), did(b, { decision: undefined, baselineVersionTo: 2 })], { visual: [a, b] }), { kind: "left" }, "種類を読めないが基準にした結果には、判断のボタンが出ない");
+    assert.deepEqual(after(a, [did(a)], { expire: { corp: T1 } }), { kind: "left" }, "画像の期限切れ");
+    assert.deepEqual(after(a, [did(a)], { visual: [a], health: [a, b] }), { kind: "all_done" }, "毎日の見守りの注意ありは確認待ちに数えない");
+    assert.deepEqual(after(a, [did(a)], { visual: [a], health: [a, b], kind: "release-after" }), { kind: "stay" }, "同じ結果に注意ありの判断が残っている");
+    assert.deepEqual(after(a, [did(a), did(a, { auditId: "h", scope: "health" })], { visual: [a], health: [a, b], kind: "release-after" }), { kind: "next", id: b });
+  });
+
+  test("移った先の文は、記録したのが前の結果だと分かる言い方にし、基準を更新しなかった理由があれば注意の色で添える", async () => {
+    const notice = async (done: string) => (await render(resultPage({ results: [], page: page(), id: ID.changed, result: row(ID.changed).result, images: {}, approvals: [], sites: [site], now: T1.toMillis(), done }))).match(/<p class="box (\w+)" role="status" data-notice="[^"]+">([^<]+)/)?.slice(1);
+    assert.deepEqual(await notice("next"), ["ok", "前の結果の判断を記録しました。これは、まだ判断していない次の結果です"]);
+    const [tone, text] = (await notice("next.advanced")) ?? [];
+    assert.equal(tone, "warn");
+    assert.match(text ?? "", /^前の結果の判断を記録しました。.*記録した承認では、「前」を撮った後に基準の画像が更新されていたため、基準は更新しません/);
+    assert.equal(await notice("next.exists"), undefined);
+    assert.equal(await notice("next.constructor"), undefined);
   });
 
   test("一覧に無い結果では前後と位置を出さず、一覧を読めなかったときはそのことを出す。どちらも一覧へ戻るリンクは出す", async () => {
