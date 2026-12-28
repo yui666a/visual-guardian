@@ -152,7 +152,7 @@ export type NoticeCode = keyof typeof NOTICE_TEXT;
 /** 判断を記録して別の画面へ移った先に出す文。「記録しました」だけにしないのは、移った先の結果を記録したと読ませないため */
 const MOVED_TEXT = {
   next: "前の結果の判断を記録しました。これは、まだ判断していない次の結果です",
-  all_done: "記録しました。確認待ちの結果は全て判断しました",
+  all_done: "記録しました。まだ判断していない確認待ちの結果はありません",
 } as const;
 export type MovedCode = keyof typeof MOVED_TEXT;
 /** 基準を更新しなかった理由を添えるのは、その理由の出る前の結果の画面を通らずに移るため */

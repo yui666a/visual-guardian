@@ -511,7 +511,9 @@ export function createApp(deps: AppDeps): Hono<WebEnv> {
     const p = await data.run(runId);
     if (p === undefined) return { kind: "stay" };
     const [results, approvals] = await Promise.all([data.results(p), data.approvals(runId)]);
-    return afterDecision({ page: p, results, approvals, id, now: deps.now() });
+    const after = afterDecision({ page: p, results, approvals, id, now: deps.now() });
+    // 一覧の欄だけが正しい文書は、比較の画面では「見つかりません」になり、記録できたことも伝わらない
+    return after.kind === "next" && (await data.result(runId, after.id)) === undefined ? { kind: "stay" } : after;
   };
 
   // 欄をここで検証しないのは、decide の strict スキーマと同じ検証を 2 か所に持たないため。応答を 303 にするのは、再読み込みで送り直さないため

@@ -306,6 +306,11 @@ let sending = false;
 const movedNext = /^next(?:[.]|$)/.test(done ?? "");
 const shownAt = performance.now();
 const SETTLE_MS = 800;
+// 送信のイベントの時刻で決めないのは、縦に長い画像の処理が続くあいだの押下は、遅れて届くため
+let pressedAt = Infinity;
+addEventListener("click", (e) => {
+  pressedAt = e.timeStamp;
+}, { capture: true });
 // 設定のフォーム。unsaved は、送った内容を保存せずに出し直した画面で、最初の値も書きかけになる
 const guards = forms.filter((f) => f.dataset.guard !== undefined);
 const edited = (form) => form.dataset.guard === "unsaved" || [...form.elements].some((el) =>
@@ -313,7 +318,7 @@ const edited = (form) => form.dataset.guard === "unsaved" || [...form.elements].
   : el instanceof HTMLInputElement && el.type !== "hidden" && (el.type === "checkbox" || el.type === "radio" ? el.checked !== el.defaultChecked : el.value !== el.defaultValue));
 for (const form of forms) {
   form.addEventListener("submit", (e) => {
-    if (movedNext && performance.now() - shownAt < SETTLE_MS) {
+    if (movedNext && pressedAt - shownAt < SETTLE_MS) {
       e.preventDefault();
       return;
     }

@@ -411,7 +411,7 @@ emulatorTest("判断すると、まだ判断していない次の結果へ一覧
     await page.waitForTimeout(900);
     await visualButton(page, "承認する").click();
     await page.waitForURL((u) => u.pathname === `/runs/${A_RUN}` && !u.searchParams.has("done"));
-    assert.equal(await noticeOf(page), "記録しました。確認待ちの結果は全て判断しました");
+    assert.equal(await noticeOf(page), "記録しました。まだ判断していない確認待ちの結果はありません");
     assert.equal((await approvalsOf(db)).length, 3);
   }, { seed: approvalSeed([NEW_URL]), objects: approvalObjects([NEW_URL, CHANGED_URL]) });
 });
@@ -435,6 +435,27 @@ emulatorTest("次の結果へ移った直後の押下は、見ていない結果
     await page.waitForURL(new RegExp(idOf(CHANGED_URL)));
     assert.equal((await approvalsOf(db)).length, 2);
   }, { seed: approvalSeed([NEW_URL]), objects: approvalObjects([NEW_URL, CHANGED_URL]) });
+});
+
+emulatorTest("次の結果へ移った直後に押したことが、画像の処理で遅れて届いても、判断として送らない", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    await page.goto(`${base}/runs/${A_RUN}/results/${idOf(MISSING_URL)}?done=next`);
+    await scriptRan(page);
+    // 押した時刻が移った直後で、届いたのは 0.9 秒の後という click を作る
+    await page.waitForTimeout(900);
+    await page.evaluate(() => {
+      const button = document.querySelector('button[form="f-visual"][value="approve"]') as HTMLButtonElement;
+      const late = new MouseEvent("click", { bubbles: true, cancelable: true });
+      Object.defineProperty(late, "timeStamp", { value: 1 });
+      button.dispatchEvent(late);
+    });
+    await page.waitForTimeout(500);
+    assert.equal((await approvalsOf(db)).length, 0);
+    await visualButton(page, "差し戻す").click();
+    await recorded(page);
+    assert.equal((await approvalsOf(db)).length, 1);
+  }, { seed: approvalSeed([]), objects: approvalObjects([CHANGED_URL]) });
 });
 
 emulatorTest("別の判断の欄に書きかけがあれば、記録した後も同じ結果に留まり、書きかけを戻す", async (db) => {

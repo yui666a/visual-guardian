@@ -708,6 +708,15 @@ describe("1 件の判断（フォーム）", () => {
     assert.deepEqual(await go(docs([ID]), kept()), [`/runs/${RUN}?done=all_done.advanced`, []]);
     assert.deepEqual(await go(docs([ID, OTHER]), recordingDecide(), { stay: "1" }), [`/runs/${RUN}/results/${ID}?done=recorded`, []], "別の欄の書きかけがある");
     assert.deepEqual(await go(docs([ID, OTHER]), recordingDecide(), {}, { failResults: true }), [`/runs/${RUN}/results/${ID}?done=recorded`, ["web_next_result_failed"]]);
+    // 判断を受け付けない未判断の結果だけが残るときは、全て判断したとは言わない
+    const left = docs([ID, OTHER]);
+    const expired = { ...left, runs: { [RUN]: { ...left.runs[RUN]!, summary: summaryDoc({ needsDecision: { visual: [ID, OTHER], health: [], unconfirmed: [] }, imagesExpireAt: {} }) } } };
+    assert.deepEqual(await go(expired), [`/runs/${RUN}?done=recorded`, []]);
+    // 次の結果の文書を比較の画面で開けないときは、移らない
+    const h = harness(docs([ID, OTHER]), { decide: recordingDecide().decide });
+    Object.assign(h.data, { result: async () => undefined });
+    const res = await h.post(`/runs/${RUN}/decisions`, form({ scope: "visual", resultId: ID, decision: "reject", comment: "", expectedLatest: "" }));
+    assert.equal(res.headers.get("location"), `/runs/${RUN}/results/${ID}?done=recorded`);
   });
 
   test("scope: run は resultId を入力に入れず、チェック結果の画面に戻す", async () => {
