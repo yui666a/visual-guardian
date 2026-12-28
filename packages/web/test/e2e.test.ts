@@ -282,6 +282,8 @@ const approvalSeed = (newUrls: readonly string[]) => async (db: Firestore): Prom
 };
 
 const approvalsOf = async (db: Firestore) => (await db.collection("approvals").get()).docs;
+/** 判断を記録した後の画面（留まる・次の結果・一覧のどれか）が出るまで待つ */
+const recorded = (page: Page) => page.locator('[data-notice="recorded"], [data-notice="next"], [data-notice="all_done"]').waitFor();
 const noticeOf = async (page: Page) => (await page.locator("[data-notice]").innerText()).trim();
 /** app.js が動き終えた（done を URL から外した）ところまで待つ */
 const scriptRan = (page: Page) => page.waitForURL((u) => !u.searchParams.has("done"));
@@ -295,9 +297,8 @@ emulatorTest("変化ありを承認すると基準の版が上がり、IAP の�
     const page = await (await signedIn(browser)).newPage();
     await page.goto(`${base}/runs/${A_RUN}/results/${idOf(CHANGED_URL)}`);
     await visualButton(page, "承認する").click();
-    await page.locator('[data-notice="recorded"]').waitFor();
-    assert.equal(await noticeOf(page), "記録しました");
-    await scriptRan(page);
+    await recorded(page);
+    await page.goto(`${base}/runs/${A_RUN}/results/${idOf(CHANGED_URL)}`);
     assert.match(await page.locator("main").innerText(), /基準の画像を更新しました（版 2）/);
     assert.equal((await db.doc(`baselines/${idOf(CHANGED_URL)}`).get()).get("version"), 2);
     const [a] = await approvalsOf(db);
@@ -312,7 +313,7 @@ emulatorTest("2 つのタブで同じ結果を開き、片方で承認した後�
     const [first, second] = [await ctx.newPage(), await ctx.newPage()];
     for (const p of [first, second]) await p.goto(`${base}/runs/${A_RUN}/results/${idOf(CHANGED_URL)}`);
     await visualButton(first, "承認する").click();
-    await first.locator('[data-notice="recorded"]').waitFor();
+    await recorded(first);
     await visualButton(second, "承認する").click();
     await second.locator('[data-notice="stale_latest"]').waitFor();
     assert.match(await noticeOf(second), /この結果は古くなりました/);
@@ -359,7 +360,7 @@ emulatorTest("差し戻した結果を一括承認すると、差し戻しの判
     const page = await (await signedIn(browser)).newPage();
     await page.goto(`${base}/runs/${A_RUN}/results/${idOf(NEW_URL)}`);
     await visualButton(page, "差し戻す").click();
-    await page.locator('[data-notice="recorded"]').waitFor();
+    await recorded(page);
     const [rejected] = await approvalsOf(db);
     const sent: unknown[] = [];
     page.on("request", (r) => {
@@ -378,12 +379,13 @@ emulatorTest("新しいページの承認で基準の画像が版 1 ででき、
     const page = await (await signedIn(browser)).newPage();
     await page.goto(`${base}/runs/${A_RUN}/results/${idOf(NEW_URL)}`);
     await visualButton(page, "承認する").click();
-    await page.locator('[data-notice="recorded"]').waitFor();
+    await recorded(page);
     const created = await db.doc(`baselines/${idOf(NEW_URL)}`).get();
     assert.deepEqual([created.get("version"), created.get("retired"), created.get("object")], [1, false, baselineObjectPath(refOf(NEW_URL), 1)]);
     await page.goto(`${base}/runs/${A_RUN}/results/${idOf(MISSING_URL)}`);
     await visualButton(page, "承認する").click();
-    await page.locator('[data-notice="recorded"]').waitFor();
+    await recorded(page);
+    await page.goto(`${base}/runs/${A_RUN}/results/${idOf(MISSING_URL)}`);
     const retired = await db.doc(`baselines/${idOf(MISSING_URL)}`).get();
     assert.deepEqual([retired.get("version"), retired.get("retired")], [2, true]);
     const text = await page.locator("main").innerText();
@@ -391,6 +393,83 @@ emulatorTest("新しいページの承認で基準の画像が版 1 ででき、
     assert.match(text, /基準の画像は外しました。ページが戻ると『新しいページ』として出ます/);
     assert.equal(await visualForm(page).count(), 0, "外した結果には見た目のフォームを出さない");
   }, { seed: approvalSeed([NEW_URL]), objects: approvalObjects([NEW_URL]) });
+});
+
+emulatorTest("判断すると、まだ判断していない次の結果へ一覧の順に移り、最後まで行けば先頭の残りへ戻り、全て判断すると一覧に戻る", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    const at = (url: string) => page.waitForURL((u) => u.pathname.endsWith(`/results/${idOf(url)}`) && !u.searchParams.has("done"));
+    // 並びは、変化あり → 新しいページ → 見つからなくなったページ
+    await page.goto(`${base}/runs/${A_RUN}/results/${idOf(NEW_URL)}`);
+    await visualButton(page, "差し戻す").click();
+    await at(MISSING_URL);
+    assert.equal(await noticeOf(page), "前の結果の判断を記録しました。これは、まだ判断していない次の結果です");
+    assert.equal(await page.evaluate(() => document.activeElement?.className), "stage", "そのまま画像を送れる");
+    await page.waitForTimeout(900);
+    await visualButton(page, "承認する").click();
+    await at(CHANGED_URL);
+    await page.waitForTimeout(900);
+    await visualButton(page, "承認する").click();
+    await page.waitForURL((u) => u.pathname === `/runs/${A_RUN}` && !u.searchParams.has("done"));
+    assert.equal(await noticeOf(page), "記録しました。まだ判断していない確認待ちの結果はありません");
+    assert.equal((await approvalsOf(db)).length, 3);
+  }, { seed: approvalSeed([NEW_URL]), objects: approvalObjects([NEW_URL, CHANGED_URL]) });
+});
+
+emulatorTest("次の結果へ移った直後の押下は、見ていない結果の判断として送らず、少し待てば送れる", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    await page.goto(`${base}/runs/${A_RUN}/results/${idOf(NEW_URL)}`);
+    // 移った画面のスクリプトが動いた直後に押す（手の速さに頼らないため）
+    await page.addInitScript(() => addEventListener("DOMContentLoaded", () => {
+      if (sessionStorage.getItem("test-press") === null) return;
+      (document.querySelector('button[form="f-visual"][value="approve"]') as HTMLButtonElement | null)?.click();
+    }));
+    await page.evaluate(() => sessionStorage.setItem("test-press", "1"));
+    await visualButton(page, "承認する").click();
+    await page.locator('[data-notice="next"]').waitFor();
+    await page.waitForTimeout(900);
+    assert.deepEqual((await approvalsOf(db)).map((d) => d.get("resultId")), [idOf(NEW_URL)]);
+    await visualButton(page, "差し戻す").click();
+    await page.locator('[data-notice="next"]').waitFor();
+    await page.waitForURL(new RegExp(idOf(CHANGED_URL)));
+    assert.equal((await approvalsOf(db)).length, 2);
+  }, { seed: approvalSeed([NEW_URL]), objects: approvalObjects([NEW_URL, CHANGED_URL]) });
+});
+
+emulatorTest("次の結果へ移った直後に押したことが、画像の処理で遅れて届いても、判断として送らない", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    await page.goto(`${base}/runs/${A_RUN}/results/${idOf(MISSING_URL)}?done=next`);
+    await scriptRan(page);
+    // 押した時刻が移った直後で、届いたのは 0.9 秒の後という click を作る
+    await page.waitForTimeout(900);
+    await page.evaluate(() => {
+      const button = document.querySelector('button[form="f-visual"][value="approve"]') as HTMLButtonElement;
+      const late = new MouseEvent("click", { bubbles: true, cancelable: true });
+      Object.defineProperty(late, "timeStamp", { value: 1 });
+      button.dispatchEvent(late);
+    });
+    await page.waitForTimeout(500);
+    assert.equal((await approvalsOf(db)).length, 0);
+    await visualButton(page, "差し戻す").click();
+    await recorded(page);
+    assert.equal((await approvalsOf(db)).length, 1);
+  }, { seed: approvalSeed([]), objects: approvalObjects([CHANGED_URL]) });
+});
+
+emulatorTest("別の判断の欄に書きかけがあれば、記録した後も同じ結果に留まり、書きかけを戻す", async (db) => {
+  await withWeb(db, async (base, browser) => {
+    const page = await (await signedIn(browser)).newPage();
+    await page.goto(`${base}/runs/${A_RUN}/results/${idOf(CHANGED_URL)}`);
+    const health = page.locator('form[aria-labelledby="h-health"]').getByRole("textbox");
+    await health.fill("API の 500 は既知です");
+    await visualButton(page, "差し戻す").click();
+    await page.locator('[data-notice="recorded"]').waitFor();
+    assert.match(new URL(page.url()).pathname, new RegExp(`${idOf(CHANGED_URL)}$`));
+    await scriptRan(page);
+    assert.equal(await health.inputValue(), "API の 500 は既知です");
+  }, { seed: approvalSeed([]), objects: approvalObjects([CHANGED_URL]) });
 });
 
 emulatorTest("Origin が違う POST と Origin の無い POST は、フォームも一括承認も 403 で、何も記録しない", async (db) => {
@@ -411,7 +490,7 @@ emulatorTest("監査ログの 1 行を出す前に止めた承認は auditPendin
     const page = await (await signedIn(browser)).newPage();
     await page.goto(`${base}/runs/${A_RUN}/results/${idOf(CHANGED_URL)}`);
     await visualButton(page, "承認する").click();
-    await page.locator('[data-notice="recorded"]').waitFor();
+    await recorded(page);
   }, {
     seed: approvalSeed([]),
     objects: approvalObjects([CHANGED_URL]),
@@ -470,7 +549,7 @@ emulatorTest("判断を送ったら押したボタンが無効になり、続け
       return button("h-visual", "reject").disabled;
     });
     assert.equal(disabled, true, "送った後は押したボタンを無効にする");
-    await page.locator('[data-notice="recorded"]').waitFor();
+    await recorded(page);
     assert.equal(posts, 1);
     assert.deepEqual((await approvalsOf(db)).map((d) => [d.get("scope"), d.get("decision")]), [["visual", "reject"]]);
   }, { seed: approvalSeed([]), objects: approvalObjects([CHANGED_URL]) });
@@ -659,8 +738,8 @@ emulatorTest("判断の送信中は → でも前・次・一覧へ戻るのリ�
     }
     assert.equal(seen.status, "送信中です。結果が出てから移ってください");
     assert.equal(seen.href, "same");
-    await page.locator('[data-notice="recorded"]').waitFor();
-    assert.match(new URL(page.url()).pathname, atResult(id));
+    await recorded(page);
+    assert.match(new URL(page.url()).pathname, atResult(idOf(MISSING_URL)), "送信の結果で、次の結果へ移る");
     assert.deepEqual((await approvalsOf(db)).map((d) => [d.get("resultId"), d.get("decision")]), [[id, "reject"]]);
   }, { seed: approvalSeed([NEW_URL]), objects: approvalObjects([NEW_URL]) });
 });
@@ -1318,7 +1397,7 @@ emulatorTest("帯のボタンで送ると、下のコメント欄の内容も記
     await visualForm(page).getByRole("textbox").fill("帯から送る");
     assert.equal(await page.locator("[data-draft-note]").isVisible(), true);
     await visualButton(page, "差し戻す").click();
-    await page.locator('[data-notice="recorded"]').waitFor();
+    await recorded(page);
     assert.deepEqual((await approvalsOf(db)).map((d) => [d.get("scope"), d.get("decision"), d.get("comment")]), [["visual", "reject", "帯から送る"]]);
   }, { seed: approvalSeed([]), objects: approvalObjects([CHANGED_URL]) });
 });

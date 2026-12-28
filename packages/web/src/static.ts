@@ -294,7 +294,7 @@ const readDrafts = () => {
 const drafts = done === null ? {} : readDrafts();
 const sent = store.get(SENT);
 store.remove(SENT);
-if ((done === "recorded" || done === "recorded_reason_dropped" || done === "recorded_initial") && sent !== null) delete drafts[sent];
+if (/^(?:recorded|recorded_reason_dropped|recorded_initial|(?:next|all_done)(?:[.].+)?)$/.test(done ?? "") && sent !== null) delete drafts[sent];
 store.set(DRAFTS, JSON.stringify(drafts));
 for (const form of forms) {
   const comment = textOf(form);
@@ -302,6 +302,15 @@ for (const form of forms) {
   if (comment !== null && typeof saved === "string" && comment.value === "") comment.value = saved;
 }
 let sending = false;
+// 判断を記録して次の結果へ移った画面では、同じ位置に同じボタンがある。前の画面のつもりの連打で、見ていない結果を承認させない（承認は戻せない）
+const movedNext = /^next(?:[.]|$)/.test(done ?? "");
+const shownAt = performance.now();
+const SETTLE_MS = 800;
+// 送信のイベントの時刻で決めないのは、縦に長い画像の処理が続くあいだの押下は、遅れて届くため
+let pressedAt = Infinity;
+addEventListener("click", (e) => {
+  pressedAt = e.timeStamp;
+}, { capture: true });
 // 設定のフォーム。unsaved は、送った内容を保存せずに出し直した画面で、最初の値も書きかけになる
 const guards = forms.filter((f) => f.dataset.guard !== undefined);
 const edited = (form) => form.dataset.guard === "unsaved" || [...form.elements].some((el) =>
@@ -309,6 +318,10 @@ const edited = (form) => form.dataset.guard === "unsaved" || [...form.elements].
   : el instanceof HTMLInputElement && el.type !== "hidden" && (el.type === "checkbox" || el.type === "radio" ? el.checked !== el.defaultChecked : el.value !== el.defaultValue));
 for (const form of forms) {
   form.addEventListener("submit", (e) => {
+    if (movedNext && pressedAt - shownAt < SETTLE_MS) {
+      e.preventDefault();
+      return;
+    }
     // 別のフォームを続けて送ると、前の送信の結果が画面に出ないまま上書きされるので、画面の全てのフォームで 1 回だけにする
     if (sending) {
       e.preventDefault();
@@ -327,6 +340,14 @@ for (const form of forms) {
     }
     store.set(DRAFTS, JSON.stringify(all));
     store.set(SENT, keyOf(form));
+    // 次の結果へ移ると、送らなかった欄の書きかけを戻す画面を通らずに失うので、この結果に留まる
+    if (forms.some((f) => f !== form && (textOf(f)?.value ?? "") !== "")) {
+      const stay = document.createElement("input");
+      stay.type = "hidden";
+      stay.name = "stay";
+      stay.value = "1";
+      form.append(stay);
+    }
     // 送信のイベントの中で無効にすると、押したボタンの decision がフォームのデータから落ちる
     setTimeout(() => {
       for (const b of buttonsOf(form)) b.disabled = true;
@@ -345,7 +366,7 @@ const focusStage = () => {
 // 一覧などから開いたときに置かないのは、読み上げの位置を先頭から動かさないため。
 // 印に移る先のパスを入れるのは、遷移が確定せずに残った印で、後から別の経路で開いた画面のフォーカスを動かさないため
 const FOCUS = "vg-focus";
-if (store.get(FOCUS) === location.pathname) {
+if (store.get(FOCUS) === location.pathname || movedNext) {
   const heading = document.querySelector(".bar h1");
   if (stage instanceof HTMLElement && stage.getBoundingClientRect().top < innerHeight) focusStage();
   else if (heading instanceof HTMLElement) heading.focus({ preventScroll: true });

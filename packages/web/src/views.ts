@@ -148,8 +148,24 @@ export const NOTICE_TEXT = {
   unknown: "記録できたか確かめられませんでした。判断の記録を確かめてください",
 } as const;
 export type NoticeCode = keyof typeof NOTICE_TEXT;
+
+/** 判断を記録して別の画面へ移った先に出す文。「記録しました」だけにしないのは、移った先の結果を記録したと読ませないため */
+const MOVED_TEXT = {
+  next: "前の結果の判断を記録しました。これは、まだ判断していない次の結果です",
+  all_done: "記録しました。まだ判断していない確認待ちの結果はありません",
+} as const;
+export type MovedCode = keyof typeof MOVED_TEXT;
+/** 基準を更新しなかった理由を添えるのは、その理由の出る前の結果の画面を通らずに移るため */
+export const movedNotice = (moved: MovedCode, kept: BaselineKeptReason | undefined): string => (keptText(kept) === undefined ? moved : `${moved}.${kept}`);
+
 // クエリから来た値で引くので、Map で引く（Object.prototype の名前を文にしないため）
-const NOTICES: ReadonlyMap<string, string> = new Map(Object.entries(NOTICE_TEXT));
+const NOTICES: ReadonlyMap<string, string> = new Map([
+  ...Object.entries(NOTICE_TEXT),
+  ...Object.entries(MOVED_TEXT).flatMap(([moved, text]): readonly (readonly [string, string])[] => [
+    [moved, text],
+    ...[...KEPT_TEXTS].flatMap(([reason, kept]) => (kept === undefined ? [] : [[`${moved}.${reason}`, `${text}。記録した承認では、${kept}`] as const])),
+  ]),
+]);
 export const noticeText = (code: string | undefined): string | undefined => (code === undefined ? undefined : NOTICES.get(code));
 
 const STATUS_TEXT = {
@@ -406,6 +422,35 @@ export function sections(rows: readonly ResultRow[], attention: ReadonlySet<stri
 export const resultOrder = (siteIds: readonly string[], rows: readonly ResultRow[], attention: ReadonlySet<string>): readonly ResultRow[] =>
   siteIds.flatMap((siteId) => sections(rows.filter((r) => r.result.siteId === siteId), attention).flatMap((s) => s.rows));
 
+/** 判断を記録した後に見せる画面。left は、判断していないが画像の期限切れなどで判断を受け付けない結果だけが残っている */
+export type AfterDecision = Readonly<{ kind: "stay" | "all_done" | "left" } | { kind: "next"; id: string }>;
+
+/**
+ * 記録した結果の次に、一覧の順で、まだ判断していない確認待ちの結果を探す（末尾まで無ければ先頭から）。確認待ちの範囲は siteCounts と同じ。
+ * 差し戻した結果を含めないのは、サイトを直すまで承認できず、同じ結果に戻り続けるため
+ */
+export function afterDecision(input: Readonly<{ page: RunPage; results: readonly ResultRow[]; approvals: readonly ApprovalRow[]; id: string; now: number }>): AfterDecision {
+  const { page, id } = input;
+  const needs = page.summary?.needsDecision;
+  if (needs === undefined) return { kind: "stay" };
+  const latest: LatestDecisions = latestDecisions(input.approvals);
+  const undecided = (scope: "visual" | "health", r: ResultRow) => needs[scope].includes(r.id) && resultState(latest, scope, r.id) === "undecided";
+  const health = (r: ResultRow) => page.run.kind !== "daily" && undecided("health", r);
+  const decidable = (r: ResultRow) => {
+    if (health(r)) return true;
+    const expiresAt = expiresAtOf(page.summary, r.result.siteId);
+    return undecided("visual", r) && expiresAt !== undefined && input.now < expiresAt.toMillis()
+      && !input.approvals.some((a) => a.scope === "visual" && a.resultId === r.id && a.baselineVersionTo !== undefined);
+  };
+  const order = resultOrder(page.run.siteIds, input.results, new Set(needs.health));
+  const at = order.findIndex((r) => r.id === id);
+  const current = order[at];
+  if (current !== undefined && decidable(current)) return { kind: "stay" };
+  const next = [...order.slice(at + 1), ...order.slice(0, Math.max(at, 0))].find(decidable);
+  if (next !== undefined) return { kind: "next", id: next.id };
+  return { kind: order.some((r) => health(r) || undecided("visual", r)) ? "left" : "all_done" };
+}
+
 /** 一括承認で選べる結果か（見た目の判断が要り、最新の見た目の判断が承認でなく、画像の期限の内） */
 export type Pickable = (row: ResultRow) => boolean;
 
@@ -476,7 +521,7 @@ ${barEffect === undefined ? decisionButtons(decisions) : html`<div class="side-d
 
 const noticeBlock = (done: string | undefined): Html | string => {
   const text = noticeText(done);
-  return text === undefined ? "" : html`<p class="box ${done === "recorded" ? "ok" : done === "unknown" ? "warn" : "danger"}" role="status" data-notice="${done}">${text}</p>`;
+  return text === undefined ? "" : html`<p class="box ${done === "recorded" || done === "next" || done === "all_done" ? "ok" : done?.startsWith("next.") === true || done?.startsWith("all_done.") === true ? "warn" : done === "unknown" ? "warn" : "danger"}" role="status" data-notice="${done}">${text}</p>`;
 };
 
 /** 承認で基準の画像に起きること（押す前に出す）。基準を変えるのは毎日の見守りと本番の更新前後チェックだけ（§5.5） */
