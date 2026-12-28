@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { FieldValue, Timestamp, type Firestore } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { siteSchema, type SiteInput } from "@vg/shared/config";
-import { encodePng } from "@vg/shared/diff";
+import { decodePng, encodePng } from "@vg/shared/diff";
 import { IMAGE_MAX_BYTES, MANIFEST_MAX_BYTES, type Manifest, type ManifestPage } from "@vg/shared/manifest";
 import {
   artifactImagePath, artifactRequestsPath, baselineObjectPath, captureImagePath, captureManifestPath, captureOutDir, captureRequestsPath, pageKey, resultId,
@@ -546,6 +546,12 @@ emulatorTest("毎日の見守りは、基準画像と比べて unchanged・chang
   assert.equal(changed?.["widthDelta"], 0);
   assert.ok(Array.isArray(changed?.["regions"]) && changed["regions"].length > 0);
   assert.deepEqual(changed?.["images"], { shot: artifact("s1", "/b", "shot"), base: artifact("s1", "/b", "base"), diff: artifact("s1", "/b", "diff"), notify: artifact("s1", "/b", "notify") });
+  // 「前」は 100×100、「後」は 100×120。切り出しは 3 枚とも 100×120 で、「前」の下の 20px は画像の外
+  const sheet = decodePng(Buffer.from(h.artifacts.objects.get(artifact("s1", "/b", "notify"))!.bytes));
+  assert.deepEqual([sheet.width, sheet.height], [144 * 3 + 16 * 4, 120 + 52 + 16]);
+  const inside = (panel: number) => [...sheet.data.subarray(((52 + 110) * sheet.width + 16 + panel * 160 + 50) * 4).subarray(0, 3)];
+  assert.deepEqual(inside(0), [225, 229, 234]);
+  assert.notDeepEqual(inside(1), inside(0));
   assert.equal(changed?.["firstSeenAt"]?.toMillis(), STARTED_AT.toMillis());
   assert.equal((await result(db, idOf("s1", "/c")))?.["status"], "new");
   // retired の基準画像（版 1）の上に出た new は、その版を持つ
