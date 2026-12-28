@@ -1,13 +1,13 @@
 import { BATCH_MAX } from "@vg/shared/approvals";
 
 /**
- * 比較の画面を 1 画面に収める（ページ全体でなく、画像の領域と横の欄がそれぞれスクロールする）画面の大きさ。
- * 狭い・低い画面（スマホ、小さい窓、拡大表示）では収めず、帯・画像・横の欄を HTML の順のまま縦に積んでページ全体をスクロールさせる
- * （帯にボタンの無い判断が要る結果は、views.ts が横の欄を画像より前に置く）
+ * 比較の画面の帯と画像の領域を 1 画面に収める（画像は領域の中でスクロールし、判断と詳細はその下に続く）画面の大きさ。
+ * 狭い・低い画面（スマホ、小さい窓、拡大表示）では収めず、帯・画像・判断と詳細の欄を HTML の順のまま縦に積んでページ全体をスクロールさせる
+ * （帯にボタンの無い判断が要る結果は、views.ts がその欄を画像より前に置く）
  */
 const APP_MEDIA = "(min-width: 1024px) and (min-height: 500px)";
 
-/** 比較の画面の「並べる」を左右に並べる（これより狭ければ縦に並べる）画面の幅。CSS と、最初に「並べる」を選ぶ app.js の両方で使う */
+/** 比較の画面の「2 枚」を左右に並べる（これより狭ければ縦に並べる）画面の幅。CSS と、最初に「2 枚」を選ぶ app.js の両方で使う */
 const SIDE_MEDIA = "(min-width: 768px)";
 
 /** `/static/app.css`。Dockerfile は src だけを写すので、別のファイルにせず定数で持つ */
@@ -108,57 +108,73 @@ ul.decisions li { margin-bottom: var(--s2); }
   td:not([data-label]) { display: block; }
   dl.meta { grid-template-columns: fit-content(8rem) minmax(0, 1fr); }
 }
-.pager { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--s3); }
-.pager a, .pager-end { display: inline-flex; align-items: center; min-height: 44px; }
-.pager-end { color: var(--muted); }
+.vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.pager { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--s2); }
+.pager a, .pager-end { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; box-sizing: border-box; border: 1px solid var(--control); border-radius: 50%; color: var(--ink); font-size: 1.5rem; line-height: 1; text-decoration: none; }
+.pager a:hover { background: var(--accent-soft); }
+.pager-end { border-color: var(--line); color: var(--muted); }
 .pager [data-nav-status] { flex-basis: 100%; margin: 0; }
 body:has(.review) { background: var(--surface); }
 body:has(.review) > header { padding-inline: 1rem; }
 body:has(.review) main { max-width: none; padding: 0; }
-.bar { border-bottom: 1px solid var(--line); padding: 0.25rem 1rem 0.5rem; }
 .review > [data-notice] { margin: 0.5rem 1rem; }
-.bar-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 1rem; }
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 1rem; border-bottom: 1px solid var(--line); padding: 0.25rem 1rem 0.5rem; }
 .bar p { margin: 0; }
-.bar h1 { display: inline; margin: 0 0.5rem 0 0; font-size: 1.2rem; }
-.bar-status { flex: 1 1 auto; }
+.bar h1 { display: inline; margin: 0; font-size: 1.2rem; }
+.bar-list, .bar-jump { display: inline-flex; align-items: center; min-height: 44px; }
+.bar-page { flex: 1 1 100%; min-width: 0; }
+.bar-status { display: flex; flex-wrap: wrap; align-items: center; gap: 0 0.75rem; }
 .bar-decide .buttons { gap: 0.5rem; }
-.bar-page { flex: 1 1 16rem; min-width: 0; }
-.bar-jump { display: inline-flex; align-items: center; min-height: 44px; }
-.views-switch { display: none; flex-wrap: wrap; gap: 0.25rem; border: 0; margin: 0; padding: 0; min-width: 0; }
+.bar-decide button { border-radius: 999px; padding-inline: 1.25rem; }
+.views-switch { display: none; flex-wrap: wrap; gap: 0; border: 0; border-radius: 22px; margin: 0; padding: 0; min-width: 0; background: var(--quiet-soft); }
 .views-switch legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.views-switch label { position: relative; display: inline-flex; align-items: center; min-height: 44px; box-sizing: border-box; padding: 0 0.75rem; border: 1px solid var(--control); border-radius: 6px; cursor: pointer; }
-.views-switch input { position: absolute; opacity: 0; pointer-events: none; }
-.stage { margin-top: 0.5rem; }
+.views-switch label { position: relative; display: inline-flex; align-items: center; min-height: 44px; box-sizing: border-box; padding: 0 1rem; border: 1px solid transparent; border-radius: 22px; cursor: pointer; }
+.views-switch input, .tools input[type="checkbox"] { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 .stage figure { margin: 0; }
 .stage img { display: block; max-width: 100%; height: auto; }
-.stage figcaption, .slider-head { position: sticky; top: 0; background: var(--surface); }
-.stage figcaption, .slider-ends { padding: 0 0.5rem; }
+.stage figcaption, .slider-head { position: sticky; top: 0; z-index: 1; background: var(--surface); }
+.stage figcaption { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 0.5rem; min-height: 53px; box-sizing: border-box; padding: 0.25rem 1rem; border-bottom: 1px solid var(--line); font-weight: bold; }
+.stage figcaption .note { font-weight: normal; }
+.slider-ends { padding: 0 1rem; }
 .stage > p { margin: 0.5rem 1rem; }
+.tools { display: none; flex-wrap: wrap; align-items: center; gap: 0.25rem; }
+.tools label { position: relative; display: inline-flex; align-items: center; min-height: 44px; box-sizing: border-box; padding: 0 0.75rem; border: 1px solid var(--control); border-radius: 6px; font-weight: normal; cursor: pointer; }
+.shot { position: relative; display: inline-grid; max-width: 100%; vertical-align: top; }
+.paint, .dim { display: none; position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.paint { opacity: 0.6; }
+.paint canvas { position: absolute; min-width: 4px; min-height: 4px; }
 .f-slider { display: none; max-width: 100%; }
-.slider-head { z-index: 1; width: 0; min-width: 100%; }
+.slider-head { width: 0; min-width: 100%; }
 .slider-head input { display: block; width: 100%; margin: 0; }
 .slider-ends { font-size: 0.9rem; }
 .slider-frame { display: inline-grid; max-width: 100%; vertical-align: top; }
 .slider-frame img { grid-area: 1 / 1; }
 .slider-frame .slider-top { width: 0; min-width: 100%; }
-.side { margin-top: 1rem; padding: 0 1rem 1rem; border-top: 1px solid var(--line); }
-.side > summary { min-height: 44px; box-sizing: border-box; padding: 0.6rem 0; cursor: pointer; }
+.side { box-sizing: border-box; padding: 0 1rem 1rem; border-top: 1px solid var(--line); }
 .side h2 { margin-top: 1rem; }
 @supports selector(:has(*)) {
-  .views-switch { display: flex; }
+  .views-switch, .tools { display: flex; }
+  .shot > img { grid-area: 1 / 1; }
   .review:has(.views-switch) .stage > figure { display: none; }
   .review:has([value="side"]:checked) .stage > figure,
   .review:has([value="before"]:checked) .f-before,
   .review:has([value="after"]:checked) .f-after,
   .review:has([value="diff"]:checked) .f-diff { display: block; }
   .review:has([value="slider"]:checked) .f-slider { display: inline-block; }
-  .views-switch label:has(:checked) { background: var(--accent); border-color: var(--accent); color: var(--surface); }
-  .views-switch label:has(:focus-visible) { outline: 3px solid var(--ink); outline-offset: 2px; }
+  .f-after:not(:has([name="diff"]:checked)) .frames, .shot[data-paint="done"] .frames { display: none; }
+  .f-after:has([name="diff"]:checked) [data-paint="done"] .paint,
+  .f-after:has([name="spotlight"]:checked) .dim { display: block; }
+  .views-switch label:has(:checked) { background: var(--surface); border-color: var(--control); font-weight: bold; }
+  .tools label:has(:checked) { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-strong); font-weight: bold; }
+  :is(.views-switch, .tools) label:has(:focus-visible) { outline: 3px solid var(--ink); outline-offset: 2px; }
   @media (forced-colors: active) {
-    .views-switch label:has(:checked) { border: 3px solid Highlight; padding: 0 calc(0.75rem - 2px); }
+    .views-switch label:has(:checked) { border: 3px solid Highlight; padding: 0 calc(1rem - 2px); }
+    .tools label:has(:checked) { border: 3px solid Highlight; padding: 0 calc(0.75rem - 2px); }
   }
   @media ${SIDE_MEDIA} {
-    .review:has([value="side"]:checked) .stage { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 0.5rem; }
+    .review:has([value="side"]:checked) .stage { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+    .review:has([value="side"]:checked) .stage > p { grid-column: 1 / -1; }
+    .review:has([value="side"]:checked) .f-before { align-self: stretch; border-right: 1px solid var(--line); }
   }
 }
 @media ${APP_MEDIA} {
@@ -166,33 +182,41 @@ body:has(.review) main { max-width: none; padding: 0; }
   body:has(.review) > header { padding: 0 1rem; }
   body:has(.review) > header :is(a, button) { min-height: 32px; padding-block: 0; }
   body:has(.review) main { flex: 1; min-height: 0; margin: 0; display: flex; flex-direction: column; }
-  .review { flex: 1; min-height: 0; display: grid; grid-template-rows: auto auto minmax(20rem, 1fr); grid-template-columns: minmax(0, 1fr) auto; }
-  .bar { grid-row: 1; grid-column: 1 / -1; padding-bottom: 0.25rem; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0 1rem; align-items: center; }
-  .bar-row { display: contents; }
-  .pager { grid-row: 1; grid-column: 1 / 3; }
-  .bar-decide { grid-row: 1; grid-column: 3; display: flex; flex-direction: column; align-items: flex-end; }
-  .bar-decide .note { max-width: 26rem; line-height: 1.4; text-align: right; }
-  .bar-status { grid-row: 2; grid-column: 1; max-width: 24rem; }
+  /* 最後の行は、下に判断と詳細が続くと分かるよう、欄の見出しだけを最初の画面に残す高さ。残りは行からはみ出してページのスクロールで見る */
+  .review { flex: 1; min-height: 0; display: grid; grid-template-rows: auto auto minmax(20rem, 1fr) 3.5rem; grid-template-columns: minmax(0, 1fr); }
+  .bar { grid-row: 1; display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto auto; padding-bottom: 0.25rem; }
+  .bar-list { grid-column: 1; }
+  .bar-page { grid-column: 2; }
+  .views-switch { grid-column: 3; flex-wrap: nowrap; }
+  .views-switch label { padding-inline: 0.75rem; white-space: nowrap; }
+  .pager { grid-column: 4; max-width: 15rem; }
+  .bar-decide { grid-column: 5; max-width: 15rem; }
+  .bar-decide .buttons { justify-content: flex-end; flex-wrap: nowrap; }
+  .bar-decide .note { line-height: 1.4; text-align: right; }
   .bar h1 { white-space: nowrap; }
-  .bar-page { grid-row: 2; grid-column: 2; }
+  .bar-jump { min-height: 32px; }
+  .to-stage { display: none; }
   .bar-url:has(a) { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
   .bar-url a:focus-visible { outline-offset: -2px; }
-  .views-switch { grid-row: 2; grid-column: 3; justify-self: end; flex-wrap: nowrap; }
-  .review > [data-notice] { grid-row: 2; grid-column: 1 / -1; }
-  .stage { grid-row: 3; grid-column: 1; min-height: 0; overflow: auto; margin: 0; padding: 0 0.5rem; }
-  .stage figcaption, .slider-ends { padding: 0; }
-  .stage > p { margin: 0.5rem; }
-  .side { grid-row: 3; grid-column: 2; min-height: 0; overflow: auto; box-sizing: border-box; width: 22rem; margin: 0; padding: 0 1rem 1rem; border-top: 0; border-left: 1px solid var(--line); }
-  .side:not([open]) { width: 3rem; padding: 0; }
-  .side:not([open]) > summary { writing-mode: vertical-rl; width: 100%; padding: 0.75rem 0; }
-  .bar-jump { display: none; }
+  .review > [data-notice] { grid-row: 2; }
+  .stage { grid-row: 3; min-height: 0; overflow: auto; }
+  .side { grid-row: 4; align-self: start; }
+  .side > section { max-width: 60rem; }
+}
+@media ${APP_MEDIA} and (max-width: 1279px) {
+  .bar { grid-template-columns: auto minmax(0, 1fr) auto auto; }
+  .bar-list { grid-row: 1; }
+  .bar-page { grid-row: 1; grid-column: 2 / 4; }
+  .bar-decide { grid-row: 1; grid-column: 4; }
+  .views-switch { grid-row: 2; grid-column: 1 / 3; justify-self: start; }
+  .pager { grid-row: 2; grid-column: 3 / 5; justify-self: end; }
 }
 `;
 
 /**
- * `/static/app.js`。スライダー、一括承認、判断のフォームの二度押しの防止と書きかけの保存、比較の画面の前後の結果への移動・画像の表示の切り替え・横の欄の開閉の記憶。
+ * `/static/app.js`。スライダー、一括承認、判断のフォームの二度押しの防止と書きかけの保存、比較の画面の前後の結果への移動・画像の表示の切り替え・違いの色付けと注目。
  * DOM には textContent と createElement だけで書く（撮影から来た URL を HTML として解釈させないため）。
- * JS の中でテンプレートリテラルを使わないのは、この TS のテンプレートの中に置くため（差し込むのは 1 回に送る件数の上限と、「並べる」を左右に並べる画面の幅だけ）
+ * JS の中でテンプレートリテラルを使わないのは、この TS のテンプレートの中に置くため（差し込むのは 1 回に送る件数の上限と、「2 枚」を左右に並べる画面の幅だけ）
  */
 export const APP_JS = `
 for (const slider of document.querySelectorAll("[data-slider]")) {
@@ -308,14 +332,14 @@ for (const form of forms) {
     });
   });
 }
-// ---- 比較の画面の画像の領域・表示の切り替え・横の欄 ----
+// ---- 比較の画面の画像の領域・表示の切り替え ----
 const stage = document.querySelector(".stage");
 // preventScroll を付けるのは、狭い画面でフォーカスのたびにページを画像の位置へ動かさないため
 const focusStage = () => {
   if (stage instanceof HTMLElement) stage.focus({ preventScroll: true });
 };
 // 前後の結果へ移った先では、そのまま ↓ や Space で画像を送れるよう、画像の領域にフォーカスを置く。
-// 画像の領域が最初の画面に無いとき（狭い画面で、横の欄が先か帯が高い）に状態の見出しへ置くのは、
+// 画像の領域が最初の画面に無いとき（狭い画面で、判断の欄が先か帯が高い）に状態の見出しへ置くのは、
 // 画面の外にフォーカスを置くと、フォーカスが見えず、読み上げも判断の欄を飛ばした先から始まるため。
 // 一覧などから開いたときに置かないのは、読み上げの位置を先頭から動かさないため。
 // 印に移る先のパスを入れるのは、遷移が確定せずに残った印で、後から別の経路で開いた画面のフォーカスを動かさないため
@@ -328,6 +352,17 @@ if (store.get(FOCUS) === location.pathname) {
 store.remove(FOCUS);
 
 const VIEW = "vg-view";
+// マウスやタッチで選んだ後にフォーカスを切り替えに残すと、次の ← → が前後の結果への移動でなくなる。
+// click の detail で見分けないのは、label 経由の click の detail がブラウザごとに確かでないため
+let byPointer = false;
+for (const box of document.querySelectorAll(".views-switch, .tools")) {
+  box.addEventListener("pointerdown", () => {
+    byPointer = true;
+  });
+  box.addEventListener("keydown", () => {
+    byPointer = false;
+  });
+}
 const views = [...document.querySelectorAll('.views-switch input[name="view"]')];
 const viewSwitch = document.querySelector(".views-switch");
 if (viewSwitch !== null) {
@@ -338,41 +373,167 @@ if (viewSwitch !== null) {
   };
   // ここで選んだ表示を覚えないのは、利用者が選んでいない既定で、次の結果の既定（幅で変わる）を上書きしないため
   if (!pick(store.get(VIEW) ?? "") && matchMedia("${SIDE_MEDIA}").matches) pick("side");
-  // マウスやタッチで選んだ後にフォーカスをラジオに残すと、次の ← → が前後の結果への移動でなく表示の切り替えになる。
-  // click の detail で見分けないのは、label 経由の click の detail がブラウザごとに確かでないため
-  let byPointer = false;
-  viewSwitch.addEventListener("pointerdown", () => {
-    byPointer = true;
-  });
-  viewSwitch.addEventListener("keydown", () => {
-    byPointer = false;
-  });
   for (const v of views) {
     v.addEventListener("change", () => store.set(VIEW, v.value));
     v.addEventListener("click", () => {
       if (byPointer) {
         focusStage();
-        // 画像の領域が画面の外にあると（狭い画面で、横の欄が先か帯が高い）、切り替えても画面の中で何も変わらないので、画面に入れる。
+        // 画像の領域が画面の外にあると（狭い画面で、判断の欄が先か帯が高い）、切り替えても画面の中で何も変わらないので、画面に入れる。
         // 滑らかに動かさないのは、動きを減らす設定（prefers-reduced-motion）の利用者にも同じ動きで済ませるため。
         // 見えているときに動かさないのは、見比べている位置を保つため。
         // キーボードで選んだとき（byPointer が偽）に動かさないのは、切り替えと画像が同じ画面に入らない配置では、
         // フォーカスのある切り替えが画面の外へ出て、次の矢印キーでまた切り替えへ戻る、を繰り返すため（画像へは帯のリンクで移れる）
         if (stage instanceof HTMLElement && (stage.getBoundingClientRect().top >= innerHeight || stage.getBoundingClientRect().bottom <= 0)) stage.scrollIntoView();
       }
+      if (spotlight?.checked) reveal(byPointer);
       byPointer = false;
     });
   }
 }
 
-const SIDE = "vg-side";
-const side = document.querySelector("details.side");
-if (side instanceof HTMLDetailsElement) {
-  // toggle でなく summary の click で覚えるのは、下で閉じたときや、開いて出した結果を通っただけで、利用者の選択を上書きしないため。
-  // click の時点の open は切り替わる前の値
-  side.querySelector(":scope > summary")?.addEventListener("click", () => store.set(SIDE, side.open ? "closed" : "open"));
-  // 戻した書きかけがあるときに閉じないのは、見えないコメントを帯のボタンで気づかずに送らせないため。
-  // 記録できなかったことを伝える文が出ているときも閉じないのは、その文が確かめるよう求める判断の記録が横の欄にあるため
-  if (store.get(SIDE) === "closed" && (done === null || done === "recorded") && side.hasAttribute("data-restore") && forms.every((f) => (fieldOf(f, "comment")?.value ?? "") === "")) side.open = false;
+// ---- 違いの色付けと注目 ----
+const tools = document.querySelector(".tools");
+const spotlight = tools?.querySelector('input[name="spotlight"]') ?? null;
+/** 暗くしていない所が画像の領域に 1 つも見えていなければ、いちばん上の違いまで送る。画面全体が暗いだけに見せないため */
+const reveal = (byUser) => {
+  if (!(stage instanceof HTMLElement)) return;
+  const holes = [...document.querySelectorAll(".dim [data-hole]")].map((el) => [el, el.getBoundingClientRect()]);
+  const area = stage.getBoundingClientRect();
+  const top = Math.max(0, area.top);
+  const bottom = Math.min(innerHeight, area.bottom);
+  if (holes.length === 0 || holes[0][1].width === 0 || holes.some(([, r]) => r.bottom > top && r.top < bottom)) return;
+  const [el, r] = holes.reduce((p, q) => (q[1].top < p[1].top ? q : p));
+  if (stage.scrollHeight > stage.clientHeight) stage.scrollTop += r.top - area.top - stage.clientHeight / 3;
+  // 開いただけのときにページを動かさないのは、狭い画面で、帯を見る前に画像の途中へ送らないため
+  else if (byUser) el.scrollIntoView({ block: "center" });
+};
+for (const box of tools?.querySelectorAll("input") ?? []) {
+  const key = "vg-tool-" + box.name;
+  const saved = store.get(key);
+  if (saved !== null) box.checked = saved === "on";
+  box.addEventListener("change", () => {
+    store.set(key, box.checked ? "on" : "off");
+    if (box === spotlight && box.checked) reveal(true);
+  });
+  box.addEventListener("click", () => {
+    if (byPointer) focusStage();
+    byPointer = false;
+  });
+}
+
+const loaded = (img) => new Promise((resolve, reject) => {
+  const settle = () => (img.naturalWidth > 0 ? resolve() : reject(new Error("画像を読めません")));
+  if (img.complete) return settle();
+  img.addEventListener("load", settle);
+  img.addEventListener("error", settle);
+});
+/** 領域の外を暗くする SVG。塗り分けを mask にするのは、領域の矩形どうしが重なることがあるため */
+const dimLayer = (regions, width, height) => {
+  const make = (name, attrs, ...children) => {
+    const el = document.createElementNS("http://www.w3.org/2000/svg", name);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+    el.append(...children);
+    return el;
+  };
+  const pad = 8;
+  const svg = make("svg", { viewBox: "0 0 " + width + " " + height, preserveAspectRatio: "none", "aria-hidden": "true" },
+    make("mask", { id: "holes", maskUnits: "userSpaceOnUse", x: 0, y: 0, width, height },
+      make("rect", { width, height, fill: "#fff" }),
+      ...regions.map(([x, y, w, h]) => make("rect", { x: x - pad, y: y - pad, width: w + pad * 2, height: h + pad * 2, rx: 6, fill: "#000" }))),
+    make("rect", { width, height, fill: "#000", "fill-opacity": 0.65, mask: "url(#holes)" }),
+    ...regions.map(([x, y, w, h]) => make("rect", { "data-hole": "", x, y, width: w, height: h, fill: "none" })));
+  svg.classList.add("dim");
+  return svg;
+};
+// 1 枚の canvas にしないのは、縦に長いページがブラウザの canvas の大きさの上限を超えるため
+const TILE = 1024;
+// 判定（packages/shared/src/diff.ts）と同じ式にしないのは、変化ありの領域の中だけを塗るので、判定をやり直す必要が無いため。圧縮の揺れは無い（PNG）
+const CHANNEL_DIFF = 8;
+/** 塗った canvas と、塗った画素の数 */
+const paintTile = (before, after, [x, y, w, h]) => {
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  const read = (img) => {
+    ctx.clearRect(0, 0, w, h);
+    ctx.drawImage(img, -x, -y);
+    return ctx.getImageData(0, 0, w, h);
+  };
+  const a = read(before).data;
+  const out = read(after);
+  const b = out.data;
+  let count = 0;
+  for (let i = 0; i < b.length; i += 4) {
+    const changed = Math.abs(a[i] - b[i]) > CHANNEL_DIFF || Math.abs(a[i + 1] - b[i + 1]) > CHANNEL_DIFF || Math.abs(a[i + 2] - b[i + 2]) > CHANNEL_DIFF || a[i + 3] !== b[i + 3];
+    b[i] = 0;
+    b[i + 1] = 200;
+    b[i + 2] = 60;
+    b[i + 3] = changed ? 255 : 0;
+    if (changed) count++;
+  }
+  ctx.putImageData(out, 0, 0);
+  return { canvas, count };
+};
+const shot = document.querySelector(".shot[data-regions]");
+const showDiff = async (shot) => {
+  const after = shot.querySelector("img");
+  const before = document.querySelector(".f-before img");
+  const regions = shot.dataset.regions.split(";").map((r) => r.split(",").map(Number));
+  await loaded(after);
+  const { naturalWidth: width, naturalHeight: height } = after;
+  shot.append(dimLayer(regions, width, height));
+  if (spotlight?.checked) reveal(false);
+  if (before === null) return;
+  await loaded(before);
+  const layer = document.createElement("div");
+  layer.className = "paint";
+  for (const [x, y, w, h] of regions) {
+    const tiles = [];
+    let painted = 0;
+    for (let top = y; top < y + h; top += TILE) {
+      const tile = [x, top, w, Math.min(TILE, y + h - top)];
+      const { canvas, count } = paintTile(before, after, tile);
+      tiles.push(canvas);
+      painted += count;
+      canvas.style.left = (x / width) * 100 + "%";
+      canvas.style.top = (top / height) * 100 + "%";
+      canvas.style.width = (w / width) * 100 + "%";
+      canvas.style.height = (tile[3] / height) * 100 + "%";
+      layer.append(canvas);
+      // 大きい違いを塗るあいだも、判断と移動の操作を受け付ける
+      await new Promise((resolve) => setTimeout(resolve));
+    }
+    // 1px の帯は、ページが短く・狭くなったことを「後」の端に示す印で、「後」のその画素が変わったわけではない（spec §5.4）。
+    // 変わった画素だけを塗ると、印が消えるか途切れる
+    if (w > 1 && h > 1 && painted > 0) continue;
+    for (const canvas of tiles) {
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "rgb(0, 200, 60)";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+  }
+  // 暗くする層より下に置くのは、余白にはみ出す色を残さないため
+  shot.insertBefore(layer, shot.querySelector(".dim"));
+  shot.dataset.paint = "done";
+};
+if (shot instanceof HTMLElement) {
+  showDiff(shot).catch((e) => {
+    // 塗り終えるまで赤枠の画像を隠さないので、塗れなければ赤枠のまま残る
+    console.warn("違いを塗れませんでした", e);
+  });
+}
+
+// 帯のボタンは、画面の外にあるコメント欄の内容も送る。戻した書きかけに気づかずに送らせないため
+const draftNote = document.querySelector("[data-draft-note]");
+const visualForm = document.getElementById("f-visual");
+if (draftNote instanceof HTMLElement && visualForm instanceof HTMLFormElement) {
+  const comment = fieldOf(visualForm, "comment");
+  const sync = () => {
+    draftNote.hidden = (comment?.value ?? "") === "";
+  };
+  comment?.addEventListener("input", sync);
+  sync();
 }
 
 // 前後の結果への移動は go の 1 か所で扱う。送信中に移ると、送った判断の結果（古くなった・期限切れの文）が出ないまま遷移で打ち切られる
@@ -464,7 +625,7 @@ const KEY_NAV = new Map([["ArrowLeft", "prev"], ["ArrowRight", "next"]]);
 addEventListener("keydown", (e) => {
   const nav = KEY_NAV.get(e.key);
   if (nav === undefined || e.defaultPrevented || e.repeat || e.isComposing || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
-  // 入力欄・画像の表示の切り替え（ラジオ）・スライダーのつまみ（range）は、矢印キーを自分で使う
+  // 入力欄・画像の表示の切り替え・スライダーのつまみ（range）は、矢印キーを自分で使う
   const t = e.target;
   if (t instanceof HTMLElement && (t.isContentEditable || t.closest("input, textarea, select") !== null)) return;
   const link = document.querySelector('a[data-nav="' + nav + '"]');

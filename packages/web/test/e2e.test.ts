@@ -5,6 +5,7 @@ import { serve } from "@hono/node-server";
 import { Result } from "@praha/byethrow";
 import { decide, decideBatch, resendAuditLogs, type ApprovalDeps, type AuditLog } from "@vg/shared/approvals";
 import { gcsBlobStore } from "@vg/shared/blob-gcs";
+import { decodePng, drawRegions, encodePng, type Image } from "@vg/shared/diff";
 import { baselineObjectPath, pageKey, resultId, type PageRef } from "@vg/shared/models";
 import { chromium, type Browser, type Page } from "playwright";
 import { emulatorTest } from "../../shared/test/emulator.ts";
@@ -791,7 +792,7 @@ emulatorTest("チェック結果の画面の「実行全体の確認不要」の
   }, { seed: uaSeed });
 });
 
-// ---- 比較の画面の配置（帯・画像の領域・横の欄） ----
+// ---- 比較の画面の配置（帯・画像の領域・判断と詳細の欄） ----
 
 const L_RUN = "daily-20261203-1";
 const key = (n: number) => `c00000000000000${n}`;
@@ -856,21 +857,21 @@ const rect = (page: Page, selector: string) => page.locator(selector).first().ev
 });
 const focused = (page: Page) => page.evaluate(() => document.activeElement?.className || document.activeElement?.tagName);
 const checkedView = (page: Page) => page.locator('input[name="view"]:checked').getAttribute("value");
-const sideOpen = (page: Page) => page.locator("details.side").evaluate((e) => (e as HTMLDetailsElement).open);
 const sized = async (browser: Browser, width: number, height: number): Promise<Page> => {
   const page = await (await signedIn(browser)).newPage();
   await page.setViewportSize({ width, height });
   return page;
 };
 
-emulatorTest("PC の幅では 1 画面に収め、注意あり付きで URL の長い結果でも画像の領域が画面の高さの 6 割以上を占める。URL の短い結果の帯は 2 行に収まり、リンクにした URL だけを 2 行で切る。横の欄を閉じると細い列になり、並べた 1 列が広がる", async (db) => {
+emulatorTest("PC の幅では 1 画面に収め、注意あり付きで URL の長い結果でも画像の領域が画面の高さの 6 割以上を占める。URL の短い結果の帯は低く収まり、リンクにした URL だけを 2 行で切る。2 枚は画面の幅を半分ずつ使い、判断と詳細の見出しは最初の画面の下端に見える", async (db) => {
   await withLayout(db, async (base, browser) => {
     for (const [width, height] of [[1440, 900], [1280, 720]] as const) {
       const page = await sized(browser, width, height);
       await page.goto(lUrl(base, L.attention));
       assert.ok((await rect(page, ".stage")).height >= height * 0.6, `${width}×${height} の画像の領域`);
-      assert.equal(await page.evaluate(() => document.documentElement.scrollHeight <= innerHeight), true, `${width}×${height} でページ全体はスクロールしない`);
-      assert.ok((await rect(page, ".side")).bottom <= height, "横の欄も画面の中でスクロールする");
+      assert.ok((await rect(page, ".stage")).bottom < height, "画像の領域は最初の画面に収まる");
+      assert.ok((await rect(page, "#h-visual")).bottom <= height, "下に続く欄の見出しが見える");
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "横にはみ出さない");
       await page.context().close();
     }
     const note = await sized(browser, 1280, 720);
@@ -885,49 +886,43 @@ emulatorTest("PC の幅では 1 画面に収め、注意あり付きで URL の�
     const pc = await sized(browser, 1440, 900);
     await pc.goto(lUrl(base, L.short));
     assert.equal(await checkedView(pc), "side");
-    await pc.locator("details.side > summary").click();
-    assert.ok((await rect(pc, ".side")).width <= 64, "閉じた横の欄の幅");
-    assert.equal(await pc.locator(".side").evaluate((e) => e.scrollWidth <= e.clientWidth), true, "閉じた横の欄は横にスクロールしない");
-    assert.ok((await rect(pc, ".f-before")).width >= 451, `並べた 1 列の幅 ${(await rect(pc, ".f-before")).width}`);
+    assert.ok(Math.abs((await rect(pc, ".f-before")).width - 720) <= 1 && Math.abs((await rect(pc, ".f-after")).width - 720) <= 1);
+    assert.equal((await rect(pc, ".f-before img")).top, (await rect(pc, ".f-after .shot")).top, "2 枚の上端がそろう");
   });
 });
 
-emulatorTest("低い画面で帯と結果の文が高くても、画像の領域は 20rem を下回らず、ページをスクロールすれば横の欄の末尾まで届く", async (db) => {
+emulatorTest("低い画面で帯と結果の文が高くても、画像の領域は 20rem を下回らず、ページをスクロールすれば判断と詳細の欄の末尾まで届く", async (db) => {
   await withLayout(db, async (base, browser) => {
     const page = await sized(browser, 1024, 500);
     await page.goto(lUrl(base, L.attention, "?done=stale_baseline"));
     await scriptRan(page);
     assert.ok((await rect(page, ".stage")).height >= 320, `画像の領域の高さ ${(await rect(page, ".stage")).height}`);
     await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
-    assert.ok((await rect(page, ".side")).bottom <= 500 + 1, "横の欄の下端がスクロールで画面に入る");
-    assert.ok((await rect(page, ".stage")).bottom <= 500 + 1, "画像の領域の下端も入る");
+    assert.ok((await rect(page, ".side")).bottom <= 500 + 1, "欄の下端がスクロールで画面に入る");
     await page.evaluate(() => scrollTo(0, 0));
     assert.ok((await rect(page, ".bar")).top >= 0, "上へ戻せば帯に届く");
   });
 });
 
-emulatorTest("スマホの幅では、帯のボタンだけで判断できる結果は最初の画面に画像が見え、横の欄は画像の下に回り、コメント欄の下にも承認の効果の文と見た目のボタンを出す。帯から横の欄へ移るリンクがある。押す対象は 44px 以上", async (db) => {
+emulatorTest("スマホの幅では、帯のボタンだけで判断できる結果は最初の画面に画像が見え、判断と詳細の欄は画像の下に続き、コメント欄の下にも承認の効果の文と見た目のボタンを出す。帯からその欄へ移るリンクがある。押す対象は 44px 以上", async (db) => {
   await withLayout(db, async (base, browser) => {
     const page = await sized(browser, 390, 844);
     await page.goto(lUrl(base, L.short));
-    assert.equal(await checkedView(page), "before", "狭い画面の既定は 1 枚");
-    assert.ok((await rect(page, ".f-before img")).top <= 844 - 200, `画像の上端 ${(await rect(page, ".f-before img")).top}`);
-    assert.ok((await rect(page, ".side")).top >= (await rect(page, ".stage")).bottom, "横の欄は画像の下");
+    assert.equal(await checkedView(page), "after", "狭い画面の既定は「後」の 1 枚");
+    assert.ok((await rect(page, ".f-after img")).top <= 844 - 200, `画像の上端 ${(await rect(page, ".f-after img")).top}`);
+    assert.ok((await rect(page, ".side")).top >= (await rect(page, ".stage")).bottom, "判断と詳細の欄は画像の下");
     assert.equal(await page.locator("#effect-side").innerText(), "承認すると、この画像を基準の画像にします（戻せません）");
-    for (const sel of [".bar-decide button", ".side-decide button", ".views-switch label", "details.side > summary"]) {
+    for (const sel of [".bar-decide button", ".side-decide button", ".views-switch label", ".tools label:not([hidden])"]) {
       const heights = await page.locator(sel).evaluateAll((els) => els.map((e) => e.getBoundingClientRect().height));
       assert.ok(heights.length > 0 && heights.every((h) => h >= 44), `${sel} の高さ ${heights.join("・")}`);
     }
     await visualForm(page).getByRole("button", { name: "承認する" }).scrollIntoViewIfNeeded();
     assert.equal(await visualForm(page).getByRole("button", { name: "承認する" }).isVisible(), true);
-    const jump = page.getByRole("link", { name: "判断のコメントと詳細へ" });
-    assert.ok(((await jump.boundingBox())?.height ?? 0) >= 44, "横の欄へのリンクの高さ");
+    const jump = page.getByRole("link", { name: "コメントと詳細へ" });
+    assert.ok(((await jump.boundingBox())?.height ?? 0) >= 44, "欄へのリンクの高さ");
     await page.evaluate(() => scrollTo(0, 0));
     await jump.click();
-    await page.waitForFunction(() => (document.querySelector("details.side")?.getBoundingClientRect().top ?? 9999) < innerHeight);
-    const pc = await sized(browser, 1280, 720);
-    await pc.goto(lUrl(base, L.short));
-    assert.equal(await pc.getByRole("link", { name: "判断のコメントと詳細へ" }).count(), 0, "1 画面の配置では横の欄が隣に見えているので、リンクを出さない");
+    await page.waitForFunction(() => (document.querySelector(".side")?.getBoundingClientRect().top ?? 9999) < innerHeight);
   });
 });
 
@@ -941,10 +936,10 @@ emulatorTest("PC の幅でも見た目のコメント欄の下に見た目のボ
     });
     await visualForm(page).getByRole("textbox").focus();
     await page.keyboard.press("Tab");
-    assert.deepEqual(await inForm(), ["h-visual", "BUTTON", "approve"]);
+    assert.deepEqual(await inForm(), ["h-visual", "BUTTON", "reject"]);
     assert.equal(await page.evaluate(() => document.activeElement?.closest("form")?.id), "f-visual", "コメント欄のすぐ下のボタン（帯のボタンではない）");
     await page.keyboard.press("Tab");
-    assert.deepEqual(await inForm(), ["h-visual", "BUTTON", "reject"]);
+    assert.deepEqual(await inForm(), ["h-visual", "BUTTON", "approve"]);
     await page.keyboard.press("Tab");
     assert.deepEqual(await inForm(), ["h-health", "TEXTAREA", ""]);
     // 読み上げでも、見た目のフォームに送信のボタンがある
@@ -958,15 +953,15 @@ emulatorTest("PC の幅でも見た目のコメント欄の下に見た目のボ
   });
 });
 
-emulatorTest("狭い画面では、帯にボタンの無い判断（注意あり・確認できなかったページ）が要る結果の横の欄を画像より前に出し、判断の欄が縦に長い画像の下に埋もれない", async (db) => {
+emulatorTest("狭い画面では、帯にボタンの無い判断（注意あり・確認できなかったページ）が要る結果の欄を画像より前に出し、判断の欄が縦に長い画像の下に埋もれない", async (db) => {
   await withLayout(db, async (base, browser) => {
     const page = await sized(browser, 390, 844);
-    const tops = async () => [(await rect(page, "details.side")).top, (await rect(page, ".stage")).top] as const;
+    const tops = async () => [(await rect(page, ".side")).top, (await rect(page, ".stage")).top] as const;
     await page.goto(lUrl(base, L.attention));
     const [side, stage] = await tops();
-    assert.ok(side < stage, "注意ありの判断がある結果は横の欄が先");
+    assert.ok(side < stage, "注意ありの判断がある結果は判断の欄が先");
     assert.ok((await rect(page, "#h-health")).top < stage, "注意ありの判断は画像より上");
-    // 横の欄が長くても、帯のリンクで画像へ移れる
+    // 判断の欄が長くても、帯のリンクで画像へ移れる
     assert.ok(stage >= 844, "画像の領域は最初の画面の外");
     await page.getByRole("link", { name: "画像へ" }).click();
     await page.waitForFunction(() => (document.querySelector(".stage")?.getBoundingClientRect().top ?? 9999) < innerHeight);
@@ -976,11 +971,13 @@ emulatorTest("狭い画面では、帯にボタンの無い判断（注意あり
     await page.goto(lUrl(base, L.short));
     const [sideAfter, stageFirst] = await tops();
     assert.ok(stageFirst < sideAfter, "帯のボタンだけで判断できる結果は画像が先");
-    // 1 画面に収める配置では、順によらず画像が左、横の欄が右
+    // 1 画面に収める配置では、順によらず画像が上で、帯のリンクでその判断へ移れる
     const pc = await sized(browser, 1440, 900);
     await pc.goto(lUrl(base, L.attention));
-    assert.ok((await pc.locator(".stage").boundingBox())!.x < (await pc.locator("details.side").boundingBox())!.x);
+    assert.ok((await rect(pc, ".stage")).bottom <= (await rect(pc, ".side")).top + 1);
     assert.ok((await rect(pc, ".stage")).height >= 900 * 0.6);
+    await pc.getByRole("link", { name: "注意ありの判断へ" }).click();
+    await pc.waitForFunction(() => (document.querySelector("#h-health")?.getBoundingClientRect().top ?? 9999) < innerHeight - 100);
   });
 });
 
@@ -988,21 +985,21 @@ emulatorTest("狭い画面で画像の領域が画面の外にあるとき、表
   await withLayout(db, async (base, browser) => {
     for (const [width, height] of [[390, 844], [800, 1000]] as const) {
       const page = await sized(browser, width, height);
-      // 注意ありの結果は横の欄が先で、画像の領域は最初の画面の外にある
+      // 注意ありの結果は判断の欄が先で、画像の領域は最初の画面の外にある
       await page.goto(lUrl(base, L.attention));
       assert.ok((await rect(page, ".stage")).top >= height, `${width}×${height}: 画像の領域は最初の画面の外`);
-      await pickView(page, "違い");
+      await pickView(page, "前");
       // 上端は小数の位置になりうるので、1px の幅を見る
       await page.waitForFunction(() => {
-        const top = document.querySelector(".f-diff")?.getBoundingClientRect().top ?? 9999;
+        const top = document.querySelector(".f-before")?.getBoundingClientRect().top ?? 9999;
         return top > -1 && top < innerHeight / 2;
       });
       assert.equal(await focused(page), "stage");
-      assert.equal(await page.locator(".f-diff").isVisible(), true, `${width}×${height}`);
+      assert.equal(await page.locator(".f-before").isVisible(), true, `${width}×${height}`);
       // キーボードでは、続けて選べるようフォーカスを切り替えに残し、画面を動かさない
       await page.evaluate(() => scrollTo(0, 0));
       await page.locator('input[name="view"]:checked').focus();
-      await page.keyboard.press("ArrowLeft");
+      await page.keyboard.press("ArrowRight");
       assert.equal(await checkedView(page), "after");
       assert.equal(await focused(page), "INPUT");
       const radio = await rect(page, ".views-switch label:has(:checked)");
@@ -1034,18 +1031,22 @@ emulatorTest("強制カラー（ハイコントラスト）では、選んでい
   });
 });
 
-emulatorTest("画像の表示の切り替えはスクリプトが無くても動き、スライダーの選択肢だけはスクリプトが出す", async (db) => {
+emulatorTest("画像の表示の切り替えはスクリプトが無くても動き、スライダーと「違いに注目」だけはスクリプトが出す", async (db) => {
   await withLayout(db, async (base, browser) => {
     const context = await browser.newContext({ extraHTTPHeaders: { [IAP_JWT_HEADER]: jwt() }, javaScriptEnabled: false });
     const page = await context.newPage();
     await page.goto(lUrl(base, L.short));
     const shown = () => page.locator(".stage > figure, .stage > .f-slider").evaluateAll((els) => els.filter((e) => getComputedStyle(e).display !== "none").map((e) => e.className));
-    assert.deepEqual(await shown(), ["f-before"]);
+    assert.deepEqual(await shown(), ["f-after"]);
+    assert.equal(await page.locator(".frames").isVisible(), true, "スクリプトが無ければ、違いは赤枠の画像で出す");
+    await page.locator(".tools label", { hasText: /^違い$/ }).click();
+    assert.equal(await page.locator(".frames").isVisible(), false);
+    assert.equal(await page.locator(".tools label", { hasText: "違いに注目" }).isVisible(), false);
     assert.equal(await page.locator(".views-switch label", { hasText: "スライダー" }).isVisible(), false);
-    await pickView(page, "違い");
-    assert.deepEqual(await shown(), ["f-diff"]);
-    await pickView(page, "並べる");
-    assert.deepEqual(await shown(), ["f-before", "f-after", "f-diff"]);
+    await pickView(page, "前");
+    assert.deepEqual(await shown(), ["f-before"]);
+    await pickView(page, "2 枚");
+    assert.deepEqual(await shown(), ["f-before", "f-after"]);
     const scripted = await sized(browser, 1280, 720);
     await scripted.goto(lUrl(base, L.short));
     await pickView(scripted, "スライダー");
@@ -1086,19 +1087,16 @@ emulatorTest("画像が 1 枚の結果は切り替えを出さず、画像を出
   });
 });
 
-emulatorTest("幅 768px 以上の既定は「並べる」で、利用者が選んだ表示だけを覚えて次の結果でも選ぶ", async (db) => {
+emulatorTest("幅 768px 以上の既定は「2 枚」で、利用者が選んだ表示だけを覚えて次の結果でも選ぶ", async (db) => {
   await withLayout(db, async (base, browser) => {
     const page = await sized(browser, 1280, 720);
     await page.goto(lUrl(base, L.short));
     assert.equal(await checkedView(page), "side");
     assert.equal(await page.evaluate(() => sessionStorage.getItem("vg-view")), null, "既定で選んだだけの表示は覚えない");
-    await pickView(page, "違い");
+    await pickView(page, "前");
     await page.keyboard.press("ArrowRight");
     await page.waitForURL(lUrl(base, L.attention));
-    assert.equal(await checkedView(page), "diff");
-    // 覚えた表示が無い結果（前と後だけ）では、既定に戻る
-    await page.goto(lUrl(base, L.narrow));
-    assert.equal(await checkedView(page), "side");
+    assert.equal(await checkedView(page), "before");
   });
 });
 
@@ -1112,14 +1110,14 @@ emulatorTest("切り替えをマウスで選ぶとフォーカスが画像の領
     await page.keyboard.press("ArrowRight");
     await page.waitForURL(lUrl(base, L.attention));
     await page.waitForFunction(() => document.activeElement?.className === "stage");
-    await page.locator(".f-after img").evaluate((i) => (i as HTMLImageElement).decode());
+    await page.locator(".f-after img").first().evaluate((i) => (i as HTMLImageElement).decode());
     await page.keyboard.press("ArrowDown");
     await page.waitForFunction(() => (document.querySelector(".stage")?.scrollTop ?? 0) > 0);
     assert.equal(await page.evaluate(() => sessionStorage.getItem("vg-focus")), null, "印は使ったら消す");
     // キーボードでは、ラジオの中の矢印キーで続けて選べる
     await page.locator('input[name="view"]:checked').focus();
     await page.keyboard.press("ArrowRight");
-    assert.equal(await checkedView(page), "diff");
+    assert.equal(await checkedView(page), "slider");
     assert.equal(await focused(page), "INPUT");
     await stays(page, L.attention);
     // 一覧へ戻るリンクでは印を置かない
@@ -1131,7 +1129,7 @@ emulatorTest("切り替えをマウスで選ぶとフォーカスが画像の領
     await page.goto(lUrl(base, L.short));
     assert.equal(await focused(page), "BODY");
     assert.equal(await page.evaluate(() => sessionStorage.getItem("vg-focus")), null);
-    // 画像の領域が最初の画面の外にあるとき（狭い画面で横の欄が先）は、移った先で状態の見出しにフォーカスを置き、ページを動かさない
+    // 画像の領域が最初の画面の外にあるとき（狭い画面で判断の欄が先）は、移った先で状態の見出しにフォーカスを置き、ページを動かさない
     const phone = await sized(browser, 390, 844);
     await phone.goto(lUrl(base, L.short));
     await phone.keyboard.press("ArrowRight");
@@ -1152,52 +1150,144 @@ emulatorTest("切り替えをマウスで選ぶとフォーカスが画像の領
   });
 });
 
-emulatorTest("横の欄を閉じた記憶は、閉じても判断に要るものが隠れない結果にだけ当て、注意ありの判断・基準にした後・確認できなかった結果と、書きかけを戻した画面は開いて出す", async (db) => {
-  await withLayout(db, async (base, browser) => {
-    const page = await sized(browser, 1280, 720);
+/** 違いの見せ方を確かめる画像。「前」の白地に対し、「後」は (100,50) から 40×20 と、下端に近い (200,2900) から 60×30 が変わり、領域の外の (300,400) にも 1px の差がある */
+const DIFF_REGIONS = [{ x: 100, y: 50, w: 40, h: 20 }, { x: 200, y: 2900, w: 60, h: 30 }] as const;
+const diffImages = (): Readonly<Record<string, StoredObject>> => {
+  const white = () => ({ width: 1280, height: 3000, data: new Uint8Array(1280 * 3000 * 4).fill(255) });
+  const after = white();
+  const put = (x: number, y: number) => after.data.set([200, 30, 30, 255], (y * 1280 + x) * 4);
+  for (const r of DIFF_REGIONS) for (let y = r.y; y < r.y + r.h; y++) for (let x = r.x; x < r.x + r.w; x++) put(x, y);
+  put(300, 400);
+  const png = (img: Image): StoredObject => ({ body: encodePng(img), contentType: "image/png" });
+  return {
+    "artifacts/public/runs/l/e/before.png": png(white()),
+    "artifacts/public/runs/l/e/after.png": png(after),
+    "artifacts/public/runs/l/e/diff.png": png(drawRegions(after, [...DIFF_REGIONS])),
+  };
+};
+const withDiff = (db: Firestore, over: Readonly<Record<string, unknown>>, fn: (base: string, browser: Browser) => Promise<void>, objects: Readonly<Record<string, StoredObject>> = diffImages()) => withWeb(db, fn, {
+  objects,
+  seed: async (d) => {
+    await layoutSeed(d);
+    await d.doc(`runs/${L_RUN}/results/${L.short}`).update({ regions: DIFF_REGIONS, regionsTotal: DIFF_REGIONS.length, ...over });
+  },
+});
+const painted = (page: Page) => page.locator('.shot[data-paint="done"]').waitFor();
+const tool = (page: Page, name: RegExp) => page.locator(".tools label", { hasText: name });
+
+emulatorTest("違いの領域の中の変わった画素だけを緑で塗り、「違い」を切ると消え、選んだ状態を次の結果でも保つ", async (db) => {
+  await withDiff(db, {}, async (base, browser) => {
+    const page = await sized(browser, 1440, 900);
     await page.goto(lUrl(base, L.short));
-    assert.equal(await sideOpen(page), true);
-    await page.locator("details.side > summary").click();
-    assert.equal(await sideOpen(page), false);
-    const next = async (id: string) => {
-      await page.keyboard.press("ArrowRight");
-      await page.waitForURL(lUrl(base, id));
-      return sideOpen(page);
-    };
-    assert.equal(await next(L.attention), true, "注意ありの判断がある");
-    assert.equal(await next(L.narrow), false, "開いて出た結果を通っても、閉じた記憶は残る");
-    assert.equal(await next(L.baselined), true, "基準にした後");
-    assert.equal(await next(L.single), false);
-    assert.equal(await next(L.missing), false);
-    assert.equal(await next(L.unconfirmed), true, "確認できなかった");
-    // 送った後に戻した書きかけがあれば、閉じた記憶があっても開く
-    await page.evaluate(([run, id]) => sessionStorage.setItem("vg-drafts", JSON.stringify({ [`/runs/${run}/decisions|visual|${id}`]: "戻した書きかけ" })), [L_RUN, L.short] as const);
-    await page.goto(lUrl(base, L.short, "?done=stale_latest"));
-    await scriptRan(page);
-    assert.equal(await visualForm(page).getByRole("textbox").inputValue(), "戻した書きかけ");
-    assert.equal(await sideOpen(page), true);
-    // 「記録しました」の画面でも、戻した書きかけが残っていれば開く（送ったフォームの印が無く、書きかけを消せなかったとき）
-    await page.goto(lUrl(base, L.short, "?done=recorded"));
-    await scriptRan(page);
-    assert.equal(await visualForm(page).getByRole("textbox").inputValue(), "戻した書きかけ");
-    assert.equal(await sideOpen(page), true);
-    // 記録できたか分からないときの文は判断の記録を確かめるよう求めるので、書きかけが無くても開く。「記録しました」なら閉じた記憶を当てる
-    await page.evaluate(() => sessionStorage.removeItem("vg-drafts"));
-    await page.goto(lUrl(base, L.short, "?done=unknown"));
-    await scriptRan(page);
-    assert.equal(await sideOpen(page), true);
-    await page.goto(lUrl(base, L.short, "?done=recorded"));
-    await scriptRan(page);
-    assert.equal(await sideOpen(page), false);
-    // 開き直すと、開いたことを覚える
-    await page.locator("details.side > summary").click();
-    assert.equal(await sideOpen(page), true);
-    await page.goto(lUrl(base, L.narrow));
-    assert.equal(await sideOpen(page), true);
+    await painted(page);
+    const tiles = await page.locator(".paint canvas").evaluateAll((els) => els.map((e) => {
+      const c = e as HTMLCanvasElement;
+      const d = c.getContext("2d")!.getImageData(0, 0, c.width, c.height).data;
+      return [c.width, c.height, [...d.slice(0, 4)], d.filter((v, i) => i % 4 === 3 && v === 255).length];
+    }));
+    assert.deepEqual(tiles, [[40, 20, [0, 200, 60, 255], 800], [60, 30, [0, 200, 60, 255], 1800]], "領域の外の 1px は塗らない");
+    // 表示の大きさによらず、画像の同じ位置に重なる
+    const at = await page.evaluate(() => {
+      const [img, tile] = [document.querySelector(".shot img")!, document.querySelector(".paint canvas")!].map((e) => e.getBoundingClientRect());
+      const scale = img!.width / 1280;
+      return [(tile!.left - img!.left) / scale, (tile!.top - img!.top) / scale, tile!.width / scale];
+    });
+    for (const [i, want] of [100, 50, 40].entries()) assert.ok(Math.abs(at[i]! - want) < 1, JSON.stringify(at));
+    assert.equal(await page.locator(".paint").isVisible(), true);
+    assert.equal(await page.locator(".frames").isVisible(), false, "塗れたら赤枠は出さない");
+    await tool(page, /^違い$/).click();
+    assert.equal(await page.locator(".paint").isVisible(), false);
+    assert.equal(await page.locator(".frames").isVisible(), false);
+    assert.equal(await focused(page), "stage", "直後の → で次の結果へ移れる");
+    await page.keyboard.press("ArrowRight");
+    await page.waitForURL(lUrl(base, L.attention));
+    assert.equal(await page.locator('.tools input[name="diff"]').isChecked(), false);
   });
 });
 
-emulatorTest("横の欄を閉じたまま帯のボタンで送ると、書いてあったコメントも記録される。無効のまま開き直した画面と bfcache から戻った画面では帯のボタンを押せる", async (db) => {
+emulatorTest("「違いに注目」を入れると領域の外だけが暗くなり、違いが見えていなければ、いちばん上の違いまで送る", async (db) => {
+  await withDiff(db, {}, async (base, browser) => {
+    const page = await sized(browser, 1440, 900);
+    await page.goto(lUrl(base, L.short));
+    await painted(page);
+    await tool(page, /^違い$/).click();
+    assert.equal(await page.locator(".dim").isVisible(), false, "最初は暗くしない");
+    await tool(page, /違いに注目/).click();
+    const pixel = async (x: number, y: number) => {
+      const box = (await page.locator(".shot").boundingBox())!;
+      const scale = box.width / 1280;
+      const png = decodePng(await page.screenshot({ clip: { x: Math.round(box.x + x * scale), y: Math.round(box.y + y * scale), width: 1, height: 1 } }));
+      return [...png.data.slice(0, 3)];
+    };
+    assert.deepEqual(await pixel(120, 60), [200, 30, 30], "違いの中は元の色のまま");
+    assert.ok((await pixel(600, 300)).every((v) => v < 110), "違いの外は暗い");
+    await tool(page, /違いに注目/).click();
+    await page.locator(".stage").evaluate((e) => { e.scrollTop = 500; });
+    await tool(page, /違いに注目/).click();
+    await page.waitForFunction(() => {
+      const [hole, area] = [document.querySelector("[data-hole]")!, document.querySelector(".stage")!].map((e) => e.getBoundingClientRect());
+      return hole!.top >= area!.top && hole!.bottom <= area!.bottom;
+    });
+  });
+});
+
+emulatorTest("領域が上限で切られた結果では、違いを赤枠の画像で出す", async (db) => {
+  await withDiff(db, { regionsTotal: 80 }, async (base, browser) => {
+    const page = await sized(browser, 1440, 900);
+    await page.goto(lUrl(base, L.short));
+    await scriptRan(page);
+    assert.equal(await page.locator(".frames").isVisible(), true);
+    assert.equal(await tool(page, /違いに注目/).count(), 0);
+  });
+});
+
+emulatorTest("「前」の画像を読めなければ、違いを赤枠の画像で出し、「違いに注目」は使える", async (db) => {
+  const { "artifacts/public/runs/l/e/before.png": _, ...rest } = diffImages();
+  await withDiff(db, {}, async (base, browser) => {
+    const page = await sized(browser, 1440, 900);
+    await page.goto(lUrl(base, L.short));
+    await page.locator(".shot:not([data-paint]) .dim").waitFor({ state: "attached" });
+    assert.equal(await page.locator(".frames").isVisible(), true);
+    await tool(page, /違いに注目/).click();
+    assert.equal(await page.locator(".dim").isVisible(), true);
+  }, rest);
+});
+
+emulatorTest("ページが短く・狭くなったことを示す 1px の帯は、「後」の画素が変わっていなくても、一部だけ変わっていても、全体を塗る", async (db) => {
+  const white = (): Image => ({ width: 1280, height: 3000, data: new Uint8Array(1280 * 3000 * 4).fill(255) });
+  const after = white();
+  for (let x = 0; x < 100; x++) after.data.set([0, 0, 0, 255], (2999 * 1280 + x) * 4);
+  const png = (img: Image): StoredObject => ({ body: encodePng(img), contentType: "image/png" });
+  await withDiff(db, { regions: [{ x: 1279, y: 0, w: 1, h: 3000 }, { x: 0, y: 2999, w: 1279, h: 1 }], regionsTotal: 2 }, async (base, browser) => {
+    const page = await sized(browser, 1440, 900);
+    await page.goto(lUrl(base, L.short));
+    await painted(page);
+    const tiles = await page.locator(".paint canvas").evaluateAll((els) => els.map((e) => {
+      const c = e as HTMLCanvasElement;
+      const d = c.getContext("2d")!.getImageData(0, 0, c.width, c.height).data;
+      return [c.width, c.height, d.filter((v, i) => i % 4 === 3 && v === 255).length];
+    }));
+    assert.deepEqual(tiles, [[1, 1024, 1024], [1, 1024, 1024], [1, 952, 952], [1279, 1, 1279]]);
+  }, { "artifacts/public/runs/l/e/before.png": png(white()), "artifacts/public/runs/l/e/after.png": png(after), "artifacts/public/runs/l/e/diff.png": png(after) });
+});
+
+emulatorTest("「違いに注目」を入れたまま「前」から「後」へ切り替えても、違いが見えていなければ、いちばん上の違いまで送る", async (db) => {
+  await withDiff(db, { regions: [DIFF_REGIONS[1]], regionsTotal: 1 }, async (base, browser) => {
+    const page = await sized(browser, 1440, 900);
+    await page.goto(lUrl(base, L.short));
+    await painted(page);
+    await tool(page, /違いに注目/).click();
+    await pickView(page, "前");
+    await page.locator(".stage").evaluate((e) => { e.scrollTop = 0; });
+    await pickView(page, "後");
+    await page.waitForFunction(() => {
+      const [hole, area] = [document.querySelector("[data-hole]")!, document.querySelector(".stage")!].map((e) => e.getBoundingClientRect());
+      return hole!.top >= area!.top && hole!.bottom <= area!.bottom;
+    });
+  });
+});
+
+emulatorTest("帯のボタンで送ると、下のコメント欄の内容も記録され、書いてあるあいだはそのことを帯に出す。無効のまま開き直した画面と bfcache から戻った画面では帯のボタンを押せる", async (db) => {
   await withWeb(db, async (base, browser) => {
     const page = await (await signedIn(browser)).newPage();
     const barButtons = () => page.locator('button[form="f-visual"]').evaluateAll((els) => els.map((b) => (b as HTMLButtonElement).disabled));
@@ -1217,16 +1307,16 @@ emulatorTest("横の欄を閉じたまま帯のボタンで送ると、書いて
       dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
     });
     assert.deepEqual(await barButtons(), [false, false]);
-    await visualForm(page).getByRole("textbox").fill("閉じたまま送る");
-    await page.locator("details.side > summary").click();
-    assert.equal(await visualForm(page).getByRole("textbox").isVisible(), false);
+    assert.equal(await page.locator("[data-draft-note]").isVisible(), false);
+    await visualForm(page).getByRole("textbox").fill("帯から送る");
+    assert.equal(await page.locator("[data-draft-note]").isVisible(), true);
     await visualButton(page, "差し戻す").click();
     await page.locator('[data-notice="recorded"]').waitFor();
-    assert.deepEqual((await approvalsOf(db)).map((d) => [d.get("scope"), d.get("decision"), d.get("comment")]), [["visual", "reject", "閉じたまま送る"]]);
+    assert.deepEqual((await approvalsOf(db)).map((d) => [d.get("scope"), d.get("decision"), d.get("comment")]), [["visual", "reject", "帯から送る"]]);
   }, { seed: approvalSeed([]), objects: approvalObjects([CHANGED_URL]) });
 });
 
-emulatorTest("スライダーは、つまみの幅を画像の枠にそろえ、「前」のほうが高くても枠が「前」の高さに合って横の欄に重ならない", async (db) => {
+emulatorTest("スライダーは、つまみの幅を画像の枠にそろえ、「前」のほうが高くても枠が「前」の高さに合って下の欄に重ならない", async (db) => {
   await withLayout(db, async (base, browser) => {
     const page = await sized(browser, 390, 844);
     await page.goto(lUrl(base, L.short));
@@ -1234,7 +1324,7 @@ emulatorTest("スライダーは、つまみの幅を画像の枠にそろえ、
     await page.locator(".slider-top").evaluate((i) => (i as HTMLImageElement).decode());
     const [frame, top, range] = [await rect(page, ".slider-frame"), await rect(page, ".slider-top"), await rect(page, '.slider-head input[type="range"]')];
     assert.ok(Math.abs(frame.bottom - top.bottom) < 1 && top.height > 0, "枠は高いほう（前）の下端まで");
-    assert.ok((await rect(page, ".side")).top >= frame.bottom, "横の欄は枠の下");
+    assert.ok((await rect(page, ".side")).top >= frame.bottom, "判断と詳細の欄は枠の下");
     assert.ok(Math.abs(range.width - frame.width) < 1, "つまみの幅は枠の幅");
     // 画像の領域より狭い画像でも、つまみは画像の幅
     const pc = await sized(browser, 1280, 720);
