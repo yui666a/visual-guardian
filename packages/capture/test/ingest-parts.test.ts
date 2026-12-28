@@ -4,9 +4,10 @@ import { compare, encodePng, type Image, type Region } from "@vg/shared/diff";
 import type { Manifest, ManifestPage } from "@vg/shared/manifest";
 import { pageKey } from "@vg/shared/models";
 import {
-  capRegions, missingFromBaselines, missingFromBefore, notifyCrop, planPage, pngSize, shardCounts, shouldCompareCarry, shrunk,
+  capRegions, missingFromBaselines, missingFromBefore, planPage, pngSize, shardCounts, shouldCompareCarry, shrunk,
   toResultLists, UNREADABLE_VERSION, verifiedVersion,
 } from "../src/ingest.ts";
+import { notifyBox } from "../src/notify-image.ts";
 import { parseBaselineId, type BaselineEntry, type BeforeResult, type VisualDecision } from "@vg/shared/store";
 
 const BASE = "https://www.example.com";
@@ -230,69 +231,8 @@ test("verifiedVersion は、40 桁の 16 進だけを残し、それ以外と無
   assert.equal(verifiedVersion(undefined), UNREADABLE_VERSION);
 });
 
-test("notifyCrop は、高さ 27,000px の差分画像から、赤枠の周りを長辺 2,000px 以下で切り出す", () => {
-  const diff = solid(1440, 27_000);
-  const got = notifyCrop(diff, [{ x: 100, y: 20_000, w: 300, h: 200 }]);
-  assert.ok(got);
-  assert.deepEqual([got.width, got.height], [500, 400]);
-  const tall = notifyCrop(diff, [{ x: 0, y: 0, w: 50, h: 26_000 }]);
-  assert.ok(tall);
-  assert.ok(Math.max(tall.width, tall.height) <= 2_000);
-});
-
-test("notifyCrop は、「後」の下端に接する帯でも差分画像の範囲に収まり、例外にならない", () => {
-  const diff = solid(375, 1000);
-  const got = notifyCrop(diff, [{ x: 0, y: 999, w: 375, h: 1, band: true }]);
-  assert.ok(got);
-  assert.ok(got.width <= 375 && got.height <= 1000);
-});
-
-test("notifyCrop は、高さ全体の右の帯があっても、帯でない領域の周りだけを切り出す", () => {
-  const diff = solid(1441, 27_000);
-  const got = notifyCrop(diff, [{ x: 200, y: 300, w: 50, h: 50 }, { x: 1440, y: 0, w: 1, h: 27_000, band: true }]);
-  assert.ok(got);
-  assert.deepEqual([got.width, got.height], [250, 250]);
-});
-
-test("notifyCrop は、離れた 2 つの領域を囲む矩形を切り出し、帯だけのときは帯の周りを切り出す", () => {
-  const diff = solid(1000, 5000);
-  const two = notifyCrop(diff, [{ x: 100, y: 100, w: 10, h: 10 }, { x: 800, y: 4000, w: 10, h: 10 }]);
-  assert.ok(two);
-  assert.equal(two.height, 2000);
-  const bandOnly = notifyCrop(diff, [{ x: 0, y: 4990, w: 1000, h: 10, band: true }]);
-  assert.ok(bandOnly);
-  assert.deepEqual([bandOnly.width, bandOnly.height], [1000, 110]);
-  assert.equal(notifyCrop(diff, []), undefined);
-});
-
-test("notifyCrop の切り出しは、差分画像の同じ位置の画素を写す", () => {
-  const diff = solid(400, 400, 0);
-  const k = (150 * 400 + 150) * 4;
-  diff.data.set([255, 0, 0, 255], k);
-  const got = notifyCrop(diff, [{ x: 150, y: 150, w: 1, h: 1 }]);
-  assert.ok(got);
-  const o = (100 * got.width + 100) * 4;
-  assert.deepEqual([...got.data.subarray(o, o + 4)], [255, 0, 0, 255]);
-});
-
-test("notifyCrop は、縮めるときも、切り出した範囲の同じ相対位置の画素を写す", () => {
-  const diff = solid(4200, 400, 0);
-  const mark = (x: number, y: number) => diff.data.set([255, 0, 0, 255], (y * diff.width + x) * 4);
-  // 領域 (100,150)-(4100,250) に余白を付けると、切り出しは x 0..4200・y 50..350 の 4200×300 になり、2000×143 に縮む。
-  // 出力の (ox, oy) は、元の (floor(ox × 4200 / 2000), 50 + floor(oy × 300 / 143)) を写す
-  mark(2100, 50 + 148);
-  mark(4197, 50 + 297);
-  const got = notifyCrop(diff, [{ x: 100, y: 150, w: 4000, h: 100 }]);
-  assert.ok(got);
-  assert.deepEqual([got.width, got.height], [2000, 143]);
-  const at = (x: number, y: number) => [...got.data.subarray((y * got.width + x) * 4, (y * got.width + x) * 4 + 4)];
-  assert.deepEqual(at(1000, 71), [255, 0, 0, 255]);
-  assert.deepEqual(at(1999, 142), [255, 0, 0, 255]);
-  assert.deepEqual(at(999, 71), [0, 0, 0, 0]);
-});
-
-test("compare の領域は、capRegions と notifyCrop にそのまま渡せる（帯の印が付く）", () => {
+test("compare の領域は、capRegions と notifyBox にそのまま渡せる（帯の印が付く）", () => {
   const got = compare(solid(100, 100), solid(100, 120), { pixelThreshold: 0.1, shiftTolerancePx: 1, dilatePx: 8, minRegionPx: 400 });
   assert.ok(got.regions.some((r) => r.band === true));
-  assert.ok(notifyCrop(solid(100, 120), got.regions));
+  assert.ok(notifyBox(got.regions, solid(100, 100), solid(100, 120)));
 });

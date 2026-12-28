@@ -73,7 +73,8 @@ tsconfig の `paths` は使わない。Node が解釈しないためである。
 | `capture/src/urls.ts` | サイトマップの取得と解析、撮る URL の選び方 | 通信する |
 | `capture/src/browser.ts` | ブラウザの起動と、書き込みの通信を止める設定。撮影の引数の型（`ShootSite`） | ブラウザ |
 | `capture/src/shoot.ts` | 1 ページずつ開いて安定するまで撮る | ブラウザ |
-| `capture/src/ingest.ts` | 撮影の出力の取り込み（vg-ingest の 1 つの task。manifest の検証、比較、results と shards の作成、artifacts への写し、通知用の切り出し画像） | Firestore、ストレージ（`blob.ts` の口） |
+| `capture/src/ingest.ts` | 撮影の出力の取り込み（vg-ingest の 1 つの task。manifest の検証、比較、results と shards の作成、artifacts への写し、通知用の画像） | Firestore、ストレージ（`blob.ts` の口） |
+| `capture/src/notify-image.ts` | 通知に添付する画像（違いの周りの切り出しと、「前」「後」「違い」の並べ方） | 無し |
 | `capture/src/rediff.ts` | `vg rediff`。保存済みの画像を、run を取り込んだときの閾値に上書きを重ねて比べ直し、判定が変わるページを数える（何も書き込まない） | Firestore とストレージ（`blob.ts` の口）を読む、プロセスの環境変数（`GOOGLE_CLOUD_QUOTA_PROJECT`）を書く、標準出力・標準エラー |
 | `capture/src/poc/judge.ts` | ページの結果、見つからなくなったページ、採用で行うことの判定 | 無し |
 | `capture/src/poc/result.ts` | ページの結果と run の結果の型、結果の並び | 無し |

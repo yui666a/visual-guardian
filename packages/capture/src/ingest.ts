@@ -3,7 +3,7 @@ import { Result } from "@praha/byethrow";
 import { siteSchema, type SiteConfig, type Viewport } from "@vg/shared/config";
 import { taskIdentity } from "@vg/shared/runtime-env";
 import { readRequired, type BlobStore } from "@vg/shared/blob";
-import { compare, decodePng, drawRegions, encodePng, type DiffResult, type Image, type Region } from "@vg/shared/diff";
+import { compare, decodePng, drawRegions, encodePng, type DiffResult, type Region } from "@vg/shared/diff";
 import {
   capList, fitsImageLimits, IMAGE_MAX_BYTES, MANIFEST_MAX_BYTES, pageHasImage, parseManifest, releaseVersion, SHARD_IMAGES_MAX_BYTES, type Manifest, type ManifestExpect, type ManifestPage,
 } from "@vg/shared/manifest";
@@ -16,6 +16,7 @@ import {
   type BaselineEntry, type BeforeResult, type CarrySource, type IngestedShard, type IngestFence, type PageAxis, type RunDoc, type VisualDecision,
 } from "@vg/shared/store";
 import { z } from "zod";
+import { cropBox, notifyBox, notifySheet } from "./notify-image.ts";
 
 // ---- 純粋な部品 ----
 
@@ -184,40 +185,6 @@ export function shardCounts(m: ShotManifest, roles: readonly string[]): ShardCou
 export const UNREADABLE_VERSION = "unreadable";
 /** 撮影から来た版は、40 桁の 16 進のときだけ残し、それ以外（無いときも）は unreadable にする */
 export const verifiedVersion = (v: string | undefined): string => (v === undefined ? undefined : releaseVersion(v)) ?? UNREADABLE_VERSION;
-
-const NOTIFY_MARGIN_PX = 100;
-const NOTIFY_MAX_SIDE_PX = 2_000;
-
-/**
- * 差分画像から、赤枠の領域の周りを切り出し、長辺が NOTIFY_MAX_SIDE_PX を超えれば最近傍で間引く。領域が無ければ undefined。
- * 帯を後回しにするのは、右の帯は画像の高さ全体を覆うので、幅が 1px 変わっただけでページ全体を切り出すことになるため
- */
-export function notifyCrop(diff: Image, regions: readonly Region[]): Image | undefined {
-  const inner = regions.filter((r) => r.band !== true);
-  const use = inner.length > 0 ? inner : regions;
-  if (use.length === 0) return undefined;
-  // Math.min(...spread) にしないのは、領域が数万件になると引数の数の上限に当たるため
-  const box = use.reduce((b, r) => ({ x0: Math.min(b.x0, r.x), y0: Math.min(b.y0, r.y), x1: Math.max(b.x1, r.x + r.w), y1: Math.max(b.y1, r.y + r.h) }), { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity });
-  const x0 = Math.max(0, box.x0 - NOTIFY_MARGIN_PX);
-  const y0 = Math.max(0, box.y0 - NOTIFY_MARGIN_PX);
-  const x1 = Math.min(diff.width, box.x1 + NOTIFY_MARGIN_PX);
-  const y1 = Math.min(diff.height, box.y1 + NOTIFY_MARGIN_PX);
-  const w = x1 - x0;
-  const h = y1 - y0;
-  const scale = Math.min(1, NOTIFY_MAX_SIDE_PX / Math.max(w, h));
-  const ow = Math.max(1, Math.round(w * scale));
-  const oh = Math.max(1, Math.round(h * scale));
-  // 画素を扱うので、diff.ts と同じく命令的なループで書く（docs/development.md「規範から外すとき」）
-  const data = new Uint8Array(ow * oh * 4);
-  for (let oy = 0; oy < oh; oy++) {
-    const sy = y0 + Math.floor((oy * h) / oh);
-    for (let ox = 0; ox < ow; ox++) {
-      const sx = x0 + Math.floor((ox * w) / ow);
-      data.set(diff.data.subarray((sy * diff.width + sx) * 4, (sy * diff.width + sx) * 4 + 4), (oy * ow + ox) * 4);
-    }
-  }
-  return { width: ow, height: oh, data };
-}
 
 // ---- 入口と、Firestore・GCS を読み書きする流れ ----
 
@@ -398,15 +365,21 @@ function comparePng(before: Buffer, after: Buffer, threshold: SiteConfig["thresh
   return compare(decodePng(before), decodePng(after), threshold);
 }
 
-/** 差分画像と、通知用の切り出し画像を作る。デコードした画像はこの関数の中だけで持つ */
-function renderDiff(after: Buffer, regions: readonly Region[], withNotify: boolean): Readonly<{ diff: Buffer; notify?: Buffer }> {
-  const drawn = drawRegions(decodePng(after), [...regions]);
-  const crop = withNotify ? notifyCrop(drawn, regions) : undefined;
-  return { diff: encodePng(drawn), ...(crop === undefined ? {} : { notify: encodePng(crop) }) };
+/** 差分画像と、通知用の画像（before を渡したときだけ）を作る。デコードした画像はこの関数の中だけで持つ */
+function renderDiff(after: Buffer, regions: readonly Region[], before: Readonly<{ png: Buffer; size: PngSize; afterSize: PngSize }> | undefined): Readonly<{ diff: Buffer; notify?: Buffer }> {
+  const box = before === undefined ? undefined : notifyBox(regions, before.size, before.afterSize);
+  // 「前」を先に切り出して手放すのは、デコードした全画面の画像を同時に 3 枚持たないため
+  const beforeCrop = before === undefined || box === undefined ? undefined : cropBox(decodePng(before.png), box);
+  const image = decodePng(after);
+  const drawn = drawRegions(image, [...regions]);
+  const diff = encodePng(drawn);
+  return beforeCrop === undefined || box === undefined ? { diff } : { diff, notify: encodePng(notifySheet(beforeCrop, cropBox(image, box), cropBox(drawn, box))) };
 }
 
 const PNG = "image/png";
 const NDJSON = "application/x-ndjson";
+/** 通知が読む候補の上限（main.ts の NOTIFY_IMAGE_TRIES_MAX）と同じ。全件で作らないのは、共通のヘッダーの変更などで全ページが変わった日に、使わない画像で task の時間の上限に近づくため */
+const NOTIFY_IMAGES_PER_SHARD = 10;
 /** 撮影ジョブの requestLog と同じ上限（行を足す前に確かめるので、ファイルはこれを超えない） */
 const REQUEST_LOG_MAX_BYTES = 5 * 1024 * 1024;
 
@@ -452,6 +425,7 @@ async function ingestShot(deps: IngestDeps, ctx: ShotContext): Promise<Result.Re
   // 画像のバイト列を手放す位置を 1 か所で読めるようにするため（docs/development.md「規範から外すとき」）
   let carry: CarrySource | undefined | "unread" = "unread";
   let readBytes = 0;
+  let notifyImages = 0;
   const fitsFor = (viewport: Viewport): FitsLimits => (size) => fitsImageLimits(size, viewport, site.threshold.maxHeightPx[viewport]);
   // 比較元は設定の高さ（maxHeightPx）では確かめない。設定を下げた後も、下げる前に承認した背の高い基準画像と比べて変化として出し、
   // 承認で差し替えられるようにするため。メモリを守る幅と画素数の上限（設定によらない）だけで確かめる
@@ -517,13 +491,14 @@ async function ingestShot(deps: IngestDeps, ctx: ShotContext): Promise<Result.Re
           carried = await carriedChange(deps, carry, id, plan.kind === "compare_baseline" ? plan.baselineVersion : undefined, shot, site.threshold, fits);
         }
         // 画像を添付するのは毎日の見守りの通知だけ（spec §5.7）
-        const rendered = renderDiff(shot, result.regions, run.kind === "daily" && site.notify && carried === undefined);
+        const rendered = renderDiff(shot, result.regions, run.kind === "daily" && site.notify && carried === undefined && notifyImages < NOTIFY_IMAGES_PER_SHARD ? { png: base, size: bs, afterSize: shotSize } : undefined);
         await putShot();
         images.base = artifactPath(ref, "base");
         await deps.artifacts.write(images.base, base, PNG);
         images.diff = artifactPath(ref, "diff");
         await deps.artifacts.write(images.diff, rendered.diff, PNG);
         if (rendered.notify !== undefined) {
+          notifyImages++;
           images.notify = artifactPath(ref, "notify");
           await deps.artifacts.write(images.notify, rendered.notify, PNG);
         }

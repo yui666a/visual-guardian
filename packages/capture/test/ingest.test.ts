@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { FieldValue, Timestamp, type Firestore } from "@google-cloud/firestore";
 import { Result } from "@praha/byethrow";
 import { siteSchema, type SiteInput } from "@vg/shared/config";
-import { encodePng } from "@vg/shared/diff";
+import { decodePng, encodePng } from "@vg/shared/diff";
 import { IMAGE_MAX_BYTES, MANIFEST_MAX_BYTES, type Manifest, type ManifestPage } from "@vg/shared/manifest";
 import {
   artifactImagePath, artifactRequestsPath, baselineObjectPath, captureImagePath, captureManifestPath, captureOutDir, captureRequestsPath, pageKey, resultId,
@@ -546,6 +546,12 @@ emulatorTest("毎日の見守りは、基準画像と比べて unchanged・chang
   assert.equal(changed?.["widthDelta"], 0);
   assert.ok(Array.isArray(changed?.["regions"]) && changed["regions"].length > 0);
   assert.deepEqual(changed?.["images"], { shot: artifact("s1", "/b", "shot"), base: artifact("s1", "/b", "base"), diff: artifact("s1", "/b", "diff"), notify: artifact("s1", "/b", "notify") });
+  // 「前」は 100×100、「後」は 100×120。切り出しは 3 枚とも 100×120 で、「前」の下の 20px は画像の外
+  const sheet = decodePng(Buffer.from(h.artifacts.objects.get(artifact("s1", "/b", "notify"))!.bytes));
+  assert.deepEqual([sheet.width, sheet.height], [144 * 3 + 16 * 4, 120 + 52 + 16]);
+  const inside = (panel: number) => [...sheet.data.subarray(((52 + 110) * sheet.width + 16 + panel * 160 + 50) * 4).subarray(0, 3)];
+  assert.deepEqual(inside(0), [225, 229, 234]);
+  assert.notDeepEqual(inside(1), inside(0));
   assert.equal(changed?.["firstSeenAt"]?.toMillis(), STARTED_AT.toMillis());
   assert.equal((await result(db, idOf("s1", "/c")))?.["status"], "new");
   // retired の基準画像（版 1）の上に出た new は、その版を持つ
@@ -702,6 +708,20 @@ async function seedChangedToday(db: Firestore, h: Harness, todayPng: Buffer) {
   putJson(h.capture, manifestPathOf("s1"), okManifest("s1", ["/b"]));
   putShot(h, "s1", "/b", todayPng);
 }
+
+emulatorTest("全ページが変わっても、通知用の画像は 1 シャード 10 枚までにし、差分画像は全ての結果に作る", async (db) => {
+  const h = harness(db);
+  await seed(db);
+  const paths = Array.from({ length: 12 }, (_, i) => `/p${i}`);
+  for (const path of paths) {
+    putBase(h, await seedBaseline(db, "s1", path), solidPng(100, 100));
+    putShot(h, "s1", path, markedPng(100, 100));
+  }
+  putJson(h.capture, manifestPathOf("s1"), okManifest("s1", paths));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  const images = await Promise.all(paths.map(async (path) => (await result(db, idOf("s1", path)))?.["images"] ?? {}));
+  assert.deepEqual([images.filter((i) => "diff" in i).length, images.filter((i) => "notify" in i).length], [12, 10]);
+});
 
 emulatorTest("前回も未承認の changed で、今回の画像が前回と同じなら持ち越し、前回の firstSeenAt と carriedFrom を付け、通知用の画像を作らず、領域は基準画像との差にする", async (db) => {
   const h = harness(db);
