@@ -189,7 +189,8 @@ body:has(.review) main { max-width: none; padding: 0; }
   .bar-page { grid-column: 2; }
   .views-switch { grid-column: 3; flex-wrap: nowrap; }
   .views-switch label { padding-inline: 0.75rem; white-space: nowrap; }
-  .pager { grid-column: 4; max-width: 15rem; }
+  .pager { grid-column: 4; max-width: 20rem; }
+  .pager > span { white-space: nowrap; }
   .bar-decide { grid-column: 5; max-width: 15rem; }
   .bar-decide .buttons { justify-content: flex-end; flex-wrap: nowrap; }
   .bar-decide .note { line-height: 1.4; text-align: right; }

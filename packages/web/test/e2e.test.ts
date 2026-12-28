@@ -888,6 +888,13 @@ emulatorTest("PC の幅では 1 画面に収め、注意あり付きで URL の�
     assert.equal(await checkedView(pc), "side");
     assert.ok(Math.abs((await rect(pc, ".f-before")).width - 720) <= 1 && Math.abs((await rect(pc, ".f-after")).width - 720) <= 1);
     assert.equal((await rect(pc, ".f-before img")).top, (await rect(pc, ".f-after .shot")).top, "2 枚の上端がそろう");
+    for (const width of [1440, 1280, 1024]) {
+      await pc.setViewportSize({ width, height: 900 });
+      await pc.locator(".pager > span:not(.pager-end)").evaluate((e) => { e.textContent = "全 1234 件中 1234 件目"; });
+      const tops = await pc.locator(".pager > :is(a, .pager-end)").evaluateAll((els) => els.map((e) => e.getBoundingClientRect().top));
+      assert.deepEqual([tops.length, new Set(tops).size], [2, 1], `幅 ${width} で、件数が 4 桁でも前後のボタンは同じ段`);
+      assert.equal(await pc.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    }
   });
 });
 
