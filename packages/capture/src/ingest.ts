@@ -378,6 +378,8 @@ function renderDiff(after: Buffer, regions: readonly Region[], before: Readonly<
 
 const PNG = "image/png";
 const NDJSON = "application/x-ndjson";
+/** 通知が読む候補の上限（main.ts の NOTIFY_IMAGE_TRIES_MAX）と同じ。全件で作らないのは、共通のヘッダーの変更などで全ページが変わった日に、使わない画像で task の時間の上限に近づくため */
+const NOTIFY_IMAGES_PER_SHARD = 10;
 /** 撮影ジョブの requestLog と同じ上限（行を足す前に確かめるので、ファイルはこれを超えない） */
 const REQUEST_LOG_MAX_BYTES = 5 * 1024 * 1024;
 
@@ -423,6 +425,7 @@ async function ingestShot(deps: IngestDeps, ctx: ShotContext): Promise<Result.Re
   // 画像のバイト列を手放す位置を 1 か所で読めるようにするため（docs/development.md「規範から外すとき」）
   let carry: CarrySource | undefined | "unread" = "unread";
   let readBytes = 0;
+  let notifyImages = 0;
   const fitsFor = (viewport: Viewport): FitsLimits => (size) => fitsImageLimits(size, viewport, site.threshold.maxHeightPx[viewport]);
   // 比較元は設定の高さ（maxHeightPx）では確かめない。設定を下げた後も、下げる前に承認した背の高い基準画像と比べて変化として出し、
   // 承認で差し替えられるようにするため。メモリを守る幅と画素数の上限（設定によらない）だけで確かめる
@@ -488,13 +491,14 @@ async function ingestShot(deps: IngestDeps, ctx: ShotContext): Promise<Result.Re
           carried = await carriedChange(deps, carry, id, plan.kind === "compare_baseline" ? plan.baselineVersion : undefined, shot, site.threshold, fits);
         }
         // 画像を添付するのは毎日の見守りの通知だけ（spec §5.7）
-        const rendered = renderDiff(shot, result.regions, run.kind === "daily" && site.notify && carried === undefined ? { png: base, size: bs, afterSize: shotSize } : undefined);
+        const rendered = renderDiff(shot, result.regions, run.kind === "daily" && site.notify && carried === undefined && notifyImages < NOTIFY_IMAGES_PER_SHARD ? { png: base, size: bs, afterSize: shotSize } : undefined);
         await putShot();
         images.base = artifactPath(ref, "base");
         await deps.artifacts.write(images.base, base, PNG);
         images.diff = artifactPath(ref, "diff");
         await deps.artifacts.write(images.diff, rendered.diff, PNG);
         if (rendered.notify !== undefined) {
+          notifyImages++;
           images.notify = artifactPath(ref, "notify");
           await deps.artifacts.write(images.notify, rendered.notify, PNG);
         }

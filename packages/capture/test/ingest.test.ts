@@ -709,6 +709,20 @@ async function seedChangedToday(db: Firestore, h: Harness, todayPng: Buffer) {
   putShot(h, "s1", "/b", todayPng);
 }
 
+emulatorTest("全ページが変わっても、通知用の画像は 1 シャード 10 枚までにし、差分画像は全ての結果に作る", async (db) => {
+  const h = harness(db);
+  await seed(db);
+  const paths = Array.from({ length: 12 }, (_, i) => `/p${i}`);
+  for (const path of paths) {
+    putBase(h, await seedBaseline(db, "s1", path), solidPng(100, 100));
+    putShot(h, "s1", path, markedPng(100, 100));
+  }
+  putJson(h.capture, manifestPathOf("s1"), okManifest("s1", paths));
+  assert.equal(await runIngest(h.deps, [RUN, EXEC], taskEnv()), 0);
+  const images = await Promise.all(paths.map(async (path) => (await result(db, idOf("s1", path)))?.["images"] ?? {}));
+  assert.deepEqual([images.filter((i) => "diff" in i).length, images.filter((i) => "notify" in i).length], [12, 10]);
+});
+
 emulatorTest("前回も未承認の changed で、今回の画像が前回と同じなら持ち越し、前回の firstSeenAt と carriedFrom を付け、通知用の画像を作らず、領域は基準画像との差にする", async (db) => {
   const h = harness(db);
   await seedPrev(db, h, markedPng(100, 100));

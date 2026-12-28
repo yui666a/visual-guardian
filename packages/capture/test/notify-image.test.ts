@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { Image, Region } from "@vg/shared/diff";
+import { drawRegions, type Image, type Region } from "@vg/shared/diff";
 import { cropBox, notifyBox, notifySheet } from "../src/notify-image.ts";
 
 const RED = [255, 0, 0, 255] as const;
@@ -12,8 +12,25 @@ const boxOf = (regions: readonly Region[], after: ReturnType<typeof size>, befor
 
 test("切り出す範囲は、違いの領域を囲んで 100px の余白を付け、画像の端で止める", () => {
   assert.deepEqual(boxOf([{ x: 100, y: 20_000, w: 300, h: 200 }], size(1440, 27_000)), { x0: 0, y0: 19_900, x1: 500, y1: 20_300 });
-  assert.deepEqual(boxOf([{ x: 100, y: 100, w: 10, h: 10 }, { x: 800, y: 4000, w: 10, h: 10 }], size(1000, 5000)), { x0: 0, y0: 0, x1: 910, y1: 4110 }, "離れた 2 つの領域");
+  assert.deepEqual(boxOf([{ x: 100, y: 200, w: 10, h: 10 }, { x: 800, y: 1500, w: 20, h: 20 }], size(1000, 5000)), { x0: 0, y0: 100, x1: 920, y1: 1620 }, "収まるなら 2 つとも囲む");
   assert.equal(boxOf([], size(100, 100)), undefined);
+});
+
+test("上と下のように離れた違いは、大きいほうの周りだけを切り出し、縦に長いページでも DIFF の赤枠の 4 辺が残る", () => {
+  const regions = [{ x: 200, y: 150, w: 300, h: 40 }, { x: 203, y: 26_001, w: 601, h: 303 }];
+  const page = size(1440, 27_000);
+  assert.deepEqual(boxOf(regions, page), { x0: 103, y0: 25_901, x1: 904, y1: 26_404 });
+  // 1 つの違いが上限より大きいときは、上から切り出す
+  const huge = { x: 101, y: 303, w: 1301, h: 20_000 };
+  const box = boxOf([huge], page)!;
+  assert.deepEqual([box.y0, box.y1 - box.y0], [203, 2560]);
+  const got = cropBox(drawRegions(solid(1440, 27_000), [{ ...huge, h: 1001 }]), box);
+  const red = (x: number, y: number) => at(got, x, y).join() === RED.join();
+  const row = (y: number) => Array.from({ length: got.width }, (_, x) => red(x, y)).filter(Boolean).length;
+  const col = (x: number) => Array.from({ length: got.height }, (_, y) => red(x, y)).filter(Boolean).length;
+  assert.equal(got.height, 1280);
+  assert.ok(Array.from({ length: got.height }, (_, y) => row(y)).filter((n) => n > got.width / 2).length >= 2, "上と下の辺");
+  assert.ok(Array.from({ length: got.width }, (_, x) => col(x)).filter((n) => n > 400).length >= 2, "左と右の辺");
 });
 
 test("帯でない領域があれば、高さ全体の右の帯を範囲に入れず、帯だけのときは帯の周りにする", () => {
@@ -25,7 +42,7 @@ test("ページが短くなったときは、「前」にだけある部分も�
   const [before, after] = [solid(400, 1300), solid(400, 1000)];
   mark(before, 10, 1050);
   const box = boxOf([{ x: 0, y: 999, w: 400, h: 1, band: true }], after, before)!;
-  assert.deepEqual(box, { x0: 0, y0: 899, x1: 400, y1: 1100 });
+  assert.deepEqual(box, { x0: 0, y0: 899, x1: 400, y1: 1300 }, "無くなった部分の末尾まで");
   assert.deepEqual(at(cropBox(before, box), 10, 151), [...RED]);
   assert.deepEqual(at(cropBox(after, box), 10, 151), [225, 229, 234, 255]);
   assert.deepEqual(at(cropBox(after, box), 10, 100), [255, 255, 255, 255]);

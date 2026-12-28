@@ -12,22 +12,35 @@ type Size = Readonly<{ width: number; height: number }>;
 /** 切り出す範囲。右端・下端は含まない */
 export type Box = Readonly<{ x0: number; y0: number; x1: number; y1: number }>;
 
+/** 切り出す範囲の 1 辺の上限。縮めても半分までにして、赤枠（太さ 3px）の線が間引きで消えず、文字が読めるようにする */
+const BOX_MAX_SIDE_PX = PANEL_MAX_SIDE_PX * 2;
+
 /**
- * 違いの領域を囲み、余白を付けた範囲。領域が無ければ undefined。
- * 帯を後回しにするのは、右の帯は画像の高さ全体を覆うので、幅が 1px 変わっただけでページ全体を切り出すことになるため。
- * 「後」でなく大きいほうの画像の端で止めるのは、ページが短くなったとき、無くなった部分が「前」の側に写るようにするため
+ * いちばん大きい違いの周りに余白を付けた範囲。上限に収まるあいだ、ほかの違いも含めて広げる。領域が無ければ undefined。
+ * 全ての違いを必ず囲まないのは、縦に長いページの上と下が変わったときに、縮みすぎて何も読めなくなるため（残りは結果の画面で見せる）。
+ * 帯を後回しにするのは、右の帯は画像の高さ全体を覆うので、幅が 1px 変わっただけでページの端だけを切り出すことになるため
  */
 export function notifyBox(regions: readonly Region[], before: Size, after: Size): Box | undefined {
+  const width = Math.max(before.width, after.width);
+  const height = Math.max(before.height, after.height);
   const inner = regions.filter((r) => r.band !== true);
-  const use = inner.length > 0 ? inner : regions;
-  if (use.length === 0) return undefined;
-  // Math.min(...spread) にしないのは、領域が数万件になると引数の数の上限に当たるため
-  const box = use.reduce((b, r) => ({ x0: Math.min(b.x0, r.x), y0: Math.min(b.y0, r.y), x1: Math.max(b.x1, r.x + r.w), y1: Math.max(b.y1, r.y + r.h) }), { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity });
+  // 帯は「後」の端に詰めてあるので、「前」にだけある部分まで広げる。無くなった部分を「前」の側に写すため
+  const spans: readonly Box[] = inner.length > 0
+    ? inner.map((r) => ({ x0: r.x, y0: r.y, x1: r.x + r.w, y1: r.y + r.h }))
+    : regions.map((r) => ({ x0: r.x, y0: r.y, x1: r.x > 0 ? width : r.x + r.w, y1: r.y > 0 ? height : r.y + r.h }));
+  const area = (b: Box) => (b.x1 - b.x0) * (b.y1 - b.y0);
+  const limit = BOX_MAX_SIDE_PX - MARGIN_PX * 2;
+  const [largest, ...others] = spans.toSorted((p, q) => area(q) - area(p));
+  if (largest === undefined) return undefined;
+  const box = others.reduce((b, r) => {
+    const grown = { x0: Math.min(b.x0, r.x0), y0: Math.min(b.y0, r.y0), x1: Math.max(b.x1, r.x1), y1: Math.max(b.y1, r.y1) };
+    return grown.x1 - grown.x0 <= limit && grown.y1 - grown.y0 <= limit ? grown : b;
+  }, { ...largest, x1: Math.min(largest.x1, largest.x0 + limit), y1: Math.min(largest.y1, largest.y0 + limit) });
   return {
     x0: Math.max(0, box.x0 - MARGIN_PX),
     y0: Math.max(0, box.y0 - MARGIN_PX),
-    x1: Math.min(Math.max(before.width, after.width), box.x1 + MARGIN_PX),
-    y1: Math.min(Math.max(before.height, after.height), box.y1 + MARGIN_PX),
+    x1: Math.min(width, box.x1 + MARGIN_PX),
+    y1: Math.min(height, box.y1 + MARGIN_PX),
   };
 }
 
