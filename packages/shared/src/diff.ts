@@ -77,7 +77,33 @@ function hasCloseNeighbor(src: Uint8Array, dst: Uint8Array, w: number, h: number
   return false;
 }
 
-/** 0/1 のマスクを、縦と横それぞれ ±r の範囲に広げる（正方形の膨張を 1 次元 2 回に分ける）。 */
+// 1px の線は、この幅の正方形で平均すると 1/7 の濃さになる。平均の色の差の閾値も 1/7 にして、pixelThreshold で見つかる 1px の線を消さない
+const MEAN_RADIUS = 3;
+const MEAN_SIZE = 2 * MEAN_RADIUS + 1;
+
+/** 差のある画素の印。SHARPNESS_DIFF は、周りの平均の色が同じ画素 */
+const SHARPNESS_DIFF = 1;
+const COLOR_DIFF = 2;
+
+/** 画素の周りの正方形の平均の色を out に書く。画像の端では、はみ出した分を除いて平均する。 */
+function meanColor(src: Uint8Array, w: number, h: number, x: number, y: number, out: Uint8Array): void {
+  const x0 = Math.max(0, x - MEAN_RADIUS), x1 = Math.min(w - 1, x + MEAN_RADIUS);
+  const y0 = Math.max(0, y - MEAN_RADIUS), y1 = Math.min(h - 1, y + MEAN_RADIUS);
+  let r = 0, g = 0, b = 0;
+  for (let ny = y0; ny <= y1; ny++) {
+    for (let k = (ny * w + x0) * 4; k <= (ny * w + x1) * 4; k += 4) {
+      r += src[k];
+      g += src[k + 1];
+      b += src[k + 2];
+    }
+  }
+  const n = (x1 - x0 + 1) * (y1 - y0 + 1);
+  out[0] = Math.round(r / n);
+  out[1] = Math.round(g / n);
+  out[2] = Math.round(b / n);
+}
+
+/** 0 とそれ以外のマスクを、縦と横それぞれ ±r の範囲に広げる（正方形の膨張を 1 次元 2 回に分ける）。 */
 function dilate(mask: Uint8Array, w: number, h: number, r: number): Uint8Array {
   if (r === 0) return mask.slice();
   const tmp = new Uint8Array(w * h);
@@ -110,13 +136,17 @@ function dilate(mask: Uint8Array, w: number, h: number, r: number): Uint8Array {
   return out;
 }
 
-/** 膨張したマスクの連結成分（4 近傍）ごとに、元の差の画素の外接矩形を返す。走査線の塗りつぶしで、再帰を使わない。 */
+/**
+ * 膨張したマスクの連結成分（4 近傍）ごとに、元の差の画素の外接矩形を返す。半数以上の画素で周りの平均の色が同じ成分は返さない。
+ * 縮小した画像は、同じファイルでも撮るたびに輪郭の鮮明さが変わりうるため。画素ごとに外さないのは、文字の差し替えの領域が割れて minRegionPx を下回るため。
+ * 走査線の塗りつぶしで、再帰を使わない。 */
 function components(grown: Uint8Array, orig: Uint8Array, w: number, h: number): Region[] {
   const regions: Region[] = [];
   const stack: number[] = [];
   for (let start = 0; start < w * h; start++) {
     if (!grown[start]) continue;
     let x0 = Infinity, y0 = Infinity, x1 = -1, y1 = -1;
+    let differing = 0, colored = 0;
     stack.push(start);
     while (stack.length > 0) {
       const i = stack.pop()!;
@@ -129,6 +159,8 @@ function components(grown: Uint8Array, orig: Uint8Array, w: number, h: number): 
       for (let x = l; x <= r; x++) {
         grown[row + x] = 0;
         if (orig[row + x]) {
+          differing++;
+          if (orig[row + x] === COLOR_DIFF) colored++;
           if (x < x0) x0 = x;
           if (x > x1) x1 = x;
           if (y < y0) y0 = y;
@@ -143,7 +175,7 @@ function components(grown: Uint8Array, orig: Uint8Array, w: number, h: number): 
         }
       }
     }
-    if (x1 >= 0) regions.push({ x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 });
+    if (colored * 2 > differing) regions.push({ x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 });
   }
   return regions;
 }
@@ -163,13 +195,17 @@ export function compare(before: Image, after: Image, opt: DiffOptions): DiffResu
     if (count > 0) {
       const mask = new Uint8Array(w * h);
       const t = opt.shiftTolerancePx;
+      const meanA = new Uint8Array(3), meanB = new Uint8Array(3);
       for (let i = 0; i < w * h; i++) {
         if (out[i * 4 + 3] === 0) continue;
         const x = i % w, y = (i / w) | 0;
         const shifted = t > 0
           && hasCloseNeighbor(a, b, w, h, x, y, t, opt.pixelThreshold)
           && hasCloseNeighbor(b, a, w, h, x, y, t, opt.pixelThreshold);
-        if (!shifted) mask[i] = 1;
+        if (shifted) continue;
+        meanColor(a, w, h, x, y, meanA);
+        meanColor(b, w, h, x, y, meanB);
+        mask[i] = colorClose(meanA, 0, meanB, 0, opt.pixelThreshold / MEAN_SIZE) ? SHARPNESS_DIFF : COLOR_DIFF;
       }
       regions = components(dilate(mask, w, h, opt.dilatePx), mask, w, h).filter((r) => r.w * r.h >= opt.minRegionPx);
     }

@@ -53,6 +53,38 @@ test("2 色の境界に加わった中間色の 1px の線", () => {
   assert.equal(r.changed, false);
 });
 
+/** 細かい模様の画像。contrast は模様の濃淡の幅で、平均の色は変えない */
+function pattern(contrast: number): Image {
+  const img = blank(200, 100);
+  for (let y = 30; y < 70; y++) {
+    for (let x = 40; x < 160; x++) {
+      const v = 128 + ((x >> 1) + (y >> 1)) % 2 * 2 * contrast - contrast;
+      fill(img, x, y, 1, 1, [v, v, v]);
+    }
+  }
+  return img;
+}
+
+test("輪郭の鮮明さだけが違う画像は変化なし", () => {
+  assert.equal(compare(pattern(20), pattern(60), OPT).changed, false);
+  assert.equal(compare(pattern(60), pattern(20), OPT).changed, false);
+});
+
+test("細かい模様が消えて平均の色が変われば変化あり", () => {
+  assert.equal(compare(pattern(60), blank(200, 100), OPT).changed, true);
+});
+
+test("消えた模様の隣で鮮明さだけが変わっていても、領域は全体の外接矩形のまま", () => {
+  const after = fill(pattern(20), 80, 30, 80, 40, WHITE);
+  assert.deepEqual(compare(pattern(60), after, OPT).regions, compare(pattern(60), fill(pattern(20), 40, 30, 120, 40, WHITE), OPT).regions);
+});
+
+test("pixelThreshold を超える淡い 1px の線は、加わっても消えても拾う", () => {
+  const faint = fill(blank(600, 60), 20, 30, 500, 1, [221, 221, 221]);
+  assert.equal(compare(blank(600, 60), faint, OPT).changed, true);
+  assert.equal(compare(faint, blank(600, 60), OPT).changed, true);
+});
+
 test("minRegionPx の境界: 20×20 は拾い、20×19 は拾わない", () => {
   const base = blank(200, 200);
   assert.equal(compare(base, fill(blank(200, 200), 50, 50, 20, 20, BLACK), OPT).changed, true);
